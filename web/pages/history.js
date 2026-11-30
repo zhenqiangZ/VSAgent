@@ -672,15 +672,6 @@
         box.appendChild(el("div", "part-text", part.text || ""));
         return box;
       }
-      case "summary": {
-        const details = el("details", "part part-reasoning part-summary");
-        details.open = true;
-        details.appendChild(el("summary", "", "这一轮停在哪儿"));
-        const body = el("div", "reason-body");
-        body.innerHTML = window.vsMarkdown.renderMarkdown(part.text || "");
-        details.appendChild(body);
-        return details;
-      }
       case "file": {
         const box = el("div", "part part-note");
         box.append("引用文件 ", el("code", "", part.filePath));

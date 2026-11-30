@@ -88,8 +88,15 @@ _CRITERION = {
     "additionalProperties": False,
     "properties": {
         "kind": {"type": "string", "enum": list(ACCEPTANCE_KINDS)},
-        "target": {"type": "string", "description": "检查什么"},
-        "output": {"type": "string", "description": "这条检查对应的交付物"},
+        "target": {
+            "type": "string",
+            "description": (
+                "固定写法：artifact:pockets、handle:receptor、path:runs、"
+                "approval:受体准备确认；evidence_ref 写证据来源，"
+                "review_required 写要评审的问题"
+            ),
+        },
+        "output": {"type": "string", "description": "这条检查对应的交付物，必须是该角色的交付物"},
     },
     "required": ["kind", "target", "output"],
 }
@@ -113,7 +120,7 @@ PARAMETERS: dict[str, Any] = {
         "operations": {
             "type": "array",
             "items": {"type": "string", "enum": list(AGENTS)},
-            "description": "要交给哪些子 Agent，取值就是九个角色名",
+            "description": "要交给哪些子 Agent，取值就是八个角色名",
         },
         "subgoals": {"type": "array", "items": _SUBGOAL, "description": "每个操作角色的子目标"},
         "acceptance_criteria": {

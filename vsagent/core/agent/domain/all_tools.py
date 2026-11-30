@@ -26,11 +26,13 @@ from . import (
     chembl,
     corpus,
     docking,
+    dossier,
     ligand,
     listing,
     literature,
     opentargets,
     pharmacophore,
+    pocket_intel,
     pocketcmp,
     pockets,
     pubchem,
@@ -53,6 +55,7 @@ MODULES: tuple[ModuleType, ...] = (
     rsearch,
     structure,
     pockets,
+    pocket_intel,
     pocketcmp,
     chembl,
     pubchem,
@@ -71,6 +74,7 @@ MODULES: tuple[ModuleType, ...] = (
     sar,
     pharmacophore,
     research,
+    dossier,
 )
 
 def domain_tools() -> list[Tool]:

@@ -15,14 +15,21 @@ from vsagent.core.agent.planning.context import (
     EvidenceStore,
 )
 from vsagent.core.agent.state.event_log import (TOPIC_SOFT_LIMIT, EventRuntime, absorb_tail,
-                        event_boundary, open_tokens, record_step, seal_range,
-                        seal_topic)
+                        artifact_refs, event_boundary, open_tokens, record_step,
+                        seal_range, seal_topic, turn_has_text)
 from vsagent.core.agent.planning import intent
 from vsagent.core.agent.planning.intent_summary import render_intent
 from vsagent.core.agent.roles.contracts import TaskSpec
 from vsagent.core.agent.planning.route_adapter import describe as describe_route
 from vsagent.core.agent.validators import check_tool
 from vsagent.core.agent.execution.hooks import POST_TOOL_USE, PRE_TOOL_USE, STOP, HookReport, HookRunner
+from vsagent.core.agent.execution.turn_record import (
+    ArtifactRecord,
+    ConfirmationRecord,
+    DispatchOutcome,
+    ToolOutcome,
+    TurnRecord,
+)
 from vsagent.core.agent.permission import PermissionDecision, PermissionPolicy, Verdict
 from vsagent.core.agent.roles.prompt import (
     KEEP_MESSAGES,
@@ -38,7 +45,14 @@ from vsagent.core.agent.provider import (
     ProviderError,
     ProviderEventType,
 )
-from vsagent.core.agent.tools import RetryableToolError, Tool, ToolError, ToolRegistry, argument_error
+from vsagent.core.agent.tools import (
+    FailureKind,
+    RetryableToolError,
+    Tool,
+    ToolError,
+    ToolRegistry,
+    argument_error,
+)
 from vsagent.core.agent.research.workspace import Workspace
 from vsagent.core.agent.search_reasoning import (
     AnswerState,
@@ -117,14 +131,16 @@ CLOSING_HINT_WORKER = (
     "把已经做出来的登记好（add_evidence、workspace），"
     "把交付文件写完或核对一遍（write、patch、read、grep），"
     "{runner}"
-    "然后收主题、记下一步（close_topic、task）。"
-    "最后按任务书给出结论、产物、证据出处、没做到的部分。"
+    "然后按任务书给出结论、产物、证据出处、没做到的部分。"
+    "还要记下一步就用 task；主题在轮末自动封存，不必为了交付先收主题。"
 )
 CLOSING_HINT_ROOT = (
     "本轮步数快用完了，不再派发新角色、不再开新计算。"
-    "子 agent 的结论已经随派发结果带回，核对交付文件（read、grep），"
-    "然后收主题、记下一步（close_topic、task），"
-    "最后给用户一份结论、产物与没做到的部分。"
+    "子 agent 的结论已经随派发结果带回，核对交付文件（read、grep）后，"
+    "直接给用户一份结论、产物与没做到的部分；"
+    "还要记下一步就用 task。主题在轮末自动封存，不必为了交付先收主题。"
+    "给用户的正文用可读的名称：文献写作者与年份、DOI 或 PDB ID，"
+    "产物写文件名或对象名，不贴会话内 handle。"
 )
 
 
@@ -169,6 +185,40 @@ MAX_RETRIES = 2
 MAX_TOOL_RETRIES = 1
 # 连着这么多步「整步工具全失败」就判成卡住，停下来并写收尾总结
 MAX_FAILED_STREAK = 3
+# 根会话连着这么多步只有查询、没有新产物，就进入收束：材料够了，该答复了。
+# 只靠「工具全失败」挡不住这种行为——查询每次都成功，只是没有推进。
+IDLE_FORCE_CLOSING = 5
+# 收束之后还在查，就在这个步数上停下并写收尾总结。
+IDLE_EXIT = 7
+# 这些工具只读不产出：一轮里反复调用它们而拿不到新 handle，就是在原地打转。
+# `bash` 也算：实测的空转多是拿 bash 反复拼统计，真正的计算工具各自有 handle。
+READ_ONLY_TOOLS = frozenset(
+    {
+        "read",
+        "grep",
+        "registry",
+        "read_turn",
+        "search_history",
+        "recall_event",
+        "bash",
+    }
+)
+# 这些失败换条路还能走：参数能改、普通工具报错能换方法、网络抖动能等。
+RECOVERABLE_FAILURES = frozenset(
+    {
+        FailureKind.ARGUMENT.value,
+        FailureKind.TOOL.value,
+        FailureKind.NETWORK.value,
+    }
+)
+# 这些失败不再消耗恢复预算：依赖缺失重试装不上，内核内部错误也不是模型能修的。
+# 整步没有可恢复失败、且出现这两类时立刻停，免得模型换着参数再撞几次。
+UNRECOVERABLE_FAILURES = frozenset(
+    {
+        FailureKind.DEPENDENCY.value,
+        FailureKind.INTERNAL.value,
+    }
+)
 # 权限询问最多等多久（秒）。等不到按拒绝处理。
 #
 # 300 秒是「人去倒杯水再回来」的量级；再长就没有意义了——真没人看窗口的话，
@@ -265,6 +315,7 @@ EXIT_CANCELLED = "cancelled"
 EXIT_ERROR = "error"
 EXIT_TOOL_FAILED = "tool_failed"
 EXIT_TOPIC_FULL = "topic_full"
+EXIT_IDLE = "idle"
 
 # 每种停法在前缀里怎么称呼。收尾总结的开头一行用它，用户一眼知道为什么停。
 EXIT_LABELS: dict[str, str] = {
@@ -273,6 +324,7 @@ EXIT_LABELS: dict[str, str] = {
     EXIT_ERROR: "请求出错",
     EXIT_TOOL_FAILED: "工具没能完成",
     EXIT_TOPIC_FULL: "这个主题已经足够长，先收一段",
+    EXIT_IDLE: "原地打转，先收一段",
 }
 
 
@@ -331,6 +383,9 @@ WRAPUP_INSTRUCTION = (
     "已经产出：handle、文件路径、关键数字，最多 6 条；没有就写「没有新产物」。\n"
     "还没做完：对照任务状态里的待办，写 1–4 条。\n"
     "下一轮从这里继续：一句可执行的动作。\n"
+    "下面是内核核对过的本轮事实。写「已经产出」「还没做完」以及任何路径、"
+    "任务号、状态时以这份清单为准；清单没有列出的不要补。\n"
+    "{facts}\n"
     "路径与数字要照实写，写不准的宁可说「未产出」，不要编。\n"
     "不要用 Markdown 语法（不用 #、不用加粗、不用列表符号、不用表格）。\n"
     "不要向用户提问：停下来不是让用户做决定的时刻。\n"
@@ -353,6 +408,18 @@ class _PendingPermission:
     future: asyncio.Future[PermissionDecision]
     tool: Tool
     arguments: dict[str, Any]
+    message_id: str = ""
+
+
+def _task_identity(session: Session) -> tuple[str, int]:
+    """会话记下的任务号与版本；状态文件读不懂时退回空值。"""
+    spec = session.task_spec
+    if not isinstance(spec, dict):
+        return "", 0
+    revision = spec.get("revision")
+    if not isinstance(revision, int) or isinstance(revision, bool):
+        revision = 0
+    return str(spec.get("task_id") or ""), revision
 
 
 class AgentLoop:
@@ -464,6 +531,9 @@ class AgentLoop:
         # 这一轮为什么停下。`None` 表示模型自己说完了；其余取值见 EXIT_*。
         # 子 agent 的状态机靠它区分 done / failed，不必再从消息的 Part 里猜。
         self.last_exit_reason: str | None = None
+        # 这一轮已经发生的事实。每轮开头换一份，供收尾答复读取；
+        # 它与 `session.task_state` 分工：那里是模型写的进度，这里是内核核对过的记录。
+        self.turn_record: TurnRecord | None = None
         self._pending_permissions: dict[str, _PendingPermission] = {}
 
     def cancel(self) -> None:
@@ -495,8 +565,51 @@ class AgentLoop:
                 decision = PermissionDecision(Verdict.ALLOW, reason="用户允许")
         else:
             decision = PermissionDecision(Verdict.DENY, reason="用户拒绝")
+        self._note_confirmation(
+            ConfirmationRecord(
+                kind="permission",
+                decision=verdict.value,
+                source="user",
+                subject=pending.tool.spec.name,
+                detail=decision.note()
+                or ("本会话所有工具放行" if remember else ""),
+                message_id=pending.message_id,
+                part_id=part_id,
+            )
+        )
         pending.future.set_result(decision)
         return True
+
+    def _note_confirmation(self, record: ConfirmationRecord) -> None:
+        """用户答复只记到它对应的那一轮，跨轮不混账。"""
+        current = self.turn_record
+        if current is None:
+            return
+        if record.message_id and record.message_id != current.message_id:
+            return
+        current.add_confirmation(record)
+
+    def _open_turn_record(
+        self, session: Session, message: Message, text: str, started: float
+    ) -> TurnRecord:
+        """每轮开头换一份记录；上一轮的事实留在旧对象上，不跟着新轮继续涨。"""
+        task_id, revision = _task_identity(session)
+        self.turn_record = TurnRecord(
+            turn_id=message.id,
+            message_id=message.id,
+            started_at=started,
+            user_text=text,
+            task_id=task_id,
+            task_revision=revision,
+        )
+        return self.turn_record
+
+    def _current_turn_record(self, message: Message) -> TurnRecord | None:
+        """只取挂在这条消息上的记录，别的轮次的事实不混进这一份收尾。"""
+        record = self.turn_record
+        if record is not None and record.message_id == message.id:
+            return record
+        return None
 
     def switch_model(self, name: str) -> ProviderConfig:
         """换到另一个模型，返回换过之后的配置。
@@ -607,6 +720,9 @@ class AgentLoop:
         )
         session.add_message(message)
         self.bus.publish("message.add", {"message_id": message.id, "session_id": session.id})
+        record = self._open_turn_record(
+            session, message, self._last_user_text(session), started
+        )
         workspace = Workspace(session.id, self.workspace_root)
         workspace.ensure()
         self._turn_plan = None
@@ -622,6 +738,7 @@ class AgentLoop:
                 session, message, workspace
             )
             self.last_exit_reason = exit_reason
+            record.exit_reason = exit_reason or ""
             # 收尾总结在 `_finish` 之前：它是一次真实请求，用量与耗时
             # 要算进这一轮，状态栏上的数字才对得上。
             #
@@ -640,7 +757,9 @@ class AgentLoop:
             # 的落点——模型一次 close_topic 都没调，流水与摘要照样有。
             self._seal_range(
                 session,
-                kind="auto",
+                # 答复前调的 close_topic 只记了名字，封存放在这里；模型自己
+                # 选过边界，仍按 manual 记，界面上分得出它与纯自动分段。
+                kind="manual" if session.topic_title else "auto",
                 upto=event_boundary(session, len(session.messages)),
                 # 这一轮怎么停的随主题一起存下来：取消之后同样会走到这里，
                 # 不存的话事后分不出「做完的」与「被停下的」。
@@ -651,6 +770,10 @@ class AgentLoop:
             # 并回上一条事件，界面上才不会多出一个只有一行答复的主题。
             absorb_tail(session)
         finally:
+            if self.cancelled and not record.exit_reason:
+                record.exit_reason = EXIT_CANCELLED
+            if not record.finished_at:
+                record.finished_at = time.time()
             # 兜底：中途抛错时，已经生成但还没发布的正文也要让用户看见。
             # 正常情况下由 `_finalize_answer` 发过一次，这里再调是空操作。
             self._flush_held()
@@ -686,6 +809,7 @@ class AgentLoop:
         )
         session.add_message(message)
         self.bus.publish("message.add", {"message_id": message.id, "session_id": session.id})
+        record = self._open_turn_record(session, message, command, started)
         workspace = Workspace(session.id, self.workspace_root)
         workspace.ensure()
         part = self._publish(
@@ -700,6 +824,9 @@ class AgentLoop:
         try:
             await self._execute_tool(session, message, part, explicit=True)
         finally:
+            if self.cancelled:
+                record.exit_reason = EXIT_CANCELLED
+            record.finished_at = time.time()
             self.last_latency_ms = int((time.time() - started) * 1000)
         self._publish(
             message,
@@ -838,6 +965,28 @@ class AgentLoop:
                 break
         return paths
 
+    def _note_pending_reply(self, session: Session, text: str) -> None:
+        """用户在新的输入里回答了上一轮留下的澄清问题，记下这条答复。"""
+        pending = session.pending_intent
+        if not isinstance(pending, dict) or not text.strip():
+            return
+        questions = pending.get("clarification")
+        if not isinstance(questions, (list, tuple)):
+            questions = ()
+        subject = "；".join(str(item) for item in questions if str(item).strip())
+        if not subject:
+            subject = str(pending.get("goal") or "")
+        self._note_confirmation(
+            ConfirmationRecord(
+                kind="clarification",
+                decision="replied",
+                source="user",
+                subject=subject,
+                detail=text,
+                message_id=self.turn_record.message_id if self.turn_record else "",
+            )
+        )
+
     async def _prepare_route(self, session: Session, message: Message) -> None:
         """每轮开头建立意图运行时；决策要等主控第一步调用 `route_intent` 之后。
 
@@ -852,12 +1001,14 @@ class AgentLoop:
         路由关闭、子会话、空输入都不建立运行时，行为与加入这一层之前一致。
         """
         text = self._last_user_text(session)
+        self._note_pending_reply(session, text)
         # 这三个字段只在内存里，每轮重写。`route_note` 是给模型的短提示，
         # `route_intent` 是解析结果的摘要，两者都进 TASK 层；
         # `route_blocked_reason` 由派发工具用来拦一次。
         session.route_note = ""
         session.route_intent = ""
         session.route_blocked_reason = ""
+        session.route_relation = ""
         self._route_pending = False
         self._route_runtime = None
         self._route_nudges = 0
@@ -899,6 +1050,20 @@ class AgentLoop:
             ),
         )
 
+    def _note_route_decision(self, decision: Any, current: TaskSpec | None) -> None:
+        """把这一轮的路由结论记进本轮事实，任务号沿用没有新任务时的当前任务。"""
+        record = self.turn_record
+        if record is None:
+            return
+        record.route_relation = decision.relation or ""
+        record.route_action = decision.action or ""
+        record.route_error = decision.error or ""
+        record.clarifications = tuple(decision.clarification or ())
+        task = decision.task if decision.task is not None else current
+        if task is not None:
+            record.task_id = task.task_id
+            record.task_revision = task.revision
+
     def _apply_route_decision(
         self,
         session: Session,
@@ -912,6 +1077,7 @@ class AgentLoop:
         写进会话状态。只有明确拒绝时额外记一条派发禁令。
         """
         self._route_pending = False
+        self._note_route_decision(decision, current)
         if decision.mode == "off":
             # 关掉时不写 trace：免得每一轮多一条什么也没发生的记录，把日志冲淡。
             return ""
@@ -991,6 +1157,10 @@ class AgentLoop:
         if decision.action == "chat" or decision.relation == "none":
             session.route_note = "本轮是闲聊或概念问答，不要建任务，也不要派发。"
             return session.route_note
+        session.route_relation = decision.relation or ""
+        if decision.relation in ("new", "modify"):
+            # 换目标或换对象后，旧任务的完成记录不再能当作可复用产物。
+            session.task_state.clear_completed()
         if decision.task is not None:
             previous = session.task_spec or {}
             session.task_spec = decision.task.to_dict()
@@ -1993,6 +2163,8 @@ class AgentLoop:
         tool_steps = 0
         stop_retries = 0
         failed_streak = 0
+        idle_streak = 0
+        forced_closing = False
         exit_reason: str | None = None
         recovered = False
         while True:
@@ -2004,13 +2176,18 @@ class AgentLoop:
                 break
             step += 1
             steps_left = self.max_steps - tool_steps
-            self._closing = steps_left <= CLOSING_STEPS
+            self._closing = forced_closing or steps_left <= CLOSING_STEPS
             # 最后一步不再发工具定义：发了它就会用掉，然后一步不剩地撞上限。
             # 这一步要的是一段答复，收尾总结只是兜底。
             final_step = steps_left <= 1
             step_hint = (
                 f"{hint_text}\n\n{FINAL_STEP_INSTRUCTION}" if final_step else hint_text
             )
+            if forced_closing and not final_step:
+                step_hint = (
+                    f"{step_hint}\n\n最近 {idle_streak} 步只有查询、没有新产物："
+                    "材料已经够了，直接给用户答复，不再开新查询。"
+                ).strip()
             if self._route_pending:
                 step_hint = f"{step_hint}\n\n{ROUTE_FIRST_INSTRUCTION}".strip()
             tools = self._step_tools(session, final_step)
@@ -2141,16 +2318,36 @@ class AgentLoop:
             # 「未知工具名」「缺参数」这类它看一眼就会改。真正该停的是
             # **反复**换着法试同一件事都不成——那说明它没有能走通的路了。
             # 计数在成功那一步清零，所以中间只要对上过一次就重新算。
-            if self._all_tools_failed(calls):
-                # 收束阶段的拒绝是内核自己的决定，不算模型卡住：把它计进
-                # 失败连续数，会在还剩几步的时候改判成「工具没能完成」。
+            #
+            # 类别决定这一步算不算：策略拒绝（用户拒绝、钩子、校验器）不是工具坏了，
+            # 不消耗恢复预算；依赖缺失与内部错误重试修不好，整步没有可恢复失败时
+            # 不再等三次，当场停。
+            failure = self._step_failure(calls)
+            if failure:
                 if not self._closing:
-                    failed_streak += 1
-                    if failed_streak >= MAX_FAILED_STREAK:
+                    if failure == "unrecoverable":
                         exit_reason = EXIT_TOOL_FAILED
                         break
+                    if failure == "recoverable":
+                        failed_streak += 1
+                        if failed_streak >= MAX_FAILED_STREAK:
+                            exit_reason = EXIT_TOOL_FAILED
+                            break
             else:
                 failed_streak = 0
+            # 查询每次都成功、只是没有新产物时，失败计数永远不动。根会话连着
+            # 多步如此就是原地打转：先收束，再不停就停下写总结。子会话不适用：
+            # 读语料本来就是连续多步的查询，它整个任务只有一个主题。
+            if self._read_only_step(calls):
+                idle_streak += 1
+            else:
+                idle_streak = 0
+            if int(getattr(session, "depth", 0) or 0) == 0:
+                if idle_streak >= IDLE_EXIT:
+                    exit_reason = EXIT_IDLE
+                    break
+                if idle_streak >= IDLE_FORCE_CLOSING:
+                    forced_closing = True
             # 一个主题走到预算上限、且最近几步没有新产物时，内核自己收一次。
             # 不靠模型判断：实测一条主题能走到 21 步，提示出现了它也没收。
             if self._topic_over_budget(session):
@@ -2163,6 +2360,26 @@ class AgentLoop:
                 exit_reason = EXIT_TOPIC_FULL
                 break
         return message, step, int((time.time() - started) * 1000), exit_reason
+
+    @staticmethod
+    def _read_only_step(calls: list[Part]) -> bool:
+        """这一步是否只有查询、没有产出新东西。
+
+        带 handle / ref 回来的调用不算空转，那是新产物。收束阶段被名单拦下的
+        查询仍算空转：模型还在试着查，只是被内核挡住了，不能因此把计数清零。
+        """
+        if not calls:
+            return False
+        for part in calls:
+            if part.tool_name not in READ_ONLY_TOOLS:
+                return False
+            if part.tool_status is ToolStatus.FAILED:
+                if part.tool_failure != FailureKind.PERMISSION.value:
+                    return False
+                continue
+            if artifact_refs(part.tool_meta):
+                return False
+        return True
 
     @staticmethod
     def _topic_over_budget(session: Session) -> bool:
@@ -2255,7 +2472,7 @@ class AgentLoop:
     def _record_step(
         self, session: Session, message: Message, calls: list[Part]
     ) -> None:
-        """把这一步折成一条 Step；模型要换主题就当场封存，超出预算时也切一刀。
+        """把这一步折成一条 Step；答复后要换主题就当场封存，超出预算时也切一刀。
 
         切点取**这一步的末尾**，不取消息末尾：一条 assistant 消息装着一整轮的
         所有步，切在消息末尾会把后面还没写的步也算进这一段，那些步的位置落在
@@ -2291,7 +2508,9 @@ class AgentLoop:
                     "part_start": step.part_start,
                 },
             )
-        if session.topic_title:
+        # 答复前收主题只记账：模型常把 close_topic 当成「交付」，随后还要
+        # 写答案；这一步就封存会把刚产出的依据从下一步的上下文里拿走。
+        if session.topic_title and turn_has_text(session):
             self._seal_topic(session, message, calls)
         if open_tokens(session) > TOPIC_SOFT_LIMIT:
             self._after_seal(
@@ -2315,11 +2534,29 @@ class AgentLoop:
         )
 
     @staticmethod
-    def _all_tools_failed(calls: list[Part]) -> bool:
-        """这一步调用的工具是不是一个都没成功。"""
+    def _step_failure(calls: list[Part]) -> str:
+        """这一步整步失败时归到哪一档；没有整步失败时返回空串。
+
+        `permission` 档不消耗连续失败数：用户拒绝、钩子与校验器拦下的调用，模型
+        该做的是换方案或告诉用户，内核不把它当成「工具反复失败」的证据。
+        `unrecoverable` 档由调用方当场停下，因为再多走一步也修不好。
+        """
         if not calls:
-            return False
-        return all(part.tool_status is ToolStatus.FAILED for part in calls)
+            return ""
+        if any(part.tool_status is not ToolStatus.FAILED for part in calls):
+            return ""
+        known = RECOVERABLE_FAILURES | UNRECOVERABLE_FAILURES | {
+            FailureKind.PERMISSION.value
+        }
+        kinds = {
+            part.tool_failure if part.tool_failure in known else FailureKind.TOOL.value
+            for part in calls
+        }
+        if kinds & RECOVERABLE_FAILURES:
+            return "recoverable"
+        if kinds & UNRECOVERABLE_FAILURES:
+            return "unrecoverable"
+        return "permission"
 
     @staticmethod
     def _has_error_part(message: Message) -> bool:
@@ -2338,8 +2575,9 @@ class AgentLoop:
         就退回本地汇编的要点——**总结这一条路不能因为再请求一次失败而整条断掉**，
         否则「任何情况下都有总结」就成了空话。
 
-        总结是这一轮的最后一段，写进同一条助手消息：它在消息区排在最下面，
-        正好是用户停手之后眼睛正好停住的位置。
+        答复是这一轮的最后一段正文，写进同一条助手消息：它在消息区排在最下面，
+        正好是用户停手之后眼睛正好停住的位置。写成普通 `TEXT`，界面、报告与
+        下一轮上下文才和正常结束走同一条路。
 
         **被中断时不再发请求**：用户刚按了 esc 中断，再发一次请求等着它流回来
         与「停下来」这个意图正好相反，而且那一轮的请求会被立刻取消、什么也拿不到。
@@ -2355,7 +2593,7 @@ class AgentLoop:
             text = self._local_wrap_up(session, message, reason)
         self._publish(
             message,
-            Part(type=PartType.SUMMARY, text=text.strip()),
+            Part(type=PartType.TEXT, text=text.strip()),
         )
 
     async def _ask_wrap_up(self, session: Session, message: Message, reason: str) -> str:
@@ -2368,12 +2606,19 @@ class AgentLoop:
         workspace = Workspace(session.id, self.workspace_root)
         context = self._assemble(session, stable_prefix(workspace, session), with_tools=False)
         self._trace_context(session, context)
+        record = self._current_turn_record(message)
+        facts = (
+            record.render_facts()
+            if record is not None
+            else "（这一轮没有可核对的事实记录）"
+        )
         messages = [
             *context.messages,
             {
                 "role": "user",
                 "content": WRAPUP_INSTRUCTION.format(
-                    reason=EXIT_LABELS.get(reason, reason)
+                    reason=EXIT_LABELS.get(reason, reason),
+                    facts=facts,
                 ),
             },
         ]
@@ -2382,30 +2627,73 @@ class AgentLoop:
     def _local_wrap_up(self, session: Session, message: Message, reason: str) -> str:
         """模型写不出来时，本地把已有事实汇成一份简报。
 
-        读的是这条消息上真实的 Part，不是凭空写的：产出的文件、失败的项都取自现场。
-        四段的形状与模型写的那一份一致，缺哪段就照实说缺，不从别处补一句。
+        本轮记录是主来源：这一轮新增的产物、失败的调用与派发结局都在里面，
+        比从消息上的 Part 反推完整。记录缺失时仍按现场取，
+        「任何情况下都有总结」这一条不依赖记录是否建立。
         """
-        files: list[str] = []
+        record = self._current_turn_record(message)
+        produced: list[str] = []
         failures: list[str] = []
+        if record is not None:
+            for item in record.artifacts:
+                name = item.ref or item.path
+                if not name:
+                    continue
+                label = f"{item.ref} {item.path}" if item.ref and item.path else name
+                if item.summary:
+                    label += f"（{item.summary[:60]}）"
+                if label not in produced:
+                    produced.append(label)
+            for item in record.tools:
+                if item.status != "failed":
+                    continue
+                reason_text = " ".join((item.output or "没有写明原因").split())
+                label = f"{item.tool_name}：{reason_text[:200]}"
+                if label not in failures:
+                    failures.append(label)
         for part in message.parts:
-            if part.type is PartType.TOOL and part.tool_name:
+            if record is None and part.type is PartType.TOOL and part.tool_name:
                 if part.tool_status is ToolStatus.FAILED:
-                    failures.append(f"{part.tool_name}：{part.tool_output or '没有写明原因'}")
+                    label = f"{part.tool_name}：{part.tool_output or '没有写明原因'}"
+                    if label not in failures:
+                        failures.append(label)
             if part.type is PartType.FILE and part.file_path:
-                if part.file_path not in files:
-                    files.append(part.file_path)
-            if part.type is PartType.PATCH and part.text and part.text not in files:
-                files.append(part.text)
-        artifacts: list[str] = []
-        for step in session.pending_steps:
-            for item in step.artifacts:
-                if item not in artifacts:
-                    artifacts.append(item)
-        for event in session.events[-2:]:
-            for item in event.artifacts:
-                if item not in artifacts:
-                    artifacts.append(item)
-        produced = [*files, *artifacts]
+                if not any(part.file_path in item for item in produced):
+                    produced.append(part.file_path)
+            if part.type is PartType.PATCH and part.text:
+                if not any(part.text in item for item in produced):
+                    produced.append(part.text)
+        if record is None:
+            artifacts: list[str] = []
+            for step in session.pending_steps:
+                for item in step.artifacts:
+                    if item not in artifacts:
+                        artifacts.append(item)
+            for event in session.events[-2:]:
+                for item in event.artifacts:
+                    if item not in artifacts:
+                        artifacts.append(item)
+            for item in artifacts:
+                if item not in produced:
+                    produced.append(item)
+
+        unfinished: list[str] = list(failures)
+        if record is not None:
+            for item in record.dispatches:
+                if item.status == "done":
+                    continue
+                label = f"{item.role or item.task_id} 派发停在 {item.status or '未知'}"
+                if item.problems:
+                    label += "：" + "；".join(
+                        str(problem) for problem in item.problems[:2]
+                    )
+                if label not in unfinished:
+                    unfinished.append(label)
+            for role in record.pending_roles:
+                label = f"未派发：{role}"
+                if label not in unfinished:
+                    unfinished.append(label)
+
         todo = session.task_state.todo[:4]
         blockers = session.task_state.blockers[:2]
         if todo:
@@ -2418,8 +2706,8 @@ class AgentLoop:
         lines.append(
             "已经产出：" + ("、".join(produced[:6]) if produced else "没有新产物")
         )
-        if failures:
-            lines.append("还没做完：" + "；".join(failures[:3]))
+        if unfinished:
+            lines.append("还没做完：" + "；".join(unfinished[:4]))
         elif todo:
             lines.append("还没做完：" + "；".join(todo))
         elif blockers:
@@ -2673,7 +2961,109 @@ class AgentLoop:
                 self._add_usage(message, event.usage)
         return calls
 
+    def _ledger_handles(self) -> set[str] | None:
+        """执行前后各取一次登记项编号，差集就是这次调用新增的产物。"""
+        ledger = self.ledger
+        if ledger is None or not hasattr(ledger, "entries"):
+            return None
+        return {str(entry.handle) for entry in ledger.entries()}
+
+    def _new_artifacts(
+        self, part: Part, before: set[str] | None
+    ) -> list[ArtifactRecord]:
+        """这次调用新增的产物：登记项、成功写出的路径与工具给出的引用。"""
+        records: list[ArtifactRecord] = []
+        if before is not None and self.ledger is not None:
+            for entry in self.ledger.entries():
+                if str(entry.handle) in before:
+                    continue
+                records.append(
+                    ArtifactRecord(
+                        ref=str(entry.handle),
+                        tool_name=part.tool_name,
+                        path=str(entry.path) if entry.path is not None else "",
+                        summary=entry.summary,
+                    )
+                )
+        if part.tool_status is ToolStatus.COMPLETED and part.tool_name in ("write", "patch"):
+            raw = part.tool_input.get("path") if isinstance(part.tool_input, dict) else ""
+            path = raw.strip() if isinstance(raw, str) else ""
+            if path:
+                records.append(
+                    ArtifactRecord(ref="", tool_name=part.tool_name, path=path)
+                )
+        for ref in artifact_refs(part.tool_meta):
+            records.append(ArtifactRecord(ref=ref, tool_name=part.tool_name))
+        return records
+
+    def _record_tool_outcome(self, part: Part, before: set[str] | None) -> None:
+        """把工具结果写成本轮事实；派发工具的结局也从这里接进来。"""
+        record = self.turn_record
+        if record is None:
+            return
+        meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+        artifacts = self._new_artifacts(part, before)
+        keys = [
+            item.ref or item.path
+            for item in artifacts
+            if item.ref or item.path
+        ]
+        status = (
+            part.tool_status.value
+            if isinstance(part.tool_status, ToolStatus)
+            else str(part.tool_status or "")
+        )
+        record.add_tool(
+            ToolOutcome(
+                part_id=part.id,
+                tool_name=part.tool_name,
+                status=status,
+                output=part.tool_output,
+                permission=part.permission,
+                failure_kind=part.tool_failure,
+                meta=dict(meta),
+                artifacts=tuple(dict.fromkeys(keys)),
+            )
+        )
+        for item in artifacts:
+            record.add_artifact(item)
+        if part.tool_name != "dispatch_campaign":
+            return
+        rows = meta.get("outcomes")
+        if isinstance(rows, (list, tuple)):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                record.add_dispatch(
+                    DispatchOutcome(
+                        task_id=str(row.get("task_id") or ""),
+                        role=str(row.get("role") or ""),
+                        status=str(row.get("status") or ""),
+                        session_id=str(row.get("session_id") or ""),
+                        problems=tuple(
+                            str(item) for item in row.get("problems") or ()
+                        ),
+                    )
+                )
+        pending = meta.get("pending")
+        if isinstance(pending, (list, tuple)):
+            record.add_pending(pending)
+
     async def _execute_tool(
+        self,
+        session: Session,
+        message: Message,
+        part: Part,
+        explicit: bool = False,
+    ) -> None:
+        """执行一次工具调用，连同它带来的产物一起记进本轮事实。"""
+        before = self._ledger_handles() if self.turn_record is not None else None
+        try:
+            await self._execute_tool_once(session, message, part, explicit)
+        finally:
+            self._record_tool_outcome(part, before)
+
+    async def _execute_tool_once(
         self,
         session: Session,
         message: Message,
@@ -2692,6 +3082,7 @@ class AgentLoop:
                 message,
                 part,
                 "本轮还没形成结构化意图：先调用 route_intent，再按它编译出来的计划做。",
+                FailureKind.ARGUMENT,
             )
             return
         if part.tool_name == "route_intent" and not self._route_pending:
@@ -2699,6 +3090,7 @@ class AgentLoop:
                 message,
                 part,
                 "这一轮不需要再解析意图：按已有任务继续，或者直接回答用户。",
+                FailureKind.ARGUMENT,
             )
             return
         tool = self.registry.get(part.tool_name)
@@ -2707,6 +3099,7 @@ class AgentLoop:
                 message,
                 part,
                 missing_tool_reason(self.registry, part.tool_name, session),
+                FailureKind.ARGUMENT,
             )
             return
         if (
@@ -2717,15 +3110,20 @@ class AgentLoop:
         ):
             # 收束阶段：不再开新工作，只允许登记、写交付物、核对、收主题与记状态。
             # 与走到 0 步直接断开相比，这一步把「还剩几步」交给模型自己安排。
-            self._fail_tool(message, part, closing_hint(session))
+            self._fail_tool(message, part, closing_hint(session), FailureKind.PERMISSION)
             return
         error = argument_error(tool.spec, part.tool_input)
         if error:
-            self._fail_tool(message, part, error)
+            self._fail_tool(message, part, error, FailureKind.ARGUMENT)
             return
         report = await self._run_hooks(PRE_TOOL_USE, tool.spec.name, part.tool_input)
         if report.blocked:
-            self._fail_tool(message, part, f"钩子拦下了这次调用：{report.reason}")
+            self._fail_tool(
+                message,
+                part,
+                f"钩子拦下了这次调用：{report.reason}",
+                FailureKind.PERMISSION,
+            )
             return
         verdict = self._validate_tool(session, tool.spec.name)
         if verdict.findings:
@@ -2740,7 +3138,12 @@ class AgentLoop:
             )
         if verdict.blocked and self.validator_mode == "enforce":
             reason = "；".join(item.message for item in verdict.findings if item.blocking)
-            self._fail_tool(message, part, f"校验器拦下了这次调用：{reason}")
+            self._fail_tool(
+                message,
+                part,
+                f"校验器拦下了这次调用：{reason}",
+                FailureKind.PERMISSION,
+            )
             return
         decision = self.policy.check(
             tool,
@@ -2754,9 +3157,10 @@ class AgentLoop:
         if decision.verdict is Verdict.ASK:
             decision = await self._ask_permission(session, message, part, tool, decision)
         if decision.verdict is not Verdict.ALLOW:
-            self._fail_tool(message, part, decision.note())
+            self._fail_tool(message, part, decision.note(), FailureKind.PERMISSION)
             return
         part.permission = decision.note()
+        part.tool_failure = ""
         part.tool_status = ToolStatus.RUNNING
         # 配额在**放行之后**才记：被拒的那一次不是一次调用（见 `note_tool_run`）。
         self.policy.note_tool_run(tool.spec.name)
@@ -2810,6 +3214,7 @@ class AgentLoop:
                         "这不是参数写错，也不是这个工具不可用，是网络或接口那一侧的问题。\n"
                         "不要用 bash 自己实现它，也不要换数据源绕过：把情况告诉用户，"
                         "按用户的指示决定稍后再试还是换方案。",
+                        FailureKind.NETWORK,
                     )
                     return
                 attempt += 1
@@ -2822,7 +3227,7 @@ class AgentLoop:
                 )
                 await asyncio.sleep(RETRY_DELAYS[attempt - 1])
             except ToolError as error:
-                self._fail_tool(message, part, str(error))
+                self._fail_tool(message, part, str(error), error.failure_kind)
                 return
             except Exception as error:
                 # 工具里的程序错误不是「这次调用失败」。状态先写成失败再往外抛：
@@ -2834,6 +3239,7 @@ class AgentLoop:
                     message,
                     part,
                     f"内核内部错误：{type(error).__name__}: {error}",
+                    FailureKind.INTERNAL,
                 )
                 raise
         part.tool_output = result.output
@@ -2843,10 +3249,16 @@ class AgentLoop:
         # 界面与网页端也能直接取数字，不必去正则解析中文输出。
         part.tool_meta = dict(result.meta or {})
         part.tool_status = ToolStatus.FAILED if result.failed else ToolStatus.COMPLETED
+        if result.failed:
+            kind = result.failure_kind or FailureKind.TOOL
+            part.tool_failure = kind.value if isinstance(kind, FailureKind) else str(kind)
+        else:
+            part.tool_failure = ""
         report = await self._run_hooks(POST_TOOL_USE, tool.spec.name, part.tool_input)
         if report.blocked:
             part.tool_output = f"{part.tool_output}\n\n{TOOL_HOOK_NOTICE}{report.reason}"
             part.tool_status = ToolStatus.FAILED
+            part.tool_failure = FailureKind.PERMISSION.value
         # 提炼放在状态定稿之后：钩子可能把这一条改成失败，那时它更该进证据层。
         self.evidence.add_from_part(part, tool)
         self.bus.publish("part.update", {"session_id": session.id, "message_id": message.id, "part_id": part.id})
@@ -2875,7 +3287,9 @@ class AgentLoop:
         part.permission = decision.note()
         self.bus.publish("part.update", {"session_id": session.id, "message_id": message.id, "part_id": part.id})
         future: asyncio.Future[PermissionDecision] = asyncio.get_running_loop().create_future()
-        self._pending_permissions[part.id] = _PendingPermission(future, tool, part.tool_input)
+        self._pending_permissions[part.id] = _PendingPermission(
+            future, tool, part.tool_input, message.id
+        )
         delivered = self.bus.publish(
             "permission.ask",
             {"session_id": session.id, "message_id": message.id, "part_id": part.id},
@@ -2897,10 +3311,25 @@ class AgentLoop:
         finally:
             self._pending_permissions.pop(part.id, None)
 
-    def _fail_tool(self, message: Message, part: Part, reason: str) -> None:
-        """把工具标成失败并写明原因，这条原因会被回灌给模型。"""
+    def _fail_tool(
+        self,
+        message: Message,
+        part: Part,
+        reason: str,
+        failure_kind: FailureKind = FailureKind.TOOL,
+    ) -> None:
+        """把工具标成失败并写明原因，这条原因会被回灌给模型。
+
+        类别同时写到 Part 上：本轮事实与恢复预算都按它分档，不能等到失败
+        文本里再找线索。
+        """
         part.tool_status = ToolStatus.FAILED
         part.tool_output = reason
+        part.tool_failure = (
+            failure_kind.value
+            if isinstance(failure_kind, FailureKind)
+            else str(failure_kind)
+        )
         self.bus.publish(
             "part.update",
             {
@@ -2982,17 +3411,20 @@ class AgentLoop:
             self._publish(message, Part(type=PartType.TEXT, text="（模型没有返回内容）"))
         # 写过文件但答复没提路径时补一行：模型经常只把路径留在工具卡里，
         # 用户翻不到。只补缺失的，已经提到的不重复。
+        # 异常结束的轮次不补：收尾答复已经按本轮事实写过产物，再追一行会让
+        # 它变成最后一段正文，报告与下一轮都会把这一行当成最终答复。
         written = []
-        for part in message.parts:
-            if part.type is not PartType.TOOL or part.tool_name != "write":
-                continue
-            if part.tool_status is not ToolStatus.COMPLETED:
-                continue
-            raw = (part.tool_input or {}).get("path")
-            if isinstance(raw, str) and raw.strip():
-                value = raw.strip()
-                if value not in written:
-                    written.append(value)
+        if not self.last_exit_reason:
+            for part in message.parts:
+                if part.type is not PartType.TOOL or part.tool_name != "write":
+                    continue
+                if part.tool_status is not ToolStatus.COMPLETED:
+                    continue
+                raw = (part.tool_input or {}).get("path")
+                if isinstance(raw, str) and raw.strip():
+                    value = raw.strip()
+                    if value not in written:
+                        written.append(value)
         if written:
             answer = "".join(
                 part.text for part in message.parts if part.type is PartType.TEXT

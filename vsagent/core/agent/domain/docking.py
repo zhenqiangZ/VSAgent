@@ -31,6 +31,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from ..tools import (
+    DependencyError,
     Tool,
     ToolError,
     ToolResult,
@@ -210,14 +211,14 @@ def resolve_vina() -> VinaBinary:
     if raw:
         path = Path(raw).expanduser()
         if not path.is_file():
-            raise ToolError(f"{VINA_ENV} 指向的文件不存在：{path}。{VINA_INSTALL_HINT}")
+            raise DependencyError(f"{VINA_ENV} 指向的文件不存在：{path}。{VINA_INSTALL_HINT}")
         if os.name != "nt" and not os.access(path, os.X_OK):
-            raise ToolError(f"{VINA_ENV} 指向的文件不可执行：{path}。{VINA_INSTALL_HINT}")
+            raise DependencyError(f"{VINA_ENV} 指向的文件不可执行：{path}。{VINA_INSTALL_HINT}")
         return VinaBinary(str(path))
 
     found = shutil.which("vina")
     if not found:
-        raise ToolError(VINA_INSTALL_HINT)
+        raise DependencyError(VINA_INSTALL_HINT)
     return VinaBinary(found)
 
 
@@ -267,14 +268,14 @@ def resolve_autogrid() -> str:
     if raw:
         path = Path(raw).expanduser()
         if not path.is_file():
-            raise ToolError(f"{AUTOGRID_ENV} 指向的文件不存在：{path}。{AUTOGRID_INSTALL_HINT}")
+            raise DependencyError(f"{AUTOGRID_ENV} 指向的文件不存在：{path}。{AUTOGRID_INSTALL_HINT}")
         if os.name != "nt" and not os.access(path, os.X_OK):
-            raise ToolError(f"{AUTOGRID_ENV} 指向的文件不可执行：{path}。{AUTOGRID_INSTALL_HINT}")
+            raise DependencyError(f"{AUTOGRID_ENV} 指向的文件不可执行：{path}。{AUTOGRID_INSTALL_HINT}")
         return str(path)
 
     found = shutil.which("autogrid4")
     if not found:
-        raise ToolError(AUTOGRID_INSTALL_HINT)
+        raise DependencyError(AUTOGRID_INSTALL_HINT)
     return found
 
 
@@ -1062,7 +1063,7 @@ class DockTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         raw_receptor = str(arguments.get("receptor") or "").strip()
         raw_ligands = str(arguments.get("ligands") or "").strip()
@@ -1087,19 +1088,19 @@ class DockTool(Tool):
         try:
             params = _dock_params(arguments)
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         try:
             binary = resolve_vina()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         version = binary.version or await vina_version(binary.path)
 
         try:
             receptor_pdbqt, box = _receptor_inputs(receptor_entry)
             records = _ligand_records(ligand_entry)
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         except OSError as error:
             return ToolResult(
                 output=f"读对接输入失败（{type(error).__name__}：{error}）", failed=True
@@ -1171,7 +1172,7 @@ class DockTool(Tool):
                     },
                 )
             except ToolError as error:
-                return ToolResult(output=str(error), failed=True)
+                return error.as_result()
             except asyncio.CancelledError:
                 raise
             except Exception as error:

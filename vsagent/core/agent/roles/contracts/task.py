@@ -1,6 +1,6 @@
 """TaskSpec：把意图编译成一份可执行、可验收的任务合同。
 
-与 `TaskState` 的分工是这一层最容易被搅混的地方，所以写死在这里：
+与 `TaskState` 的分工是这一层最容易被搅混的地方，所以固定在这里：
 
 - **TaskSpec 是合同**：目标、范围、子目标、输入输出、验收条件、确认点。
   用户改目标才改它，改一次 `revision` 加一。
@@ -88,6 +88,7 @@ class TaskSpec:
     task_id: str
     objective: str
     campaign_id: str = ""
+    roles: tuple[str, ...] = ()
     research_scope: dict[str, Any] = field(default_factory=dict)
     subgoals: list[dict[str, Any]] = field(default_factory=list)
     constraints: tuple[str, ...] = ()
@@ -135,6 +136,24 @@ class TaskSpec:
                     f"可用：{'、'.join(STAGES)}"
                 )
             row["stage"] = stage.strip()
+        raw_roles = self.roles
+        if not raw_roles and self.subgoals:
+            raw_roles = tuple(str(row.get("agent") or "") for row in self.subgoals)
+        roles: list[str] = []
+        for name in texts(raw_roles, "TaskSpec.roles"):
+            if name not in AGENTS:
+                raise ContractError(
+                    f"TaskSpec.roles 里有不存在的角色：{name}。"
+                    f"可用：{'、'.join(AGENTS)}"
+                )
+            if name not in roles:
+                roles.append(name)
+        self.roles = tuple(roles)
+        extra = sorted({row["agent"] for row in self.subgoals} - set(self.roles))
+        if extra:
+            raise ContractError(
+                f"TaskSpec.subgoals 里的角色不在 roles 里：{'、'.join(extra)}"
+            )
         self.required_inputs = _named_rows(
             self.required_inputs, "TaskSpec.required_inputs", ("name",)
         )
@@ -181,6 +200,7 @@ class TaskSpec:
             "task_id": self.task_id,
             "campaign_id": self.campaign_id,
             "objective": self.objective,
+            "roles": list(self.roles),
             "research_scope": dict(self.research_scope),
             "subgoals": [dict(row) for row in self.subgoals],
             "constraints": list(self.constraints),
@@ -204,6 +224,7 @@ class TaskSpec:
                 "task_id",
                 "campaign_id",
                 "objective",
+                "roles",
                 "research_scope",
                 "subgoals",
                 "constraints",
@@ -223,6 +244,7 @@ class TaskSpec:
             task_id=data.get("task_id"),
             objective=data.get("objective"),
             campaign_id=data.get("campaign_id", ""),
+            roles=tuple(data.get("roles") or ()),
             research_scope=data.get("research_scope") or {},
             subgoals=data.get("subgoals") or [],
             constraints=tuple(data.get("constraints") or ()),

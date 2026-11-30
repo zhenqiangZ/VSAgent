@@ -1971,12 +1971,10 @@ async function checkNarrowLayouts(page, sessionId) {
     const links = [...document.querySelectorAll(".nav-link")].map((node) =>
       Math.round(node.getBoundingClientRect().height)
     );
-    const send = document.querySelector(".composer-send").getBoundingClientRect();
     return {
       navHeight: Math.round(nav.getBoundingClientRect().height),
       searchTop: Math.round(search.getBoundingClientRect().top),
       links,
-      send: { w: Math.round(send.width), h: Math.round(send.height) },
       overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
   });
@@ -1995,10 +1993,15 @@ async function checkNarrowLayouts(page, sessionId) {
     narrow.links.every((height) => height <= 36),
     `各链接高度 ${narrow.links.join("/")}`
   );
+
+  // 发送按钮只在工作空间里；会话历史是只读页，停在那里找它只会读到空节点。
+  await openView(page, "", 60000);
+  await page.waitForSelector(".home .composer-send", { timeout: 30000 });
+  const sendRect = await page.locator(".home .composer-send").boundingBox();
   check(
     "640px：发送按钮不折字",
-    narrow.send.h <= 40 && narrow.send.w <= 80,
-    `按钮 ${narrow.send.w}x${narrow.send.h}`
+    Boolean(sendRect) && sendRect.height <= 40 && sendRect.width <= 80,
+    sendRect ? `按钮 ${Math.round(sendRect.width)}x${Math.round(sendRect.height)}` : "没有发送按钮"
   );
 
   await page.setViewportSize({ width: 480, height: 900 });

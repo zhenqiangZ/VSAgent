@@ -139,7 +139,8 @@ def environment_block(
     stamp = time.strftime("%Y-%m-%d", time.localtime(now))
     lines = [f"（运行环境：今天 {stamp}）"]
     if workspace is not None:
-        lines.append(f"- 工作目录：{workspace}（runs/、corpus/、logs/ 都在它下面）")
+        # lines.append(f"- 工作目录：{workspace}（runs/、corpus/、logs/ 都在它下面）")
+        lines.append(f"- 工作目录：{workspace}")
     if state_dir is not None:
         lines.append(
             f"- 状态目录：{state_dir}"
@@ -715,9 +716,9 @@ def _identity(agent_name: str, role: str = "principal") -> str:
             "当前运行模式为 Plan：**只读检索与读取可用**"
             "（查库、取结构、查文献、读语料、看登记表）。\n"
             "**任何会写盘或跑引擎的动作都会被拒绝**：准备受体与配体、检测与定义口袋、"
-            "对接、重对接验证与参照集、打分与微调、写运行目录、批量筛选与排序、"
-            "药效团构建与筛选、结构叠合、性质预测、骨架与配对分析、枚举类似物、"
-            "记录实验数据，以及 bash、写文件、改文件。\n"
+            "查口袋情报、对接、重对接验证与参照集、打分与微调、写运行目录、批量筛选与排序、"
+            "药效团构建与筛选、结构叠合、性质预测、骨架、配对与枚举分析、"
+            "记录实验数据、提交调研档案，以及 bash、写文件、改文件。\n"
             "需要这些动作时给出方案与参数，交给用户在 Build 方式下执行。"
         )
     else:

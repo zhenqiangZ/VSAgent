@@ -28,6 +28,7 @@ from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.dependency import Graph, blocked, build, ready
 from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherError
 from vsagent.core.agent.execution.reports import Built
+from vsagent.core.agent.validators import acceptance
 
 # 调度结果里的状态。比 `AgentTask` 多一个 `partial`：任务跑完了，但报告按角色
 # 判不合格（缺产物或缺出处），它既不是成功，也不该让下游直接停掉。
@@ -270,6 +271,19 @@ class AgentScheduler:
             problems.extend(built.problems)
             if on_report is not None:
                 on_report(task, built)
+
+        if task.acceptance_criteria:
+            host = self.dispatcher.host
+            ledger_for = getattr(host, "ledger_for", None)
+            ledger = ledger_for(session) if callable(ledger_for) else None
+            checked = acceptance.check(
+                task,
+                report=built.report if built is not None else None,
+                ledger=ledger,
+                workspace=getattr(host, "workspace_root", None),
+                session=session,
+            )
+            problems.extend(checked.problems())
 
         status = str(session.status or "")
         if status == "cancelled":

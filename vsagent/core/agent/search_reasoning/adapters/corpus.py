@@ -14,11 +14,13 @@ from .base import clip, meta_of, one
 
 
 class CorpusAdapter:
-    names = ("search_corpus", "read_source")
+    names = ("corpus", "search_corpus", "read_source")
     source_type = "corpus"
 
     def convert(self, part: Any) -> list[SearchEvidence]:
         meta = meta_of(part)
+        if str(meta.get("action") or "").strip().lower() == "import":
+            return []
         ref = str(meta.get("ref") or "")
         title = str(meta.get("title") or "")
         evidence = one(

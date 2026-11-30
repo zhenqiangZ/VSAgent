@@ -37,6 +37,7 @@ __all__ = [
     "DEFAULT_LIMIT",
     "MAX_LIMIT",
     "RRF_K",
+    "CorpusTool",
     "ImportDocumentsTool",
     "ReadSourceTool",
     "SearchCorpusTool",
@@ -70,7 +71,7 @@ class ImportDocumentsTool(Tool):
             "本机这批文献能不能放进项目语料库？\n"
             "输入：path 填一个文件或目录，只收 .pdf、.md、.txt；目录只收它直接包含的文件，不递归。\n"
             "输出：逐条报新增、重复与失败；同一份文件按内容判重，不会产生第二份。\n"
-            "边界：扫描件没有文本层，会照实失败，本轮不做 OCR；导入之后用 search_corpus 检索、read_source 按页读。"
+            "边界：扫描件没有文本层，会照实失败，本轮不做 OCR；导入之后用 corpus action=search 检索、action=read 按页读。"
         ),
         parameters={
             "type": "object",
@@ -345,7 +346,7 @@ def _render_import(
         reason = _disabled_reason(added)
         if reason:
             lines.append(f"（{reason}检索只跑词法两路。）")
-        lines.append("之后用 search_corpus 检索，用 read_source 按页读原文。")
+        lines.append("之后用 corpus action=search 检索，用 action=read 按页读原文。")
     return "\n".join(lines)
 
 
@@ -373,7 +374,7 @@ class SearchCorpusTool(Tool):
             "本地语料里有没有这个问题的答案？\n"
             "输入：query 填检索词；limit 控制返回组数。\n"
             "输出：每组一个引用号（doc#… 或 web#…）与 600 字以内的片段，同一篇的同一节聚成一组。\n"
-            "边界：免费、离线，先查这里再联网；中文提问也能命中英文文献；本地没有不等于这篇文献不存在，网上有没有是 search_web 的事。"
+            "边界：免费、离线，先查这里再联网；中文提问也能命中英文文献；本地没有不等于这篇文献不存在，网上有没有是 web action=search 的事。"
         ),
         parameters={
             "type": "object",
@@ -405,7 +406,7 @@ class SearchCorpusTool(Tool):
                 output=(
                     f"本地语料里没有匹配「{query}」的内容。\n"
                     "换几个更具体的词（术语、方法名、编号）再试；本地确实没有的话，"
-                    "可以用 search_web 联网查（计费），或 import_documents 把文献导进来。"
+                    "可以用 web action=search 联网查（计费），或 corpus action=import 把文献导进来。"
                 ),
                 meta={
                     "count": 0,
@@ -471,7 +472,7 @@ class ReadSourceTool(Tool):
             "这个引用号对应的原文里，某一页写了什么？\n"
             "输入：ref 填工具返回过的引用号；page 只对文献有意义；max_chars 控制长度。\n"
             "输出：原文片段；不给页时给开头一段，并告诉你有多少页。\n"
-            "边界：只接受工具返回过的引用号，不接受文件路径；网页只存了摘要时会直说，要全文用 fetch_webpage。"
+            "边界：只接受工具返回过的引用号，不接受文件路径；网页只存了摘要时会直说，要全文用 web action=fetch。"
         ),
         parameters={
             "type": "object",
@@ -504,8 +505,8 @@ class ReadSourceTool(Tool):
             return ToolResult(
                 output=(
                     f"引用号「{raw}」不合法。格式只有两种：`doc#xxxxxxxxxx` 或 "
-                    "`web#xxxxxxxxxx`（10 位十六进制，来自 search_corpus / search_web / "
-                    "fetch_webpage 的返回）。**这里不收文件路径**。"
+                    "`web#xxxxxxxxxx`（10 位十六进制，来自 corpus action=search / "
+                    "web action=search / action=fetch 的返回）。**这里不收文件路径**。"
                 ),
                 failed=True,
             )
@@ -525,7 +526,7 @@ def _read_web(source_id: str, limit: int) -> ToolResult:
     lines = [f"{page.ref}  {page.meta.get('title', '')}", f"  {page.meta.get('url', '')}"]
     if depth != "full":
         lines.append(
-            "（本地只有摘要，不是全文。要正文用 fetch_webpage 抓这个 URL，会计费。）"
+            "（本地只有摘要，不是全文。要正文用 web action=fetch 抓这个 URL，会计费。）"
         )
     lines.append("")
     lines.append(page.content[:limit])
@@ -592,9 +593,82 @@ def _clamp(value: Any, default: int, low: int, high: int) -> int:
     return max(low, min(number, high))
 
 
+ACTIONS = ("import", "search", "read")
+
+
+class CorpusTool(Tool):
+    """本地语料入库、检索与按页读取。按 action 分派。"""
+
+    spec = ToolSpec(
+        name="corpus",
+        description=(
+            "本地语料里有什么，某个引用号的原文又写了什么？\n"
+            "输入：action=import 填 path；action=search 填 query（可选 limit）；"
+            "action=read 填 ref（doc#… / web#…，可选 page、max_chars）。\n"
+            "输出：import 逐条报新增与重复；search 给引用号与片段；read 给原文片段与页数。\n"
+            "边界：免费、离线，搜索先查这里再联网；只收工具返回过的引用号，不收文件路径；"
+            "扫描件没有文本层时会照实失败。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "import 收本机文献；search 检索本地语料；read 按引用号读原文",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "action=import：本机文件或目录，目录只收直接包含的 .pdf / .md / .txt",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "action=search：检索词，中英文都行",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"action=search：返回几组，默认 {DEFAULT_LIMIT}，最多 {MAX_LIMIT}",
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "action=read：引用号，形如 doc#ab12cd34ef 或 web#ab12cd34ef",
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "action=read：第几页（从 1 起），只对文献有效",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": (
+                        f"action=read：最多返回多少字，默认 {DEFAULT_PAGE_CHARS}，"
+                        f"最多 {MAX_PAGE_CHARS}"
+                    ),
+                },
+            },
+            "required": ["action"],
+        },
+    )
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "import":
+            result = await ImportDocumentsTool().run(arguments)
+        elif action == "search":
+            result = await SearchCorpusTool().run(arguments)
+        elif action == "read":
+            result = await ReadSourceTool().run(arguments)
+        else:
+            return ToolResult(
+                output="action 只认 import / search / read：导入用 import，检索用 search，读原文用 read。",
+                failed=True,
+            )
+        result.meta["action"] = action
+        return result
+
+
 def domain_tools() -> list[Tool]:
     """这一组按「入库 → 检索 → 读取」的顺序登记。"""
-    return [ImportDocumentsTool(), SearchCorpusTool(), ReadSourceTool()]
+    return [CorpusTool()]
 
 
 if __name__ == "__main__":

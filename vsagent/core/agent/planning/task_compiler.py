@@ -1,19 +1,14 @@
 """Task Specification Compiler：把 `IntentSpec` 编译成 `TaskSpec`。
 
-子目标与验收条件由意图模型写；编译器只做四件事：
+子目标与验收条件可以由意图模型写；编译器只做四件事：
 
-1. 按操作取角色，去掉与禁止项冲突的那些；
+1. 按操作取角色，排除项只按原话保留；
 2. 从角色模板取交付物与确认点；
 3. 过滤、合并并去重模型写的子目标与验收条件；
-4. 检查每件交付物都有验收条件，缺口记一条警告。
+4. 给没有验收条件的交付物按合同补默认条件。
 
-模板只保留不随用户改口变化的资产清单。模型漏写子目标时当场报错，不拿模板
-步骤兜底：任务书里的目标必须来自这一轮对用户要求的理解。
-
-未覆盖的操作**不静默降级**：记一条警告，让调用方与 trace 都看得见。
-
-排除项的处理有两条：原样继承；以及**删掉与它冲突的角色**——说了“不要对接”，
-计划里就不该有对接。
+模板只保留不随用户改口变化的资产清单。模型没写子目标时不报错：任务规格仍带着
+角色，派发前由 `dispatch_campaign` 要求每个角色补一句任务书。
 """
 
 from __future__ import annotations
@@ -23,9 +18,10 @@ import json
 from dataclasses import dataclass
 
 from vsagent.core.agent.planning.notes import Note
-from vsagent.core.agent.roles.catalog import EXCLUSION_RULES, OPERATIONS
+from vsagent.core.agent.roles.catalog import OPERATIONS
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
 from vsagent.core.agent.roles.templates import APPROVAL_ORDER, TEMPLATES, template_for
+from vsagent.core.agent.validators.output_contract import default_criterion
 
 EVIDENCE_REQUIREMENT = "每条结论都要能追溯到结构、文献或计算产物（handle、编号或路径）"
 
@@ -73,18 +69,10 @@ class TaskCompiler:
         if intent.task_relation == "continue" and not intent.operations:
             raise CompileError("只补约束不需要重新编译：沿用当前任务规格即可")
 
-        kinds, dropped = self._kinds(intent)
+        kinds = self._kinds(intent)
         warnings: list[Note] = []
-        if dropped:
-            warnings.append(
-                Note(
-                    "role_excluded",
-                    "operations",
-                    f"这些角色与用户的禁止项冲突，已从计划里去掉：{'、'.join(dropped)}",
-                )
-            )
         if not kinds:
-            raise CompileError("没有可执行的角色：用户的要求与禁止项互相冲突")
+            raise CompileError("没有可执行的角色：意图里没有写出操作")
 
         covered = [agent for agent in kinds if agent in TEMPLATES]
         uncovered = [agent for agent in kinds if agent not in TEMPLATES]
@@ -97,31 +85,15 @@ class TaskCompiler:
                 )
             )
 
-        subgoals, missing = self._subgoals(intent, covered, current)
-        if missing:
-            raise CompileError(
-                "这些操作没有子目标，先让意图模型补齐再编译："
-                + "、".join(missing)
-            )
-        if not subgoals:
-            raise CompileError(f"这些操作没有可执行子目标：{'、'.join(covered) or '无'}")
-
-        outputs, approvals = self._assets(covered)
+        # 延续与恢复保留完整角色范围：这一轮只跑没完成的部分，范围本身不能被
+        # 这一句的操作冲掉。任务规格留下历史，活动角色由路由另算。
+        roles = list(covered)
+        if current is not None and intent.task_relation in ("continue", "resume"):
+            roles = list(dict.fromkeys([*current.roles, *roles]))
+        subgoals = self._subgoals(intent, roles, current)
+        outputs, approvals = self._assets(roles)
         checks, check_notes = self._checks(intent, outputs, current)
         warnings.extend(check_notes)
-        missing_outputs = [
-            name
-            for name in outputs
-            if name not in {str(row.get("output") or "") for row in checks}
-        ]
-        if missing_outputs:
-            warnings.append(
-                Note(
-                    "acceptance_uncovered",
-                    "acceptance_criteria",
-                    f"这些交付物没有验收条件：{'、'.join(missing_outputs)}",
-                )
-            )
 
         objective = self._objective(intent, current)
         constraints = list(intent.constraints)
@@ -147,6 +119,7 @@ class TaskCompiler:
             task_id=identifier,
             campaign_id=campaign,
             objective=objective,
+            roles=tuple(roles),
             research_scope=scope,
             subgoals=subgoals,
             constraints=constraints,
@@ -179,23 +152,16 @@ class TaskCompiler:
         return f"{kind}:{label}"
 
     @staticmethod
-    def _kinds(intent: IntentSpec) -> tuple[list[str], list[str]]:
-        """按角色顺序取操作，并去掉与禁止项冲突的那些。"""
-        excluded: set[str] = set()
-        for words, roles in EXCLUSION_RULES:
-            if any(word in item for item in intent.exclusions for word in words):
-                excluded.update(roles)
-        ordered = [agent for agent in OPERATIONS if agent in intent.operations]
-        kept = [agent for agent in ordered if agent not in excluded]
-        dropped = [agent for agent in ordered if agent in excluded]
-        return kept, dropped
+    def _kinds(intent: IntentSpec) -> list[str]:
+        """按角色顺序取操作。排除项不参与取舍，哪些操作入选由 operations 决定。"""
+        return [agent for agent in OPERATIONS if agent in intent.operations]
 
     @staticmethod
     def _subgoals(
         intent: IntentSpec,
         roles: list[str],
         current: TaskSpec | None,
-    ) -> tuple[list[dict[str, object]], list[str]]:
+    ) -> list[dict[str, object]]:
         """模型写的子目标。延续与恢复任务补上当前规格里的旧步骤。"""
         merge = (
             current is not None
@@ -224,9 +190,7 @@ class TaskCompiler:
                 add(row)
         for row in intent.subgoals:
             add(row)
-        covered = {str(row["agent"]) for row in out}
-        missing = [role for role in roles if role not in covered]
-        return out, missing
+        return out
 
     @staticmethod
     def _assets(roles: list[str]) -> tuple[list[str], list[str]]:
@@ -269,6 +233,8 @@ class TaskCompiler:
             output = str(row.get("output") or "").strip()
             if not kind or not target:
                 return
+            if not output and len(outputs) == 1:
+                output = outputs[0]
             if output not in outputs:
                 notes.append(
                     Note(
@@ -289,4 +255,8 @@ class TaskCompiler:
                 add(row)
         for row in intent.acceptance_criteria:
             add(row)
+        covered = {str(row.get("output") or "") for row in out}
+        for name in outputs:
+            if name not in covered:
+                out.append(default_criterion(name))
         return out, notes

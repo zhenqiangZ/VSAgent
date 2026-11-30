@@ -49,7 +49,7 @@ Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，�
 - `core/paths.py:project_root()`：源码运行是仓库根，打包后是启动目录，不能按 `__file__` 算；`corpus/`、`runs/`、`logs/` 都以它为根。
 - 状态真相是 `~/.vsagent/state.toml`，写入走原子替换；网页端每个请求重新读磁盘，没有 websocket。
 - Web 路由的唯一真相是 `core/web/routes.py` 的 `SPEC`，包内服务与 `tools/serve_web.py` 都从它取，不另写一份。
-- 能力层已删除：路由直接指向九个角色名，工具名单在 `roles/agents.toml`，角色说明在 `roles/catalog.py`；不再引入能力名或能力路由。
+- 能力层已删除：路由直接指向八个角色名，工具名单在 `roles/agents.toml`，角色说明在 `roles/catalog.py`；不再引入能力名或能力路由。
 
 ## 工具与产物约定
 

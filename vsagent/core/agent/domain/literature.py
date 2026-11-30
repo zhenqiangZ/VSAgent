@@ -41,6 +41,7 @@ __all__ = [
     "FULLTEXT_DEFAULT_CHARS",
     "FULLTEXT_MAX_CHARS",
     "LiteratureError",
+    "LiteratureTool",
     "MAX_LIMIT",
     "Paper",
     "ReadFulltextTool",
@@ -310,9 +311,9 @@ class SearchLiteratureTool(Tool):
             "输入：query 填检索式；source 选 pubmed（默认，只查期刊文献）或 europepmc"
             "（含预印本与开放全文入口）。\n"
             "输出：候选清单（编号、标题、期刊、年份、作者与摘要片段）与命中总数；"
-            "europepmc 另给 PMCID，可直接交给 read_fulltext。\n"
+            "europepmc 另给 PMCID，可直接交给 literature 的 read 动作。\n"
             "边界：这是候选，不含「哪篇相关、可不可信」的判断；摘要只是片段，"
-            "要读正文用 read_fulltext。"
+            "要读正文用 literature action=read。"
         ),
         parameters={
             "type": "object",
@@ -836,7 +837,7 @@ def _render_papers(papers: list[Paper], *, total: int, query: str) -> str:
         if paper.abstract:
             lines.append(f"      摘要：{paper.abstract}")
         if paper.pmcid and paper.open_access:
-            lines.append(f"      可读全文：read_fulltext article={paper.pmcid}")
+            lines.append(f"      可读全文：literature action=read article={paper.pmcid}")
         lines.append(f"      {paper.url}")
     if total > len(papers):
         lines.append(
@@ -871,7 +872,7 @@ def _render_fulltext(view: Fulltext, *, section: str) -> str:
             + "、".join(name for name, _text in view.sections)
             + ("……（只列前若干节）" if len(view.sections) >= MAX_SECTIONS else "")
         )
-        lines.append(f'取某一节：read_fulltext article="{view.pmcid}" section="results"')
+        lines.append(f'取某一节：literature action=read article="{view.pmcid}" section="results"')
     lines.append("以上是原文摘录，**不含任何判断**：结论要自己读出来。")
     return "\n".join(lines)
 
@@ -928,7 +929,7 @@ class ReadFulltextTool(Tool):
             "这篇论文的正文里，方法与结果那一节写了什么？\n"
             "输入：article 填 PMCID、PMID 或 DOI；section 按标题子串匹配，不给就返回摘要与可读章节清单。\n"
             "输出：那一节的正文，按 max_chars 截断，并在末尾写清本节原本多长。\n"
-            "边界：只有开放获取的条目有全文，预印本与订阅文献会明说没有；本地语料里的原文用 read_source。"
+            "边界：只有开放获取的条目有全文，预印本与订阅文献会明说没有；本地语料里的原文用 corpus action=read。"
         ),
         parameters={
             "type": "object",
@@ -995,9 +996,86 @@ class ReadFulltextTool(Tool):
         )
 
 
+ACTIONS = ("search", "read")
+
+
+class LiteratureTool(Tool):
+    """文献检索与开放全文读取。按 action 分派，参数表合在一处。"""
+
+    spec = ToolSpec(
+        name="literature",
+        description=(
+            "文献库里有哪些候选，某篇论文的某一节又写了什么？\n"
+            "输入：action=search 填 query（可选 source、sort、limit）；"
+            "action=read 填 article（PMCID / PMID / DOI，可选 section、max_chars）。\n"
+            "输出：search 给编号、标题、期刊、年份与摘要片段；read 给那一节正文与原始长度。\n"
+            "边界：search 只给候选，不含相关性判断；read 只有开放获取条目有全文，"
+            "预印本与订阅文献会明说没有。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "search 检索候选；read 读某篇的全文或某一节",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "action=search：检索式，例如 EGFR T790M inhibitor",
+                },
+                "source": {
+                    "type": "string",
+                    "enum": ["pubmed", "europepmc"],
+                    "description": "action=search：pubmed（默认）只查期刊文献；europepmc 含预印本",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": list(SORT_ORDERS),
+                    "description": "action=search 且 source=europepmc 时的排序",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"action=search：最多列多少条，上限 {MAX_LIMIT}",
+                },
+                "article": {
+                    "type": "string",
+                    "description": "action=read：PMCID（PMC12545111）、PMID 或 DOI",
+                },
+                "section": {
+                    "type": "string",
+                    "description": "action=read：章节标题子串，例如 results / methods；留空给摘要与章节清单",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": (
+                        f"action=read：这一节最多返回多少字，默认 {FULLTEXT_DEFAULT_CHARS}，"
+                        f"上限 {FULLTEXT_MAX_CHARS}"
+                    ),
+                },
+            },
+            "required": ["action"],
+        },
+    )
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "search":
+            result = await SearchLiteratureTool().run(arguments)
+        elif action == "read":
+            result = await ReadFulltextTool().run(arguments)
+        else:
+            return ToolResult(
+                output="action 只认 search / read：查候选用 search，读全文用 read。",
+                failed=True,
+            )
+        result.meta["action"] = action
+        return result
+
+
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
-    return [SearchLiteratureTool(), ReadFulltextTool()]
+    return [LiteratureTool()]
 
 if __name__ == "__main__":
     from debug_tools import main

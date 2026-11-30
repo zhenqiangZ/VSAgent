@@ -27,7 +27,11 @@ from typing import Any
 
 from vsagent.core.agent.planning.agent_router import AgentRouter, RouterError
 from vsagent.core.agent.planning.context_resolver import ContextBundle, ContextResolver
-from vsagent.core.agent.planning.decision import RouteDecision
+from vsagent.core.agent.planning.decision import (
+    RouteDecision,
+    active_roles,
+    completed_roles,
+)
 from vsagent.core.agent.planning.intent_summary import ACTION_WORDS, RELATION_WORDS
 from vsagent.core.agent.planning.intent_validator import IntentValidator, Verdict
 from vsagent.core.agent.planning.notes import Note
@@ -148,9 +152,23 @@ class RouteAdapter:
             warnings.extend(compiled.warnings)
 
         plan: AgentPlan | None = None
+        active: list[str] = []
+        reused: list[str] = []
         if task is not None:
+            state = getattr(session, "task_state", None)
+            records = list(getattr(state, "completed", ()) or ())
+            if decision.relation in ("new", "modify"):
+                # 目标或对象换了，旧任务的完成记录不能再当作已有上游。
+                records = []
+            satisfied = completed_roles(records)
+            active = active_roles(task.roles, records, decision.relation)
+            reused = [role for role in task.roles if role not in active and role in satisfied]
             try:
-                routing = self.router.route(task)
+                routing = self.router.route(
+                    task,
+                    active_roles=active,
+                    satisfied_roles=satisfied,
+                )
             except RouterError as error:
                 return replace(
                     decision, task=task, warnings=tuple(warnings), error=str(error)
@@ -158,7 +176,14 @@ class RouteAdapter:
             plan = routing.plan
             warnings.extend(routing.warnings)
 
-        return replace(decision, task=task, plan=plan, warnings=tuple(warnings))
+        return replace(
+            decision,
+            task=task,
+            plan=plan,
+            warnings=tuple(warnings),
+            active_roles=tuple(active),
+            reused_roles=tuple(reused),
+        )
 
     @staticmethod
     def _merge_pending(intent: IntentSpec, session: Any) -> IntentSpec:
@@ -289,17 +314,19 @@ def describe(decision: RouteDecision, *, hint: str = "") -> str:
         for edge in plan.dependencies:
             waits.setdefault(str(edge.get("to") or ""), []).append(str(edge.get("from") or ""))
         rows: list[str] = ["  主 agent：只编排，不直接调用领域工具"]
+        if decision.reused_roles:
+            rows.append(
+                "  已完成并复用："
+                + "、".join(
+                    f"{role_label(role)}（{role}）" for role in decision.reused_roles
+                )
+            )
         for role in plan.selected_agents:
             row = f"  {role_label(role)}（{role}）"
             if waits.get(role):
                 upstream = "、".join(role_label(dep) for dep in waits[role])
                 row += f"  ← 等 {upstream}"
             rows.append(row)
-            from vsagent.core.agent.roles.agents import role_tools
-
-            count = len(role_tools(role))
-            if count:
-                rows.append(f"    工具：{count} 个（来自 agents.toml）")
         rows.append("  应用：计划按角色派发，主 agent 不直接执行")
         if plan.unresolved_inputs:
             rows.append(f"  不可派发：{_clip('；'.join(plan.unresolved_inputs), 200)}")

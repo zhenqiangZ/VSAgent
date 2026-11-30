@@ -536,13 +536,6 @@ ModalScreen {
     color: $vsa-error;
 }
 
-/* 正文不使用强调色：收尾总结靠字重与上方留白，与普通回复分开 */
-.part-summary {
-    color: $vsa-text-1;
-    text-style: bold;
-    margin-top: 1;
-}
-
 /* 思考过程属于某一步：左边那一条竖线落在步行的「▸」那一列，正文与步行的文字同一列。
    与正文取齐时它看起来像另起一段回复，看不出它属于哪一步。 */
 .part-reasoning {

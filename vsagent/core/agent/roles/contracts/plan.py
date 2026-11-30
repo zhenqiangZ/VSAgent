@@ -1,6 +1,6 @@
 """AgentPlan：为一份 TaskSpec 分配角色与依赖关系。
 
-它不是工具清单，而是分工方案：谁负责哪一段、谁等谁、哪些角色明确不启动。
+它不是工具清单，而是分工方案：谁负责哪一段、谁等谁、哪些输入由用户直接给出。
 工具清单由 `roles/agents.toml` 按角色给，计划里不再抄一份。
 
 两条校验是这一层存在的理由：
@@ -35,7 +35,6 @@ class AgentPlan:
 
     task_id: str
     selected_agents: tuple[str, ...] = ()
-    denied_agents: tuple[str, ...] = ()
     provided_agents: tuple[str, ...] = ()
     dependencies: list[dict[str, Any]] = field(default_factory=list)
     parallel_groups: list[list[str]] = field(default_factory=list)
@@ -49,15 +48,10 @@ class AgentPlan:
         self.task_id = text(self.task_id, "AgentPlan.task_id")
         self.revision = int(number(self.revision, "AgentPlan.revision", low=0))
         self.selected_agents = self._agents(self.selected_agents, "AgentPlan.selected_agents")
-        self.denied_agents = self._agents(self.denied_agents, "AgentPlan.denied_agents")
         self.provided_agents = self._agents(self.provided_agents, "AgentPlan.provided_agents")
         self.unresolved_inputs = texts(self.unresolved_inputs, "AgentPlan.unresolved_inputs")
         self.approval_points = texts(self.approval_points, "AgentPlan.approval_points")
         self.rationale = texts(self.rationale, "AgentPlan.rationale")
-
-        both = sorted(set(self.selected_agents) & set(self.denied_agents))
-        if both:
-            raise ContractError(f"这些角色既被选中又被拒绝：{'、'.join(both)}")
 
         agents = set(self.selected_agents)
         self.dependencies = self._dependencies(agents)
@@ -131,7 +125,6 @@ class AgentPlan:
             "task_id": self.task_id,
             "revision": self.revision,
             "selected_agents": list(self.selected_agents),
-            "denied_agents": list(self.denied_agents),
             "provided_agents": list(self.provided_agents),
             "dependencies": [dict(row) for row in self.dependencies],
             "parallel_groups": [list(group) for group in self.parallel_groups],
@@ -149,7 +142,6 @@ class AgentPlan:
                 "task_id",
                 "revision",
                 "selected_agents",
-                "denied_agents",
                 "provided_agents",
                 "dependencies",
                 "parallel_groups",
@@ -162,7 +154,6 @@ class AgentPlan:
         return cls(
             task_id=data.get("task_id"),
             selected_agents=tuple(data.get("selected_agents") or ()),
-            denied_agents=tuple(data.get("denied_agents") or ()),
             provided_agents=tuple(data.get("provided_agents") or ()),
             dependencies=data.get("dependencies") or [],
             parallel_groups=data.get("parallel_groups") or [],

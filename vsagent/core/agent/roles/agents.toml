@@ -29,48 +29,40 @@ tools = ["*"]
 
 [agents.research]
 core = "worker_ro"
-tools = ["target_lookup", "check_druggability", "disease_targets",
-         "search_literature", "read_fulltext", "import_documents",
-         "search_corpus", "read_source", "search_web", "fetch_webpage"]
+tools = ["target_lookup", "target_profile", "search_pocket_information",
+         "chembl", "pubchem", "literature", "corpus", "web",
+         "submit_dossier"]
 
 [agents.pocket]
 core = "worker_ro"
-tools = ["survey_structures", "search_pdb", "fetch_structure", "fetch_alphafold",
-         "import_structure", "assess_structure", "detect_pockets", "define_pocket",
-         "compare_pockets", "similar_pockets", "switch_receptor", "analyze_pose",
-         "contact_map", "analyze_hydrophobic"]
-
-[agents.ligand]
-core = "worker_ro"
-tools = ["search_actives", "search_analogs", "fetch_compound",
-         "search_similar_compounds", "rank_library", "pick_diverse",
-         "scaffold_analysis", "matched_pairs", "enumerate_analogs", "record_assay",
-         "build_pharmacophore", "align_ligands"]
+tools = ["survey_structures", "search_pdb", "load_structure",
+         "assess_structure", "detect_pockets", "define_pocket",
+         "compare_pockets", "switch_receptor", "pose"]
 
 [agents.prepare]
-core = "worker"
+core = "worker_ro"
 tools = ["prepare_receptor", "prepare_ligands", "curate_ligands",
          "import_ligandset", "build_reference_set"]
 
 [agents.docking]
-core = "worker"
+core = "worker_ro"
 tools = ["dock", "validate_docking"]
 
 [agents.affinity]
-core = "worker"
+core = "worker_ro"
 tools = ["fit_affinity", "score_affinity"]
 
 [agents.analysis]
-core = "worker"
-tools = ["rank_candidates", "analyze_pose", "alternative_poses", "contact_map",
-         "analyze_hydrophobic", "efficiency_profile", "predict_admet"]
+core = "worker_ro"
+tools = ["rank_candidates", "pose", "efficiency_profile", "predict_admet",
+         "screen"]
 
 [agents.mechanism]
-core = "worker"
-tools = ["hypothesis", "review_hypothesis", "analyze_pose", "alternative_poses",
-         "contact_map", "analyze_hydrophobic", "compare_poses", "compare_pockets",
-         "similar_pockets", "align_structures"]
+core = "worker_ro"
+tools = ["hypothesis", "review_hypothesis", "pose", "compare_poses",
+         "compare_pockets", "align_structures", "sar", "build_pharmacophore",
+         "align_ligands", "record_assay"]
 
 [agents.visualization]
-core = "worker"
+core = "worker_ro"
 tools = ["open_viewer"]

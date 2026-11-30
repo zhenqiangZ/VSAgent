@@ -638,7 +638,7 @@ def _render(
         best = rows[0]
         source_handle = sources[0].handle
         lines.append(
-            f"下一步：analyze_pose(docking={source_handle}, molecule={best.id}) "
+            f"下一步：pose(action=contacts, docking={source_handle}, molecule={best.id}) "
             "看这一条是靠哪些残基接触的。"
             if sources[0].kind == "docking"
             else "下一步：用 write_run 把结果落进运行目录，或再并入一路来源重排。"
@@ -2226,7 +2226,7 @@ class ContactMapTool(Tool):
                 output=(
                     f"{entry.handle} 里没有一个能算出接触的位姿（共 "
                     f"{len(manifest.get('results') or [])} 条，全部缺 PDB 或 PDB 是空的）。"
-                    "分数仍可用；先看 analyze_pose 对单条位姿的报法。"
+                    "分数仍可用；先看 pose(action=contacts) 对单条位姿的报法。"
                 ),
                 failed=True,
             )
@@ -2782,7 +2782,7 @@ class EfficiencyProfileTool(Tool):
                 "actives": {
                     "type": "string",
                     "description": (
-                        "可选：带 pchembl_value 的配体集 handle（search_actives → "
+                        "可选：带 pchembl_value 的配体集 handle（chembl(action=actives) → "
                         "build_reference_set，或自己导入的活性表）。给了才算 LLE"
                     ),
                 },
@@ -2864,7 +2864,7 @@ class EfficiencyProfileTool(Tool):
                 return ToolResult(
                     output=(
                         f"{actives} 里没有一条带 pchembl_value 的记录，算不了 LLE。"
-                        "LLE 要实测活性：用 search_actives → build_reference_set 的产品，"
+                        "LLE 要实测活性：用 chembl(action=actives) → build_reference_set 的产品，"
                         "或者导入一份带 pchembl_value 列的 CSV。"
                     ),
                     failed=True,
@@ -3519,6 +3519,111 @@ def _pick_controls(
     return result
 
 
+class PoseTool(Tool):
+    """按 action 分派单个位姿与整份产物的几种只读读法。"""
+
+    spec = ToolSpec(
+        name="pose",
+        description=(
+            "这个位姿靠什么撑住、还有没有别的摆法、整份产物挤在哪、高分是不是虚的？\n"
+            "输入：action 选一种读法，docking 填对接产物；contacts、alternatives、"
+            "hydrophobic 还要 molecule（id，不是序号），coverage 不要。\n"
+            "输出：contacts 给接触残基、氢键与冲突；alternatives 按占据空间把多个模式聚簇；"
+            "coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账。\n"
+            "边界：只读位姿文件，不登记；距离由代码算；单个位姿的相互作用指纹用 contacts，"
+            "整批分子的口袋分布用 coverage。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["contacts", "alternatives", "coverage", "hydrophobic"],
+                    "description": (
+                        "contacts 接触与氢键；alternatives 多模式聚簇；"
+                        "coverage 整份产物的接触频次表；hydrophobic 疏水匹配"
+                    ),
+                },
+                "docking": {
+                    "type": "string",
+                    "description": "对接产物的 handle，如 artifact#3",
+                },
+                "molecule": {
+                    "type": "string",
+                    "description": "分子 id（dock 产物里的 id 列）；action=coverage 不需要",
+                },
+                "cutoff": {
+                    "type": "number",
+                    "description": (
+                        f"接触判据（埃），默认 {CONTACT_CUTOFF:g}，"
+                        f"范围 {MIN_CONTACT_CUTOFF:g}–{MAX_CONTACT_CUTOFF:g}；"
+                        "contacts、alternatives、coverage 用"
+                    ),
+                },
+                "hbond": {
+                    "type": "boolean",
+                    "description": "action=contacts：是否算氢键，默认 true",
+                },
+                "interactions": {
+                    "type": "boolean",
+                    "description": (
+                        "action=contacts：是否加 PLIP 交互指纹（盐桥 / π 堆积 / 疏水 / "
+                        "卤键 / 水桥 / 金属配位），默认 false"
+                    ),
+                },
+                "max_poses": {
+                    "type": "integer",
+                    "description": f"action=alternatives：最多看几个模式，默认 {DEFAULT_POSE_MODES}",
+                },
+                "jaccard": {
+                    "type": "number",
+                    "description": (
+                        f"action=alternatives：判同簇的体积重叠下限，默认 {DEFAULT_ALT_JACCARD}"
+                    ),
+                },
+                "top": {
+                    "type": "integer",
+                    "description": (
+                        "action=alternatives 列几簇；action=coverage 列几个残基；"
+                        "默认取各自动作的小值"
+                    ),
+                },
+                "radius": {
+                    "type": "number",
+                    "description": (
+                        f"action=hydrophobic：接触半径（埃），默认 {DEFAULT_HYDROPHOBIC_RADIUS:g}，"
+                        f"范围 {MIN_HYDROPHOBIC_RADIUS:g}–{MAX_HYDROPHOBIC_RADIUS:g}"
+                    ),
+                },
+            },
+            "required": ["action", "docking"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "docking"
+    evidence_key = ("molecule",)
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "contacts":
+            return await AnalyzePoseTool().run(arguments)
+        if action == "alternatives":
+            return await AlternativePosesTool().run(arguments)
+        if action == "coverage":
+            return await ContactMapTool().run(arguments)
+        if action == "hydrophobic":
+            return await AnalyzeHydrophobicTool().run(arguments)
+        return ToolResult(
+            output=(
+                "action 只认 contacts / alternatives / coverage / hydrophobic："
+                "单看一个位姿用 contacts，比较多个摆法用 alternatives，"
+                "看整份产物的口袋分布用 coverage，判断高分靠什么撑住用 hydrophobic。"
+            ),
+            failed=True,
+        )
+
+
 class ComparePosesTool(Tool):
     """两个位姿在同一受体坐标系里差在哪：配体 RMSD、接触残基、氢键。只读。"""
 
@@ -3663,8 +3768,8 @@ class ComparePosesTool(Tool):
             shown = "、".join(f"{donor}–{acceptor}" for donor, acceptor in items[:top])
             lines.append(f"  {label}：{shown}" + ("……" if len(items) > top else ""))
         lines.append(
-            "只看两个具体的位姿；同一分子的多个摆法用 alternative_poses，"
-            "整批的接触频次用 contact_map。"
+            "只看两个具体的位姿；同一分子的多个摆法用 pose(action=alternatives)，"
+            "整批的接触频次用 pose(action=coverage)。"
         )
         return ToolResult(
             output="\n".join(lines),
@@ -3697,10 +3802,7 @@ def _paired_rmsd(
 def domain_tools() -> list[Tool]:
     return [
         RankCandidatesTool(),
-        AnalyzePoseTool(),
-        AlternativePosesTool(),
-        ContactMapTool(),
-        AnalyzeHydrophobicTool(),
+        PoseTool(),
         EfficiencyProfileTool(),
         ValidateDockingTool(),
         ComparePosesTool(),

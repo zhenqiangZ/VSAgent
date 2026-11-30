@@ -1,19 +1,20 @@
 """校验器：在执行前后拿已有事实判一次。
 
-现在有两条：
+五个入口，按发生顺序：
 
 - `tool_guard`：这一步的工具在不在这个角色的名单里；
-- `task_precondition`：任务本身是不是处在能执行的状态。
-
-另外两条（输出合同、交付验收）需要先定义"每种交付物怎么验"，等这一层稳定了再加。
+- `task_precondition`：任务本身是不是处在能执行的状态；
+- `output_contract`：每种交付物按什么方式验；
+- `acceptance`：子任务收口时按 `AgentTask.acceptance_criteria` 逐条判定；
+- `delivery`：根任务轮末检查 `TaskSpec.required_outputs` 有没有少交。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from vsagent.core.agent.roles.contracts import TaskSpec
-from . import delivery, output_contract, task_precondition, tool_guard
+from vsagent.core.agent.roles.contracts import AgentTask, TaskSpec
+from . import acceptance, delivery, output_contract, task_precondition, tool_guard
 from .base import DEFAULT_MODE, ENV, MODES, Finding, Verdict, mode_from_env
 
 __all__ = [
@@ -25,6 +26,7 @@ __all__ = [
     "tool_guard",
     "check_tool",
     "check_delivery",
+    "check_acceptance",
     "mode_from_env",
     "task_precondition",
 ]
@@ -33,6 +35,26 @@ __all__ = [
 def check_delivery(task: TaskSpec | None, *, ledger: Any = None, workspace: Any = None) -> list[Finding]:
     """轮末的交付验收。不阻断，只出发现。"""
     return delivery.check(task, ledger=ledger, workspace=workspace)
+
+
+def check_acceptance(
+    task: AgentTask | None,
+    *,
+    report: Any = None,
+    ledger: Any = None,
+    workspace: Any = None,
+    approvals: Any = None,
+    session: Any = None,
+) -> acceptance.Acceptance:
+    """子任务收口时的合同验收。按任务自己的条件判，不按角色说明书代判。"""
+    return acceptance.check(
+        task,
+        report=report,
+        ledger=ledger,
+        workspace=workspace,
+        approvals=approvals,
+        session=session,
+    )
 
 
 def check_tool(

@@ -1,15 +1,15 @@
-"""角色目录：九个专业 Agent 的工作、权限与操作取值。
+"""角色目录：八个专业 Agent 的工作、权限与操作取值。
 
 这个文件只放常量，不 import 任何模块。协议层、提示词、编译器、路由与判据都从这里
 取同一份数据，避免同一条规则写两遍、改一处忘一处。
 
 三组数据：
 
-- `ROLES`：主控加九个专业角色。`AGENTS` 只含九个专业角色，也是 `operations` 的取值。
+- `ROLES`：主控加八个专业角色。`AGENTS` 只含八个专业角色，也是 `operations` 的取值。
 - `DUTIES`：每个角色能做什么，给意图提示词与角色身份段使用。它只描述工作，不参与路由。
 - `PERMISSIONS`：每个角色允许的动作类别，供派发前核对任务授权。
 
-`EXCLUSION_RULES` 是用户说“不要 X”时去掉哪些角色。编译器与路由共用这一份。
+排除项只保留原话，不映射成角色：哪些操作入选由 `IntentSpec.operations` 表达。
 """
 
 from __future__ import annotations
@@ -17,7 +17,6 @@ from __future__ import annotations
 AGENTS: tuple[str, ...] = (
     "research",
     "pocket",
-    "ligand",
     "prepare",
     "docking",
     "affinity",
@@ -25,10 +24,10 @@ AGENTS: tuple[str, ...] = (
     "mechanism",
     "visualization",
 )
-"""九个专业角色。意图里的 `operations` 只能取这些名字。"""
+"""八个专业角色。意图里的 `operations` 只能取这些名字。"""
 
 ROLES: tuple[str, ...] = ("principal",) + AGENTS
-"""主控加九个专业角色。"""
+"""主控加八个专业角色。"""
 
 OPERATIONS: tuple[str, ...] = AGENTS
 """意图操作的取值。操作就是子 Agent，不再经过能力名。"""
@@ -43,9 +42,8 @@ STAGES: tuple[str, ...] = (
 """五个科研阶段。子目标可以带一个阶段名，供阶段规则使用。"""
 
 ROLE_STAGES: dict[str, tuple[str, ...]] = {
-    "research": (),
+    "research": ("ligand_analysis",),
     "pocket": ("structure_discovery", "pocket_analysis"),
-    "ligand": ("ligand_analysis",),
     "prepare": ("screening",),
     "docking": ("screening",),
     "affinity": ("evaluation",),
@@ -59,7 +57,6 @@ TITLES: dict[str, str] = {
     "principal": "主控：拆解目标、派发与汇总",
     "research": "调研：靶点、受体与配体情报",
     "pocket": "口袋：识别与画像",
-    "ligand": "配体：发现与化学空间",
     "prepare": "准备：受体与配体",
     "docking": "对接：位姿与构象搜索",
     "affinity": "亲和力：预测与模型微调",
@@ -70,9 +67,8 @@ TITLES: dict[str, str] = {
 
 NOTES: dict[str, str] = {
     "principal": "只做拆解、派发与汇总，不亲自执行领域动作。",
-    "research": "只读检索与入库；不替用户做决定。",
+    "research": "只做检索、证据分级与档案撰写；不选定正式口袋或受体，不生成新分子，不把模型先验写成实验事实。",
     "pocket": "结构、口袋与画像；改共享状态的动作由父会话确认后执行。",
-    "ligand": "找配体、排化学空间；不生成新分子。",
     "prepare": "把原始结构准备成可对接的产物；每个动作先预演再确认。",
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
     "affinity": "微调模型并预测亲和力；样本不足时直说做不了。",
@@ -84,19 +80,17 @@ NOTES: dict[str, str] = {
 DUTIES: dict[str, tuple[str, ...]] = {
     "principal": (),
     "research": (
-        "靶点身份与可成药性",
-        "疾病与临床信息",
+        "靶点身份、功能与可成药性",
+        "疾病关联、临床与安全性",
+        "口袋情报与模型先验",
+        "已知活性配体与来源",
+        "已知配体、类似物与化学空间检索",
         "文献、本机语料与网页证据",
     ),
     "pocket": (
         "实验结构检索与结构目录",
         "候选结合口袋识别与口袋目录",
         "口袋几何与理化画像",
-    ),
-    "ligand": (
-        "已知配体与活性数据",
-        "骨架分布与化学空间",
-        "可筛选的配体集",
     ),
     "prepare": (
         "受体准备",
@@ -117,7 +111,7 @@ DUTIES: dict[str, tuple[str, ...]] = {
     ),
     "mechanism": (
         "结合模式与关键残基",
-        "构效关系",
+        "构效关系、药效团与配体叠合",
         "支持与反证整理",
         "假设状态审查",
     ),
@@ -129,9 +123,8 @@ DUTIES: dict[str, tuple[str, ...]] = {
 
 WHEN: dict[str, str] = {
     "principal": "",
-    "research": "用户问靶点本身、问临床或文献证据，或者筛选前需要先查清靶点。没有给出 uniprot、pdb id 或者具体的结构、任务时，只能调用这个角色。",
+    "research": "用户问靶点身份、功能、疾病、可成药性、口袋情报、已知活性配体或文献证据，或者筛选前需要先查清这些信息。没有给出 uniprot、pdb id 或者具体的结构、任务时，只能调用这个角色。",
     "pocket": "用户要结构、要口袋、要口袋特征，或者筛选前结构和口袋还没定。没有给出 uniprot、pdb id或者具体的结构、口袋时，不能调用这个角色。",
-    "ligand": "用户要找已知抑制剂、活性数据、骨架分布或可筛选的配体集。没有给出 uniprot id 时，不能调用这个角色。",
     "prepare": "已有结构和配体，要整理成可以直接对接的输入。",
     "docking": "用户要对接、要位姿、要对接打分。",
     "affinity": "用户要预测亲和力或训练该靶点的模型。",
@@ -145,7 +138,6 @@ PERMISSIONS: dict[str, tuple[str, ...]] = {
     "principal": (),
     "research": ("read",),
     "pocket": ("read", "analyze", "execute", "write"),
-    "ligand": ("read", "analyze", "write"),
     "prepare": ("execute", "write"),
     "docking": ("execute", "write"),
     "affinity": ("read", "analyze", "write"),
@@ -157,9 +149,8 @@ PERMISSIONS: dict[str, tuple[str, ...]] = {
 
 REPORT_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "principal": (),
-    "research": ("evidence_refs",),
+    "research": ("evidence_refs", "artifact_refs", "limitations", "unresolved_questions"),
     "pocket": ("evidence_refs", "artifact_refs"),
-    "ligand": ("evidence_refs", "artifact_refs"),
     "prepare": ("artifact_refs", "limitations"),
     "docking": ("artifact_refs", "limitations"),
     "affinity": ("artifact_refs", "limitations"),
@@ -173,7 +164,6 @@ TIMEOUT_MINUTES: dict[str, float | None] = {
     "principal": None,
     "research": 30,
     "pocket": 45,
-    "ligand": 40,
     "prepare": 60,
     "docking": 120,
     "affinity": 90,
@@ -183,26 +173,41 @@ TIMEOUT_MINUTES: dict[str, float | None] = {
 }
 """单个角色的安全网（分钟）。"""
 
-EXCLUSION_RULES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("对接", "分子对接"), ("docking",)),
-    (("筛选", "虚拟筛选"), ("prepare", "docking")),
-    (("亲和力", "亲和力预测"), ("affinity",)),
-    (("机制", "机制分析"), ("mechanism",)),
-    (("可视化", "出图", "画图"), ("visualization",)),
-)
-"""用户说“不要 X”时去掉哪些角色。
-
-编译器与路由共用这一份，避免一边删了模板、另一边仍把角色补进计划。
-"""
+ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
+    "prepare": ("pocket", "ligand_set"),
+    "docking": ("prepared_receptor", "prepared_ligand_set"),
+    "affinity": ("prepared_receptor", "prepared_ligand_set"),
+    "mechanism": ("pocket", "ligand_set", "docking_result"),
+}
+"""角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。"""
 
 ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
     "pocket": ("pocket",),
-    "ligand": ("ligand_set",),
+    "prepare": ("prepared_receptor", "prepared_ligand_set"),
+    "docking": ("docking_result",),
+    "affinity": ("affinity_scores",),
 }
 """用户自带哪些输入时，对应角色整段不必再跑。
 
 键名与 `intent_prompt.INTENT_PROMPT` 里的 `inputs` 说明一致。
-`prepare` 不设自带输入：原始配体集不等于已准备产物。
+一个角色列了多个键时，全部给出才算自带；例如只给准备好的受体、没给配体集，
+`prepare` 仍要跑。
+"""
+
+INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {
+    "pocket": ("pocket",),
+    "ligand_set": ("research", "prepare"),
+    "prepared_receptor": ("prepare",),
+    "prepared_ligand_set": ("prepare",),
+    "docking_result": ("docking",),
+    "affinity_scores": ("affinity",),
+}
+"""哪个角色能产出哪个输入键。
+
+它与 `ROLE_PROVIDED_INPUTS` 回答的是两件事：后者问「用户给了这些，谁可以整段不跑」；
+前者问「计划里谁做得出这个输入」。用户自带 `ligand_set` 时，`research` 不在
+`ROLE_PROVIDED_INPUTS` 里，于是不会被误判成自带；路由再按 `available_inputs`
+决定要不要补 `research`。
 """
 
 
@@ -228,17 +233,28 @@ def validate() -> list[str]:
                 problems.append(f"{role} 要求了不认识的报告字段：{field}")
         if role != "principal" and not TIMEOUT_MINUTES.get(role):
             problems.append(f"{role} 没有执行时限")
-    for words, roles in EXCLUSION_RULES:
-        for role in roles:
-            if role not in AGENTS:
-                problems.append(f"排除规则里有不存在的角色：{role}")
-        if not words:
-            problems.append("排除规则有一项没有关键词")
     for role, keys in ROLE_PROVIDED_INPUTS.items():
         if role not in AGENTS:
             problems.append(f"自带输入表里有不存在的角色：{role}")
         if not keys:
             problems.append(f"{role} 的自带输入是空的")
+    for role, keys in ROLE_REQUIRED_INPUTS.items():
+        if role not in AGENTS:
+            problems.append(f"必需输入表里有不存在的角色：{role}")
+        if not keys:
+            problems.append(f"{role} 的必需输入是空的")
+    for key, producers in INPUT_PRODUCERS.items():
+        if not key:
+            problems.append("输入生产者表里有空的输入名")
+        if not producers:
+            problems.append(f"{key} 没有生产者")
+        for producer in producers:
+            if producer not in AGENTS:
+                problems.append(f"{key} 的生产者不存在：{producer}")
+    for role, keys in ROLE_REQUIRED_INPUTS.items():
+        for key in keys:
+            if key not in INPUT_PRODUCERS:
+                problems.append(f"{role} 需要的 {key} 没有生产者")
     for role in AGENTS:
         if role not in ROLE_STAGES:
             problems.append(f"{role} 没有阶段条目：不挂阶段也要写一行")

@@ -5,7 +5,7 @@ ChEMBL 回答了**已知答案是什么**，但对接要的是一套**具体的�
 可以有几十套，分辨率、覆盖的序列段、带什么配体、什么构象各不相同，选哪一套直接决定
 后面所有结果。
 
-`fetch_structure` 做这件事：编号 → 写盘的坐标文件 + 这份「这套结构里有什么」的摘要
+`load_structure(source=pdb)` 做这件事：编号 → 写盘的坐标文件 + 这份「这套结构里有什么」的摘要
 （方法、分辨率、每条链的残基范围与缺口、配体、水、交替构象），并登记成会话登记表里的
 一个 `receptor` 条目（状态是**原始结构**，还没准备）。
 
@@ -34,7 +34,7 @@ sidecar 元数据。这些解析都用不上化学依赖——固定列文本而
 变成 10 倍，而「观测到的残基」这类按 (序号, 插入码) 去重的统计又不受影响——两个数
 一错一对，比都错更难发现。摘要里会写明模型套数。
 
-最后一条只关于两个导入动作：**只有 `import_structure` 与 `import_ligandset` 收路径，
+最后一条只关于两个导入动作：**只有 `load_structure(source=file)` 与 `import_ligandset` 收路径，
 而且它们都会把输入落盘一份。** 其余工具一律收 handle；但自备结构（同源建模、突变体、
 冷冻电镜局部重建）与自备配体库是真实需求，模型也确实编得出 `D:/work/model.pdb`。
 折中是把「收路径」压缩成这两个动作：导入时**复制进产物目录**，登记成 receptor / ligandset，
@@ -45,8 +45,8 @@ sidecar 元数据。这些解析都用不上化学依赖——固定列文本而
 指纹缓存的下游动作，整条链会以一种看不出病因的方式重新跑一遍。顺带还让「远端取的」与
 「本地导的」写进同一个目录，用户在磁盘上找东西只需要看一个地方。
 
-**预测模型是另一条来源，但登记成同一种东西。** `fetch_alphafold` 按 UniProt 编号取
-AlphaFold DB 的单体预测，解析、写盘、登记与 `fetch_structure` 完全一样（都是 `receptor`、
+**预测模型是另一条来源，但登记成同一种东西。** `load_structure(source=alphafold)` 按 UniProt 编号取
+AlphaFold DB 的单体预测，解析、写盘、登记与 `load_structure(source=pdb)` 完全一样（都是 `receptor`、
 都是 `stage="raw"`），差别只在摘要里必须把「这是猜的」说到位：没有密度图、没有配体、
 没有分辨率，侧链取向与柔性区都是模型算出来的。它同时把 **pLDDT 逐残基**算出来
 （AF 的 PDB 把 pLDDT 写在 B 因子列）——那是下游唯一能拿到的质量信号，不报出来，
@@ -67,7 +67,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_bytes, fingerprint_text
-from ..tools import Tool, ToolError, ToolResult, ToolSpec
+from ..tools import DependencyError, Tool, ToolError, ToolResult, ToolSpec
 from ...file_log import record as log_read
 from . import http, uniprot
 from .pdbtext import (
@@ -512,7 +512,7 @@ def _download(pdb_id: str, *, timeout: float) -> tuple[str, str]:
         try:
             converted = _cif_to_pdb(cif_text)
         except ImportError:
-            raise http.ToolError(
+            raise DependencyError(
                 f"{pdb_id} 超出了 PDB 格式的上限（约 62 条链 / 10 万原子），RCSB 对这类"
                 "条目只提供 mmCIF、不提供 .pdb，而受体准备读不了 mmCIF。可行的做法："
                 "换一个覆盖同一蛋白、规模小一些的结构（用 target_lookup 看有没有别的"
@@ -522,7 +522,7 @@ def _download(pdb_id: str, *, timeout: float) -> tuple[str, str]:
             # 转换失败不写盘、不登记：半截 PDB 会被下次调用当成有效缓存读进来。
             raise http.ToolError(
                 f"{pdb_id} 只有 mmCIF，转换成 PDB 失败（{type(error).__name__}：{error}）。"
-                "换一个小一些的结构，或先用别的工具把它转成 PDB 再用 import_structure"
+                "换一个小一些的结构，或先用别的工具把它转成 PDB 再用 load_structure(source=file)"
             ) from None
         return converted, "mmCIF"
 
@@ -839,7 +839,7 @@ class FetchStructureTool(Tool):
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
-                output="内核装配问题：fetch_structure 需要一个会话登记表，但这次调用没有拿到。",
+                output="内核装配问题：load_structure(source=pdb) 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
         try:
@@ -858,9 +858,9 @@ class FetchStructureTool(Tool):
             try:
                 text, source_format = _download(code, timeout=DOWNLOAD_TIMEOUT)
             except http.RetryableToolError as error:
-                return ToolResult(output=str(error), failed=True)
+                return error.as_result()
             except http.ToolError as error:
-                return ToolResult(output=str(error), failed=True)
+                return error.as_result()
             try:
                 _write_structure(path, text)
             except OSError as error:
@@ -1075,8 +1075,8 @@ def _af_entries(accession: str) -> list[dict[str, Any]]:
     if not isinstance(payload, list) or not payload:
         raise http.ToolError(
             f"{accession} 在 AlphaFold DB 里没有可用模型。少于 16 个残基的肽段、"
-            "超长蛋白与被撤下的条目都不建模——这时只能用实验结构（fetch_structure），"
-            "或自备同源模型后 import_structure"
+            "超长蛋白与被撤下的条目都不建模——这时只能用实验结构（load_structure(source=pdb)），"
+            "或自备同源模型后 load_structure(source=file)"
         )
     return [item for item in payload if isinstance(item, dict)]
 
@@ -1127,7 +1127,7 @@ def _af_download(entry: dict[str, Any], *, timeout: float) -> tuple[str, str]:
     if not cif_url:
         raise http.ToolError(
             "AlphaFold DB 的元数据里没有可下载的坐标地址（pdbUrl / cifUrl 都为空）。"
-            "这多半是接口改版；要现在就用，去条目页手动下载后走 import_structure"
+            "这多半是接口改版；要现在就用，去条目页手动下载后走 load_structure(source=file)"
         )
     cif_text = http.get_text_or_none(
         cif_url, {}, timeout=timeout, headers={"Accept": "text/plain"}
@@ -1140,14 +1140,14 @@ def _af_download(entry: dict[str, Any], *, timeout: float) -> tuple[str, str]:
     try:
         return _cif_to_pdb(cif_text), "mmCIF"
     except ImportError:
-        raise http.ToolError(
+        raise DependencyError(
             "这个模型超出 PDB 格式上限，AlphaFold DB 只提供 mmCIF，而受体准备读不了 "
             "mmCIF。装上化学依赖（gemmi，见 requirements-chem.txt）后重试"
         ) from None
     except Exception as error:
         raise http.ToolError(
             f"把 {cif_url} 转成 PDB 失败（{type(error).__name__}：{error}）。"
-            "换一个编号，或手动下载转换后走 import_structure"
+            "换一个编号，或手动下载转换后走 load_structure(source=file)"
         ) from None
 
 
@@ -1184,7 +1184,7 @@ class FetchAlphafoldTool(Tool):
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
-                output="内核装配问题：fetch_alphafold 需要一个会话登记表，但这次调用没有拿到。",
+                output="内核装配问题：load_structure(source=alphafold) 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
         try:
@@ -1195,9 +1195,9 @@ class FetchAlphafoldTool(Tool):
         try:
             entries = _af_entries(accession)
         except http.RetryableToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         except http.ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         model = _pick_entry(entries, accession)
         entry_id = str(model.get("entryId") or f"AF-{accession}-F1")
@@ -1211,9 +1211,9 @@ class FetchAlphafoldTool(Tool):
             try:
                 text, source_format = _af_download(model, timeout=DOWNLOAD_TIMEOUT)
             except http.RetryableToolError as error:
-                return ToolResult(output=str(error), failed=True)
+                return error.as_result()
             except http.ToolError as error:
-                return ToolResult(output=str(error), failed=True)
+                return error.as_result()
             try:
                 _write_structure(path, text)
             except OSError as error:
@@ -1310,7 +1310,7 @@ class FetchAlphafoldTool(Tool):
         if fragments > 1:
             lines.append(
                 f"  这个蛋白超出单模型上限，AFDB 把它切成 {fragments} 段；本工具只取第 1 段，"
-                "其余片段本应用取不到——要全长得自己下载后逐段 import_structure。"
+                "其余片段本应用取不到——要全长得自己下载后逐段 load_structure(source=file)。"
             )
 
         return ToolResult(
@@ -1487,7 +1487,7 @@ class ImportStructureTool(Tool):
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
-                output="内核装配问题：import_structure 需要一个会话登记表，但这次调用没有拿到。",
+                output="内核装配问题：load_structure(source=file) 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
         source = Path(str(arguments.get("path") or "")).expanduser()
@@ -1506,7 +1506,7 @@ class ImportStructureTool(Tool):
 
         # 先按指纹查重再写盘：重复导入是常态（换个会话、重跑一遍建模流程），
         # 而每导一次就在磁盘上多留一份拷贝，久了没人分得清哪份是哪次的结果。
-        # include_archived 与 fetch_structure 同理：切换受体后旧条目会移出默认视图。
+        # include_archived 与 load_structure(source=pdb) 同理：切换受体后旧条目会移出默认视图。
         existing = ledger.find(kind="receptor", fingerprint=fingerprint, include_archived=True)
         if existing:
             return ToolResult(
@@ -1673,6 +1673,68 @@ def _render_assessment(
     lines.append(f"结论：{verdict}。")
     lines.append(f"坐标文件：{path}")
     return "\n".join(lines)
+
+
+class LoadStructureTool(Tool):
+    """按来源取一套结构：PDB 实验结构、AlphaFold 预测模型或本机文件。"""
+
+    spec = ToolSpec(
+        name="load_structure",
+        description=(
+            "这个 PDB 条目、AlphaFold 模型或本机坐标文件里有什么，坐标能不能直接用于对接？\n"
+            "输入：source=pdb 填 pdb_id（四位条目号，来自 target_lookup），可选 refresh；"
+            "source=alphafold 填 uniprot_id（UniProt 编号或 AF- 编号），可选 refresh；"
+            "source=file 填 path（本机 .pdb 或 .ent，mmCIF 不收）。\n"
+            "输出：坐标写盘并登记成状态 raw 的受体；实验结构给方法、分辨率、链与共晶配体，"
+            "预测模型给逐残基 pLDDT，本机文件按内容判重且不重复登记。\n"
+            "边界：UniProt 编号不是 PDB 条目号；预测结构没有配体与水；导入后一律用 handle，不再传路径。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "enum": ["pdb", "alphafold", "file"],
+                    "description": "pdb 取实验结构；alphafold 取预测模型；file 导入本机坐标",
+                },
+                "pdb_id": {
+                    "type": "string",
+                    "description": "source=pdb 时必填：四位 PDB 条目编号，例如 1M17（大小写不敏感）",
+                },
+                "uniprot_id": {
+                    "type": "string",
+                    "description": "source=alphafold 时必填：UniProt 编号（P00533）或模型编号（AF-P00533-F1）",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "source=file 时必填：本机坐标文件路径，建议给绝对路径",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "source=pdb / alphafold 时有效：忽略本地缓存重新下载",
+                },
+            },
+            "required": ["source"],
+        },
+    )
+    primary_argument = "pdb_id"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        source = str(arguments.get("source") or "").strip().lower()
+        if source == "pdb":
+            result = await FetchStructureTool().run(arguments)
+        elif source == "alphafold":
+            result = await FetchAlphafoldTool().run(arguments)
+        elif source == "file":
+            result = await ImportStructureTool().run(arguments)
+        else:
+            return ToolResult(
+                output="source 只认 pdb / alphafold / file：实验结构用 pdb，预测模型用 alphafold，本机文件用 file。",
+                failed=True,
+            )
+        result.meta["action"] = source
+        return result
 
 
 class AssessStructureTool(Tool):
@@ -2002,13 +2064,11 @@ def _kabsch(moving: Any, fixed: Any) -> tuple[Any, Any, float]:
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具，按装配顺序。
 
-    两条取结构的工具排在一起、实验结构在前：有实验结构时就不该用预测模型，
-    模型看到的顺序本身就是这个偏好。
+    取结构只有一个入口，实验结构、预测模型与本机文件靠 source 区分；
+    有实验结构时就不该用预测模型，入口说明里写着这个偏好。
     """
     return [
-        FetchStructureTool(),
-        FetchAlphafoldTool(),
-        ImportStructureTool(),
+        LoadStructureTool(),
         AssessStructureTool(),
         AlignStructuresTool(),
     ]

@@ -86,6 +86,7 @@ PLAN_ACTIONS: dict[str, str] = {
     "prepare_ligands": "准备受体与配体",
     "detect_pockets": "检测与定义口袋",
     "define_pocket": "检测与定义口袋",
+    "search_pocket_information": "查口袋情报",
     "dock": "对接",
     "validate_docking": "重对接验证与参照集",
     "build_reference_set": "重对接验证与参照集",
@@ -93,15 +94,14 @@ PLAN_ACTIONS: dict[str, str] = {
     "fit_affinity": "打分与微调",
     "write_run": "写运行目录",
     "rank_candidates": "批量筛选与排序",
-    "rank_library": "批量筛选与排序",
+    "screen": "批量筛选与排序",
     "curate_ligands": "批量筛选与排序",
     "build_pharmacophore": "药效团构建与筛选",
     "align_ligands": "结构叠合",
     "predict_admet": "性质预测",
-    "scaffold_analysis": "骨架与配对分析",
-    "matched_pairs": "骨架与配对分析",
-    "enumerate_analogs": "枚举类似物",
+    "sar": "骨架、配对与枚举分析",
     "record_assay": "记录实验数据",
+    "submit_dossier": "提交调研档案",
 }
 
 

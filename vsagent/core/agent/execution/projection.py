@@ -15,9 +15,8 @@
 （`{"pocket": [...], "global": [...]}`）。不再从父会话的任务状态或任务规格里
 按前缀切句子——「这条要求该给谁」只有派发的那一刻、看着子任务才判得准。
 
-`RolePlan` 是派发时给任务规格里没有的角色补写的一段计划。它不写回任务规格，
-只影响这一次投影：路由自动补出来的上游角色靠它拿到目标与验收条件，
-也靠模板补上交付物。
+`RolePlan` 是派发时补写的一段计划。它不写回任务规格，只影响这一次投影：
+任务规格里没有子目标的角色靠它拿到目标与验收条件，交付物由模板补上。
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.roles.contracts import AgentPlan, AgentTask, TaskSpec
 from vsagent.core.agent.roles.profiles import profile
 from vsagent.core.agent.roles.templates import template_for
+from vsagent.core.agent.validators.output_contract import default_criterion
 
 # 写给所有角色的那一格。派发工具也收「全局」，归一化之后用这个键。
 GLOBAL_CONSTRAINT = "global"
@@ -36,7 +36,7 @@ GLOBAL_CONSTRAINT = "global"
 
 @dataclass(frozen=True)
 class RolePlan:
-    """派发时补写的一段计划，只给任务规格里没有子目标的角色用。"""
+    """派发时补写的一段计划，给任务规格里没有子目标的角色补目标与验收条件。"""
 
     goals: tuple[str, ...] = ()
     acceptance_criteria: tuple[dict[str, Any], ...] = ()
@@ -203,6 +203,10 @@ def _criteria_for(
     if plan is not None:
         for row in plan.acceptance_criteria:
             add(row)
+    covered = {str(row.get("output") or "") for row in out}
+    for output in outputs:
+        if output not in covered:
+            add(default_criterion(output))
     return tuple(out), notes
 
 
@@ -404,14 +408,6 @@ def project(
             spec, role, outputs_for_role, role_plan
         )
         notes.extend(criterion_notes)
-        if outputs_for_role and not criteria:
-            notes.append(
-                Note(
-                    "acceptance_uncovered",
-                    "acceptance_criteria",
-                    f"{role} 的交付物没有验收条件：{'、'.join(outputs_for_role)}",
-                )
-            )
         slices.append(
             RoleSlice(
                 task_id=task_id_for(plan, role),

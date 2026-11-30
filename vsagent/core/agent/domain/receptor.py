@@ -1,6 +1,6 @@
 """准备受体：把一套实验坐标变成**可以直接喂给对接引擎的受体**，外加一个盒子。
 
-上游的 `fetch_structure` / `import_structure` 拿来的是「原料」——一份包含水、离子、
+上游的 `load_structure` 拿来的是「原料」——一份包含水、离子、
 共晶配体、可能好几条链、可能带交替构象的坐标文件。对接要的是「成品」：选定的链、
 去掉水与杂原子、每个重原子都有正确的 AutoDock 原子类型与部分电荷、质子化态与键级都对，
 再加上一个能框住结合位点的盒子。
@@ -106,8 +106,8 @@ KNOWN_LIMITS = (
 )
 
 COORDINATE_ERROR_HINT = (
-    "这份坐标文件按标准 PDB 列位读不出来：先用 fetch_structure 重新取一份，"
-    "或把本地文件规整成标准列位再 import_structure"
+    "这份坐标文件按标准 PDB 列位读不出来：先用 load_structure(source=pdb) 重新取一份，"
+    "或把本地文件规整成标准列位再 load_structure(source=file)"
 )
 
 
@@ -1061,7 +1061,7 @@ class PrepareReceptorTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         padding = arguments.get("padding")
         if padding is None:
@@ -1125,7 +1125,7 @@ class PrepareReceptorTool(Tool):
             return ToolResult(
                 output=(
                     f"{entry.handle} 的坐标文件不在了（{entry.path}）。先跑一次工作区核对，"
-                    "或用 fetch_structure 重新取一份"
+                    "或用 load_structure(source=pdb) 重新取一份"
                 ),
                 failed=True,
             )
@@ -1207,7 +1207,7 @@ class PrepareReceptorTool(Tool):
                 relax=bool(arguments.get("relax")),
             )
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         plan = built.plan
 
         waters = [group for group in built.hetero_removed if group.resname in WATER_NAMES]
@@ -1297,7 +1297,7 @@ class PrepareReceptorTool(Tool):
                 meta={"rejected": True},
             )
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         if not confirm:
             return ToolResult(

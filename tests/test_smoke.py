@@ -337,7 +337,6 @@ SIMPLE_PART_TYPES = [
     PartType.SUBTASK,
     PartType.RETRY,
     PartType.COMPACTION,
-    PartType.SUMMARY,
 ]
 
 # 循环层只产出 TEXT / REASONING / TOOL / STEP_START / STEP_FINISH，剩下的类型靠这里的样本过一遍渲染分支。
@@ -351,7 +350,6 @@ PART_SAMPLES: dict[PartType, Part] = {
     PartType.RETRY: Part(type=PartType.RETRY, text="第 2 次"),
     PartType.COMPACTION: Part(type=PartType.COMPACTION, text="省略了 3 条"),
     PartType.ERROR: Part(type=PartType.ERROR, text="请求没有成功：服务暂时不可用"),
-    PartType.SUMMARY: Part(type=PartType.SUMMARY, text="一、这一轮停下了"),
 }
 
 
@@ -4053,7 +4051,6 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             PartType.TOOL,
             PartType.PATCH,
             PartType.ERROR,
-            PartType.SUMMARY,
             PartType.ROUTE,
             PartType.SAR,
         }
@@ -4494,6 +4491,10 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         sample_message = Message(role="assistant")
         for sample in PART_SAMPLES.values():
             sample_message.add_part(sample)
+        legacy_sample = sample_message.add_part(
+            Part.from_dict({"type": "summary", "text": "一、这一轮停下了"})
+        )
+        check(legacy_sample.type is PartType.TEXT, "旧记录的 summary 类型按正文还原")
         exported_session.add_message(sample_message)
         check(export_filename(exported_session) == f"vsagent-export-{exported_session.id}.md", "导出文件名用会话编号")
         exported_text = render_session_markdown(exported_session)
@@ -4510,10 +4511,11 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             PartType.RETRY: "重试 第 2 次",
             PartType.COMPACTION: "上下文已压缩 省略了 3 条",
             PartType.ERROR: "请求没有成功：服务暂时不可用",
-            PartType.SUMMARY: "## 收尾总结",
         }
         for part_type, marker in exported_markers.items():
             check(marker in exported_text, f"{part_type.value} 这一类 Part 也导出了内容：{marker!r}")
+        check("一、这一轮停下了" in exported_text, "旧记录的收尾答复也按普通正文导出")
+        check("## 收尾总结" not in exported_text, "旧格式的收尾总结不再单独起标题")
 
         await pilot.pause()
         app.execute_command("/no-such-command")

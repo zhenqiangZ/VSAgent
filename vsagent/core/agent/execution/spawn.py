@@ -11,17 +11,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 from vsagent.core.models import Message, Part, PartType, Session
 from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.execution.projection import RolePlan
+from vsagent.core.agent.planning.decision import active_roles, completed_roles
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS
 from vsagent.core.agent.roles.prompt import estimate_tokens, translate_message
 from vsagent.core.agent.roles.templates import template_for
+from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
 
 # 复制时跳过的 Part：它们是「上一轮怎么跑的」过程标记，不是对话内容。
@@ -169,6 +173,58 @@ def task_preamble(
     return "\n".join(lines)
 
 
+def _existing_inputs(ledger: SessionLedger) -> dict[str, str]:
+    """登记表里已经齐了的输入，交给路由，别再补一遍上游。
+
+    路由只看任务规格里的 `available_inputs`，看不见上一轮算出来的东西。于是
+    每一轮派发下游角色，都会把 `pocket` 重新补成计划里的节点，再做一次
+    `detect_pockets` 与 `define_pocket`，登记表里多出一组同中心的位点。
+    把当前受体上已有的口袋、准备好的受体与配体集按输入报出去，它们在
+    `AUTO_PREREQUISITES` 里就按「已给出」处理。
+
+    口袋只认当前受体名下的：换了受体，旧口袋不属于这次的任务。准备好的受体
+    与配体集要同时存在，`prepare` 的两个交付物才算齐；只有其中一个时仍让它跑。
+    """
+    current = ledger.current_receptor()
+    if current is None:
+        return {}
+    entries = ledger.find()
+    pockets = [
+        entry
+        for entry in entries
+        if entry.handle.kind == "artifact"
+        and str(entry.meta.get("kind") or "") == "pocket"
+        and str(entry.meta.get("receptor") or "") == str(current)
+    ]
+    provided: dict[str, str] = {}
+    if pockets:
+        provided["pocket"] = str(pockets[-1].handle)
+
+    prepared_receptor = next(
+        (
+            entry
+            for entry in reversed(entries)
+            if entry.handle.kind == "receptor"
+            and str(entry.meta.get("stage") or "") == "prepared"
+            and str(entry.meta.get("prepared_from") or "") == str(current)
+        ),
+        None,
+    )
+    prepared_ligands = next(
+        (
+            entry
+            for entry in reversed(entries)
+            if entry.handle.kind == "ligandset"
+            and str(entry.meta.get("stage") or "") == "prepared"
+        ),
+        None,
+    )
+    if prepared_receptor is not None and prepared_ligands is not None:
+        provided["prepared_receptor"] = str(prepared_receptor.handle)
+        provided["prepared_ligand_set"] = str(prepared_ligands.handle)
+    return provided
+
+
 class DispatchCampaignTool(Tool):
     """按当前任务规格发起一次多角色执行。
 
@@ -185,11 +241,13 @@ class DispatchCampaignTool(Tool):
             "`constraints` 由你按每个角色这一段的任务写：键是角色名或 global，值是要求原文。"
             "它不从父会话自动抄；没写的角色只带角色说明书里的固定限制。"
             "confirm=true 时必填，没有额外限制就传 {}。\n"
-            "路由自动补出来的上游角色在任务规格里没有子目标；给它们写 `plans`"
+            "任务规格里没有子目标的角色（包括路由自动补出来的上游）要写 `plans`"
             "（每个角色一段 goals 与 acceptance_criteria），否则 confirm=true 会拒绝派发。"
             "任务规格里已经有子目标的角色也可以补写，条目只增不减。\n"
             "不适用：一次调用就能做完的事、或下一步要用到你此刻的推理时，不要派"
             "（子 agent 看不到你的推理）。缺任务规格时先让用户把目标、对象与交付物说清楚。\n"
+            "登记表里当前受体名下已有的口袋、准备好的受体与配体集会当作已给出的输入，"
+            "不再补对应的上游角色；要重做某一步，就把它写进任务规格的 roles 里。\n"
             "confirm=false 只返回计划预览（角色、谁等谁），不建会话、不跑计算；"
             "用户同意后再用 confirm=true。同一会话同时只能有一场；计划里已经跑完的"
             "角色再派一次会开新的子会话，不会把上一轮的结论原样带回来。\n"
@@ -257,8 +315,19 @@ class DispatchCampaignTool(Tool):
                                             "type": "string",
                                             "enum": list(ACCEPTANCE_KINDS),
                                         },
-                                        "target": {"type": "string"},
-                                        "output": {"type": "string"},
+                                        "target": {
+                                            "type": "string",
+                                            "description": (
+                                                "固定写法：artifact:pockets、handle:receptor、"
+                                                "path:runs、approval:受体准备确认；"
+                                                "evidence_ref 写证据来源，"
+                                                "review_required 写要评审的问题"
+                                            ),
+                                        },
+                                        "output": {
+                                            "type": "string",
+                                            "description": "这条检查对应的交付物，必须是该角色的交付物",
+                                        },
                                     },
                                     "required": ["kind", "target"],
                                     "additionalProperties": False,
@@ -283,6 +352,7 @@ class DispatchCampaignTool(Tool):
 
     session_argument = "session"
     spawn_argument = "spawner"
+    context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         from vsagent.core.agent.planning.agent_router import (
@@ -296,6 +366,15 @@ class DispatchCampaignTool(Tool):
 
         session: Session = arguments["session"]
         host = arguments["spawner"]
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output=(
+                    "内核装配问题：dispatch_campaign 需要一个会话登记表，"
+                    "但这次调用没有拿到。"
+                ),
+                failed=True,
+            )
         if session.depth >= 1:
             raise ToolError(
                 "子 agent 不能发起多角色执行：把这一段做完，把结论交回父会话。"
@@ -313,7 +392,21 @@ class DispatchCampaignTool(Tool):
         except Exception as error:  # noqa: BLE001 - 坏状态当成"读不出来"，不往外抛协议错误
             raise ToolError(f"当前任务规格读不出来：{error}") from error
 
-        routing = AgentRouter().route(spec)
+        state = getattr(session, "task_state", None)
+        records = list(getattr(state, "completed", ()) or ())
+        relation = str(getattr(session, "route_relation", "") or "")
+        if relation in ("new", "modify"):
+            # 目标或对象换了，旧工作的产物不能算这一轮的已有上游。
+            records = []
+        satisfied = completed_roles(records)
+        active = active_roles(spec.roles, records, relation)
+        reused = [role for role in spec.roles if role not in active and role in satisfied]
+        routing = AgentRouter().route(
+            spec,
+            provided=_existing_inputs(ledger),
+            active_roles=active,
+            satisfied_roles=satisfied,
+        )
         roles = _requested_roles(arguments)
         if roles:
             # 计划是这一轮的边界：roles 只能从里面减，不能加。
@@ -373,6 +466,13 @@ class DispatchCampaignTool(Tool):
         # 路由那边的告警也要带上：补派了哪些计划外角色、补了哪些前置，都在那里。
         warnings = list(routing.warnings) + list(warnings)
         if not tasks:
+            if reused:
+                raise ToolError(
+                    "这份任务里有角色已经完成，这一轮没有剩下可派的："
+                    + "、".join(reused)
+                    + "。它们留在任务范围里，产物按已有上游复用；"
+                    "要重新执行，先改任务目标或补新的子目标。"
+                )
             raise ToolError(
                 "这份任务规格里没有可派的角色：先确认要查什么、要交什么，再发起。"
             )
@@ -394,10 +494,10 @@ class DispatchCampaignTool(Tool):
             raise ToolError(
                 "这些角色没有子目标，不能直接派发："
                 + "、".join(missing_plan)
-                + "。路由补出来的上游角色要在 `plans` 里给每个角色写 goals"
+                + "。任务规格没写子目标的角色（包括路由补出来的上游）都要在 `plans` 里写 goals"
                 "（可以再加 acceptance_criteria），再调用一次。"
             )
-        preview = _campaign_preview(routing.plan, tasks, warnings)
+        preview = _campaign_preview(routing.plan, tasks, warnings, reused=reused)
         if written is None and spec.constraints:
             # 预览时还没写限制：把任务规格里的原话摆出来，提醒它按角色重写。
             # 这些原话不会自己流进任务书——那正是这次改动要去掉的「拼接」。
@@ -469,7 +569,7 @@ class DispatchCampaignTool(Tool):
                 role_plans=plans,
                 on_dispatch=lambda task, child: dispatched.append(child.id),
             ),
-            on_done=lambda campaign: _record_campaign(session, campaign),
+            on_done=lambda campaign: _record_campaign(session, campaign, ledger),
         )
         if not started:
             raise ToolError("启动失败：这个会话已经有一场多角色执行在跑。")
@@ -492,6 +592,8 @@ class DispatchCampaignTool(Tool):
                     "agents": len(tasks),
                     "task_id": routing.plan.task_id,
                     "cancelled": True,
+                    "outcomes": _dispatch_outcomes(None, children),
+                    "pending": _pending_roles(tasks, children),
                 },
             )
         if error or campaign is None:
@@ -508,6 +610,8 @@ class DispatchCampaignTool(Tool):
                     "agents": len(tasks),
                     "task_id": routing.plan.task_id,
                     "error": error,
+                    "outcomes": _dispatch_outcomes(None, children),
+                    "pending": _pending_roles(tasks, children),
                 },
             )
         body, evidence = _campaign_result(session, children, campaign)
@@ -518,6 +622,8 @@ class DispatchCampaignTool(Tool):
                 "agents": len(tasks),
                 "task_id": routing.plan.task_id,
                 "evidence": evidence,
+                "outcomes": _dispatch_outcomes(campaign, children),
+                "pending": list(campaign.pending),
             },
         )
 
@@ -536,6 +642,61 @@ def _campaign_children(
     ]
     children.sort(key=lambda item: item.created_at)
     return children
+
+
+def _dispatch_outcomes(
+    campaign: Any, children: Iterable[Session]
+) -> list[dict[str, Any]]:
+    """这一场每个子任务的结局；没有战役对象时按子会话状态退回。"""
+    schedule = getattr(campaign, "schedule", None) if campaign is not None else None
+    if schedule is not None:
+        roles = {task.task_id: task.role for task in campaign.tasks}
+        children_by_task = {child.task_id: child for child in children if child.task_id}
+        rows: list[dict[str, Any]] = []
+        for task_id, outcome in schedule.outcomes.items():
+            problems = list(outcome.problems)
+            child = children_by_task.get(task_id)
+            if child is not None and child.status_note:
+                # 调度器记的是报告缺了什么，真正让子会话失败的那句在状态说明里；
+                # 两处都带上，父 agent 才知道是接口断了还是交付物没写全。
+                if child.status_note not in problems:
+                    problems.append(child.status_note)
+            rows.append(
+                {
+                    "task_id": task_id,
+                    "role": roles.get(task_id, ""),
+                    "status": outcome.status,
+                    "session_id": outcome.session_id,
+                    "problems": problems,
+                }
+            )
+        return rows
+    rows = []
+    for child in children:
+        status = (
+            child.status
+            if child.status in ("done", "failed", "cancelled")
+            else "failed"
+        )
+        problems = [child.status_note] if child.status_note else []
+        if status == "failed" and not problems:
+            problems = [f"子会话停在 {child.status or '未知状态'}"]
+        rows.append(
+            {
+                "task_id": child.task_id,
+                "role": child.agent_role,
+                "status": status,
+                "session_id": child.id,
+                "problems": problems,
+            }
+        )
+    return rows
+
+
+def _pending_roles(tasks: Iterable[Any], children: Iterable[Session]) -> list[str]:
+    """这一场没有派出子会话的任务角色。"""
+    dispatched = {child.task_id for child in children if child.task_id}
+    return [task.role for task in tasks if task.task_id not in dispatched]
 
 
 def _built_report(child: Session) -> Any:
@@ -825,7 +986,13 @@ def _advance_state(session: Session, target: str) -> str:
     return reason
 
 
-def _campaign_preview(plan: Any, tasks: list[Any], warnings: Iterable[Any]) -> str:
+def _campaign_preview(
+    plan: Any,
+    tasks: list[Any],
+    warnings: Iterable[Any],
+    *,
+    reused: Iterable[str] = (),
+) -> str:
     """派发前的预演：派谁、谁等谁。不查状态，只说计划本身。
 
     导入放在函数里：`coordinator` → `scheduler` → `dispatcher` → `host` 这条链
@@ -835,6 +1002,13 @@ def _campaign_preview(plan: Any, tasks: list[Any], warnings: Iterable[Any]) -> s
 
     roles = {task.task_id: task.role for task in tasks}
     lines = [f"这次会派 {len(tasks)} 个角色（计划 {plan.task_id}）："]
+    reused = [str(role) for role in reused]
+    if reused:
+        lines.insert(
+            0,
+            "已完成并复用："
+            + "、".join(f"{role_label(role)}（{role}）" for role in reused),
+        )
     for task in tasks:
         goal = task.objective
         if len(goal) > 40:
@@ -863,8 +1037,16 @@ def _campaign_preview(plan: Any, tasks: list[Any], warnings: Iterable[Any]) -> s
     return "\n".join(lines)
 
 
-def _record_campaign(session: Session, campaign: Any) -> None:
-    """把这次执行的结果写进任务状态。只追加，不清掉模型自己记的进度。"""
+def _record_campaign(
+    session: Session,
+    campaign: Any,
+    ledger: SessionLedger | None = None,
+) -> None:
+    """把这次执行的结果写进任务状态。只追加，不清掉模型自己记的进度。
+
+    完成记录只收 `done`：`partial` 的报告缺产物或缺出处，下一轮仍应留在活动
+    角色里。`failed` 与 `cancelled` 同理，写进记录会让它被误当成可复用。
+    """
     done, todo, blocked = campaign.progress()
     pending = [str(role) for role in getattr(campaign, "pending", ()) or ()]
     if pending:
@@ -879,7 +1061,87 @@ def _record_campaign(session: Session, campaign: Any) -> None:
         updates[name] = current + [item for item in fresh if item not in current]
     if updates:
         state.apply(**updates)
+
+    schedule = getattr(campaign, "schedule", None)
+    if schedule is not None:
+        tasks = {task.task_id: task for task in campaign.tasks}
+        fingerprints: dict[str, str] = {}
+        if ledger is not None:
+            fingerprints = {
+                str(entry.handle): entry.fingerprint
+                for entry in ledger.entries()
+                if entry.fingerprint
+            }
+        for task_id, outcome in schedule.outcomes.items():
+            if outcome.status != "done":
+                continue
+            task = tasks.get(task_id)
+            built = schedule.reports.get(task_id)
+            report = getattr(built, "report", None)
+            if task is None or report is None:
+                continue
+            record = _completion_record(
+                task, report, fingerprints, schedule.reports
+            )
+            if record is not None:
+                state.record_completion(record)
     session.touch()
+
+
+def _completion_record(
+    task: Any,
+    report: Any,
+    fingerprints: dict[str, str],
+    reports: dict[str, Any],
+) -> dict[str, Any] | None:
+    """把一份跑完的任务收成可复用的完成记录。
+
+    `inputs` 同时带本角色自己的输入与直接上游的产物，`fingerprints` 只收登记表
+    里认得的 handle。以后判断这条完成是否还能复用，先看这些编号还在不在。
+    """
+    role = str(getattr(task, "role", "") or "").strip()
+    objective = str(getattr(task, "objective", "") or "").strip()
+    if not role or not objective:
+        return None
+    outputs = [
+        str(item).strip()
+        for item in getattr(report, "artifact_refs", ())
+        if str(item).strip()
+    ]
+    inputs: dict[str, str] = {
+        str(key): str(value)
+        for key, value in dict(getattr(task, "input_refs", {}) or {}).items()
+    }
+    for dep in getattr(task, "dependencies", ()) or ():
+        upstream = str(dep)
+        built = reports.get(upstream)
+        upstream_report = getattr(built, "report", None)
+        if upstream_report is None:
+            continue
+        if upstream_report.artifact_refs:
+            inputs[f"上游产物 {upstream}"] = "、".join(upstream_report.artifact_refs)
+        if upstream_report.evidence_refs:
+            inputs[f"上游证据 {upstream}"] = "、".join(upstream_report.evidence_refs[:5])
+
+    known: dict[str, str] = {}
+    for raw in [*outputs, *inputs.values()]:
+        for token in str(raw).replace("，", "、").split("、"):
+            key = token.strip()
+            if key in fingerprints:
+                known[key] = fingerprints[key]
+    goal_id = hashlib.sha1(
+        f"{role}\n{objective}".encode("utf-8")
+    ).hexdigest()[:10]
+    return {
+        "role": role,
+        "goal_id": goal_id,
+        "goals": [objective],
+        "inputs": inputs,
+        "outputs": outputs,
+        "fingerprints": known,
+        "status": "done",
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
 
 
 # 一次报告里最多写几个子 agent、每个写多长。取小值：这份报告进的是父会话
@@ -907,7 +1169,7 @@ def _status_text(status: str) -> str:
 
 
 def _last_result(session: Session) -> str:
-    """子 agent 最后交回来的那一段：正文，或非正常结束时的收尾总结。
+    """子 agent 最后交回来的那一段正文。
 
     预览只留 800 字。全文的入口在报告开头那条索引里，这里不再重复写一遍
     路径：每行一句路径会把 1500 token 的预算吃掉一大块。
@@ -969,14 +1231,10 @@ def _report_lines(child: Session, built: Any = None) -> list[str]:
 def _report_markdown(
     parent: Session, child: Session, built: Any = None
 ) -> str:
-    """写进磁盘的那一份：交付正文与收尾总结全文，不受上下文预算限制。
-
-    正文与总结分开写：非正常结束时模型最后的交代在总结里，只取其中一段
-    会让磁盘上这份「全文」也缺一块。
-    """
+    """写进磁盘的那一份：交付正文全文，不受上下文预算限制。"""
     from vsagent.core.agent.execution.reports import answer_blocks
 
-    text, summary = answer_blocks(child)
+    text = answer_blocks(child)
     lines = [
         f"# {child.title or child.id}",
         "",
@@ -989,9 +1247,7 @@ def _report_markdown(
         lines.append(f"说明：{child.status_note}")
     if text:
         lines.extend(["", "## 结论", text])
-    if summary and summary != text:
-        lines.extend(["", "## 收尾总结", summary])
-    if not text and not summary:
+    else:
         lines.extend(["", "## 结论", "（还没有回复）"])
     if child.agent_role and child.status in ("done", "failed", "cancelled"):
         lines.append("")

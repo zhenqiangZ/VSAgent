@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 MODES: tuple[str, ...] = ("off", "shadow", "enforce")
 ENV = "VSA_VALIDATE"
-DEFAULT_MODE = "shadow"
+DEFAULT_MODE = "enforce"
 
 
 def mode_from_env(default: str = DEFAULT_MODE) -> str:

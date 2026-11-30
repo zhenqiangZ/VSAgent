@@ -102,7 +102,7 @@ def missing_message() -> str:
         f"  1. 设环境变量 {SEARCH_ENV_KEY}=sk-…（用别的网关再加 {SEARCH_ENV_BASE_URL}）；\n"
         f"  2. 在应用里用 /model 填一个 {SEARCH_HOST} 的连接，"
         "搜索会复用那把 key（其它 host 不复用，那是另一家的凭据）；\n"
-        "  3. 不联网也能查：用 search_literature 查 PubMed，或把文献放进语料库后查本地。"
+        "  3. 不联网也能查：用 literature action=search 查 PubMed，或把文献放进语料库后查本地。"
     )
 
 

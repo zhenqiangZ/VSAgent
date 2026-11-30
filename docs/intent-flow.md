@@ -10,7 +10,7 @@
 用户这一句
   → Principal 第一步调用 route_intent
       Context Resolver：当前任务 + 科研对象表 + 产物表 + 待澄清问题
-      五个维度 + 两条轴 + 结构化对象引用
+      目标、对象、操作、约束、交付物（能确定就写；两条轴）
   → Intent Validator
       accept / clarify / update / reject
   → Task Context Resolver
@@ -39,24 +39,31 @@
 
 意图由主控在每轮第一步调用 `route_intent` 完成，所以它看到的是本轮装配给主控的
 上下文：用户这一句、当前任务、对象与产物表、待澄清问题，以及主控本来就有的历史
-与规则。`ContextResolver` 仍拼一份现场摘要供验证器使用；工具参数只要求五个维度
-与两条轴，不要求模型复述整段历史。
+与规则。`ContextResolver` 仍拼一份现场摘要供验证器使用；工具参数按需填写，能确定
+就写，不要求模型复述整段历史，也不要求填满每个字段。
 
 模型给出的是结构化参数，不是自由文本。写了不认识的字段或取值时，参数检查与
 `IntentSpec` 会当场退回，下一步在同一轮里重填。
 
 ## 三、五个维度
 
+字段按需填写：能确定就写，不能确定就留空。编造编号、突变体或筛选库比留空更糟。
+
 | 字段 | 含义 |
 |---|---|
 | `goal` | 用户最终想解决什么问题 |
 | `objects` | 涉及的科研对象，每项带类型、名称、引用与来源 |
-| `operations` | 要哪些子 Agent，取值就是九个角色名 |
+| `operations` | 要哪些子 Agent，取值就是八个角色名 |
 | `constraints` / `exclusions` | 用户明确提出的要求与禁止 |
 | `expected_outputs` | 用户希望拿到什么 |
 
-另外保留 `inputs`，记录用户已经给出的靶点、结构、口袋、配体集等。
-它直接决定要不要补前置角色。
+`subgoals` 与 `acceptance_criteria` 可选。模型写了就沿用，没写也不拦：任务规格
+仍记下 `roles`，派发时再由主控给每个角色补一句任务书。
+
+另外保留 `inputs`，记录用户已经给出的靶点、结构、口袋、配体集等。常用键包括
+`target`、`structure`、`pocket`、`ligand_set`、`prepared_receptor`、
+`prepared_ligand_set`、`docking_result`、`affinity_scores`。它直接决定要不要补
+前置角色：给出准备好的受体与配体，`prepare` 整段跳过。
 
 ## 四、两条轴
 
@@ -86,14 +93,13 @@
 
 ## 五、意图验证
 
-验证器是纯规则，不调用模型。检查六件事：
+验证器是纯规则，不调用模型。检查五件事：
 
 | 检查项 | 内容 |
 |---|---|
-| 形状 | 目标非空；执行类有操作；操作都在九个角色里 |
-| 引用 | 已有对象必须能在对象表或登记表里找到 |
-| 完整性 | 按操作查必要输入；发现类任务不因缺编号而追问 |
-| 一致性 | 操作不能同时出现在禁止项里 |
+| 形状 | 目标非空；执行类有操作；比较至少两组对象；操作都在八个角色里 |
+| 引用 | 登记表引用与文件路径必须找得到；数据库编号与自由文本名称交给领域工具核对，不阻断本轮 |
+| 完整性 | 没有任何对象、输入或当前任务可依据时才追问；发现类任务不因缺编号而追问 |
 | 可执行性 | 角色与模板存在 |
 | 授权 | 需要确认的操作有确认点 |
 
@@ -114,9 +120,16 @@
 `IntentSpec` 只表达用户意图，不直接当任务书。`TaskCompiler` 把它编译成 `TaskSpec`：
 
 - 目标、范围、可用输入；
+- 角色清单 `roles`；
 - 交付物与验收条件；
 - 确认点；
-- 子目标与负责角色。
+- 子目标与负责角色（模型没写就留空）。
+
+`TaskSpec.roles` 记本轮要哪些角色，子目标可以留空。没有子目标的角色在确认派发时
+由 `dispatch_campaign` 的 `plans` 补一句 `goals`（可以再附验收条件），任务书因此
+仍然完整；派发前没补会直接拒绝。验收条件也可以留空，编译器会按输出合同为每件
+没有条件的交付物补一条默认条件：`handle` 合同给 `handle_registered`，`path` 合同给
+`artifact_exists`，`manual` 合同给 `review_required`。
 
 每个子目标带 `agent` 与可选的 `stage`。`AgentRouter` 按角色补齐前置、排依赖、
 算并行组，产出 `AgentPlan`。计划里只有角色、依赖、未决输入与确认点，没有能力名。
@@ -179,29 +192,31 @@
 
 选角色是机械计算，模型不逐个点名。顺序如下：
 
-1. **从任务规格取基础角色**：`TaskSpec.subgoals[].agent`，去重并保持顺序。
-2. **去掉被禁止的角色**：`exclusions` 经 `EXCLUSION_RULES` 映射成角色，写进
-   `AgentPlan.denied_agents`。
-3. **补必要的前置角色**（`AUTO_PREREQUISITES`）：
-   - `prepare` 缺 `pocket`、`ligand` 时补上；
-   - `docking`、`affinity` 缺 `prepare` 时补上。
-4. **用户已经给出的输入不再补**（`ROLE_PROVIDED_INPUTS`）：
+1. **从任务规格取基础角色**：优先 `TaskSpec.roles`；没有时回退
+   `TaskSpec.subgoals[].agent`，去重并保持顺序。排除项只按原话保留，不参与角色
+   取舍；用户不要哪个角色，由意图里的 `operations` 直接不写它。
+2. **补必要的前置角色**（`AUTO_PREREQUISITES`）：
+   - `prepare` 缺 `pocket` 时补上；
+   - `docking`、`affinity` 缺 `prepare` 时补上；
+   - 需要 `ligand_set` 的角色，计划里没有生产者时补 `research`（`INPUT_PRODUCERS`）。
+3. **用户已经给出的输入不再补**（`ROLE_PROVIDED_INPUTS`）：
    - 给了 `pocket`，不再补 `pocket`；
-   - 给了 `ligand_set`，不再补 `ligand`。
-5. **`roles` 只能从计划里减**：
+   - 给了 `ligand_set`，不再补 `research`；
+   - 给了 `prepared_receptor` 与 `prepared_ligand_set`，不再补 `prepare`。
+4. **`roles` 只能从计划里减**：
    - 只给一部分角色：`build_tasks` 会把这些角色的上游闭包一起带上，计划里其余角色
      记成“没派”；
    - 给了计划外的角色：直接报错，提示先改任务规格、下一轮重新解析再派；
    - 给了不存在的名字：直接报错。
-6. **一个角色都没有**：工具报“这份任务规格里没有可派的角色”。
+5. **一个角色都没有**：工具报“这份任务规格里没有可派的角色”。
 
 角色之间的依赖来自 `PREREQUISITES`：
 
 ```text
-prepare    ← pocket、ligand
+prepare    ← pocket（配体集来源另按 INPUT_PRODUCERS 补 research）
 docking    ← prepare
 affinity   ← prepare
-mechanism  ← pocket、ligand、docking
+mechanism  ← pocket、docking
 analysis   无硬前置
 visualization 等同计划内其他角色（汇点）
 ```
@@ -244,11 +259,15 @@ AgentPlan
 
 - `task_id`：`计划号:角色`，同一份计划重跑不会重复建会话；
 - `role`：角色名；
-- `objective`：只写这个角色负责的子目标；
+- `objective`：只写这个角色负责的子目标；任务规格没写子目标时，由派发参数
+  `plans[角色].goals` 补上；
 - `background`：父任务目标，只作上下文，明确不要重复完成；
 - `constraints`、`input_refs`：这个角色的限制（父 agent 在派发时写进
   `dispatch_campaign.constraints`，键是角色名或 `global`；不写不下发）、不做的事、缺的输入；
-- `required_outputs`、`acceptance_criteria`：只挂给汇点角色；
+- `required_outputs`、`acceptance_criteria`：挂给认领该交付物的角色；验收条件可由
+  任务规格、派发参数 `plans[角色].acceptance_criteria` 与输出合同默认条件合成；
+  验收条件的 `target` 用固定写法：`artifact:pockets`、`handle:receptor`、
+  `path:runs`、`approval:受体准备确认`。子任务收口时按这些条件逐条判定；
 - `dependencies`：上游任务号；
 - `permissions`：角色说明书里的动作类别。
 
@@ -287,7 +306,7 @@ AgentPlan
 | 环节 | 谁决定 | 依据 |
 |---|---|---|
 | 要不要派 | 主控模型 | 系统提示、用户这一句、任务状态、阶段规则、`route_note`、工具说明 |
-| 派哪些角色 | `AgentRouter` | 子目标的 `agent`、禁止项、自动前置、用户自带输入 |
+| 派哪些角色 | `AgentRouter` | `TaskSpec.roles`（没有时回退子目标）、自动前置、用户自带输入 |
 | 只派其中几个 | 主控模型 | `roles` 参数 |
 | 能不能真派 | `DispatchCampaignTool` | 任务规格、前置闸门、战役状态、路由拒绝标记 |
 | 怎么跑 | `AgentScheduler` | 依赖边、并行组、每个角色的时限 |

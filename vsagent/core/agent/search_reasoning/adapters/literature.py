@@ -16,7 +16,7 @@ ARTICLE_KEYS = ("articles", "papers", "results")
 
 
 class LiteratureAdapter:
-    names = ("search_literature", "read_fulltext")
+    names = ("literature", "search_literature", "read_fulltext")
     source_type = "literature"
 
     def convert(self, part: Any) -> list[SearchEvidence]:

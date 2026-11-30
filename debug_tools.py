@@ -1,9 +1,9 @@
 """领域工具的调试入口：**直接跑，不用敲任何参数**。
 
 放在仓库根目录，不放在 `vsagent/core/agent/domain/` 里：它是开发期用的东西，
-不该和那 57 个工具挤在同一个目录里。两种跑法，工作目录都在仓库根：
+不该和那 40 个工具挤在同一个目录里。两种跑法，工作目录都在仓库根：
 
-    # 一、全跑：24 个模块、61 次调用（57 个工具），按依赖顺序一个接一个（不需要任何参数）
+    # 一、全跑：26 个模块、67 次调用（40 个工具），按依赖顺序一个接一个（不需要任何参数）
     .venv/Scripts/python.exe debug_tools.py
 
     # 二、只跑一个模块（每个工具模块末尾的块就是这么用的）
@@ -17,8 +17,8 @@
 参数与顺序都在本文件的 `CALLS` 里（一次一行，真实的检索词、真实的编号），所以上面
 几条命令**一个参数都不用敲**。要单独盯某个工具、或换一组参数时，才用得上显式写法：
 
-    .venv/Scripts/python.exe debug_tools.py structure fetch_structure pdb_id=4HJO
-    .venv/Scripts/python.exe -m vsagent.core.agent.domain.structure fetch_structure '{"pdb_id": "4HJO"}'
+    .venv/Scripts/python.exe debug_tools.py structure load_structure source=pdb pdb_id=4HJO
+    .venv/Scripts/python.exe -m vsagent.core.agent.domain.structure load_structure '{"source": "pdb", "pdb_id": "4HJO"}'
 
 显式写法的参数三种给法：一段 JSON、`键=值`、`--file 路径`（`-` 读标准输入）。
 两个开关：`--reset` 清掉上一轮攒下的登记表，`--raw` 跳过参数模式校验
@@ -28,7 +28,7 @@
 
 - **调用顺序写在 `CALLS` 里，不按模块排。** 先空手看一眼登记表，再依次取靶点、取结构、
   准备受体、写运行目录，最后回来看表里攒下了什么。开跑前把登记表清空，所以
-  `fetch_structure` 登记下的那条受体正好能被后面的 `prepare_receptor` 用上，整条链
+  `load_structure` 登记下的那条受体正好能被后面的 `prepare_receptor` 用上，整条链
   在一份登记表里串起来——单跑某个模块时没有这个保证，前置没做过的工具会照实报
   「依赖不存在」。
 - **注入物必须是真的。** `Tool.execute` 对「声明了某个通道却收到 None」直接返回
@@ -36,7 +36,7 @@
   `isinstance(ledger, SessionLedger)` 的硬校验——所以这里造一个真的 `SessionLedger`，
   拿 None 糊弄只会得到一句与参数无关的报错。
 - **登记表写在 `.probe/debug-ledger.json`**，不碰 `~/.vsagent/ledger/` 里真实的
-  会话快照。单个工具模式下它在两次命令之间是**接着用**的：先跑 `fetch_structure`，
+  会话快照。单个工具模式下它在两次命令之间是**接着用**的：先跑 `load_structure`，
   再跑 `registry`，能看到刚登记的那一条——正好当一轮会话使。全跑模式开跑前
   清空，保证每次跑的都是同一份起点。
 - **handle 写占位，不写编号。** 参数里可以写 `{receptor:raw}`（最新的、阶段是 raw 的
@@ -63,6 +63,7 @@ from pathlib import Path
 from typing import Any
 
 from vsagent.core.agent.planning.context import EvidenceStore
+from vsagent.core.agent.research.research_workspace import ResearchWorkspace
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, argument_error
 from vsagent.core.models import TaskState
@@ -92,11 +93,27 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("survey_structures", {"accession": "Q15858"}),
     # 靶点值不值得做：可成药性 / 安全性 / 临床候选 / 疾病关联（纯查询，不登记产物）。
     # 用的是基因名而不是 Ensembl 编号——解析那一步本身也要跑通。
-    ("check_druggability", {"target": "EGFR", "disease_limit": 3, "drug_limit": 3}),
+    ("target_profile", {"target": "EGFR", "disease_limit": 3, "drug_limit": 3}),
     # 反方向：从疾病找候选靶点（同样纯查询）
-    ("disease_targets", {"disease": "lung adenocarcinoma", "limit": 5}),
+    ("target_profile", {"disease": "lung adenocarcinoma", "limit": 5}),
+    # 口袋情报：只问模型先验，只列能容纳配体或表位的封闭或半封闭腔；需要本地模型可用。
+    ("search_pocket_information", {"target": "P00533"}),
+    # 结构化档案：最小的成功形状，靶点字符串会登记成 target 对象。
+    ("submit_dossier", {
+        "schema_version": 1,
+        "question": "EGFR 有哪些可用的口袋与已知活性配体？",
+        "pocket_overview": "本例只验证档案形状，口袋与配体留空。",
+        "targets": ["P00533"],
+        "pockets": [],
+        "prior_pockets": [],
+        "ligands": [],
+        "conclusions": ["先完成靶点、口袋与配体的证据整理。"],
+        "evidence_refs": [],
+        "limitations": ["调试档案只验证最小形状，口袋与配体留空。"],
+        "unresolved_questions": [],
+    }),
     # 取一份远端结构（1M17，EGFR 激酶域），登记成 raw 的受体
-    ("fetch_structure", {"pdb_id": "1M17"}),
+    ("load_structure", {"source": "pdb", "pdb_id": "1M17"}),
     # 先看一眼这套结构能不能用：方法、分辨率、缺口、交替构象
     ("assess_structure", {"structure": "{receptor:raw}"}),
     # 口袋：先看这份结构自带的口袋（离线，不联网），再选一处。
@@ -119,7 +136,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 仍指向 1M17**：它也会登记一条 raw 受体，排在准备受体之前就会被换掉。
     # 路径必须用仓库里那份 `tests/fixtures/1iep.pdb`——原先写 `.probe/1iep.pdb`，
     # 那是 gitignore 的本地文件，干净 checkout 上根本不存在（实测这一步一直红）。
-    ("import_structure", {"path": "tests/fixtures/1iep.pdb"}),
+    ("load_structure", {"source": "file", "path": "tests/fixtures/1iep.pdb"}),
     # 导入一份本机配体文件（第二个收路径的动作）：.smi 每行 `SMILES 名字`。
     # 里面的盐会被去掉、无效 SMILES 会被跳过并逐条报出来。
     ("import_ligandset", {"path": "tests/fixtures/ligands.smi"}),
@@ -161,13 +178,18 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 看某一条的接触依据：只读，不登记。分子用 id（夹具里的名字，不是序号）。
     # interactions 打开 PLIP 指纹：本机没装 plip 时这一段变成一句安装说明，
     # 调用本身照样成功（可选依赖不拖垮主结果）。
-    ("analyze_pose", {
+    ("pose", {
+        "action": "contacts",
         "docking": "{artifact:docking}",
         "molecule": "aspirin",
         "interactions": True,
     }),
     # 同一个分子的多个对接模式：看第二种摆法是不是真的不同。只读，不登记。
-    ("alternative_poses", {"docking": "{artifact:docking}", "molecule": "aspirin"}),
+    ("pose", {
+        "action": "alternatives",
+        "docking": "{artifact:docking}",
+        "molecule": "aspirin",
+    }),
     # 两个位姿的差别：同一受体、同一坐标系里直接量 RMSD，再比接触与氢键。只读。
     ("compare_poses", {
         "docking_a": "{artifact:docking}",
@@ -176,9 +198,13 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "molecule_b": "aspirin",
     }),
     # 同一个位姿换个问法：分数是疏水堆出来的，还是极性原子白埋了。纯几何，不需要 plip。
-    ("analyze_hydrophobic", {"docking": "{artifact:docking}", "molecule": "aspirin"}),
+    ("pose", {
+        "action": "hydrophobic",
+        "docking": "{artifact:docking}",
+        "molecule": "aspirin",
+    }),
     # 整批的接触频次：这一批是不是都挤在同一个亚口袋。只读，不登记。
-    ("contact_map", {"docking": "{artifact:docking}", "top": 10}),
+    ("pose", {"action": "coverage", "docking": "{artifact:docking}", "top": 10}),
     # 整批的效率体检：每颗重原子换来多少分、有没有靠亲脂性堆出来的「大而油」。
     ("efficiency_profile", {"docking": "{artifact:docking}", "top": 5}),
     # 参考活性集：导一份带 pChEMBL 的 CSV（第三个收路径的动作），按活性下限筛一遍。
@@ -187,22 +213,25 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("build_reference_set", {"actives": "{ligandset:raw}", "min_pchembl": 6}),
     # 两条不看靶点的通道：2D 指纹（毫秒级）与 3D 形状（读已备的 PDBQT）。
     # 库用筛过的那一份；`{ligandset:raw}` 现在指向刚导入的活性集，别用错了。
-    ("rank_library", {
+    ("screen", {
+        "action": "rank",
         "method": "similarity",
         "query": "{ligandset:reference}",
-        "library": "{ligandset:curated}",
+        "source": "{ligandset:curated}",
         "top": 5,
     }),
-    ("rank_library", {
+    ("screen", {
+        "action": "rank",
         "method": "shape",
         "query": "{receptor:prepared}",
-        "library": "{ligandset:prepared}",
+        "source": "{ligandset:prepared}",
         "top": 5,
     }),
     # 从筛出来的里面挑一批交给实验：位姿去重（同一构象的近似重复只留名次最高的）、
     # 相似度上限 0.6、同一骨架最多 3 个。这一步不看分数排序，所以排在两条筛法之后。
     # 给了 poses 才做位姿去重；这次没给，走的是「只看 2D 相似度」那条路。
-    ("pick_diverse", {
+    ("screen", {
+        "action": "pick",
         "source": "{ligandset:prepared}",
         "limit": 3,
         "max_similarity": 0.8,
@@ -211,20 +240,21 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("predict_admet", {"ligands": "{ligandset:curated}", "endpoints": "solubility,veber,bbb,cyp"}),
     # 构效关系：先分组，再找匹配分子对，最后用第一组枚举一批类似物。
     # 候选表来自 rank_candidates；那一步没跑成时这几条会照实失败。
-    ("scaffold_analysis", {"source": "{artifact:candidates}", "min_size": 1}),
+    ("sar", {"action": "groups", "source": "{artifact:candidates}", "min_size": 1}),
     # 这批 hit 的共同子结构：组内一次、跨组一次。二维 MCS，不是三维形状。
-    ("scaffold_analysis", {"source": "{artifact:candidates}", "mode": "mcs", "min_atoms": 6}),
-    ("matched_pairs", {"source": "{artifact:candidates}", "min_delta": 0.5}),
-    ("enumerate_analogs", {"scaffold": "{artifact:scaffolds}", "group": 1, "max": 10}),
+    ("sar", {"action": "mcs", "source": "{artifact:candidates}", "min_atoms": 6}),
+    ("sar", {"action": "pairs", "source": "{artifact:candidates}", "min_delta": 0.5}),
+    ("sar", {"action": "enumerate", "scaffold": "{artifact:scaffolds}", "group": 1, "max": 10}),
     # 药效团：一份同系列 6 个分子（前一节的参考集只有 3 条，凑不出共识）。
     # 这一步要 MCS 叠合，所以用同一个系列的夹具，而不是化学型五花八门的那批。
     ("import_ligandset", {"path": "tests/fixtures/series.csv"}),
     ("align_ligands", {"ligands": "{ligandset:raw}"}),
     ("build_pharmacophore", {"actives": "{ligandset:aligned}", "min_support": 0.5}),
-    ("rank_library", {
+    ("screen", {
+        "action": "rank",
         "method": "pharmacophore",
         "pharmacophore": "{artifact:pharmacophore}",
-        "library": "{ligandset:raw}",
+        "source": "{ligandset:raw}",
         "top": 5,
     }),
     # 实验回填（第四个收路径的动作）：夹具里 3 条可解析、1 条写成 n/a。
@@ -240,40 +270,42 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 两个搜索工具：只给候选、不给结论
     ("search_pdb", {"query": "EGFR kinase", "limit": 5}),
     # 已知活性 → 类似物
-    ("search_actives", {"accession": "P00533"}),
-    ("search_analogs", {"query": "CHEMBL939"}),
+    ("chembl", {"action": "actives", "accession": "P00533"}),
+    ("chembl", {"action": "analogs", "query": "CHEMBL939"}),
     # PubChem：同一件事的另一条路——认任意标识（名称/CID/SMILES/InChIKey/ChEMBL 编号），
     # 回答「这是什么结构、是不是已知药」而不是「有什么活性」。下面两条各走一个方向：
     # 给名称（PubChem → 按 InChIKey 补 ChEMBL 画像），与给编号（ChEMBL → 按 InChIKey
     # 补 PubChem 身份）。再按结构在**全库**里找近亲。三条都是纯查询，不登记任何产物。
-    ("fetch_compound", {"compound": "aspirin", "synonyms": True}),
-    ("fetch_compound", {"compound": "CHEMBL25"}),
-    ("search_similar_compounds", {
+    ("pubchem", {"action": "identity", "compound": "aspirin", "synonyms": True}),
+    ("pubchem", {"action": "identity", "compound": "CHEMBL25"}),
+    ("pubchem", {
+        "action": "similar",
         "smiles": "CC(=O)OC1=CC=CC=C1C(=O)O",
         "threshold": 98,
         "limit": 5,
     }),
-    ("search_literature", {"query": "EGFR inhibitor resistance", "limit": 5}),
+    ("literature", {"action": "search", "query": "EGFR inhibitor resistance", "limit": 5}),
     # Europe PMC：一步检索（含预印本与被引次数），再从 OA 条目里读一节正文。
     # 后面那条用的是一篇 2025 年的开放获取文章（Frontiers in Pharmacology）；
-    # 它哪天被撤下，这一条会照实失败，换成 search_literature(source=europepmc) 结果里的任意 PMCID 即可。
-    ("search_literature", {"query": "EGFR T790M resistance", "source": "europepmc", "limit": 5}),
-    ("read_fulltext", {"article": "PMC12545111", "section": "results", "max_chars": 800}),
+    # 它哪天被撤下，这一条会照实失败，换成 literature action=search(source=europepmc) 结果里的任意 PMCID 即可。
+    ("literature", {"action": "search", "query": "EGFR T790M resistance", "source": "europepmc", "limit": 5}),
+    ("literature", {"action": "read", "article": "PMC12545111", "section": "results", "max_chars": 800}),
     # 本地语料：把仓里那份夹具文献导进去 → 检索 → 按页读。
     # 导入会**真的写进 `corpus/doc/`**（已 gitignore），用一份小 PDF 而不是整篇论文。
     # 同一份文件导两次是「重复」，所以重复跑这条也是绿的。
-    ("import_documents", {"path": "tests/fixtures/paper-outline.pdf"}),
-    ("search_corpus", {"query": "gefitinib IC50", "limit": 3}),
+    ("corpus", {"action": "import", "path": "tests/fixtures/paper-outline.pdf"}),
+    ("corpus", {"action": "search", "query": "gefitinib IC50", "limit": 3}),
     # 引用号是**文件内容的哈希**（`tests/fixtures/paper-outline.pdf` → 3147dcb3e1）。
     # 夹具换了内容就要跟着换这一行——占位符救不了它，语料没有登记表。
-    ("read_source", {"ref": "doc#3147dcb3e1", "page": 2}),
+    ("corpus", {"action": "read", "ref": "doc#3147dcb3e1", "page": 2}),
     # 联网搜索：**真花钱**（5 元 / 1000 次成功请求，这一次约 0.005 元）。
     # 结果会落进 corpus/web/，所以跑完 `git status` 里看不到它（整个 corpus/ 已 ignore）。
-    ("search_web", {"query": "EGFR T790M resistance mechanism", "count": 3}),
+    ("web", {"action": "search", "query": "EGFR T790M resistance mechanism", "count": 3}),
     # 抓单页正文（同样计费）。用一个稳定的公开页面，**不依赖上一条的返回**——
     # 全跑时参数是静态的，占位只认登记表里的 handle，认不了「上一条结果里的某个 URL」。
     # 取 UniProt 的靶点页：整页是服务端渲染的静态 HTML，抓取后端拿得到正文。
-    ("fetch_webpage", {
+    ("web", {
+        "action": "fetch",
         "url": "https://www.uniprot.org/uniprotkb/P00533/entry",
         "max_chars": 800,
     }),
@@ -286,8 +318,9 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("open_viewer", {"run": "{artifact}"}),
     # 口袋之间的比较（1）：同一蛋白的两份结构。先取一份 4HJO（也是 EGFR 激酶域），
     # 与准备好的 1M17 逐残基比——两条序列几乎相同，差异应当接近 0。
-    ("fetch_structure", {"pdb_id": "4HJO"}),
+    ("load_structure", {"source": "pdb", "pdb_id": "4HJO"}),
     ("compare_pockets", {
+        "mode": "anti",
         "target": "{receptor:prepared}",
         "anti": "{receptor:raw}",
         "residues": "A:745,A:788,A:790",
@@ -295,7 +328,8 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 口袋之间的比较（2）：按口袋窗口的局部序列相似性找可借配体的邻近受体。
     # ERBB2（P04626）与 EGFR 同家族，窗口同一性应当很高；这一步会联网取 UniProt
     # 条目与 ChEMBL 计数，两个候选约十几秒。
-    ("similar_pockets", {
+    ("compare_pockets", {
+        "mode": "similar",
         "accession": "P00533",
         "candidates": "P04626",
         "residues": "745,788,790",
@@ -308,7 +342,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 独立环境，把它塞进全跑会让这个脚本从「几分钟」变成「半小时」。
     # 预演仍然走完整的前置校验：受体必须是 prepared 且留了 ligand.pdb，
     # 配体集必须有 pchembl 列——这两条恰好是最容易配错的地方。
-    # 配体集取 `search_actives` 那一份（`stage=actives`）：导入的配体集也有这一列，
+    # 配体集取 `chembl(action=actives)` 那一份（`stage=actives`）：导入的配体集也有这一列，
     # 但整列是空的，只会走到「没有可用的实测活性」那条拒绝上。
     ("fit_affinity", {
         "receptor": "{receptor:prepared}",
@@ -318,7 +352,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # AlphaFold 预测模型（免费，无 key）。**排在最后是故意的**：它也会登记一条 raw
     # 受体，插在中间就会把「当前受体」和 `{receptor:raw}` 指到它上面，后面的整条链
     # 都跟着换靶点。用 P69905（血红蛋白 α，142 残基）而不是 P00533：坐标只有一百多 KB。
-    ("fetch_alphafold", {"uniprot_id": "P69905"}),
+    ("load_structure", {"source": "alphafold", "uniprot_id": "P69905"}),
 )
 
 # 按工具名查样例参数：单个工具模式（`debug_tools.py <模块> <工具名>`）用它兜底，
@@ -327,7 +361,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {name: arguments for name, arguments in CA
 
 # 参数里的占位：`{receptor}` = 最新的受体，`{receptor:raw}` = 最新的、阶段是 raw 的受体。
 # 阶段读条目的 `meta["stage"]`（`structure` 登记 raw、`prepare_receptor` 登记 prepared、
-# `search_actives` 登记 actives）。
+# `chembl(action=actives)` 登记 actives）。
 # 占位可以整段是一个，也可以夹在一串里（`rank_candidates` 的 sources 要两三个 handle）。
 INLINE = re.compile(r"\{([a-z]+)(?::([a-z]+))?\}")
 
@@ -687,6 +721,7 @@ def _execute(
                 task_state=TaskState(),
                 evidence=EvidenceStore(),
                 viewer=_ViewerStub(),
+                workspace=_debug_workspace(),
             )
         )
     except ToolError as error:
@@ -856,6 +891,13 @@ def _reset_ledger() -> None:
     if DEBUG_LEDGER_PATH.is_file():
         DEBUG_LEDGER_PATH.unlink()
         print(f"（已清掉 {_relative(DEBUG_LEDGER_PATH)}）", file=sys.stderr)
+
+
+def _debug_workspace() -> ResearchWorkspace:
+    """调试用的科研工作区。登记表按句柄走它，工作区负责口袋这类对象。"""
+    workspace = ResearchWorkspace(session_id="debug")
+    workspace.load()
+    return workspace
 
 
 def _first_line(text: str) -> str:

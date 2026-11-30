@@ -20,10 +20,10 @@ NAME = "task_precondition"
 _EXECUTE_TOOLS = frozenset({
     "prepare_receptor", "prepare_ligands", "curate_ligands", "import_ligandset",
     "build_reference_set", "dock", "validate_docking", "fit_affinity",
-    "score_affinity", "rank_library", "pick_diverse", "build_pharmacophore",
+    "score_affinity", "screen", "build_pharmacophore",
     "align_ligands", "detect_pockets", "define_pocket", "switch_receptor",
     "rank_candidates", "predict_admet", "efficiency_profile", "record_assay",
-    "enumerate_analogs", "write_run",
+    "sar", "write_run",
 })
 
 

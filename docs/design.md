@@ -83,8 +83,9 @@ graph TD
 权限放到执行之后就没有意义。
 
 `AgentLoop` 不维护第二份历史：每一步从 `Session` 现场重建模型消息。任何非正常退出都会触发
-一次不带工具的收尾总结，模型写，失败时用本地兜底文案。四段固定：停在哪里、已经产出、
-还没做完、下一轮从这里继续；不要求用户做决定，也不用 Markdown 语法。
+一次不带工具的收尾答复，模型写，失败时用本地兜底文案。答复写成普通 `TEXT`，与正常答复
+走同一条渲染、导出与提取路径。四段固定：停在哪里、已经产出、还没做完、下一轮从这里继续；
+不要求用户做决定，也不用 Markdown 语法。旧状态里 `type = "summary"` 的记录仍按正文读取。
 
 ### 3.2 上限与重试
 
@@ -96,7 +97,7 @@ graph TD
 | `MAX_STOP_RETRIES` | 2 | STOP 钩子未通过时的重试次数 |
 | `MAX_RETRIES` | 2 | 模型请求的重试次数 |
 | `MAX_TOOL_RETRIES` | 1 | 工具调用的重试次数 |
-| `MAX_FAILED_STREAK` | 3 | 连续三步整步失败则退出（`tool_failed`） |
+| `MAX_FAILED_STREAK` | 3 | 连续三步「整步可恢复失败」则退出（`tool_failed`）；依赖缺失与内部错误整步出现即停 |
 | `PERMISSION_TIMEOUT` | 300 s | 权限询问无人答复的时间上限，超时按拒绝处理 |
 | `MAX_SUMMARY_FAILURES` | 3 | 摘要连续失败三次，这一轮不再试 |
 | `RETRY_DELAYS` | 1 s / 3 s | 两次重试的间隔 |
@@ -105,6 +106,13 @@ graph TD
 三倍等待，而工具失败之后模型还有别的路可走。重试只包 `execute`，不重跑权限与钩子。
 重试用尽的文案写明「参数没有错，也不要用 bash 自己实现」——模型绕道自建客户端，实测一次
 误判烧掉 20 步。
+
+失败结果带稳定类别：参数、依赖、网络、权限、内部、普通工具。它决定恢复预算，不改变
+回灌给模型的原文。参数、普通工具与网络失败换条路还能走，连续三步整步失败才退出；
+权限与策略拒绝（用户拒绝、钩子、校验器、收束阶段拦下的调用）不消耗这个连续数，
+用户拒绝不是工具反复失败的证据；依赖缺失与内核内部错误重试修不好，整步没有可恢复
+失败、且出现这两类时当场停下，不再等三次。类别同时写进本轮事实，收尾答复能区分
+「缺依赖」与「算不出来」。
 
 剩 `CLOSING_STEPS` 步时进入收束，放行的是**交付动作**，不放行新计算与新取数。
 名单按层级与角色算：
@@ -133,7 +141,7 @@ graph TD
 子 agent 另有两级时限（2026-11-13）：
 
 - **每个角色的安全网**（`profiles.TIMEOUT_MINUTES`）：research / mechanism 30 分钟，
-  ligand / analysis 40，pocket 45，prepare 60，affinity 90，docking 120，
+  analysis 40，pocket 45，prepare 60，affinity 90，docking 120，
   visualization 20；principal 不派发，没有时限。
   到点由调度器 `host.cancel` 打断，记 `failed` 并写清「超过时限（N 分钟），产物可能只写了
   一半」。这不是性能指标，是把卡住的子会话从「一直在跑」变成可决策的失败。
@@ -199,7 +207,7 @@ graph TD
 300 秒无人答复时拒绝。两处都按拒绝处理——没人答复不等于同意。
 
 权限询问是应用层模态，按到达顺序**排队**而不是叠着弹（两个子 agent 同时要权限时，下面那个
-会看不见也点不到）。第二行写清是谁在问：子会话是「配体情报（ligand）· 会话标题」——标题会
+会看不见也点不到）。第二行写清是谁在问：子会话是「结构盘点（pocket）· 会话标题」——标题会
 被 `close_topic` 改名，光看标题认不出角色；根会话仍写 agent 名。
 
 同模块的 `load_tool_switches` / `save_disabled` 管另一件事：`tools.toml` 里标关的工具根本不进
@@ -231,7 +239,7 @@ graph TD
 `reports.py` 从子会话里机械抽取报告。子 agent 的报告随**派发结果**一起回到父会话：
 `dispatch_campaign` 等全部子会话结束后，逐条列出「完成 / 失败 + 结论 + 合格或不合格
 （缺什么）+ 产物句柄 + 证据」。结论预览只留 800 字，整场结果压到 1500 token；每份
-报告的全文写到 `runs/reports/<父会话>/<子会话>.md`，正文与收尾总结各成一段；同目录的
+报告的全文写到 `runs/reports/<父会话>/<子会话>.md`，正文成一段，旧记录里的收尾总结也并进正文；同目录的
 `index-<计划号>.md` 列出全部绝对路径，父会话用 `read` 取细节。索引按计划号分文件，
 同一父会话再跑另一场不会盖掉上一场。路径写绝对值：`read` 的相对路径按应用启动目录
 解释，源码运行与打包运行不是同一个根。用户中断或战役出错时同样把已有报告写下来，
@@ -251,8 +259,11 @@ graph TD
   `Campaign.pending` 进 `campaign.done` 事件并写进待办——不说的话，父会话会以为整场跑完了。
 - **自定义任务书只给一个角色**：`roles` 恰好一个时替换它的任务书，自动补的上游仍用模板；
   指定多个就报错。以前按「补完上游后的任务数」判，下游角色永远换不了任务书。
-- **自带输入不重复派**：`available_inputs` 里有 `pocket` / `ligand_set` / `structure` /
-  `receptor` 时，对应角色记进 `plan.provided_agents`，不再派角色，缺前置判据也认它。
+- **自带输入不重复派**：`available_inputs` 里有 `pocket` 时，`pocket` 不再自动补；
+  `ligand_set` 由 `research` 或 `prepare` 产出，用户自带时不再补 `research`；
+  `prepared_receptor` 与 `prepared_ligand_set` 同时给出时，`prepare` 不再补；
+  `docking_result` / `affinity_scores` 也按已有产物记。它们进 `plan.provided_agents`，
+  不再派角色，缺前置判据也认它。
 
 ---
 
@@ -478,7 +489,7 @@ agent 的引用必须存在（用户写入可以不存在，标 `unverified` 排
 | `core/agent/permission.py` | 权限判定（外部钩子在 `execution/hooks.py`） |
 | `core/agent/coretools.py` | 常驻核心工具的装配清单 |
 | `core/agent/provider.py` | 模型协议（OpenAI 兼容 SSE） |
-| `core/agent/validators/` | 四层运行时校验：工具守卫、任务前置、输出合同、交付验收 |
+| `core/agent/validators/` | 五层运行时校验：工具守卫、任务前置、输出合同、子任务验收、交付验收 |
 | `core/agent/domain/` | 54 个领域工具、23 个模块，外加 `http.py`（唯一网络出口）与库层模块 |
 | `core/agent/{planning,roles,execution,state,research}/` | 其余模块按用途分五组，见下一张表 |
 | `core/agent/search_reasoning/` | 检索触发的搜索增强：先验答案、证据适配与评估、选择性整合、交付前核对；由 `VSA_SAR` 接入主循环 |
@@ -532,7 +543,9 @@ agent 的引用必须存在（用户写入可以不存在，标 `unverified` 排
 ### 5.5 配体与对接
 
 配体链路：`import_ligandset`（文件 → 原始配体集）→ `prepare_ligands`（ETKDGv3 + MMFF/UFF +
-Meeko → 已准备配体集）→ `dock`（Vina → 对接产物）。
+Meeko → 已准备配体集）→ `dock`（Vina → 对接产物）。已经有现成 PDBQT 时，`import_ligandset`
+可以直接收单个 `.pdbqt` 或装着 `.pdbqt` 的目录，登记成已准备配体集；同一批内容按指纹复用，
+换 limit 会生成另一组参数的新目录，不覆盖旧产物。
 
 `dock` 有三个力场：`vina` / `vinardo` / `ad4`，**分数互不可比**。前两个只要受体与盒子；
 `ad4` 要先用 `autogrid4` 算亲和力图（`--maps`，不能给 `--receptor`），图缓存在
@@ -924,8 +937,8 @@ multipart 是简单请求，少了这一道，任何网页都能往 `127.0.0.1` 
   某一行不再是运行中时才重取一次整表。
 - **历史页**：三栏工作台，左栏会话树与主题列表、中间按主题分章的对话、右栏产物（默认收起，
   宽度在「收起 / 240 / 300 / 380」之间循环）。中间那栏三层：主题卡 → 步时间线 → 单个工具。
-  展开状态存 `localStorage`，深链接 `?event=` 优先。收尾总结（`summary`）按 Markdown 渲染并
-  默认展开——它写的是这一轮停在哪里，用户最先读它。`?tab=analysis` 直接打开分析标签。
+  展开状态存 `localStorage`，深链接 `?event=` 优先。旧记录里的收尾总结（`summary`）也按
+  普通正文渲染，不再单独折叠成一块。`?tab=analysis` 直接打开分析标签。
   详情区顶上「对话 / 分析」两个标签：分析里是概览卡片、逐轮总览（点一行展开该轮的步与工具、
   上下文六层的分段条）、主题与异常，口径写在最后一节。左栏每一行的元信息右侧有「分析」，
   直接打开那一条的分析；切到分析之后点别的会话，看到的也是分析。
@@ -952,7 +965,9 @@ multipart 是简单请求，少了这一道，任何网页都能往 `127.0.0.1` 
 
 全部原子写入只有一份实现：`core/atomic.py` 的 `write_text` / `write_bytes`，同目录临时文件 →
 flush → `os.fsync` → `replace_with_retry`（40 次 × 5 ms 重试 `PermissionError`）。读回来调 `sync_sequences` 把 ID 计数器推进到已加载 ID 之前。
-网页端每个请求都重新从磁盘读，这是它跟终端之间唯一的数据通路，没有 SSE、没有 websocket。
+网页端从磁盘读状态，这是它跟终端之间唯一的数据通路，没有 SSE、没有 websocket。
+`routes.load_manager` 按文件签名复用最近一次解析结果：同一版状态只解析一次，
+换名写出换了编号才重新读盘。历史页同时取十几段正文时，请求不会各解析一遍大文件。
 
 会话标题的来源记在 `Session.title_source`：`default`（占位）、`placeholder`（首句截断）、
 `auto`（模型按主题起）、`user`（`/rename`）。封存时只替换前两种，之后不再改；
@@ -1019,7 +1034,7 @@ CI 只有 `.github/workflows/ci.yml`：Linux 上跑两个判据脚本，两份�
 | 对象 | 回答的问题 | 什么时候产生 |
 | --- | --- | --- |
 | `IntentSpec` | 这一句话要什么：目标、对象、操作、约束、期望交付；与当前任务什么关系 | 每一轮开头解析 |
-| `TaskSpec` | 这件事怎么算做完：子目标、交付物、验收条件 | 由意图编译，纯规则 |
+| `TaskSpec` | 这件事怎么算做完：角色、子目标、交付物、验收条件 | 由意图编译，纯规则；子目标可以留空，派发时补任务书 |
 | `AgentPlan` | 要哪几个角色、谁等谁、哪些能并行 | 由任务规格路由 |
 | `AgentTask` | 派给某个角色的一份活 | 协调器按计划生成 |
 | `AgentReport` | 它交回来什么：结论、产物、证据、局限 | 子会话结束时抽取 |
@@ -1028,22 +1043,21 @@ CI 只有 `.github/workflows/ci.yml`：Linux 上跑两个判据脚本，两份�
 执行结果记在 `Schedule.outcomes`；`IntentSpec` 标了要澄清就必须写出问什么，反过来允许
 一句补充提问而不降级成「没解析出来」。
 
-### 12.2 十个角色与九项操作
+### 12.2 八个角色与八项操作
 
-九个专业角色加一个 `principal`（根会话的身份）。每个角色的工作说明写在 `catalog.py`，
-只用于意图提示词与角色身份段，不参与路由。操作就是九个子 Agent 名；一个职责单元
+八个专业角色加一个 `principal`（根会话的身份）。每个角色的工作说明写在 `catalog.py`，
+只用于意图提示词与角色身份段，不参与路由。操作就是八个子 Agent 名；一个职责单元
 对应一个角色，角色内部不再分成两个运行实体。
 
 | 角色 | 负责的工作 | 备注 |
 | --- | --- | --- |
-| `research` | 靶点身份、临床与文献证据 | 跨阶段，不加载阶段规则 |
+| `research` | 靶点身份、临床证据、已知配体与类似物 | 含配体检索，交付 Ligand Dossier |
 | `pocket` | 结构检索、口袋发现、口袋画像 | 三步在同一个会话里先后做 |
-| `ligand` | 已知配体、活性、骨架与化学空间 | 含化学空间与实验回填 |
 | `prepare` | 受体准备、配体准备 | 两段准备，各自有产物 |
 | `docking` | 对接与位姿检查 | 含重对接验证 |
 | `affinity` | 模型微调与亲和力预测 | 单独一步，不并进候选分析 |
 | `analysis` | 结果整合、候选评价与一致性检查 | 多路合成与效率体检 |
-| `mechanism` | 结合模式、关键残基、假设审查 | 常驻 `hypothesis` 工具 |
+| `mechanism` | 结合模式、关键残基、构效关系与假设审查 | 含化学空间与实验回填，常驻 `hypothesis` 工具 |
 | `visualization` | 把已登记对象做成视图页 | 常驻 `open_viewer` 工具 |
 
 科研对象那组工具跟着报告要求走，不跟着「谁做计算」走：凡报告要求 `evidence_refs` 的角色，
@@ -1066,8 +1080,9 @@ CI 只有 `.github/workflows/ci.yml`：Linux 上跑两个判据脚本，两份�
 两条同样必须记住的（2026-11-13）：
 
 - **计划要自己可执行**。路由把「没有输入就开不了跑」的前置角色补成节点
-  （`AUTO_PREREQUISITES`：`prepare` ← `pocket` + `ligand`；`docking` ← `prepare`；
-  `affinity` ← `prepare`），用户已经给出对应输入时改记 `plan.provided_agents` 而不补。
+  （`AUTO_PREREQUISITES`：`prepare` ← `pocket`；`docking` ← `prepare`；
+  `affinity` ← `prepare`）。需要 `ligand_set` 的角色，计划里没有生产者时按
+  `INPUT_PRODUCERS` 补 `research`；用户已经给出对应输入时改记 `plan.provided_agents` 而不补。
   否则 2026-11-13 的 HA2 会话会重演：计划只有配体与对接，主 agent 想派结构角色被拒，
   而纯编排之后它自己也没有那些工具。
 - **派发只能从计划里减角色**（2026-11-19 起）。`roles` 只能选子集，上游自动补回，
@@ -1098,15 +1113,24 @@ UNDERSTANDING → CLARIFICATION → SPECIFICATION → PLANNING → DELEGATING
 
 ### 12.5 验收与证据
 
-四层校验，越靠后越晚：工具守卫（这一步能不能用这个工具）→ 任务前置（输入齐不齐）→
-输出合同（交付物有没有对应的验证方式）→ 交付验收（轮末有没有少交）。被拦一律写成
-「工具失败」并把原因回灌给模型，不抛异常中断整轮。
+五道校验，越靠后越晚：工具守卫（这一步能不能用这个工具）→ 任务前置（输入齐不齐）→
+输出合同（交付物按什么方式验）→ 子任务验收（子会话收口时逐条判）→ 根任务交付验收
+（轮末有没有少交）。被拦一律写成「工具失败」并把原因回灌给模型，不抛异常中断整轮。
 
 交付物合同分三种：`handle`（登记表里有没有这类条目）、`path`（工作区里有没有这个目录）、
 `manual`（无法机械验证，交给评审）。`handle` 还带 `meta_kind`：结构全景要
 `artifact(kind=survey)`、口袋集要 `artifact(kind=pockets)`、配体清单要 `ligandset`。
-现在能机械验的有五件（候选集、评分报告、结构全景、口袋集、配体清单），其余六件是报告类，
-标成 `manual`——这是当前交付验收抓得住的范围。
+编译器和投影为每件没有条件的交付物按合同补默认条件：`handle` 合同给
+`handle_registered`，`path` 合同给 `artifact_exists`，`manual` 合同给
+`review_required`。验收条件的 `target` 用固定写法：`artifact:pockets`、
+`handle:receptor`、`path:runs`、`approval:受体准备确认`；旧的自由文本仍能读，
+认不出时按交付物合同补足。
+
+子任务收口时 `validators/acceptance.py` 按 `AgentTask.acceptance_criteria` 逐条判定：
+`artifact_exists` 查工作区路径，`handle_registered` 查登记表，`evidence_ref` 查报告里的
+证据，`approval_recorded` 查子会话里已完成工具的放行记录，`review_required` 收进评审清单、
+不算失败。任一条不通过，子任务仍算 `partial`，问题写进派发结果回给主控。根任务轮末的
+`delivery` 只按 `TaskSpec.required_outputs` 看有没有少交，不替子任务重判。
 
 证据分七级，只有 `experimental_activity` 与 `experimental_structure` 能让假设变成
 `supported` / `refuted`；计算预测最多给 `defer` 或 `inconclusive`。实测类证据必须带出处
@@ -1114,8 +1138,9 @@ UNDERSTANDING → CLARIFICATION → SPECIFICATION → PLANNING → DELEGATING
 
 ### 12.6 系统评测
 
-`tools/eval_system.py`：四份标注规格 × 八条结构不变量（约束分派、排除项保留、子目标覆盖、
-交付物落位、依赖无环、不重复派发、工具暴露、未决输入有交代），32/32。这八条能离线判。
+`tools/eval_system.py`：六份标注规格 × 十一条结构不变量（约束分派、角色覆盖、子目标覆盖、
+自带输入闭合、输入齐备、任务书目标、交付物归属、依赖无环、不重复派发、工具暴露、
+未决输入有交代），66/66。这十一条能离线判。
 
 设计稿列的另外五项（意图准确率、用户意图保真、证据覆盖率、产物可追溯率、成本/延迟/token）
 需要真实模型或真实运行，脚本只打印「去哪儿测」，**不编数字**。Agent 数量、工具调用次数、

@@ -56,10 +56,11 @@ DEFAULT_ASK = frozenset(
 PLAN_DENY = frozenset(
     {"write", "patch", "bash", "prepare_receptor", "prepare_ligands", "dock",
      "score_affinity", "fit_affinity", "write_run", "detect_pockets", "define_pocket",
-     "rank_candidates", "curate_ligands", "rank_library",
-     "validate_docking", "build_reference_set", "predict_admet", "scaffold_analysis",
-     "matched_pairs", "enumerate_analogs", "record_assay",
-     "build_pharmacophore", "align_ligands"}
+     "rank_candidates", "curate_ligands", "screen",
+     "validate_docking", "build_reference_set", "predict_admet", "sar",
+     "record_assay",
+     "build_pharmacophore", "align_ligands", "search_pocket_information",
+     "submit_dossier"}
 )
 
 # 子 agent 与主 agent 的权限差别，现在只剩工具名单与 `PLAN_DENY`。
@@ -79,7 +80,7 @@ PLAN_DENY = frozenset(
 # 按次计费的联网工具：5 元 / 1000 次成功请求（`docs/reference.md` 第三节）。
 # 单次约 0.005 元，为这个价钱每一步都弹一次窗只会把人逼成条件反射按 y，
 # 所以给一个**本会话配额**：前 BILLED_ASK_AFTER 次直接放行，之后每次都问。
-BILLED_TOOLS = frozenset({"search_web", "fetch_webpage"})
+BILLED_TOOLS = frozenset({"web", "search_web", "fetch_webpage"})
 BILLED_ASK_AFTER = 10
 
 # 收「路径类」参数的工具。这几个工具的调用会指向磁盘的某个具体位置，
@@ -90,11 +91,9 @@ PATH_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "write": ("path",),
     "patch": ("path",),
     "grep": ("path", "pattern"),
-    "import_structure": ("path",),
+    "load_structure": ("path",),
     "import_ligandset": ("path",),
-    # 第三个收路径的动作。少了这一行，从工作目录外导文献就不会触发越界询问——
-    # 「放行一个工具」不等于「放行整个磁盘」，这条同样适用于读别人的文件。
-    "import_documents": ("path",),
+    "corpus": ("path",),
 }
 
 # 从 bash 命令里挑绝对路径用的模式。

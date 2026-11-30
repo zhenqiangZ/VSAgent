@@ -4,8 +4,8 @@
 ChEMBL 编号都收，一次调用给出身份、计算性质，以及（在 ChEMBL 里有记录时）成药状态、
 类药性、作用靶点与适应症。
 
-**为什么把 ChEMBL 那半并进来。** 原先两个工具：`describe_molecule` 只认 ChEMBL 编号、
-`fetch_compound` 认任意标识。模型于是要先判断「手里的是 CHEMBL939 还是一段 SMILES」
+**为什么把 ChEMBL 那半并进来。** 原先两个工具：一个只认 ChEMBL 编号、
+一个认任意标识。模型于是要先判断「手里的是 CHEMBL939 还是一段 SMILES」
 再挑工具，判错就是一次白跑——而对出来的对接产物、枚举出来的类似物，模型手里往往
 **只有 SMILES**，那条路对它根本不成立。合并之后：给编号走 ChEMBL → PubChem，给结构
 走 PubChem → ChEMBL，两个方向在输出里长得一样。
@@ -54,6 +54,7 @@ __all__ = [
     "MIN_THRESHOLD",
     "PROPERTIES",
     "PubChemError",
+    "PubchemTool",
     "domain_tools",
     "find_similar",
     "fetch_compound",
@@ -77,7 +78,7 @@ CID_PATTERN = re.compile(r"^(?:CID[:\s#-]*)?(\d{1,9})$", re.I)
 INCHIKEY_PATTERN = re.compile(r"^[A-Z]{14}-[A-Z]{10}-[A-Z]$", re.I)
 SMILES_HINT = re.compile(r"[=#\[\]()@+\\/]")
 """看起来像 SMILES 的字符。**只当线索，不当判据**：`CCO`（乙醇）一个提示字符都没有，
-所以名称查不到时还要再拿它当 SMILES 试一次（见 `fetch_compound` 的候选顺序）。"""
+所以名称查不到时还要再拿它当 SMILES 试一次（见 `pubchem(action=identity)` 的候选顺序）。"""
 
 DEFAULT_THRESHOLD = 90
 MIN_THRESHOLD = 50
@@ -394,7 +395,7 @@ def find_similar(
     """按结构相似度找已知化合物。返回 `(前 limit 条, 阈值内的总命中数)`。"""
     text = (smiles or "").strip()
     if not text:
-        raise PubChemError("smiles 不能为空。先 fetch_compound 拿到 SMILES，或从登记表里取。")
+        raise PubChemError("smiles 不能为空。先 pubchem(action=identity) 拿到 SMILES，或从登记表里取。")
     size = max(1, min(limit, MAX_LIMIT))
     cids = _similarity_cids(text, threshold=threshold, timeout=timeout)
     if not cids:
@@ -552,8 +553,8 @@ class FetchCompoundTool(Tool):
         elif len(items) == 1:
             lines.append("")
             lines.append(
-                "  要按结构找近亲：search_similar_compounds smiles=<上面的 SMILES>；"
-                "要这个靶点的已知活性：search_actives。"
+                "  要按结构找近亲：pubchem(action=similar, smiles=<上面的 SMILES>)；"
+                "要这个靶点的已知活性：chembl(action=actives)。"
             )
 
         meta: dict[str, Any] = {
@@ -583,7 +584,7 @@ class SearchSimilarCompoundsTool(Tool):
             "properties": {
                 "smiles": {
                     "type": "string",
-                    "description": "查询结构的 SMILES（可从 fetch_compound 或登记表拿到）",
+                    "description": "查询结构的 SMILES（可从 pubchem(action=identity) 或登记表拿到）",
                 },
                 "threshold": {
                     "type": "integer",
@@ -603,7 +604,7 @@ class SearchSimilarCompoundsTool(Tool):
         smiles = str(arguments.get("smiles") or "").strip()
         if not smiles:
             return ToolResult(
-                output="smiles 不能为空。先用 fetch_compound 查，或从登记表里取结构串。",
+                output="smiles 不能为空。先用 pubchem(action=identity) 查，或从登记表里取结构串。",
                 failed=True,
             )
         try:
@@ -660,9 +661,77 @@ class SearchSimilarCompoundsTool(Tool):
         )
 
 
+ACTIONS = ("identity", "similar")
+
+
+class PubchemTool(Tool):
+    """按 action 分派化合物身份与结构相似检索。"""
+
+    spec = ToolSpec(
+        name="pubchem",
+        description=(
+            "这个化合物是什么，或者 PubChem 里有哪些结构相近的已知化合物？\n"
+            "输入：action=identity 填 compound（名称、CID、SMILES、InChIKey 或 ChEMBL 编号），"
+            "可选 synonyms；action=similar 填 smiles，可选 threshold、limit。\n"
+            "输出：identity 给 PubChem 身份、计算性质与 ChEMBL 成药画像；"
+            "similar 给按接口顺序的候选 CID 清单。\n"
+            "边界：计算性质不是实验值；相似接口不给分数，不要拿它和本地 Tanimoto 比较。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "identity 查单个化合物；similar 按结构找近亲",
+                },
+                "compound": {
+                    "type": "string",
+                    "description": "action=identity：名称、CID（2244）、SMILES、InChIKey 或 ChEMBL 编号",
+                },
+                "synonyms": {
+                    "type": "boolean",
+                    "description": "action=identity：true 时多取一次别名，最多列 8 个",
+                },
+                "smiles": {
+                    "type": "string",
+                    "description": "action=similar：查询结构，通常来自 identity 的规范 SMILES",
+                },
+                "threshold": {
+                    "type": "integer",
+                    "description": (
+                        f"action=similar：相似度下限，{MIN_THRESHOLD}–{MAX_THRESHOLD}"
+                        f"（默认 {DEFAULT_THRESHOLD}）"
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"action=similar：最多列几个化合物，上限 {MAX_LIMIT}",
+                },
+            },
+            "required": ["action"],
+        },
+    )
+    primary_argument = "compound"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "identity":
+            result = await FetchCompoundTool().run(arguments)
+        elif action == "similar":
+            result = await SearchSimilarCompoundsTool().run(arguments)
+        else:
+            return ToolResult(
+                output="action 只认 identity / similar：查单个化合物用 identity，按结构找近亲用 similar。",
+                failed=True,
+            )
+        result.meta["action"] = action
+        return result
+
+
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
-    return [FetchCompoundTool(), SearchSimilarCompoundsTool()]
+    return [PubchemTool()]
 
 
 if __name__ == "__main__":

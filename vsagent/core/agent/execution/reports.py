@@ -2,7 +2,7 @@
 
 **不调用模型。** 报告的内容来自三处可以机械读到的东西：
 
-- 最后一条回答的文字（拆成结论）；非正常结束时优先取收尾总结，见 `answer_text`；
+- 最后一条回答的文字（拆成结论），见 `answer_text`；
 - 工具调用留下的句柄（受体、配体集、产物）与链接（证据）；
 - 退出原因与失败的工具（局限）。
 
@@ -101,14 +101,12 @@ class Built:
 
 
 def answer_text(session: Session) -> str:
-    """子 agent 交回来的那一段话：正文优先，非正常结束时优先收尾总结。
+    """子 agent 交回来的那一段话：最后一段正文。
 
-    非正常结束（步数用满、工具连续失败、被中断）时，正文可能只是最后
-    一两步的一句交代；真正的结论在收尾总结里。搜索增强还会压住正文，
-    等收尾总结发布之后才放出来，于是「最后一条部件」正好是那句空话
-    （2026-11-18 的 ses_0060，父会话只拿到一行文件路径）。
+    非正常结束（步数用满、工具连续失败、被中断）时，收尾答复按普通
+    `TEXT` 发布，最后一段正文就是最终答复。旧记录里的收尾答复在读取
+    状态时也已经还原成 `TEXT`，这里不再单独查找。
     """
-    reason = str(getattr(session, "last_exit_reason", "") or "").strip()
     for message in reversed(session.messages):
         if message.role != "assistant":
             continue
@@ -117,26 +115,13 @@ def answer_text(session: Session) -> str:
             for part in message.parts
             if part.type is PartType.TEXT and part.text.strip()
         ]
-        summaries = [
-            part.text.strip()
-            for part in message.parts
-            if part.type is PartType.SUMMARY and part.text.strip()
-        ]
-        if reason and summaries:
-            return summaries[-1]
         if texts:
             return texts[-1]
-        if summaries:
-            return summaries[-1]
     return ""
 
 
-def answer_blocks(session: Session) -> tuple[str, str]:
-    """最后一条助手消息里的正文与收尾总结，各自按出现顺序拼起来。
-
-    磁盘上那份报告要的是全文：`answer_text` 只挑一段给预览，正文与总结
-    各留一份才不会丢——非正常结束时，真正的交代往往在总结里。
-    """
+def answer_blocks(session: Session) -> str:
+    """最后一条助手消息里的正文按出现顺序拼起来。"""
     for message in reversed(session.messages):
         if message.role != "assistant":
             continue
@@ -145,13 +130,8 @@ def answer_blocks(session: Session) -> tuple[str, str]:
             for part in message.parts
             if part.type is PartType.TEXT and part.text.strip()
         ]
-        summaries = [
-            part.text.strip()
-            for part in message.parts
-            if part.type is PartType.SUMMARY and part.text.strip()
-        ]
-        return "\n\n".join(texts), "\n\n".join(summaries)
-    return "", ""
+        return "\n\n".join(texts)
+    return ""
 
 
 def _lines(text: str) -> list[str]:
@@ -200,6 +180,32 @@ def _urls(session: Session) -> list[str]:
     return out
 
 
+def _dossier(session: Session) -> tuple[list[str], list[str]]:
+    """调研档案里的局限与未决问题。
+
+    这两项由模型写在档案里，不在收尾答复里；报告要求研究角色交齐它们，
+    只能从 `submit_dossier` 的元数据取。
+    """
+    limitations: list[str] = []
+    unresolved: list[str] = []
+    for message in session.messages:
+        for part in message.parts:
+            if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
+                continue
+            if part.tool_name != "submit_dossier":
+                continue
+            meta = part.tool_meta or {}
+            for item in meta.get("limitations") or ():
+                text = str(item or "").strip()
+                if text and text not in limitations:
+                    limitations.append(text)
+            for item in meta.get("unresolved_questions") or ():
+                text = str(item or "").strip()
+                if text and text not in unresolved:
+                    unresolved.append(text)
+    return limitations, unresolved
+
+
 def _failures(session: Session) -> list[str]:
     names: list[str] = []
     for message in session.messages:
@@ -244,7 +250,7 @@ def _status(session: Session) -> str:
         return "cancelled"
     if reason == "error":
         return "failed"
-    if reason in ("exhausted", "tool_failed", "topic_full"):
+    if reason in ("exhausted", "tool_failed", "topic_full", "idle"):
         return "partial"
     return "completed"
 
@@ -275,6 +281,10 @@ def build(
     reason = session.last_exit_reason or ""
     if reason and reason != "":
         limitations.append(f"本轮以 {reason} 结束")
+    dossier_limitations, unresolved = _dossier(session)
+    for item in dossier_limitations:
+        if item not in limitations:
+            limitations.append(item)
 
     report = AgentReport(
         task_id=task_id or session.id,
@@ -287,7 +297,7 @@ def build(
         artifact_refs=tuple(refs),
         conclusions=conclusions,
         limitations=tuple(limitations),
-        unresolved_questions=(),
+        unresolved_questions=tuple(unresolved),
         suggested_followups=[{"action": f"重试 {name}"} for name in failures],
     )
     return Built(report=report, problems=tuple(profile.check_report(report)))
@@ -309,5 +319,6 @@ def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
         lines.append(f"局限：{'；'.join(report.limitations[:3])}")
     if report.unresolved_questions:
         lines.append(f"未决：{'；'.join(report.unresolved_questions[:3])}")
+    lines.append("交付提示：结论、引用与产物齐了就直接交付，不必展开原始文件。")
     text = "\n".join(lines)
     return text if len(text) <= limit else text[: limit - 1] + "…"

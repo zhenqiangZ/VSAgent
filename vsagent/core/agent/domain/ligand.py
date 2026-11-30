@@ -14,6 +14,7 @@ import csv
 import hashlib
 import io
 import json
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -395,7 +396,7 @@ def load_ligand_file(
         raise LigandError("文件是空的")
     if len(payload) > MAX_IMPORT_BYTES:
         raise LigandError(
-            f"文件 {len(payload) / 1024 / 1024:.1f} MB，超过 64 MB 上限；先拆分或先用 search_analogs 缩小集合"
+            f"文件 {len(payload) / 1024 / 1024:.1f} MB，超过 64 MB 上限；先拆分或先用 chembl(action=analogs) 缩小集合"
         )
     if b"\x00" in payload:
         raise LigandError("文件里有 NUL 字节，看起来不是文本格式")
@@ -704,9 +705,9 @@ def _meeko_version() -> str:
     return str(getattr(meeko, "__version__", "unknown"))
 
 
-def _unique_filename(item: PrepItem, used: set[str]) -> str:
-    """ID 清洗成文件名；同一批里重名就加序号，绝不覆盖前一个。"""
-    base = products.safe_stem(item.id or item.name or "ligand")
+def _unique_stem(text: str, used: set[str]) -> str:
+    """显示名清洗成文件名；同一批里重名就加序号，绝不覆盖前一个。"""
+    base = products.safe_stem(text or "ligand")
     candidate = base
     index = 2
     while candidate.lower() in used:
@@ -714,6 +715,11 @@ def _unique_filename(item: PrepItem, used: set[str]) -> str:
         index += 1
     used.add(candidate.lower())
     return candidate
+
+
+def _unique_filename(item: PrepItem, used: set[str]) -> str:
+    """ID 清洗成文件名；同一批里重名就加序号，绝不覆盖前一个。"""
+    return _unique_stem(item.id or item.name or "ligand", used)
 
 
 # ---------------------------------------------------------------------------
@@ -865,7 +871,7 @@ def _prepared_meta(manifest: dict[str, Any]) -> dict[str, Any]:
     return {
         "kind": "ligandset",
         "stage": "prepared",
-        "tool": "prepare_ligands",
+        "tool": str(manifest.get("tool") or "prepare_ligands"),
         "source": manifest.get("source") or {},
         "counts": manifest.get("counts") or {},
         "engine": manifest.get("engine") or {},
@@ -985,6 +991,67 @@ def _render_no_prepared(
     return "\n".join(lines)
 
 
+def _pdbqt_files(source: Path) -> list[Path]:
+    """一份已准备配体的来源：单个 .pdbqt 文件，或目录里全部 .pdbqt。"""
+    if source.is_file():
+        return [source] if source.suffix.lower() == ".pdbqt" else []
+    return sorted(path for path in source.rglob("*.pdbqt") if path.is_file())
+
+
+def _pdbqt_atoms(path: Path) -> int:
+    """文件头里的重原子数；没有原子记录时返回 -1。
+
+    只读前面一段：已准备的库可能有几万个文件，逐个读完整份只为数原子，
+    导入会慢到没人愿意用。前面的头段足够判断这是不是 PDBQT。
+    """
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            head = handle.read(8192)
+    except OSError:
+        return -1
+    if "ATOM" not in head and "HETATM" not in head:
+        return -1
+    heavy = 0
+    for line in head.splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        element = line[76:78].strip().upper()
+        if element not in ("H", "HD", "HS"):
+            heavy += 1
+    return heavy
+
+
+def _source_key(path: Path, root: Path) -> str:
+    try:
+        return path.relative_to(root).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _render_imported_prepared(
+    *,
+    handle: str,
+    reused: bool,
+    target: Path,
+    source: Path,
+    counts: dict[str, int],
+) -> str:
+    if reused:
+        lines = [f"登记表里已有同一份：{handle}（未重复导入）。"]
+    else:
+        lines = [f"已导入 {counts['prepared']} 个已准备配体，登记为 {handle}。"]
+    lines.append(f"来源：{source}（{counts['input']} 个 PDBQT）。")
+    lines.append(f"可用 {counts['prepared']}、无效 {counts['invalid']}。")
+    if counts["remaining"]:
+        lines.append(
+            f"只导入了前 {counts['prepared']} 个（另有 {counts['remaining']} 个没有导入）；"
+            "要接着做，把 limit 调大再跑一次，这会生成另一组参数的新目录，不覆盖本次结果。"
+        )
+    lines.append(f"产物目录：{target}")
+    lines.append(f"下一步：dock(receptor=..., ligands={handle})。")
+    return "\n".join(lines)
+
+
 def _rdkit_version() -> str:
     from rdkit import rdBase
 
@@ -1001,16 +1068,23 @@ class ImportLigandsetTool(Tool):
         name="import_ligandset",
         description=(
             "本机这份配体文件里有多少个可用分子？\n"
-            "输入：path 填 .sdf、.sd、.smi 或 .csv；CSV 至少要有 smiles 列，也认 canonical_smiles。\n"
-            "输出：原始配体集；每条去盐、按规范 SMILES 去重，无效的跳过并逐条报原因。\n"
-            "边界：同一份内容与同参数重复导入不会重复登记；单条 SMILES 写成 .smi 的一行，不收 SMILES 字符串本身。"
+            "输入：path 填 .sdf、.sd、.smi 或 .csv；CSV 至少要有 smiles 列，也认 canonical_smiles。"
+            "path 也可以填一个装着 .pdbqt 的目录或单个 .pdbqt 文件，直接登记成已准备配体集，"
+            "不必再跑 prepare_ligands。\n"
+            "输出：原始配体集；每条去盐、按规范 SMILES 去重，无效的跳过并逐条报原因。"
+            "导入 PDBQT 时输出已准备配体集，可直接给 dock。\n"
+            "边界：同一份内容与同参数重复导入不会重复登记；单条 SMILES 写成 .smi 的一行，"
+            "不收 SMILES 字符串本身；目录里没有 .pdbqt 时失败。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "path": {
                     "type": "string",
-                    "description": "本机配体文件的路径，建议给绝对路径；支持 .sdf / .sd / .smi / .csv",
+                    "description": (
+                        "本机配体文件或目录的路径，建议给绝对路径；"
+                        "支持 .sdf / .sd / .smi / .csv，或装着 .pdbqt 的目录"
+                    ),
                 },
                 "name": {"type": "string", "description": "配体集显示名；留空用文件名"},
                 "smiles_column": {
@@ -1040,25 +1114,16 @@ class ImportLigandsetTool(Tool):
                 failed=True,
             )
 
-        try:
-            require_chem()
-        except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-
         raw_path = str(arguments.get("path") or "").strip()
         if not raw_path:
             return ToolResult(
-                output="缺少参数 path。给一份 .sdf / .sd / .smi / .csv 的路径。",
+                output="缺少参数 path。给一份 .sdf / .sd / .smi / .csv，或装着 .pdbqt 的目录。",
                 failed=True,
             )
         source = Path(raw_path).expanduser()
         if not source.exists():
             return ToolResult(
                 output=f"找不到这个文件：{source}。给绝对路径更稳。", failed=True
-            )
-        if not source.is_file():
-            return ToolResult(
-                output=f"导入要的是一个配体文件，不是目录：{source}", failed=True
             )
 
         limit = arguments.get("limit")
@@ -1074,6 +1139,22 @@ class ImportLigandsetTool(Tool):
 
         smiles_column = str(arguments.get("smiles_column") or "").strip()
         name = str(arguments.get("name") or "").strip() or source.stem
+
+        if source.is_dir() or source.suffix.lower() == ".pdbqt":
+            return self._import_prepared(
+                source, ledger=ledger, name=name, limit=limit
+            )
+
+        if not source.is_file():
+            return ToolResult(
+                output=f"导入要的是一个配体文件或装着 .pdbqt 的目录：{source}",
+                failed=True,
+            )
+
+        try:
+            require_chem()
+        except ToolError as error:
+            return error.as_result()
 
         try:
             loaded = load_ligand_file(
@@ -1172,6 +1253,146 @@ class ImportLigandsetTool(Tool):
             },
         )
 
+    def _import_prepared(
+        self,
+        source: Path,
+        *,
+        ledger: SessionLedger,
+        name: str,
+        limit: int,
+    ) -> ToolResult:
+        """把现成的 PDBQT 直接登记成 prepared 配体集，跳过去盐与 3D 生成。"""
+        files = _pdbqt_files(source)
+        if not files:
+            return ToolResult(
+                output=(
+                    f"这里没有 .pdbqt：{source}。"
+                    "导入已准备配体要么给单个 .pdbqt，要么给装着 .pdbqt 的目录。"
+                ),
+                failed=True,
+            )
+
+        counts: dict[str, int] = {
+            "input": len(files),
+            "selected": min(len(files), limit),
+            "prepared": 0,
+            "invalid": 0,
+            "remaining": max(len(files) - limit, 0),
+        }
+        root = source.parent if source.is_file() else source
+        digest = hashlib.sha256()
+        picked: list[tuple[Path, str, int]] = []
+        records: list[dict[str, Any]] = []
+        used: set[str] = set()
+        try:
+            for path in files[:limit]:
+                atoms = _pdbqt_atoms(path)
+                data = path.read_bytes()
+                # 名单与内容一起哈希：同一批文件换一处存放仍能复用，改一个字节就换目录。
+                digest.update(_source_key(path, root).encode("utf-8"))
+                digest.update(b"\0")
+                digest.update(data)
+                stem = _unique_stem(path.stem, used)
+                if atoms <= 0:
+                    counts["invalid"] += 1
+                    records.append(
+                        {
+                            "id": stem,
+                            "name": stem,
+                            "status": "invalid",
+                            "error": "文件头里读不出 ATOM / HETATM 记录",
+                            "source": _source_key(path, root),
+                        }
+                    )
+                    continue
+                counts["prepared"] += 1
+                picked.append((path, stem, atoms))
+                records.append(
+                    {
+                        "id": stem,
+                        "name": stem,
+                        "smiles": "",
+                        "heavy_atoms": atoms,
+                        "status": "ok",
+                        "source": _source_key(path, root),
+                        "pdbqt": f"{PDBQT_DIR}/{stem}.pdbqt",
+                    }
+                )
+        except OSError as error:
+            return ToolResult(
+                output=f"读配体文件失败（{type(error).__name__}：{error}）", failed=True
+            )
+
+        if not picked:
+            return ToolResult(
+                output=(
+                    f"这 {counts['input']} 个 .pdbqt 都读不出原子记录，"
+                    f"没有可对接的配体：{source}"
+                ),
+                failed=True,
+            )
+
+        params: dict[str, Any] = {
+            "source_format": "pdbqt",
+            "source_sha256": digest.hexdigest(),
+            "limit": limit,
+        }
+        manifest: dict[str, Any] = {
+            "kind": "ligandset",
+            "stage": "prepared",
+            "tool": "import_ligandset",
+            "source": {
+                "path": str(source),
+                "format": "pdbqt",
+                "sha256": params["source_sha256"],
+                "count": counts["input"],
+            },
+            "engine": {"imported": True},
+            "params": params,
+            "params_fingerprint": fingerprint_parts(params, length=16),
+            "counts": counts,
+            "records": records,
+        }
+        required = (MANIFEST_FILE, PARAMS_FILE, f"{PDBQT_DIR}/{picked[0][1]}.pdbqt")
+        try:
+            target, content_reused = products.content_dir(
+                prepared_ligandset_dir(), name, params, required
+            )
+            if not content_reused:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / PDBQT_DIR).mkdir(parents=True, exist_ok=True)
+                for path, stem, _atoms in picked:
+                    shutil.copyfile(path, target / PDBQT_DIR / f"{stem}.pdbqt")
+                products.write_json_atomic(target / MANIFEST_FILE, manifest)
+                # 最后写：目录存在但缺它，说明上一次写在中间崩了，不能当完整产物复用。
+                products.write_json_atomic(target / PARAMS_FILE, params)
+        except OSError as error:
+            return ToolResult(
+                output=f"写配体集失败（{type(error).__name__}：{error}）", failed=True
+            )
+
+        fingerprint = fingerprint_path(target)
+        handle, reused = _register_prepared(
+            ledger,
+            target=target,
+            fingerprint=fingerprint,
+            summary=f"已准备配体集 · {name} · {counts['prepared']} 个（导入 PDBQT）",
+            manifest=manifest,
+        )
+        return ToolResult(
+            output=_render_imported_prepared(
+                handle=handle, reused=reused, target=target, source=source, counts=counts
+            ),
+            meta={
+                "handle": handle,
+                "fingerprint": fingerprint,
+                "count": counts["prepared"],
+                "failed": counts["invalid"],
+                "remaining": counts["remaining"],
+                "reused": reused,
+            },
+        )
+
 
 class PrepareLigandsTool(Tool):
     """把原始配体集准备成可对接的 PDBQT。"""
@@ -1226,7 +1447,7 @@ class PrepareLigandsTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         raw_handle = str(arguments.get("ligands") or "").strip()
         if not raw_handle:
@@ -1291,7 +1512,7 @@ class PrepareLigandsTool(Tool):
             )
         if not items:
             return ToolResult(
-                output="源配体集里没有可用分子；先用 import_ligandset 或 search_actives 建一份。",
+                output="源配体集里没有可用分子；先用 import_ligandset 或 chembl(action=actives) 建一份。",
                 failed=True,
             )
 
@@ -1806,7 +2027,7 @@ class CurateLigandsTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
 
         try:
             items, source_kind = _source_cleaned(entry)
@@ -2016,7 +2237,7 @@ def reference_ligandset_dir() -> Path:
 
 
 def _activities_of(entry: Any) -> list[RawLigand]:
-    """读活性来源：`search_actives` 落的 CSV（`path` 是文件）或配体集目录。
+    """读活性来源：`chembl(action=actives)` 落的 CSV（`path` 是文件）或配体集目录。
 
     **不经过 `load_ligand_file`**：那个函数按 canonical SMILES 去重时是「先到先得」，
     而参考集要的是**同一分子取最强的那条**。先去重再想取最大值已经晚了。
@@ -2071,7 +2292,10 @@ def _render_reference(
             "当参考分布用会不稳——放宽 min_pchembl 或换一个靶点。"
         )
     lines.append(f"产物目录：{target}")
-    lines.append(f"下一步：rank_library(method=similarity, query={handle}, library=...) 拿它当查询集。")
+    lines.append(
+        f"下一步：screen(action=rank, method=similarity, query={handle}, source=<待筛配体集>) "
+        "拿它当查询集。"
+    )
     return "\n".join(lines)
 
 
@@ -2082,8 +2306,8 @@ class BuildReferenceSetTool(Tool):
         name="build_reference_set",
         description=(
             "哪些已知活性分子能当筛选的参考集？\n"
-            "输入：actives 填 search_actives 的产物；min_pchembl 是下限；max 控制条数。\n"
-            "输出：状态 reference、label=active 的配体集，按活性排序，可直接当 rank_library 的查询集。\n"
+            "输入：actives 填 chembl(action=actives) 的产物；min_pchembl 是下限；max 控制条数。\n"
+            "输出：状态 reference、label=active 的配体集，按活性排序，可直接当 screen(action=rank) 的查询集。\n"
             "边界：同一分子只取最强的那条；PAINS 命中只标不删；少于 10 条会标 too_small，分档之前先看一眼。"
         ),
         parameters={
@@ -2091,7 +2315,7 @@ class BuildReferenceSetTool(Tool):
             "properties": {
                 "actives": {
                     "type": "string",
-                    "description": "search_actives 的产物 handle（也接受 import_ligandset 的目录）",
+                    "description": "chembl(action=actives) 的产物 handle（也接受 import_ligandset 的目录）",
                 },
                 "min_pchembl": {
                     "type": "number",
@@ -2125,7 +2349,7 @@ class BuildReferenceSetTool(Tool):
         raw = str(arguments.get("actives") or "").strip()
         if not raw:
             return ToolResult(
-                output="缺少参数 actives。先 search_actives 拿到已知活性。", failed=True
+                output="缺少参数 actives。先 chembl(action=actives) 拿到已知活性。", failed=True
             )
         try:
             entry = ledger.get(raw)
@@ -2147,7 +2371,7 @@ class BuildReferenceSetTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         try:
             rows = _activities_of(entry)
         except LigandError as error:
@@ -2478,7 +2702,7 @@ class AlignLigandsTool(Tool):
         try:
             require_chem()
         except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
+            return error.as_result()
         try:
             rows = _source_cleaned(entry)[0]
         except LigandError as error:

@@ -169,36 +169,6 @@ class TextPartView(CoalescedText, Markdown):
         self.update(text)
 
 
-class SummaryPartView(Markdown):
-    """收尾总结，按 Markdown 渲染。
-
-    第一版把它当成普通系统提示行（`SimplePartView`，`markup=False`）原样输出，
-    模型写的 `## 一、` 与 `**` 全都露在屏幕上。总结是这一轮停下来之后用户
-    最先读的一段，值得按正文渲染。
-
-    它只在收尾时写一次，没有流式更新，所以不需要 `CoalescedText` 的合并窗口。
-    """
-
-    DEFAULT_CSS = palette.css("""
-    SummaryPartView {
-        height: auto;
-        padding: 0 2;
-        margin-top: 1;
-        border-left: thick $vsa-line-strong;
-    }
-    """)
-
-    def __init__(self, part: Part) -> None:
-        super().__init__(part.text, classes="part part-summary")
-        self.part = part
-        self.part_id = part.id
-
-    def sync(self, part: Part) -> None:
-        """收尾总结被重写时直接换正文。"""
-        self.part = part
-        self.update(part.text)
-
-
 class FoldBlock(CoalescedText, Container):
     """可折叠的块，用于思考过程。
 
@@ -626,7 +596,7 @@ class SimplePartView(Static):
     def render_part_text(part: Part) -> str:
         """系统事件与普通 Part 的正文。
 
-        系统事件（重试、压缩、收尾总结、错误、子任务）统一成「· 一句话」：
+        系统事件（重试、压缩、错误、子任务）统一成「· 一句话」：
         圆点是这类行的唯一标记。原先各用 `⟳` `░` `■` `◇` 四种字形再加四种颜色，
         读的人要先学会每个字形是什么意思。
         """
@@ -654,8 +624,6 @@ class SimplePartView(Static):
             return f"· 上下文已压缩 {part.text}"
         if part.type is PartType.ERROR:
             return f"· {part.text}"
-        if part.type is PartType.SUMMARY:
-            return part.text
         if part.type is PartType.SAR:
             return f"· {part.text}"
         return part.text
@@ -2058,8 +2026,6 @@ class MessagesPane(ScrollableContainer):
             return card
         if part.type is PartType.PATCH:
             return PatchPartView(part)
-        if part.type is PartType.SUMMARY:
-            return SummaryPartView(part)
         if part.type is PartType.ROUTE:
             return RoutePartView(part)
         if part.type is PartType.SAR:

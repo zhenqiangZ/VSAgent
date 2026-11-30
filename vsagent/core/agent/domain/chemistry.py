@@ -142,12 +142,12 @@ def chem_missing_message(missing: Sequence[str] | None = None) -> str:
 def require_chem() -> None:
     """确认化学依赖在场；不在场就抛一条能照着做的错。
 
-    抛 `ToolError` 而不是 `ImportError`：前者是「这次调用不行、重试也没用、
+    抛 `DependencyError` 而不是 `ImportError`：前者是「这次调用不行、重试也没用、
     但用户能修」，后者到模型手里就是一句它无从转述的调用链信息。也不抛
     `RetryableToolError`——装依赖这件事不会因为重试而发生。
     """
-    from ..tools import ToolError
+    from ..tools import DependencyError
 
     missing = missing_chem()
     if missing:
-        raise ToolError(chem_missing_message(missing))
+        raise DependencyError(chem_missing_message(missing))

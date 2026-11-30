@@ -10,6 +10,7 @@ import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -155,12 +156,30 @@ class ToolSpec:
         }
 
 
+class FailureKind(str, Enum):
+    """一次工具调用失败的稳定类别。
+
+    类别决定恢复预算，不决定给用户看什么：原文仍是 output 那一段。
+    默认的 `TOOL` 是领域计算自己报的失败，模型换条路通常还能走；
+    `DEPENDENCY` 与 `INTERNAL` 重试修不好，`PERMISSION` 要等用户决定。
+    """
+
+    ARGUMENT = "argument"
+    DEPENDENCY = "dependency"
+    NETWORK = "network"
+    PERMISSION = "permission"
+    INTERNAL = "internal"
+    TOOL = "tool"
+
+
 @dataclass
 class ToolResult:
     """一次工具执行的结果。失败时 output 里写的是原因。
 
     added 与 removed 是一次改动带来的行数，只有改动文件的工具会填。
     其余工具保持 0，界面据此决定要不要在工具那一行上显示增删。
+
+    failure_kind 是失败的稳定类别，恢复预算按它分档；成功时保持 None。
 
     meta 放结构化读数（命中的条数、批量里成功几条这类），供界面与 trace 取用。
     **它是给机器看的**：模型看到的是 output 那一段文字，meta 不参与拼接，
@@ -172,10 +191,29 @@ class ToolResult:
     added: int = 0
     removed: int = 0
     meta: dict[str, Any] = field(default_factory=dict)
+    failure_kind: FailureKind | None = None
 
 
 class ToolError(Exception):
-    """工具内部可以预料到的失败，原文会被回灌给模型。"""
+    """工具内部可以预料到的失败，原文会被回灌给模型。
+
+    默认类别是 `TOOL`：领域计算没跑通。依赖缺失用 `DependencyError`，
+    网络瞬时故障用 `RetryableToolError`；内核装配问题不走异常，直接返回结果。
+    """
+
+    failure_kind: ClassVar[FailureKind] = FailureKind.TOOL
+
+    def as_result(self) -> ToolResult:
+        """转成失败结果，同时保住类别。
+
+        领域工具接住 `ToolError` 再返回结果时用它；手写 `ToolResult(..., failed=True)`
+        会把依赖或网络这一类信息丢掉，恢复预算就只能把它当成普通工具失败。
+        """
+        return ToolResult(
+            output=str(self),
+            failed=True,
+            failure_kind=self.failure_kind,
+        )
 
 
 class RetryableToolError(ToolError):
@@ -184,6 +222,18 @@ class RetryableToolError(ToolError):
     与 `ToolError` 分开，是为了让重试逻辑只重试这一类；
     参数写错、依赖没装这些重试多少次都一样，不该白等。
     """
+
+    failure_kind = FailureKind.NETWORK
+
+
+class DependencyError(ToolError):
+    """本机缺程序或库，这次调用做不了。
+
+    它不属于「工具本身坏了」：用户装上依赖之后同一个工具就能用。
+    重试不会让依赖出现，所以恢复预算不把它当成可恢复失败。
+    """
+
+    failure_kind = FailureKind.DEPENDENCY
 
 
 class Ctx:
@@ -384,6 +434,7 @@ class Tool(ABC):
                         "但这次调用没有拿到。这是程序侧的问题，不是参数写错，重试无用。"
                     ),
                     failed=True,
+                    failure_kind=FailureKind.INTERNAL,
                 )
             arguments = {**arguments, name: value}
         return await self.run(arguments)
@@ -780,7 +831,7 @@ class ReadTool(Tool):
         name="read",
         description=(
             "当你要看一个文件的内容时用它。要看已经移出上下文的会话某一步，用 `read_turn`；"
-            "要读本地语料原文用 `read_source`；要读论文正文用 `read_fulltext`。"
+            "要读本地语料原文用 `corpus action=read`；要读论文正文用 `literature action=read`。"
             "读取时每行带文件里的绝对行号，默认最多 2000 行；用 offset 与 limit 读其中一段。"
         ),
         parameters={

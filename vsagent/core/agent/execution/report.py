@@ -301,7 +301,7 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
             len(p.text or "") for p in (reply.parts if reply else []) if p.type == PartType.REASONING
         )
         text_chars = sum(
-            len(p.text or "") for p in (reply.parts if reply else []) if p.type == PartType.TEXT
+            len(p.text or "") for p in (reply.parts if reply else []) if p.type is PartType.TEXT
         )
         tokens = dict(reply.tokens) if reply is not None and reply.tokens else {}
         if not tokens:
@@ -317,7 +317,7 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
         statuses = [status for at, status in status_at if start <= at <= end + 2.0]
         answer = ""
         if reply is not None:
-            answer = "".join(p.text or "" for p in reply.parts if p.type == PartType.TEXT)
+            answer = "".join(p.text or "" for p in reply.parts if p.type is PartType.TEXT)
         user_text = "".join(p.text or "" for p in user.parts if p.type == PartType.TEXT)
         if text_limit:
             user_text = user_text[:text_limit]

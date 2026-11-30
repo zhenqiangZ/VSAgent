@@ -90,6 +90,24 @@ def event_boundary(session: Session, index: int) -> int:
     return end
 
 
+def turn_has_text(session: Session) -> bool:
+    """本轮是否已经给用户写过正文。
+
+    一轮的所有步都追加在最后一条 assistant 消息上，上一轮的正文不在这条里。
+    `close_topic` 用它区分「答复前记账」与「答复后封存」：答复前封存会把
+    依据从下一步的上下文里拿走，答案就只剩摘要里的几个字。
+    """
+    if not session.messages:
+        return False
+    message = session.messages[-1]
+    if message.role != "assistant":
+        return False
+    return any(
+        part.type is PartType.TEXT and (part.text or "").strip()
+        for part in message.parts
+    )
+
+
 def _clamp(session: Session, position: tuple[int, int]) -> tuple[int, int]:
     """把位置夹到「消息范围内」。越界的部分按末尾处理。"""
     limit = len(session.messages)
@@ -430,6 +448,19 @@ _TOOL_LABELS = {
     "search_literature": "检索文献",
     "search_web": "检索网页",
     "search_corpus": "检索语料",
+    "target_profile": "查靶点档案",
+    "search_pocket_information": "查口袋情报",
+    "literature": "文献检索与阅读",
+    "web": "网页检索与抓取",
+    "corpus": "本地语料",
+    "chembl": "ChEMBL 检索",
+    "pubchem": "PubChem 检索",
+    "load_structure": "装载结构",
+    "compare_pockets": "比较口袋",
+    "screen": "筛选与排序",
+    "sar": "构效关系",
+    "pose": "位姿分析",
+    "submit_dossier": "提交调研档案",
 }
 
 # 产物名尾部的随机编号，例如 `P03452-survey-565a0ec1` 的 `-565a0ec1`。
@@ -526,10 +557,11 @@ def _carry_text(text: str) -> str:
 def _last_reply_text(
     session: Session, start: tuple[int, int], end: tuple[int, int]
 ) -> tuple[str, tuple[int, int]]:
-    """封存区间 `[start, end)` 里最后一条非空助手正文与它的位置。
+    """封存区间 `[start, end)` 里最后一条非空助手答复与它的位置。
 
     从后往前找：一段里可能有多条正文（叙述、结论、追加说明），
-    最后一条才是用户刚看到的那一句。找不到时返回空串与 `(0, 0)`。
+    最后一条才是用户刚看到的那一句。旧记录里的收尾答复在读取时已经
+    还原成正文，同样是答复，承接块不能漏掉。找不到时返回空串与 `(0, 0)`。
     """
     first = max(0, start[0])
     last = min(end[0], len(session.messages) - 1)
@@ -695,7 +727,7 @@ def absorb_tail(session: Session) -> Event | None:
     """把轮末最后一段答复并进上一条事件。
 
     轮末封存只切到消息边界。模型在最后一步调了 `close_topic` 时，切点已经
-    落在最后一条消息中间，收尾总结与正文都写在它后面：这一段既没有工具调用，
+    落在最后一条消息中间，收尾答复与正文都写在它后面：这一段既没有工具调用，
     也没有新的用户消息，却会被主题视图画成又一条未封存的主题。
     它属于刚刚封掉的主题，往后并进去，不再另起一条。
     """
@@ -716,10 +748,7 @@ def absorb_tail(session: Session) -> Event | None:
             # 切点之后还有工具调用，说明这一段是下一步在做的事，不是答复。
             if part.type is PartType.TOOL:
                 return None
-            if (
-                part.type in (PartType.TEXT, PartType.SUMMARY)
-                and (part.text or "").strip()
-            ):
+            if part.type is PartType.TEXT and (part.text or "").strip():
                 found = True
     if not found:
         return None
@@ -834,12 +863,13 @@ class CloseTopicTool(Tool):
     spec = ToolSpec(
         name="close_topic",
         description=(
-            "一个主题做完时调一次。**这一步结束时封存**，这一段的原文不再随请求发出，"
-            "只留标题、结论与流水；要看细节用 recall_event。原文取不回来，依据只能写进结论。\n"
-            "时机：当前目标已经达成，或者工作要换到一件不相干的事上。"
-            "步数多不代表必须收；只有目标完成或方向改变时才收。"
+            "一个主题做完、要转去做另一件不相干的事时调一次。"
+            "本轮已经给用户写过正文时，这一步结束时封存，原文不再随请求发出，"
+            "只留标题、结论与流水；本轮还没有正文时只记账，封存留到轮末。\n"
+            "给用户的答复不是换主题：答复前调用只记账，不要靠它来交付。"
+            "同一轮里同一个目标只收一次；步数多不代表必须收。"
             "还有未决事项或失败工具时，summary 要写明没做到的部分。\n"
-            "它自己不算一步。同一个目标还没做完就别调——切成两半会让两个主题都读不通。"
+            "它自己不算一步。要看细节用 recall_event；原文取不回来，依据写进结论。"
         ),
         parameters={
             "type": "object",
@@ -878,7 +908,7 @@ class CloseTopicTool(Tool):
     event_argument = "event_runtime"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        """记下标题、结论与交接；步末由内核封存。"""
+        """记下标题、结论与交接；答复后的步末由内核封存，答复前留到轮末。"""
         runtime = arguments.get("event_runtime")
         if not isinstance(runtime, EventRuntime):
             return ToolResult(
@@ -886,6 +916,29 @@ class CloseTopicTool(Tool):
                 failed=True,
             )
         session = runtime.session
+        has_text = turn_has_text(session)
+        earlier = []
+        if session.messages:
+            earlier = [
+                part
+                for part in session.messages[-1].parts
+                if part.type is PartType.TOOL
+                and part.tool_name == "close_topic"
+                and part.tool_status is ToolStatus.COMPLETED
+                and (part.tool_output or "").strip()
+            ]
+        if earlier and not has_text:
+            # 答复前连着收两次，说明模型把「收主题」当成了交付动作：第一次
+            # 已经记下标题，第二次只会改写标题、重置主题计数，最后仍要答复。
+            # 拦下来，让它直接写结论或接着做当前这件事。
+            return ToolResult(
+                output=(
+                    "本轮已经收过一次主题，还没有给用户答复。"
+                    "不要重复收主题；直接给用户结论、产物与没做到的部分，"
+                    "或者继续做完当前这件事。"
+                ),
+                failed=True,
+            )
         if not session.pending_steps:
             # 空主题不封：没有步就没有内容，封出来只是一条占位，还会把
             # 下一个主题的起点往前挪一格。
@@ -919,13 +972,21 @@ class CloseTopicTool(Tool):
             for value in item.artifacts:
                 if value not in artifacts:
                     artifacts.append(value)
-        produced = "、".join(artifacts[:5]) if artifacts else "（还没有产物）"
+        if artifacts:
+            produced = "已产出的对象：" + "、".join(artifacts[:5]) + "。"
+        else:
+            # 工具的 meta 没带 handle 时，产物仍然可能在登记表里；旧回执写
+            # 「还没有产物」会让模型以为白做了一轮，接着重复查询。
+            produced = "本主题没有新登记的产物；已有产物看 registry。"
+        if has_text:
+            seal_note = "这一步结束时封存，之后这一段原文不再随请求发出，摘要里能看到。"
+        else:
+            seal_note = "本轮还没有给用户答复，封存留到轮末，这一段原文仍会随请求发出。"
         next_note = "下一主题的工具清单不变（由角色配置决定，不随主题切换）。"
         return ToolResult(
             output=(
                 f"已记下主题「{title}」（{len(session.pending_steps)} 步）。"
-                f"这一步结束时封存，之后这一段原文不再随请求发出，摘要里能看到。"
-                f"已产出的对象：{produced}。{next_note}"
+                f"{seal_note}{produced}{next_note}"
             ),
             meta={"title": title, "steps": len(session.pending_steps)},
         )

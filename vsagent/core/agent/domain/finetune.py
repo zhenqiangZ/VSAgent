@@ -47,7 +47,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
-from ..tools import Tool, ToolError, ToolResult, ToolSpec
+from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
 from . import affinity, ligand, pdbtext, products
 from .docking import read_box
 
@@ -171,9 +171,9 @@ def _safe_name(text: str) -> str:
 def read_actives(path: Path) -> list[dict[str, Any]]:
     """从配体集里取 (id, SMILES, pChEMBL)。
 
-    两种布局都收：`search_actives` 写的是单个 CSV，`import_ligandset` 写的是产物
+    两种布局都收：`chembl(action=actives)` 写的是单个 CSV，`import_ligandset` 写的是产物
     目录（表在目录里的 `ligands.csv`）。只认有 `pchembl_value` 列的表。
-    `search_analogs` 与 `import_ligandset` 的产物即使带这一列也是空的，训不了——
+    `chembl(action=analogs)` 与 `import_ligandset` 的产物即使带这一列也是空的，训不了——
     这里如实返回空表，由调用方给出一句能照着做的话。
     """
     if path.is_dir():
@@ -274,7 +274,7 @@ class FitAffinityTool(Tool):
                 "ligands": {
                     "type": "string",
                     "description": (
-                        "带实测活性的配体集 handle（ligandset#3），来自 search_actives；"
+                        "带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；"
                         "必须有 pchembl 列"
                     ),
                 },
@@ -356,7 +356,7 @@ class FitAffinityTool(Tool):
                 output=(
                     f"{ligands.handle} 里没有可用的实测活性"
                     "（pchembl_value 列缺失，或整列为空）。"
-                    "用 search_actives 取已知活性；search_analogs 与 import_ligandset "
+                    "用 chembl(action=actives) 取已知活性；chembl(action=analogs) 与 import_ligandset "
                     "的产物只有结构、没有活性值，训不了。"
                 ),
                 failed=True,
@@ -417,7 +417,11 @@ class FitAffinityTool(Tool):
             python = affinity.dta_python()
             dta = affinity.dta_root()
         except Exception as error:
-            return ToolResult(output=f"微调需要 DTA 的独立环境：{error}", failed=True)
+            return ToolResult(
+                output=f"微调需要 DTA 的独立环境：{error}",
+                failed=True,
+                failure_kind=FailureKind.DEPENDENCY,
+            )
 
         fingerprint = fingerprint_parts(
             {
@@ -470,6 +474,7 @@ class FitAffinityTool(Tool):
             return ToolResult(
                 output=f"生成构象需要化学栈（{error}）。pip install -r requirements-chem.txt",
                 failed=True,
+                failure_kind=FailureKind.DEPENDENCY,
             )
         usable = [item for item in train + val if item["id"] in paths]
         train_ids = [item["id"] for item in train if item["id"] in paths]

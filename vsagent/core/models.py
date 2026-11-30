@@ -120,7 +120,6 @@ class PartType(Enum):
     RETRY = "retry"
     COMPACTION = "compaction"
     ERROR = "error"
-    SUMMARY = "summary"
     # 搜索增强推理的过程记录。只给界面看，不进入模型上下文。
     SAR = "sar"
     # 这一轮的意图解析与任务定义（`route_adapter.describe` 写的那段文本）。
@@ -157,6 +156,9 @@ class Part:
     tool_status: ToolStatus | None = None
     tool_input: dict[str, Any] = field(default_factory=dict)
     tool_output: str = ""
+    # 失败类别（FailureKind 的值），恢复预算与收尾事实按它分档。
+    # 存字符串而不存枚举：状态文件要能独立读回，模型层不该依赖 agent.tools。
+    tool_failure: str = ""
     # 工具返回的结构化读数（handle、计数、引擎参数这类）。
     #
     # 它**不进**发给模型的正文：正文是工具自己写的那一段，模型看那个。
@@ -183,6 +185,7 @@ class Part:
             "tool_status": self.tool_status.value if self.tool_status else "",
             "tool_input": self.tool_input,
             "tool_output": self.tool_output,
+            "tool_failure": self.tool_failure,
             "tool_meta": self.meta_for_state(),
             "file_path": self.file_path,
             "agent_name": self.agent_name,
@@ -216,15 +219,21 @@ class Part:
     def from_dict(cls, data: dict[str, Any]) -> Part:
         """从字典还原 Part。"""
         status = data.get("tool_status") or ""
+        raw_type = str(data.get("type") or PartType.TEXT.value)
+        # `summary` 是 2026-11 之前非正常结束时收尾答复的单独类型。类型删除后
+        # 旧状态仍要能读，按普通正文还原，界面、导出与报告不必再分一条路径。
+        if raw_type == "summary":
+            raw_type = PartType.TEXT.value
         return cls(
             id=data.get("id") or new_part_id(),
             message_id=data.get("message_id", ""),
-            type=PartType(data.get("type", PartType.TEXT.value)),
+            type=PartType(raw_type),
             text=data.get("text", ""),
             tool_name=data.get("tool_name", ""),
             tool_status=ToolStatus(status) if status else None,
             tool_input=dict(data.get("tool_input") or {}),
             tool_output=data.get("tool_output", ""),
+            tool_failure=str(data.get("tool_failure") or ""),
             # 旧状态文件里没有这个字段；类型不对时当没有，不让一条坏记录
             # 把整份状态读成空。
             tool_meta=(
@@ -328,6 +337,7 @@ TASK_RENDER_LIMITS: dict[str, int] = {
     "done": 20,
     "todo": 10,
     "blockers": 10,
+    "completed": 10,
 }
 
 # 假设只渲染未结的，按粒度分组给配额。**两类都要留位置**：只按提出顺序取前三条，
@@ -459,6 +469,55 @@ class Hypothesis:
         )
 
 
+def _completion_rows(raw: Any) -> list[dict[str, Any]]:
+    """完成记录只读回认得的部分：坏一条不能把整份进度带坏。
+
+    记录按工作项区分，角色相同、目标不同的两条同时存在。`goal_id` 是写入方
+    算好的摘要，缺了就无法判断是不是同一件事，这一条直接跳过。
+    """
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role = str(item.get("role") or "").strip()
+        goal_id = str(item.get("goal_id") or "").strip()
+        if not role or not goal_id:
+            continue
+
+        def strings(key: str) -> list[str]:
+            value = item.get(key)
+            if not isinstance(value, (list, tuple)):
+                return []
+            return [str(part).strip() for part in value if str(part).strip()]
+
+        def table(key: str) -> dict[str, str]:
+            value = item.get(key)
+            if not isinstance(value, dict):
+                return {}
+            return {
+                str(name): str(part)
+                for name, part in value.items()
+                if str(name).strip()
+            }
+
+        out.append(
+            {
+                "role": role,
+                "goal_id": goal_id,
+                "goals": strings("goals"),
+                "inputs": table("inputs"),
+                "outputs": strings("outputs"),
+                "fingerprints": table("fingerprints"),
+                "status": str(item.get("status") or "done").strip() or "done",
+                "at": str(item.get("at") or "").strip(),
+                "stale_reason": str(item.get("stale_reason") or "").strip(),
+            }
+        )
+    return out
+
+
 @dataclass
 class TaskState:
     """结构化的任务状态，独立于聊天记录。
@@ -476,6 +535,9 @@ class TaskState:
     done: list[str] = field(default_factory=list)
     todo: list[str] = field(default_factory=list)
     blockers: list[str] = field(default_factory=list)
+    # 内核核对过的完成工作项。`done` 是给人看的进度短句，这里带角色、目标、产物与
+    # 指纹；路由据此跳过已经跑完的工作项，同时把它的产物当作已有上游。
+    completed: list[dict[str, Any]] = field(default_factory=list)
     # 本会话提出的假设。与 `done` 那几类不同，它们不整段替换：每条有自己的 id 与状态，
     # 由 `hypothesis` 工具与 `record_assay` 分别写。
     hypotheses: list[Hypothesis] = field(default_factory=list)
@@ -485,7 +547,7 @@ class TaskState:
         """所有字段全空时返回 True。空的就不必往上下文里塞一段废话。"""
         return not (
             self.goal or self.constraints or self.done
-            or self.todo or self.blockers or self.hypotheses
+            or self.todo or self.blockers or self.hypotheses or self.completed
         )
 
     def find_hypothesis(self, hypothesis_id: str) -> Hypothesis | None:
@@ -527,6 +589,26 @@ class TaskState:
             block = title + "：\n" + "\n".join(f"- {item}" for item in shown)
             if len(items) > len(shown):
                 block += f"\n- （另有 {len(items) - len(shown)} 条未列出）"
+            blocks.append(block)
+        if self.completed:
+            shown = self.completed[: TASK_RENDER_LIMITS["completed"]]
+            lines = []
+            for row in shown:
+                outputs = "、".join(row.get("outputs") or ()) or "无产物"
+                goal = (row.get("goals") or [""])[0]
+                if len(goal) > 60:
+                    goal = goal[:59] + "…"
+                line = f"- {row['role']}：{outputs}"
+                if goal:
+                    line += f"（{goal}）"
+                stale = str(row.get("stale_reason") or "").strip()
+                if stale:
+                    line += f"；已失效：{stale}"
+                lines.append(line)
+            block = "已完成工作（可复用）：\n" + "\n".join(lines)
+            hidden = len(self.completed) - len(shown)
+            if hidden:
+                block += f"\n- （另有 {hidden} 条未列出）"
             blocks.append(block)
         # 假设只铺未结的：已结的留着是给导出与复盘用的，每一步都看一遍没有意义。
         # 配额按粒度分开，合并后仍按提出顺序——先给每一类各留位置，再还原顺序，
@@ -632,6 +714,31 @@ class TaskState:
             return self.apply(add_constraints=[text])
         return self.apply(**{name: [*getattr(self, name), text]})
 
+    def record_completion(self, row: dict[str, Any]) -> bool:
+        """写入一条完成记录；同一角色同一工作项只保留最新的一条。"""
+        clean = _completion_rows([row])
+        if not clean:
+            raise ValueError("完成记录缺少 role 或 goal_id")
+        item = clean[0]
+        for index, old in enumerate(self.completed):
+            if old["role"] == item["role"] and old["goal_id"] == item["goal_id"]:
+                if old == item:
+                    return False
+                self.completed[index] = item
+                self.version += 1
+                return True
+        self.completed.append(item)
+        self.version += 1
+        return True
+
+    def clear_completed(self) -> bool:
+        """丢掉全部完成记录。换目标或换对象时，旧记录不能继续当有效完成。"""
+        if not self.completed:
+            return False
+        self.completed.clear()
+        self.version += 1
+        return True
+
     def clear(self) -> bool:
         """清空全部字段。已经空的返回 False，不必白写一次盘。"""
         if self.is_empty():
@@ -639,6 +746,7 @@ class TaskState:
         self.goal = ""
         for name in TASK_LIST_FIELDS:
             getattr(self, name).clear()
+        self.completed.clear()
         self.version += 1
         return True
 
@@ -650,6 +758,7 @@ class TaskState:
             "done": list(self.done),
             "todo": list(self.todo),
             "blockers": list(self.blockers),
+            "completed": _completion_rows(self.completed),
             "hypotheses": [item.to_dict() for item in self.hypotheses],
             "version": self.version,
         }
@@ -677,6 +786,7 @@ class TaskState:
             done=strings("done"),
             todo=strings("todo"),
             blockers=strings("blockers"),
+            completed=_completion_rows(data.get("completed")),
             hypotheses=hypotheses,
             version=int(data.get("version") or 0),
         )
@@ -1031,6 +1141,9 @@ class Session:
     # 本轮路由给模型的提示（任务关系、对话行为、要问的问题）。
     # 只在内存里，每轮重写，不写盘；`ROUTE` Part 仍然只给界面看。
     route_note: str = ""
+    # 本轮任务关系（new/continue/...）。只在本轮使用：派发时据此决定是否按
+    # 完成记录跳过角色；清空表示这一轮没有走路由。
+    route_relation: str = ""
     # 本轮意图解析的摘要，进 TASK 层。与 `route_note` 分工：这一份是
     # 解析出的目标、对象、角色、约束，那一份是要模型照做的短提示。
     # 只在内存里，每轮重写，不写盘。

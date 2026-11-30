@@ -2,7 +2,8 @@
 
 四条判据对应方案里的四条硬要求：
 
-1. **操作**：期望的角色必须出现在结果里（允许多选、允许多出）。
+1. **操作**：期望的角色必须出现在结果里（允许多选、允许多出）；
+   另有一组样例要求某些角色不出现，用来核对「输入已备好就不补上游」。
 2. **排除项**：用户说“不要做某件事”时，`exclusions` 里必须出现那个说法。
 3. **澄清**：只有“不回答就无法开始”才追问。发现类任务缺编号不算阻塞。
 4. **两轴**：任务关系与对话行为要判对。
@@ -39,6 +40,7 @@ from vsagent.core.agent.roles.contracts import ContractError, IntentSpec  # noqa
 class Case:
     text: str
     operations: tuple[str, ...] = ()
+    absent: tuple[str, ...] = ()
     exclusion: str = ""
     clarify: bool | None = None
     relation: str = ""
@@ -61,7 +63,7 @@ CASES: tuple[Case, ...] = (
         clarify=False,
         why="同上，发现口袋不追问 PDB 编号",
     ),
-    Case("找出 EGFR 已知的抑制剂和它们的活性", operations=("ligand",), clarify=False),
+    Case("找出 EGFR 已知的抑制剂和它们的活性", operations=("research",), clarify=False),
     Case(
         "对这批分子做虚拟筛选",
         operations=("docking",),
@@ -72,15 +74,15 @@ CASES: tuple[Case, ...] = (
     Case("分析候选分子与口袋的结合机制", operations=("mechanism",)),
     Case(
         "帮我分析这批 EGFR 抑制剂，不要进行分子对接，只比较化学骨架和已知活性",
-        operations=("ligand",),
+        operations=("research", "mechanism"),
         exclusion="对接",
         clarify=True,
         why="禁止对接必须留下；分子没给所以允许追问",
     ),
     Case(
         "研究 EGFR，并寻找新型抑制剂",
-        operations=("research", "ligand"),
-        why="复合任务要同时出现调研与配体",
+        operations=("research",),
+        why="已知配体检索归 research",
     ),
     Case("继续之前的研究", relation="resume"),
     Case("什么是变构调节", relation="none", action="chat"),
@@ -127,6 +129,38 @@ CASES: tuple[Case, ...] = (
         context="目标：获取 EGFR 的全部实验结构；状态：done",
         why="比较是任务关系，不重跑上游",
     ),
+    Case(
+        "把 4HJO 的 A 链取出来",
+        operations=("pocket",),
+        clarify=False,
+        why="简单任务：一个角色就够，不追问",
+    ),
+    Case(
+        "取 4HJO 的结构并找出候选口袋，再盘点已知配体，准备好受体和配体",
+        operations=("pocket", "research", "prepare"),
+        clarify=False,
+        why="复合任务：按句子里的动作选角色，不凑整条流水线",
+    ),
+    Case(
+        "EGFR 上还有哪些值得做的方向",
+        operations=("research",),
+        clarify=False,
+        why="探索型问题先调研，不追问具体编号",
+    ),
+    Case(
+        "我有准备好的受体和配体集（receptor#1、ligandset#2），直接跑对接",
+        operations=("docking",),
+        absent=("prepare",),
+        clarify=False,
+        why="输入已备好，不再补 prepare",
+    ),
+    Case(
+        "这是刚跑完的对接结果 docking#1，评价这批候选",
+        operations=("analysis",),
+        absent=("docking",),
+        clarify=False,
+        why="已有对接结果，不重跑对接",
+    ),
 )
 
 
@@ -171,6 +205,9 @@ async def run(cases: list[Case], verbose: bool) -> int:
         missing = [item for item in case.operations if item not in spec.operations]
         if missing:
             problems.append(f"缺操作 {missing}，实际 {list(spec.operations)}")
+        extra = [item for item in case.absent if item in spec.operations]
+        if extra:
+            problems.append(f"不该出现的操作 {extra}，实际 {list(spec.operations)}")
         if case.exclusion:
             hit = any(case.exclusion in item for item in spec.exclusions)
             if not hit:

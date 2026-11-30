@@ -594,7 +594,12 @@ def run_analysis_checks(base, state_path, session_id):
     先确认没有 trace 时的形状，再补一份 trace 看读数有没有接上。两种状态都
     要能打开页面：只有最近跑过的会话才有 trace，翻旧会话是常态。
     """
-    session = load_reference(state_path)[session_id]
+    reference = load_reference(state_path)
+    session = reference[session_id]
+    # 分析把子会话的用量一起算进来：它们与根会话共写一份 trace，只看根会话会少一截。
+    child_tokens = sum(
+        item.total_tokens() for item in reference.values() if item.parent_id == session_id
+    )
     users = [message for message in session.messages if message.role == "user"]
     trace_path = state_path.parent / "logs" / f"{session_id}.jsonl"
     if trace_path.exists():
@@ -631,12 +636,13 @@ def run_analysis_checks(base, state_path, session_id):
         ),
         f"最长 {max((len(turn['answer_text']) for turn in payload.get('turns') or []), default=0)} 字",
     )
+    expected_tokens = session.total_tokens() + child_tokens
     check(
-        "分析的 token 合计与状态文件一致",
+        "分析的 token 合计与状态文件一致（含子会话）",
         payload["session"]["tokens"]["input"] + payload["session"]["tokens"]["output"]
-        == session.total_tokens(),
+        == expected_tokens,
         f"分析 {payload['session']['tokens']['input'] + payload['session']['tokens']['output']}，"
-        f"状态文件 {session.total_tokens()}",
+        f"状态文件 {session.total_tokens()} + 子会话 {child_tokens}",
     )
 
     write_synthetic_trace(trace_path, session_id, session.messages)

@@ -26,7 +26,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from ..tools import RetryableToolError, ToolError
+from ..tools import FailureKind, RetryableToolError, ToolError
 
 __all__ = [
     "DEFAULT_TIMEOUT",
@@ -60,6 +60,8 @@ class ResponseError(ToolError):
     404 单独走 `NotFound`（「不存在」在有些接口里是个答案），408 由调用方用
     `retry_statuses` 转成可重试——它们在 4xx 里各有各的去处，不从这里出。
     """
+
+    failure_kind = FailureKind.NETWORK
 
     def __init__(self, message: str, *, status_code: int) -> None:
         super().__init__(message)

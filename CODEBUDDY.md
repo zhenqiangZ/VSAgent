@@ -109,13 +109,13 @@ python tests/test_agent.py --only hooks-in-loop
 python tests/dump_layout.py       # 100x30 布局快照，写到 tests/output/
 
 # 领域工具调试：唯一需要真实网络的脚本（真的打 UniProt/ChEMBL/RCSB/PubMed）
-python debug_tools.py             # 全跑 24 模块 61 次调用（57 工具），顺序即依赖顺序，零参数
+python debug_tools.py             # 全跑 26 模块 67 次调用（40 工具），顺序即依赖顺序，零参数
 python debug_tools.py --clean     # 同上，跑完删掉本轮产物（只删 ~/.vsagent 下的）
 # dock 需要外部 vina：PATH 里有 vina，或设置 VSA_VINA_BIN；没有时这一步直接失败
 # score_affinity 需要 models/DTA/.venv：没有时同样直接失败并给安装指引
 python debug_tools.py --list
-python debug_tools.py structure fetch_structure pdb_id=4HJO        # 显式：单工具单参数
-python debug_tools.py structure fetch_structure '{"pdb_id":"4HJO"}'
+python debug_tools.py structure load_structure source=pdb pdb_id=4HJO   # 显式：单工具单参数
+python debug_tools.py structure load_structure '{"source":"pdb","pdb_id":"4HJO"}'
 python -m vsagent.core.agent.domain.structure               # 单模块，同一套语义
 # 参数支持 JSON / k=v / --file -；--reset 清登记表，--raw 跳过参数校验
 # handle 写占位不写编号：{receptor:raw} / {artifact}，开跑前从登记表现取
@@ -202,7 +202,7 @@ python tests/verify_modal_transparency.py  # 模态居中/半透明，聊天透�
 | `VSA_RERANK` | `0/1`，晚交互精排。代码默认关；GPU 上开着的代价是每次检索约 0.44 秒（p95），换来标注源命中 0.836 → 0.873、答案在片段里 0.741 → 0.833。CPU 上每次约 12 秒，那种机器上不要开 |
 | `VSA_RERANK_MODEL` | 精排模型，默认 `lightonai/mLateOn`（1.25GB）。先显式下载：`python -m vsagent.core.knowledge.providers download` |
 | `VSA_MEMORY_EXTRACT` | `0/1`，封存主题之后用本地模型抽取记忆（默认关）。端点见下三行 |
-| `VSA_LOCAL_LLM_URL` / `VSA_LOCAL_LLM_MODEL` / `VSA_LOCAL_LLM_TIMEOUT` | 本地 OpenAI 兼容端点，默认 `http://127.0.0.1:8001` / `local` / 20 秒 |
+| `VSA_LOCAL_LLM_URL` / `VSA_LOCAL_LLM_MODEL` / `VSA_LOCAL_LLM_TIMEOUT` | 本地 OpenAI 兼容端点：地址、模型名与密钥优先取 `connection.toml`，没有连接配置时退回这三个变量；默认 `http://127.0.0.1:8001` / `local` / 30 秒。OpenCode 网关自动带会话头并关闭推理 |
 | `HF_ENDPOINT` | 模型下载端点，**排第一**。不设时先试 `huggingface.co`，失败**自动退到 `hf-mirror.com`**（会打印实际用的端点，不悄悄换源）；镜像的 Xet 后端会回 401，所以下载子进程里固定 `HF_HUB_DISABLE_XET=1` |
 | `VSA_VINA_BIN` | 外部 AutoDock Vina 可执行文件；不设时从 PATH 找 `vina`，缺失时 `dock` 返回安装指引。引擎**不随 exe 打包** |
 | `VSA_AUTOGRID_BIN` | 外部 `autogrid4`；只有 `dock(scoring="ad4")` 用它（AD4 要先用它算亲和力图）。不设时从 PATH 找，缺失时只影响 ad4，vina / vinardo 不受影响 |

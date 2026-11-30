@@ -1,8 +1,8 @@
-"""意图验证：在编译之前把明显不成立、指代不清或与禁止项冲突的意图拦下来。
+"""意图验证：在编译之前把明显不成立或指代不清的意图拦下来。
 
-**纯规则，不调用模型。** 规则能查“结构是否齐全、引用是否存在、操作是否冲突”，
+**纯规则，不调用模型。** 规则能查“结构是否齐全、引用是否存在、操作是否可执行”，
 查不了“是否真的理解了用户的科学问题”。真正的语义复核需要第二次模型调用，
-默认不做。
+默认不做。排除项只按原话保留，不参与角色取舍。
 
 四种结果：
 
@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from vsagent.core.agent.planning.context_resolver import ContextBundle
@@ -34,6 +35,30 @@ PRONOUNS: tuple[str, ...] = (
     "下一个",
 )
 """这些说法没有明确引用时，说明指代还没解开。"""
+
+HANDLE_REF = re.compile(r"^[a-z][a-z0-9_]*#\d+$")
+"""登记表引用，例如 `pocket#1`、`ligandset#3`。"""
+
+DATABASE_REF = re.compile(
+    r"^(?:[A-Za-z]{1,5}\d{3,}|CHEMBL\d+|NCT\d+|DOI:?10\.\S+|https?://\S+)$",
+    re.IGNORECASE,
+)
+"""数据库编号或网址。它们不要求先登记，交给检索工具解析。"""
+
+FILE_SUFFIXES: tuple[str, ...] = (
+    ".csv",
+    ".tsv",
+    ".sdf",
+    ".mol2",
+    ".pdb",
+    ".cif",
+    ".mmcif",
+    ".json",
+    ".jsonl",
+    ".txt",
+    ".xlsx",
+    ".parquet",
+)
 
 CONFIRM_OPERATIONS: frozenset[str] = frozenset({"prepare", "docking", "affinity"})
 """这些操作会改共享状态或花较长时间，计划里应当有确认点。"""
@@ -83,7 +108,6 @@ class IntentValidator:
         self._shape(intent, reasons, questions)
         self._references(intent, bundle, reasons, questions)
         self._completeness(intent, bundle, current, reasons, questions)
-        self._consistency(intent, reasons)
         self._executability(intent, reasons)
         self._authorization(intent, reasons)
 
@@ -129,18 +153,40 @@ class IntentValidator:
         if bundle is None:
             return
         for index, item in enumerate(intent.objects):
+            field = f"objects[{index}]"
             if item.origin in ("existing", "current"):
-                if item.ref not in bundle.refs:
+                if item.ref in bundle.refs:
+                    continue
+                if HANDLE_REF.match(item.ref):
                     questions.append(
                         f"{item.label} 指向的 {item.ref} 在已有对象里找不到，"
                         "请确认是哪一个。"
                     )
+                    continue
+                if _is_file_ref(item.ref) and not _provided(intent, item.ref):
+                    questions.append(
+                        f"{item.label} 指向的文件 {item.ref} 还没有登记，"
+                        "请确认路径，或者先把它导入。"
+                    )
+                    continue
+                reasons.append(
+                    Reason(
+                        "unregistered_reference",
+                        field,
+                        f"{item.label} 的 {item.ref} 不在登记表里；"
+                        + (
+                            "它是数据库编号或网址，交给检索工具解析，不因此追问。"
+                            if DATABASE_REF.match(item.ref)
+                            else "按自由文本名称处理，由领域工具核对；不因此阻断本轮。"
+                        ),
+                    )
+                )
                 continue
             if not item.ref and any(word in item.label for word in PRONOUNS):
                 reasons.append(
                     Reason(
                         "unresolved_reference",
-                        f"objects[{index}]",
+                        field,
                         f"{item.label} 还没有落到具体引用",
                     )
                 )
@@ -161,31 +207,12 @@ class IntentValidator:
         has_anchor = bool(intent.objects or intent.inputs)
         if bundle is not None and (bundle.refs or bundle.artifacts):
             has_anchor = True
+        if current is not None and (
+            current.roles or current.subgoals or current.required_outputs
+        ):
+            has_anchor = True
         if not has_anchor:
-            if "visualization" in intent.operations:
-                questions.append("要展示哪些已有对象或产物？")
-            elif "analysis" in intent.operations:
-                questions.append("要分析或比较哪一组已有结果？")
-            else:
-                questions.append("要研究哪个靶点、结构或对象？")
-            return
-        if "analysis" in intent.operations and not _has_result(intent, bundle, current):
-            questions.append("要分析或比较哪一组已有结果？")
-        if "visualization" in intent.operations and not _has_artifact(bundle, current):
-            questions.append("要展示哪些已有对象或产物？")
-
-    @staticmethod
-    def _consistency(intent: IntentSpec, reasons: list[Reason]) -> None:
-        denied = denied_roles(intent.exclusions)
-        for operation in intent.operations:
-            if operation in denied:
-                reasons.append(
-                    Reason(
-                        "excluded_operation",
-                        "operations",
-                        f"用户明确禁止 {operation}，编译时会把它去掉",
-                    )
-                )
+            questions.append("要研究哪个靶点、结构或对象？")
 
     @staticmethod
     def _executability(intent: IntentSpec, reasons: list[Reason]) -> None:
@@ -216,35 +243,21 @@ class IntentValidator:
                 )
 
 
-def denied_roles(exclusions: tuple[str, ...]) -> set[str]:
-    """用户的禁止项对应哪些角色。"""
-    out: set[str] = set()
-    for words, roles in catalog.EXCLUSION_RULES:
-        if any(word in item for item in exclusions for word in words):
-            out.update(roles)
-    return out
-
-
-def _has_result(
-    intent: IntentSpec, bundle: ContextBundle | None, current: TaskSpec | None
-) -> bool:
-    upstream = {"docking", "affinity", "analysis", "mechanism"}
-    if upstream & set(intent.operations):
+def _is_file_ref(ref: str) -> bool:
+    text = str(ref).strip()
+    if "/" in text or "\\" in text:
         return True
-    if current is not None:
-        for row in current.subgoals:
-            if str(row.get("agent") or "") in upstream:
+    return text.lower().endswith(FILE_SUFFIXES)
+
+
+def _provided(intent: IntentSpec, ref: str) -> bool:
+    """用户已经在 inputs 里写过的路径或引用，不再要求它先登记。"""
+    wanted = str(ref).strip()
+    name = wanted.replace("\\", "/").rsplit("/", 1)[-1]
+    for value in intent.inputs.values():
+        values = value if isinstance(value, (list, tuple)) else (value,)
+        for item in values:
+            text = str(item).strip()
+            if text == wanted or text.replace("\\", "/").rsplit("/", 1)[-1] == name:
                 return True
-        if current.required_outputs:
-            return True
-    if bundle is not None and (bundle.refs or bundle.artifacts):
-        return True
-    return False
-
-
-def _has_artifact(bundle: ContextBundle | None, current: TaskSpec | None) -> bool:
-    if bundle is not None and (bundle.artifacts or bundle.refs):
-        return True
-    if current is not None and current.required_outputs:
-        return True
     return False

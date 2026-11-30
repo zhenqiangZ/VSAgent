@@ -1596,8 +1596,118 @@ class RankLibraryTool(Tool):
         )
 
 
+class ScreenTool(Tool):
+    """按 action 分派库排序与多样挑选。"""
+
+    spec = ToolSpec(
+        name="screen",
+        description=(
+            "这个库按哪种相似性排序，最像参考的前几条是哪几个，或者从中挑一批彼此不像的？\n"
+            "输入：action=rank 填 source（待筛配体集），method 选 similarity（默认，2D 指纹）、"
+            "shape（3D 形状）或 pharmacophore（药效团），再按方法给 query、smiles 或 pharmacophore；"
+            "action=pick 填 source（候选表或配体集），可选 poses 做位姿去重、limit 控制个数。\n"
+            "输出：rank 给一张候选表（分数列随方法变化），pick 给状态 selected 的配体集；"
+            "两者都登记成配体集，可直接交给 rank_candidates 或实验。\n"
+            "边界：rank 的三种分数不可比，不要混着排序；shape 与 pharmacophore 是粗筛，"
+            "精细排序靠 dock；pick 不看分数，选不满时如实报数，不降低门槛凑数。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["rank", "pick"],
+                    "description": "rank 按相似性排序；pick 挑彼此不像的一批",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "待筛配体集或候选表的 handle（两个 action 都必填）",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["similarity", "shape", "pharmacophore"],
+                    "description": "action=rank：similarity（默认）/ shape / pharmacophore",
+                },
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "action=rank：similarity 的参考集 handle（与 smiles 二选一）；"
+                        "shape 的已备 3D 配体集或准备过的受体"
+                    ),
+                },
+                "smiles": {"type": "string", "description": "action=rank：similarity 时的单个查询分子"},
+                "pharmacophore": {
+                    "type": "string",
+                    "description": "action=rank：pharmacophore 时用 build_pharmacophore 的产物",
+                },
+                "metric": {
+                    "type": "string",
+                    "description": "action=rank：similarity 用 ecfp4 / maccs / atompair；shape 用 shape_tanimoto / overlap",
+                },
+                "smarts": {
+                    "type": "string",
+                    "description": "action=rank：similarity 时的子结构查询；给了它就不再算相似度",
+                },
+                "cutoff": {
+                    "type": "number",
+                    "description": "action=rank：similarity 与 shape 的分数下限（0–1），默认 0",
+                },
+                "tolerance": {
+                    "type": "number",
+                    "description": "action=rank：pharmacophore 时距离直方图的档宽（埃），默认 1.5",
+                },
+                "top": {
+                    "type": "integer",
+                    "description": f"action=rank：最多保留多少条，默认 {DEFAULT_TOP}，上限 {MAX_TOP}",
+                },
+                "poses": {
+                    "type": "string",
+                    "description": "action=pick：对接产物 handle；给了才按位姿体积去重",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"action=pick：挑几个，默认 {DEFAULT_LIMIT}，上限 {MAX_LIMIT}",
+                },
+                "max_similarity": {
+                    "type": "number",
+                    "description": (
+                        f"action=pick：两两 ECFP4 Tanimoto 的上限，默认 {DEFAULT_MAX_SIMILARITY:g}；"
+                        "越小越严"
+                    ),
+                },
+                "per_scaffold": {
+                    "type": "integer",
+                    "description": f"action=pick：同一骨架最多几个，默认 {DEFAULT_PER_SCAFFOLD}",
+                },
+                "previous": {
+                    "type": "string",
+                    "description": "action=pick：上一轮的候选表或挑选结果；给了才算重合与新增骨架",
+                },
+                "name": {"type": "string", "description": "显示名，只影响产物目录名"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "source"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "pick":
+            return await PickDiverseTool().run(arguments)
+        if action != "rank":
+            return ToolResult(
+                output="action 只认 rank / pick：按相似性排序用 rank，挑彼此不像的一批用 pick。",
+                failed=True,
+            )
+        inner = dict(arguments)
+        inner["library"] = arguments.get("source")
+        return await RankLibraryTool().run(inner)
+
+
 def domain_tools() -> list[Tool]:
-    return [RankLibraryTool(), PickDiverseTool()]
+    return [ScreenTool()]
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -9,14 +9,14 @@ UniProt 回答「这是什么蛋白」，ChEMBL 回答「什么东西能结合�
 2. 现成的配体集 —— 已知活性分子本身就是一批配体，可以直接喂给对接工具。
 3. 结果校准 —— 带实测活性的分子是检验对接打分排序能力的唯一依据。
 
-`search_actives` 回答「这个靶点有哪些已知配体」，一次调用同时给出上面三样东西：
+`chembl(action=actives)` 回答「这个靶点有哪些已知配体」，一次调用同时给出上面三样东西：
 一行摘要、一个 `ligandset` 句柄、一份写盘的完整活性表。
 
-另一个工具 `search_analogs` 回答「还有什么东西长得像它」（新颖性检查与骨架跃迁）。
+同一个入口的 `action=analogs` 回答「还有什么东西长得像它」（新颖性检查与骨架跃迁）。
 
 **「这个分子是什么来头」不在本模块出工具**：那个问题要同时问两个库——PubChem 给身份
 与计算性质，ChEMBL 给成药状态、类药性与适应症——所以它归 `pubchem.py` 的
-`fetch_compound` 一个入口（见那里的合并说明）。本模块只提供两段库函数供它调用：
+`pubchem(action=identity)` 一个入口（见那里的合并说明）。本模块只提供两段库函数供它调用：
 `find_by_inchikey`（InChIKey → 编号，两个库之间唯一可靠的桥）与 `describe_molecule`
 （编号 → 画像文本 + meta）。原先这里是第三个工具 `describe_molecule`，2026-10 合并掉了：
 模型得先判断「手里是编号还是 SMILES」再挑工具，判错就是一次白跑。
@@ -75,7 +75,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_parts, fingerprint_text
+from vsagent.core.agent.state.ledger import (
+    LedgerError,
+    SessionLedger,
+    fingerprint_parts,
+    fingerprint_text,
+)
 from ..tools import Tool, ToolResult, ToolSpec
 from . import http
 from .uniprot import normalize_accession
@@ -470,7 +475,7 @@ def normalize_molecule_id(value: str) -> str:
     if not CHEMBL_ID_PATTERN.fullmatch(code):
         raise http.ToolError(
             f"{value!r} 不是 ChEMBL 分子编号。编号形如 CHEMBL939，"
-            "取自 search_actives / search_analogs 的结果；"
+            "取自 chembl 的 actives / analogs 结果；"
             "如果想按结构找，请直接给一段 SMILES"
         )
     return code
@@ -856,7 +861,7 @@ def describe_molecule(code: str, *, timeout: float = TIMEOUT) -> tuple[str, dict
     if not isinstance(record, Mapping) or not record.get("molecule_chembl_id"):
         raise http.ToolError(
             f"ChEMBL 里没有分子编号 {molecule_id}。"
-            "编号取自 search_actives / search_analogs 的输出，不要凭印象写一个"
+            "编号取自 chembl 的 actives / analogs 输出，不要凭印象写一个"
         )
     mechanisms, targets = _mechanisms(molecule_id, timeout=timeout)
     indications, indication_total = _indications(molecule_id, timeout=timeout)
@@ -1443,6 +1448,62 @@ def _entry_summary(
     )
 
 
+def _pocket_refs(pocket: Any, ledger: SessionLedger) -> set[str]:
+    """从口袋对象与其 pocket_intel 产物里收集已标到口袋的配体编号。
+
+    口袋层级不能靠猜：ChEMBL 的活性记录只到靶点，只有口袋情报里明确写出的
+    `ligand_ids` 才算有结构或位点支持。没有这一层映射时返回空集，调用方把
+    全部配体留在蛋白层级并标 `pocket_unassigned`。
+    """
+    ids: set[str] = set()
+    refs = getattr(pocket, "refs", ()) or ()
+    for ref in refs:
+        text = str(ref or "").strip()
+        upper = text.upper()
+        if upper.startswith("CHEMBL"):
+            ids.add(upper)
+            continue
+        if upper.startswith("CHEMBL:"):
+            ids.add(upper.split(":", 1)[1])
+            continue
+        if not text.startswith("artifact#"):
+            continue
+        try:
+            entry = ledger.get(text)
+            if str(entry.meta.get("kind") or "") != "pocket_intel":
+                continue
+            payload = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, LedgerError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        tail = str(getattr(pocket, "key", "") or "").rsplit(":", 1)[-1]
+        for section in ("retrieved", "prior"):
+            block = payload.get(section) or {}
+            for item in block.get("pockets") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                name = str(item.get("name") or "")
+                if name and tail and name != tail:
+                    continue
+                ids.update(
+                    str(value).upper()
+                    for value in item.get("ligand_ids") or []
+                    if str(value).strip()
+                )
+    return ids
+
+
+def _pocket_meta(pocket: Any, *, assigned: int, unassigned: int) -> dict[str, Any]:
+    return {
+        "scope": "pocket",
+        "pocket": str(getattr(pocket, "id", "") or ""),
+        "pocket_label": str(getattr(pocket, "label", "") or ""),
+        "pocket_assigned": assigned,
+        "pocket_unassigned": unassigned,
+    }
+
+
 def _entry_meta(
     *,
     accession: str,
@@ -1602,7 +1663,7 @@ def _render_analog_digest(
 
     lines.append(
         "  相似性只看结构，与活性无关——长得像不等于有活性，也不等于对这个靶点有活性。"
-        "要确认活性得看 search_actives 的结果，或对这些分子另做一轮活性检索"
+        "要确认活性得看 chembl(action=actives) 的结果，或对这些分子另做一轮活性检索"
     )
     lines.append(f"  {provenance}")
     return "\n".join(lines)
@@ -1857,7 +1918,7 @@ def activity_cache_path(
 ) -> Path:
     """这份条件对应的缓存文件。
 
-    **取数与登记必须走同一个函数**：`search_actives` 要把缓存文件登记成配体集，
+    **取数与登记必须走同一个函数**：`chembl(action=actives)` 要把缓存文件登记成配体集，
     自己再算一遍键的话，两处只要有一处把参数换了类型（`8` 与 `"8"` 在
     `fingerprint_parts` 里是两个不同的值），登记表就会指向一个不存在的路径。
     """
@@ -1995,9 +2056,12 @@ class SearchActivesTool(Tool):
         name="search_actives",
         description=(
             "这个靶点在 ChEMBL 里有哪些已知活性的化合物？\n"
-            "输入：accession 填 UniProt 编号；min_pchembl 是活性下限，排序与阈值都用 pChEMBL，不用原始浓度。\n"
-            "输出：配体集（可直接交给对接），附总记录数、命中数、最强活性与有没有上市药。\n"
+            "输入：accession 填 UniProt 编号；min_pchembl 是活性下限，排序与阈值都用 pChEMBL，不用原始浓度；"
+            "pocket 可选，填工作区里的口袋对象，用来把能对应到该口袋的配体单独分出来。\n"
+            "输出：配体集（可直接交给对接），附总记录数、命中数、最强活性与有没有上市药；"
+            "带 pocket 时另给口袋层级配体集与未能归入口袋的数量。\n"
             "边界：默认只取单一蛋白靶点、精确定量、置信度 8 以上的记录；到达上限时留下的是活性最强的那些；分页取数，单页约 5–11 秒。"
+            "ChEMBL 活性只到靶点层级，没有口袋映射的配体留在蛋白层级并标 pocket_unassigned。"
         ),
         parameters={
             "type": "object",
@@ -2026,12 +2090,17 @@ class SearchActivesTool(Tool):
                     "type": "boolean",
                     "description": "true 时忽略本地缓存重新下载",
                 },
+                "pocket": {
+                    "type": "string",
+                    "description": "可选，工作区里的口袋对象 ID，例如 pocket:target:P00533:ATP",
+                },
             },
             "required": ["accession"],
         },
     )
     primary_argument = "accession"
     context_argument = "ledger"
+    workspace_argument = "workspace"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -2053,6 +2122,35 @@ class SearchActivesTool(Tool):
         want = _as_int(arguments.get("max_rows"))
         want = 2000 if want is None else max(1, min(want, MAX_ROWS_LIMIT))
         refresh = bool(arguments.get("refresh"))
+
+        pocket_arg = str(arguments.get("pocket") or "").strip()
+        pocket = None
+        if pocket_arg:
+            workspace = arguments.get("workspace")
+            if workspace is None or not hasattr(workspace, "get"):
+                return ToolResult(
+                    output="内核装配问题：search_actives 带了 pocket 参数，但这次调用没有拿到科研工作区。",
+                    failed=True,
+                )
+            pocket = workspace.get(pocket_arg)
+            if pocket is None:
+                return ToolResult(
+                    output=(
+                        f"工作区里没有口袋对象 {pocket_arg}。先在 search_pocket_information "
+                        "里取得有结构或数据库位点支持的口袋，或直接从工作区清单里复制 ID。"
+                    ),
+                    failed=True,
+                )
+            if getattr(pocket, "kind", "") != "pocket":
+                return ToolResult(
+                    output=f"{pocket_arg} 是 {getattr(pocket, 'kind', '未知')} 对象，不是口袋。",
+                    failed=True,
+                )
+            if getattr(pocket, "status", "active") != "active":
+                return ToolResult(
+                    output=f"{pocket_arg} 已经停用，不能再作为活性配体的口袋层级。",
+                    failed=True,
+                )
 
         conditions = f"pChEMBL ≥ {floor:g}、{measure}、置信度 ≥ {confidence_floor}"
         path = activity_cache_path(
@@ -2080,6 +2178,24 @@ class SearchActivesTool(Tool):
                 failed=True,
             )
 
+        pocket_ids = _pocket_refs(pocket, ledger) if pocket is not None else set()
+        assigned = [
+            item
+            for item in snapshot.molecules
+            if str(item.get("molecule_chembl_id") or "").upper() in pocket_ids
+            or str(item.get("parent_molecule_chembl_id") or "").upper() in pocket_ids
+        ]
+        pocket_meta = (
+            {
+                "scope": "target",
+                "pocket": pocket_arg,
+                "pocket_assigned": len(assigned),
+                "pocket_unassigned": len(snapshot.molecules) - len(assigned),
+            }
+            if pocket is not None
+            else {}
+        )
+
         # 登记而不是每次新建：同一组条件被反复问是常态（问完有哪些分子，再问最强的几个），
         # 内容寻址之后「同一份东西」只该在登记表里出现一次。
         # include_archived 是必要的：配体集登记时会挂上当前受体作为父项，切换受体后会被
@@ -2097,15 +2213,98 @@ class SearchActivesTool(Tool):
                     path=path,
                     summary=_entry_summary(code, choice, snapshot.molecules),
                     fingerprint=snapshot.fingerprint,
-                    meta=_entry_meta(
-                        accession=code, choice=choice, snapshot=snapshot, path=path
-                    ),
+                    meta={
+                        **_entry_meta(
+                            accession=code, choice=choice, snapshot=snapshot, path=path
+                        ),
+                        **pocket_meta,
+                    },
                 )
                 registered = f"已登记 {entry.handle}"
                 handle = str(entry.handle)
         else:
             registered = "没有登记任何东西（可用分子为零）"
             handle = ""
+
+        pocket_handle = ""
+        pocket_note = ""
+        if pocket is not None:
+            if assigned:
+                slug = re.sub(r"[^0-9A-Za-z._-]+", "_", pocket_arg).strip("_") or "pocket"
+                subset_text = _render_csv(assigned)
+                subset_fp = fingerprint_text(subset_text)
+                subset_path = path.parent / f"{code}_actives_{slug}_{subset_fp[:8]}.csv"
+                try:
+                    _write_cache(
+                        subset_path,
+                        text=subset_text,
+                        fingerprint=subset_fp,
+                        meta={
+                            "accession": code,
+                            "scope": "pocket",
+                            "pocket": pocket_arg,
+                            "molecule_count": len(assigned),
+                            "retrieved_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+                        },
+                    )
+                except OSError as error:
+                    return ToolResult(
+                        output=(
+                            f"写盘口袋层级配体集 {_relative(subset_path)} 失败"
+                            f"（{type(error).__name__}：{error}）。蛋白层级已经登记，"
+                            "口袋层级需要独立文件，写不进去就不登记"
+                        ),
+                        failed=True,
+                    )
+                existing = ledger.find(
+                    kind="ligandset", fingerprint=subset_fp, include_archived=True
+                )
+                if existing:
+                    pocket_handle = str(existing[0].handle)
+                else:
+                    entry = ledger.add(
+                        "ligandset",
+                        path=subset_path,
+                        summary=(
+                            f"口袋层级活性配体 {len(assigned):,} 个 · "
+                            f"{getattr(pocket, 'label', '') or pocket_arg}"
+                        ),
+                        fingerprint=subset_fp,
+                        meta={
+                            **_entry_meta(
+                                accession=code,
+                                choice=choice,
+                                snapshot=_Snapshot(
+                                    molecules=assigned,
+                                    total_all=snapshot.total_all,
+                                    total_matched=snapshot.total_matched,
+                                    fetched=snapshot.fetched,
+                                    dropped=snapshot.dropped,
+                                    fingerprint=subset_fp,
+                                ),
+                                path=subset_path,
+                            ),
+                            **_pocket_meta(
+                                pocket,
+                                assigned=len(assigned),
+                                unassigned=len(snapshot.molecules) - len(assigned),
+                            ),
+                            "molecule_count": len(assigned),
+                            "records_merged": 0,
+                            "dropped": {},
+                        },
+                    )
+                    pocket_handle = str(entry.handle)
+                pocket_note = (
+                    f"\n  口袋层级：{len(assigned):,} 个配体有结构或数据库位点映射，"
+                    f"登记为 {pocket_handle}；其余 {len(snapshot.molecules) - len(assigned):,} 个"
+                    "留在蛋白层级（pocket_unassigned）。"
+                )
+            else:
+                pocket_note = (
+                    f"\n  口袋层级：没有任何配体能标到 {pocket_arg}，"
+                    f"全部 {len(snapshot.molecules):,} 个留在蛋白层级（pocket_unassigned）。"
+                )
 
         provenance = " · ".join(part for part in (origin, registered) if part)
         return ToolResult(
@@ -2115,7 +2314,8 @@ class SearchActivesTool(Tool):
                 snapshot=snapshot,
                 conditions=conditions,
                 provenance=provenance,
-            ),
+            )
+            + pocket_note,
             meta={
                 "accession": code,
                 "target_chembl_id": choice.chembl_id,
@@ -2123,6 +2323,8 @@ class SearchActivesTool(Tool):
                 "handle": handle,
                 "fingerprint": snapshot.fingerprint,
                 "file": str(path),
+                **pocket_meta,
+                "pocket_handle": pocket_handle,
             },
         )
 
@@ -2326,9 +2528,93 @@ class SearchAnalogsTool(Tool):
         )
 
 
+ACTIONS = ("actives", "analogs")
+
+
+class ChemblTool(Tool):
+    """按 action 分派已知活性与结构类似物检索。"""
+
+    spec = ToolSpec(
+        name="chembl",
+        description=(
+            "ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构相近的化合物？\n"
+            "输入：action=actives 填 accession，可选 min_pchembl、measure_types、"
+            "min_confidence、max_rows、refresh、pocket；action=analogs 填 query，"
+            "可选 min_similarity、max_rows、refresh。\n"
+            "输出：actives 给靶点层级配体集，带口袋时另给口袋层级；analogs 给按相似度排序的配体集。\n"
+            "边界：actives 只收单一蛋白靶点、精确定量与置信度足够的记录；"
+            "analogs 只看结构，与活性无关。两者都会登记配体集。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "actives 取靶点已知活性；analogs 按结构找类似物",
+                },
+                "accession": {
+                    "type": "string",
+                    "description": "action=actives：UniProt 编号，例如 P00533；来自 target_lookup",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "action=analogs：ChEMBL 分子编号（如 CHEMBL939）或一段 SMILES",
+                },
+                "min_pchembl": {
+                    "type": "number",
+                    "description": "action=actives：活性下限，越大越严；6≈1 μM、7≈100 nM、8≈10 nM（默认 6）",
+                },
+                "measure_types": {
+                    "type": "string",
+                    "description": "action=actives：定量测定类型，默认 IC50,Ki,Kd；加 EC50 是另一套量纲",
+                },
+                "min_confidence": {
+                    "type": "integer",
+                    "description": "action=actives：测定置信度下限，8 是直接测定（默认 8）",
+                },
+                "pocket": {
+                    "type": "string",
+                    "description": "action=actives：可选，工作区里的口袋对象 ID，用来分出能归入该口袋的配体",
+                },
+                "min_similarity": {
+                    "type": "integer",
+                    "description": "action=analogs：相似度下限，40–100 的整数（默认 85）",
+                },
+                "max_rows": {
+                    "type": "integer",
+                    "description": "最多取回多少条；actives 上限 5000，analogs 上限 1000",
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "true 时忽略本地缓存重新检索",
+                },
+            },
+            "required": ["action"],
+        },
+    )
+    primary_argument = "accession"
+    context_argument = "ledger"
+    workspace_argument = "workspace"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "actives":
+            result = await SearchActivesTool().run(arguments)
+        elif action == "analogs":
+            result = await SearchAnalogsTool().run(arguments)
+        else:
+            return ToolResult(
+                output="action 只认 actives / analogs：查靶点已知活性用 actives，按结构找类似物用 analogs。",
+                failed=True,
+            )
+        result.meta["action"] = action
+        return result
+
+
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具，按装配顺序。"""
-    return [SearchActivesTool(), SearchAnalogsTool()]
+    return [ChemblTool()]
 
 if __name__ == "__main__":
     from debug_tools import main

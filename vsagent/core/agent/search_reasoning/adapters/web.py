@@ -13,7 +13,7 @@ from .base import clip, evidence_id, meta_of, one, rank_score
 
 
 class WebAdapter:
-    names = ("search_web", "fetch_webpage")
+    names = ("web", "search_web", "fetch_webpage")
     source_type = "web"
 
     def convert(self, part: Any) -> list[SearchEvidence]:

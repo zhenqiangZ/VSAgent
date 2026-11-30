@@ -66,6 +66,7 @@ __all__ = [
     "CheckDruggabilityTool",
     "DiseaseTargetsTool",
     "OpenTargetsError",
+    "TargetProfileTool",
     "disease_targets",
     "domain_tools",
     "search_entity",
@@ -806,7 +807,7 @@ def _render_profile(profile: Profile) -> list[str]:
     else:
         lines.append(
             "化学探针：没有收录。这个靶点没有经过验证的阳性对照，对接结果没有基准可校——"
-            "只能拿已知活性分子（search_actives）当参照，或者只做相对排序、不判绝对好坏。"
+            "只能拿已知活性分子（chembl(action=actives)）当参照，或者只做相对排序、不判绝对好坏。"
         )
 
     lines.append("")
@@ -868,8 +869,8 @@ def _render_profile(profile: Profile) -> list[str]:
 
     lines.append("")
     lines.append(
-        "  下一步：要实验结构 → fetch_structure / fetch_alphafold；"
-        "要已知活性 → search_actives；要看某个病的其他靶点 → disease_targets。"
+        "  下一步：要实验结构 → load_structure(source=pdb) / load_structure(source=alphafold)；"
+        "要已知活性 → chembl(action=actives)；要看某个病的其他靶点 → target_profile 的 disease 参数。"
     )
     return lines
 
@@ -893,7 +894,7 @@ def _render_targets(profile: DiseaseProfile) -> list[str]:
     if profile.targets:
         lines.append(
             "  **分数是证据加权后的排序分，不是概率，也不跨疾病比较大小**。"
-            "要评估某个靶点能不能做，用 check_druggability。"
+            "要评估某个靶点能不能做，用 target_profile 的 target 参数。"
         )
     return lines
 
@@ -910,7 +911,7 @@ class CheckDruggabilityTool(Tool):
             "这个靶点值不值得做，有没有可用的阳性对照？\n"
             "输入：target 填基因名或 Ensembl 编号；disease_limit 与 drug_limit 控制关联疾病与临床分子的条数。\n"
             "输出：可成药性（小分子、抗体、PROTAC 三种模态的证据）、化学探针、已报告的安全性风险、临床分子与关联疾病。\n"
-            "边界：关联分是证据加权后的排序分，不是概率；同一天内重复查同一个靶点读本地缓存；这些证据都没有的孤儿靶点，对接结果没有基准。"
+            "边界：关联分是证据加权后的排序分，不是概率；同一天内重复查同一个靶点读本地缓存；这些证据都没有的孤儿靶点，对接结果没有基准。这是 target_profile 的 target 方向。"
         ),
         parameters={
             "type": "object",
@@ -990,7 +991,7 @@ class DiseaseTargetsTool(Tool):
             "手上只有一个疾病时，哪些靶点值得先做？\n"
             "输入：disease 填疾病名或 EFO / MONDO 编号；limit 控制返回条数。\n"
             "输出：关联靶点及证据分解（临床、遗传、通路、文献、体细胞突变）。\n"
-            "边界：分数高的不等于好做，可能既没有结构也没有口袋，挑中之后用 check_druggability 复核；同一天内重复查读本地缓存。"
+            "边界：分数高的不等于好做，可能既没有结构也没有口袋，挑中之后用 target_profile 的 target 参数复核；同一天内重复查读本地缓存。这是 target_profile 的 disease 方向。"
         ),
         parameters={
             "type": "object",
@@ -1056,9 +1057,69 @@ def _clamp(value: Any, default: int, maximum: int) -> int | None:
     return max(1, min(number, maximum))
 
 
+class TargetProfileTool(Tool):
+    """靶点档案与疾病反查。target 与 disease 二选一。"""
+
+    spec = ToolSpec(
+        name="target_profile",
+        description=(
+            "这个靶点值不值得做，或者这个疾病有哪些候选靶点？\n"
+            "输入：target 与 disease 二选一。target 填基因名或 Ensembl 编号，"
+            "可选 disease_limit、drug_limit；disease 填疾病名或 EFO / MONDO 编号，可选 limit。\n"
+            "输出：target 方向给可成药性、化学探针、安全性、临床分子与关联疾病；"
+            "disease 方向给关联靶点及证据分解。\n"
+            "边界：关联分是证据加权后的排序分，不是概率；孤儿靶点上可成药性证据缺失，"
+            "对接结果没有基准；同一天内重复查读本地缓存。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "基因符号（EGFR）、蛋白名或 Ensembl 编号（ENSG00000146648）",
+                },
+                "disease": {
+                    "type": "string",
+                    "description": "疾病名（英文，如 lung adenocarcinoma）或编号（MONDO_0005061）",
+                },
+                "disease_limit": {
+                    "type": "integer",
+                    "description": f"target 方向列几条关联疾病，默认 {DEFAULT_DISEASE_LIMIT}，上限 {MAX_DISEASE_LIMIT}",
+                },
+                "drug_limit": {
+                    "type": "integer",
+                    "description": f"target 方向列几个临床分子，默认 {DEFAULT_DRUG_LIMIT}，上限 {MAX_DRUG_LIMIT}",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"disease 方向列几个靶点，默认 {DEFAULT_ASSOC_LIMIT}，上限 {MAX_ASSOC_LIMIT}",
+                },
+            },
+        },
+    )
+    primary_argument = "target"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        target = str(arguments.get("target") or "").strip()
+        disease = str(arguments.get("disease") or "").strip()
+        if target and disease:
+            return ToolResult(
+                output="target 与 disease 只能给一个：查靶点档案用 target，疾病反查用 disease。",
+                failed=True,
+            )
+        if target:
+            return await CheckDruggabilityTool().run(arguments)
+        if disease:
+            return await DiseaseTargetsTool().run(arguments)
+        return ToolResult(
+            output="target 与 disease 至少给一个：查靶点档案填 target，疾病反查填 disease。",
+            failed=True,
+        )
+
+
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
-    return [CheckDruggabilityTool(), DiseaseTargetsTool()]
+    return [TargetProfileTool()]
 
 
 if __name__ == "__main__":

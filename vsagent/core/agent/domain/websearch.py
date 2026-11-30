@@ -44,6 +44,7 @@ __all__ = [
     "FetchWebpageTool",
     "SearchWebTool",
     "WebHit",
+    "WebTool",
     "domain_tools",
 ]
 
@@ -280,7 +281,7 @@ def _status_text(error: http.ResponseError) -> str:
             "它可能只有模型权限、没有 /tools 权限。三条路：\n"
             f"  1. 换一把能调 /v1/tools/* 的 key，写进 {search_config.SEARCH_ENV_KEY}；\n"
             "  2. 在应用里用 /model 重新填 key（仅当地址是 api.deepseek.com 时会复用）；\n"
-            "  3. 不联网：search_literature 查 PubMed，或检索本地语料。"
+            "  3. 不联网：literature action=search 查 PubMed，或用 corpus action=search 检索本地语料。"
         )
     if code == 402:
         return "搜索账号余额不足（HTTP 402）。重试没有用，先充值；本地已有的语料照旧可查。"
@@ -309,7 +310,7 @@ class SearchWebTool(Tool):
             "网上有没有关于这个问题的资料？\n"
             "输入：query 最长 128 个字符，支持 site:、-site:、精确短语、after:、before:、lang:；count 控制条数。\n"
             "输出：每条给引用号（web#…）、标题、站点、日期、权威度与 400 字摘要，结果自动存进本地语料。\n"
-            "边界：计费，5 元 / 1000 次成功请求；先查 search_corpus，本地已有同样的 query 再搜不花钱；命中 0 条不是失败，换个说法再试。"
+            "边界：计费，5 元 / 1000 次成功请求；先查 corpus action=search，本地已有同样的 query 再搜不花钱；命中 0 条不是失败，换个说法再试。"
         ),
         parameters={
             "type": "object",
@@ -440,7 +441,7 @@ class FetchWebpageTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "http / https 网页地址（通常来自 search_web 的返回）"},
+                "url": {"type": "string", "description": "http / https 网页地址（通常来自 web action=search 的返回）"},
                 "max_chars": {
                     "type": "integer",
                     "description": (
@@ -497,7 +498,7 @@ class FetchWebpageTool(Tool):
                 "抓取",
                 f"{normalized} 没抓到：抓取后端回了 404（{error}）。"
                 "**这不等于页面不存在**——可能是站点拒绝抓取、后端取不到，"
-                "或后端不认识这个地址。换一个来源，或先用 search_web 看看有没有别的页面。",
+                "或后端不认识这个地址。换一个来源，或先用 web action=search 看看有没有别的页面。",
             )
         except http.ResponseError as error:
             return _failed("抓取", _status_text(error))
@@ -569,7 +570,7 @@ def _render_plain(query: str, hits: list[WebHit], *, total: int, cached: bool) -
     lines = [
         head,
         "（这次**没有入库**：`corpus.toml` 的 `index_web` 关着，结果只能现看，"
-        "不能引用、也不会被 search_corpus 检索到。）",
+        "不能引用、也不会被 corpus action=search 检索到。）",
     ]
     for hit in hits:
         lines.append(f"  {hit.title or hit.url}")
@@ -612,10 +613,10 @@ def _render_search(
     if len(pages) > len(visible):
         lines.append(
             f"（另有 {len(pages) - len(visible)} 条也已存入本地语料，调大 count 可以看到；"
-            "它们同样能用 search_corpus 检索到）"
+            "它们同样能用 corpus action=search 检索到）"
         )
     lines.append(
-        f"以上 {len(pages)} 条都已存进本地语料（引用号如上）。要读全文用 fetch_webpage，"
+        f"以上 {len(pages)} 条都已存进本地语料（引用号如上）。要读全文用 web action=fetch，"
         "之后同一个 query 再搜不花钱。"
     )
     return "\n".join(lines)
@@ -660,9 +661,76 @@ def _snippet(text: str, limit: int) -> str:
     return flat[:limit] + ("…" if len(flat) > limit else "")
 
 
+ACTIONS = ("search", "fetch")
+
+
+class WebTool(Tool):
+    """联网搜索与单页抓取。按 action 分派，两条路都会写本地语料。"""
+
+    spec = ToolSpec(
+        name="web",
+        description=(
+            "网上有没有关于这个问题的资料，某个网页的正文又写了什么？\n"
+            "输入：action=search 填 query（可选 count、refresh）；"
+            "action=fetch 填 url（可选 max_chars、refresh）。\n"
+            "输出：search 给引用号、标题、站点、日期与摘要；fetch 给正文并存成全文源。\n"
+            "边界：计费，5 元 / 1000 次成功请求；先查 corpus action=search，"
+            "本地已有同样的 query 再搜不花钱；命中 0 条不是失败。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": list(ACTIONS),
+                    "description": "search 联网检索；fetch 抓单个网页正文",
+                },
+                "query": {
+                    "type": "string",
+                    "description": f"action=search：搜索词，1～{MAX_QUERY_CHARS} 个字符",
+                },
+                "count": {
+                    "type": "integer",
+                    "description": f"action=search：列几条，默认 {DEFAULT_RESULTS}，最多 {MAX_RESULTS}",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "action=fetch：http / https 网页地址，通常来自 search 的返回",
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": (
+                        f"action=fetch：这次返回多少字，默认 {DEFAULT_PAGE_CHARS}，"
+                        f"夹取到 {MIN_PAGE_CHARS}～{MAX_PAGE_CHARS}"
+                    ),
+                },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "true 时忽略本地档案重新联网，会再付一次费",
+                },
+            },
+            "required": ["action"],
+        },
+    )
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action == "search":
+            result = await SearchWebTool().run(arguments)
+        elif action == "fetch":
+            result = await FetchWebpageTool().run(arguments)
+        else:
+            return ToolResult(
+                output="action 只认 search / fetch：联网检索用 search，抓单页用 fetch。",
+                failed=True,
+            )
+        result.meta["action"] = action
+        return result
+
+
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。顺序即请求体里的顺序：先搜，再抓。"""
-    return [SearchWebTool(), FetchWebpageTool()]
+    return [WebTool()]
 
 
 if __name__ == "__main__":

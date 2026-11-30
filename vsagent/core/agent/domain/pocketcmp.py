@@ -194,32 +194,55 @@ def _coordinate(ledger: SessionLedger, raw: str, parameter: str) -> tuple[Any, P
 # compare_pockets
 # ---------------------------------------------------------------------------
 class ComparePocketsTool(Tool):
-    """同一处口袋在两个受体里的逐残基差异。"""
+    """按 mode 比较两个口袋，或按局部序列找相似口袋。"""
 
     spec = ToolSpec(
         name="compare_pockets",
         description=(
-            "本靶的口袋与抗靶的同名口袋差在哪几个残基？\n"
-            "输入：target 与 anti 填靶点编号；pocket 给 define_pocket 的产物，或直接用 residues 写残基（A:745,A:788）。\n"
-            "输出：只报口袋中心 8 埃以内的残基，逐条写明抗靶那边更大还是更小、性质变了没有。\n"
-            "边界：两个靶点的对接分数不能互相比较，蛋白不同、没有共同零点；选择性只能从实测活性算。"
+            "两个口袋差在哪几个残基，或者本靶没有配体时哪个邻近受体的口袋最像？\n"
+            "输入：mode=anti 填 target 与 anti（受体 handle），pocket 给 define_pocket 的产物，"
+            "或用 residues 写残基（A:745,A:788），可选 radius；"
+            "mode=similar 填 accession（UniProt 编号）与 candidates（至多 8 个，逗号分隔），"
+            "residues 或 pocket 定窗口，可选 window、actives。\n"
+            "输出：anti 只报口袋中心 8 埃以内的残基，逐条写明抗靶那边更大还是更小、性质变了没有；"
+            "similar 按口袋窗口的局部序列相似度排序，各带活性条数并给一个推荐。\n"
+            "边界：两个靶点的对接分数不能互相比较，蛋白不同、没有共同零点；"
+            "相似度高不等于活性多，借来的配体排序误差更大。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "本靶的受体 handle"},
-                "anti": {"type": "string", "description": "抗靶的受体 handle"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["anti", "similar"],
+                    "description": "anti 比同靶与抗靶的口袋；similar 找局部序列相似的口袋",
+                },
+                "target": {"type": "string", "description": "mode=anti 时必填：本靶的受体 handle"},
+                "anti": {"type": "string", "description": "mode=anti 时必填：抗靶的受体 handle"},
                 "pocket": {"type": "string", "description": "口袋 handle；与 residues 二选一"},
                 "residues": {
                     "type": "string",
-                    "description": "本靶的残基清单，如 `A:745,A:788`；与 pocket 二选一",
+                    "description": "mode=anti 填本靶残基（A:745,A:788）；mode=similar 填 UniProt 编号（741,745,788）",
                 },
                 "radius": {
                     "type": "number",
-                    "description": f"只比口袋中心这么远以内的残基（默认 {COMPARE_RADIUS:g}）",
+                    "description": f"mode=anti：只比口袋中心这么远以内的残基（默认 {COMPARE_RADIUS:g}）",
+                },
+                "accession": {"type": "string", "description": "mode=similar 时必填：本靶的 UniProt 编号"},
+                "candidates": {
+                    "type": "string",
+                    "description": "mode=similar 时必填：候选受体的 UniProt 编号，逗号分隔，至多 8 个",
+                },
+                "window": {
+                    "type": "integer",
+                    "description": f"mode=similar：窗口在两端各多取几个残基（默认 {WINDOW}）",
+                },
+                "actives": {
+                    "type": "boolean",
+                    "description": "mode=similar：是否查每个候选的活性条数（默认查）",
                 },
             },
-            "required": ["target", "anti"],
+            "required": ["mode"],
             "additionalProperties": False,
         },
     )
@@ -227,10 +250,18 @@ class ComparePocketsTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        mode = str(arguments.get("mode") or "").strip().lower()
+        if mode == "similar":
+            return await SimilarPocketsTool().run(arguments)
+        if mode != "anti":
+            return ToolResult(
+                output="mode 只认 anti / similar：比同靶与抗靶的口袋用 anti，找局部序列相似的口袋用 similar。",
+                failed=True,
+            )
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
-                output="内核装配问题：compare_pockets 需要一个会话登记表，但这次调用没有拿到。",
+                output="内核装配问题：compare_pockets(mode=anti) 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
         try:
@@ -434,7 +465,7 @@ def _number(raw: Any, default: float, parameter: str) -> float:
 
 
 # ---------------------------------------------------------------------------
-# similar_pockets
+# compare_pockets(mode=similar)
 # ---------------------------------------------------------------------------
 class SimilarPocketsTool(Tool):
     """按口袋窗口的局部序列相似性给候选受体排序，并给出各自的活性条数。"""
@@ -483,7 +514,7 @@ class SimilarPocketsTool(Tool):
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
-                output="内核装配问题：similar_pockets 需要一个会话登记表，但这次调用没有拿到。",
+                output="内核装配问题：compare_pockets(mode=similar) 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
         try:
@@ -591,8 +622,9 @@ class SimilarPocketsTool(Tool):
         if not usable:
             lines.append("候选里没有一个到 20 条活性：参考集不足，结论里要写明这一条。")
         lines.append(
-            f"借它的配体：search_actives(accession=\"{chosen[1]}\")；"
-            "之后 build_reference_set → rank_library(method=similarity) → pick_diverse(limit=20)。"
+            f"借它的配体：chembl(action=actives, accession=\"{chosen[1]}\")；"
+            "之后 build_reference_set → screen(action=rank, method=similarity) → "
+            "screen(action=pick, limit=20)。"
         )
         return ToolResult(
             output="\n".join(lines),
@@ -744,7 +776,7 @@ def _active_count(code: str) -> int | None:
 
 
 def domain_tools() -> list[Tool]:
-    return [ComparePocketsTool(), SimilarPocketsTool()]
+    return [ComparePocketsTool()]
 
 
 if __name__ == "__main__":  # pragma: no cover

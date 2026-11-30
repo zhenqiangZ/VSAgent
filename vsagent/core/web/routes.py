@@ -65,6 +65,18 @@ READ_STABLE_GAP = 0.002
 READ_DEADLINE = 1.5
 READ_POLL_DELAY = 0.01
 
+STATE_CACHE_LIMIT = 4
+"""最多记住几份解析过的状态。
+
+历史页打开时会同时取十几个主题的正文，每个请求都重新解析二十多 MB 的状态
+文件，几份并发就把彼此排在 GIL 后面。按文件签名缓存之后，同一版状态只解析
+一次；换名写出会换编号，下一次请求自然读到新的一份。
+"""
+
+_STATE_CACHE_LOCK = threading.Lock()
+_STATE_CACHE: dict[Path, tuple[tuple[int, int, int, int], SessionManager]] = {}
+_STATE_LOAD_LOCKS: dict[Path, threading.Lock] = {}
+
 TEXT_SUFFIXES = (".js", ".json", ".css", ".html", ".svg", ".map")
 
 REQUEST_HEADER = "X-VSA-Request"
@@ -152,29 +164,91 @@ def read_settled(state_path: Path) -> SessionManager | None:
     return manager
 
 
+def _state_signature(state_path: Path) -> tuple[int, int, int, int]:
+    """这一版状态的便宜标识。换名写出会换 inode，直接重写会换修改时间。"""
+    info = state_path.stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _state_load_lock(state_path: Path) -> threading.Lock:
+    """同一份状态的读取串行执行，别的状态不受影响。"""
+    with _STATE_CACHE_LOCK:
+        lock = _STATE_LOAD_LOCKS.get(state_path)
+        if lock is None:
+            lock = threading.Lock()
+            _STATE_LOAD_LOCKS[state_path] = lock
+        return lock
+
+
+def _cached_manager(
+    state_path: Path, signature: tuple[int, int, int, int]
+) -> SessionManager | None:
+    with _STATE_CACHE_LOCK:
+        cached = _STATE_CACHE.get(state_path)
+        if cached is None or cached[0] != signature:
+            return None
+        return cached[1]
+
+
+def _remember_manager(
+    state_path: Path, signature: tuple[int, int, int, int], manager: SessionManager
+) -> None:
+    with _STATE_CACHE_LOCK:
+        if state_path not in _STATE_CACHE and len(_STATE_CACHE) >= STATE_CACHE_LIMIT:
+            _STATE_CACHE.pop(next(iter(_STATE_CACHE)))
+        _STATE_CACHE[state_path] = (signature, manager)
+
+
 def load_manager(state_path: Path) -> SessionManager:
     """读取状态文件，碰到写了一半的内容时重试。
 
     文件正被写入时不读，等它安静 READ_QUIET_GAP 这么久再读，这样不会把
     写了一半的内容当成完整结果。到 READ_DEADLINE 还没拿到稳定内容就报错。
+    读到的那一份按文件签名记住：并发请求不会再各解析一遍大状态文件。
     """
+    state_path = Path(state_path).resolve()
+    try:
+        signature = _state_signature(state_path)
+    except OSError:
+        signature = None
+    if signature is not None:
+        cached = _cached_manager(state_path, signature)
+        if cached is not None:
+            return cached
+
+    with _state_load_lock(state_path):
+        return _load_manager_locked(state_path)
+
+
+def _load_manager_locked(state_path: Path) -> SessionManager:
     deadline = time.monotonic() + READ_DEADLINE
-    last_mtime: int | None = None
+    last_signature: tuple[int, int, int, int] | None = None
     settled_at = time.monotonic()
     note = "状态文件不可读"
 
     while True:
         try:
-            stamp = state_path.stat().st_mtime_ns
+            signature = _state_signature(state_path)
         except OSError:
             note = "状态文件不可读"
         else:
-            if stamp != last_mtime:
-                last_mtime = stamp
+            cached = _cached_manager(state_path, signature)
+            if cached is not None:
+                return cached
+            if signature != last_signature:
+                last_signature = signature
                 settled_at = time.monotonic()
             elif time.monotonic() - settled_at >= READ_QUIET_GAP:
                 manager = read_settled(state_path)
                 if manager is not None:
+                    # 读完到记住之间文件若又被换掉，这份内容已经过时，不记；
+                    # 下一次请求按新签名重新读。
+                    try:
+                        current = _state_signature(state_path)
+                    except OSError:
+                        current = None
+                    if current == signature:
+                        _remember_manager(state_path, signature, manager)
                     return manager
                 note = "读到的内容不完整"
                 settled_at = time.monotonic()
@@ -202,6 +276,7 @@ def part_json(part) -> dict:
         "toolStatus": part.tool_status.value if part.tool_status else "",
         "toolInput": part.tool_input,
         "toolOutput": part.tool_output,
+        "toolFailure": part.tool_failure,
         # SAR 过程行可能带一段展开正文（先验答案）。其余类型的这一段是空串。
         "detail": str((part.tool_meta or {}).get("detail") or ""),
         "filePath": part.file_path,

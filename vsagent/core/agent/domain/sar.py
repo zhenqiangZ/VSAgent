@@ -96,7 +96,7 @@ def _candidate_rows(entry: Any) -> tuple[list[dict[str, Any]], str, bool]:
 def _ligandset_rows(entry: Any) -> list[dict[str, Any]]:
     """配体集 → `[{id,name,smiles,score}]`，`score` 取这一行的 **pChEMBL**。
 
-    原先这里把 `score` 固定写成 0.0，理由是「配体集没有分数」。但 `search_actives`
+    原先这里把 `score` 固定写成 0.0，理由是「配体集没有分数」。但 `chembl(action=actives)`
     与 `build_reference_set` 的产物每一行都带 `pchembl_value`，扔掉它之后
     `matched_pairs` 从配体集取对子时两侧都是 0，活性差恒为 0，全被 `min_delta`
     滤掉——返回「没有对子」，看上去像这个库没有匹配对，实际是活性列被扔了。
@@ -131,7 +131,7 @@ def _ligand_table(entry: Any) -> list[dict[str, str]]:
     """配体集的原始行。两种布局：产物目录里的 `ligands.csv`，或直接是 CSV 文件。
 
     **按列名读，不按列位置**：`import_ligandset` 写的是 `id` / `name`，
-    `search_actives` 写的是 `molecule_chembl_id` / `molecule_pref_name`，
+    `chembl(action=actives)` 写的是 `molecule_chembl_id` / `molecule_pref_name`，
     两套名字在 `_ligandset_rows` 里各自认。
     """
     path = Path(str(getattr(entry, "path", "") or ""))
@@ -270,7 +270,7 @@ def _render_scaffolds(handle: str, groups: Sequence[dict[str, Any]],
             f"  {index}. {label}  ×{group['size']}  代表 {group['representative']['id']}"
         )
     lines.append(f"产物目录：{target}")
-    lines.append("下一步：enumerate_analogs(scaffold=..., group=...) 用这些骨架生成新分子。")
+    lines.append("下一步：sar(action=enumerate, scaffold=..., group=...) 用这些骨架生成新分子。")
     return "\n".join(lines)
 
 
@@ -296,7 +296,7 @@ class ScaffoldAnalysisTool(Tool):
             "输入：source 填候选表或配体集；mode 选 groups（默认，按 Murcko 骨架分组）"
             "或 mcs（最大共同子结构，先组内、再跨组）。\n"
             "输出：groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因。\n"
-            "边界：这是二维骨架，三维形状用 analyze_pose；无环分子单独归到 acyclic，"
+            "边界：这是二维骨架，三维形状用 pose(action=contacts)；无环分子单独归到 acyclic，"
             "不混进别的组。"
         ),
         parameters={
@@ -619,8 +619,8 @@ class CommonFeaturesTool(Tool):
             "组内算一次、跨组再算一次，回答「这批 hit 的共同骨架是什么」。"
             + CHEM_TOOL_DESCRIPTION_NOTE
             + "\n"
-            "这是**二维**共同子结构，不是三维形状：形状与位姿的共性用 `analyze_pose` "
-            "与 `alternative_poses`。\n"
+            "这是**二维**共同子结构，不是三维形状：形状与位姿的共性用 "
+            "`pose(action=contacts)` 与 `pose(action=alternatives)`。\n"
             "覆盖不到的分子要列出来并写原因（无环、解析失败）——只报覆盖数会把"
             "「这批其实分成两半」读成「它们都一样」。"
         ),
@@ -1749,9 +1749,104 @@ class RecordAssayTool(Tool):
         )
 
 
+class SarTool(Tool):
+    """按 action 分派骨架分组、共同子结构、匹配分子对与类似物枚举。"""
+
+    spec = ToolSpec(
+        name="sar",
+        description=(
+            "这批分子能分成哪些骨架组、共有的子结构是什么，哪些只差一处基团，或者这个骨架还能怎么改？\n"
+            "输入：action=groups 填 source（候选表或配体集），可选 level、min_size；"
+            "action=mcs 填 source，可选 min_atoms、timeout；"
+            "action=pairs 填 source（带分数的候选表），可选 max_cut、min_delta；"
+            "action=enumerate 填 scaffold（groups 的产物）与 group，可选 max、max_mw、max_logp。\n"
+            "输出：groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因；"
+            "pairs 给匹配分子对与两侧分数差；enumerate 给新配体集，可直接进 prepare_ligands。\n"
+            "边界：这是二维骨架，三维形状用 pose；pairs 只做单侧切分；"
+            "枚举出来的分子没有算过活性，只是结构上成立。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["groups", "mcs", "pairs", "enumerate"],
+                    "description": "groups 骨架分组；mcs 共同子结构；pairs 匹配分子对；enumerate 枚举类似物",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "groups / mcs / pairs 的输入：候选表或配体集 handle",
+                },
+                "level": {
+                    "type": "string",
+                    "description": "action=groups：murcko（默认，保留元素）/ generic（杂原子抹成碳）",
+                },
+                "min_size": {
+                    "type": "integer",
+                    "description": "action=groups：小于它的组不单列，默认 2",
+                },
+                "min_atoms": {
+                    "type": "integer",
+                    "description": f"action=mcs：共同子结构至少几个原子，默认 {DEFAULT_MCS_ATOMS}",
+                },
+                "timeout": {
+                    "type": "integer",
+                    "description": f"action=mcs：每次最多算几秒，默认 {DEFAULT_MCS_TIMEOUT}",
+                },
+                "max_cut": {
+                    "type": "integer",
+                    "description": "action=pairs：单侧最多切几个键，默认 10（切得越多越慢）",
+                },
+                "min_delta": {
+                    "type": "number",
+                    "description": "action=pairs：分数变化下限，默认 0.5",
+                },
+                "scaffold": {
+                    "type": "string",
+                    "description": "action=enumerate：groups 的产物 handle",
+                },
+                "group": {
+                    "type": "integer",
+                    "description": "action=enumerate：用第几组（从 1 开始，对应 groups 返回的序号）",
+                },
+                "max": {
+                    "type": "integer",
+                    "description": f"action=enumerate：最多生成多少，默认 200，上限 {MAX_ANALOGS}",
+                },
+                "max_mw": {"type": "number", "description": "action=enumerate：分子量上限；不给则不筛"},
+                "max_logp": {"type": "number", "description": "action=enumerate：logP 上限；不给则不筛"},
+                "top": {
+                    "type": "integer",
+                    "description": f"groups 默认 20、mcs 默认 10、pairs 默认 50，上限 {MAX_TOP}",
+                },
+                "name": {"type": "string", "description": "显示名，只影响产物目录名"},
+            },
+            "required": ["action"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "source"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        action = str(arguments.get("action") or "").strip().lower()
+        if action in ("groups", "mcs"):
+            inner = dict(arguments)
+            inner["mode"] = action
+            return await ScaffoldAnalysisTool().run(inner)
+        if action == "pairs":
+            return await MatchedPairsTool().run(arguments)
+        if action == "enumerate":
+            return await EnumerateAnalogsTool().run(arguments)
+        return ToolResult(
+            output="action 只认 groups / mcs / pairs / enumerate：分组用 groups，共同子结构用 mcs，"
+            "只差一处基团用 pairs，枚举新分子用 enumerate。",
+            failed=True,
+        )
+
+
 def domain_tools() -> list[Tool]:
-    return [ScaffoldAnalysisTool(), MatchedPairsTool(),
-            EnumerateAnalogsTool(), RecordAssayTool()]
+    return [SarTool(), RecordAssayTool()]
 
 
 if __name__ == "__main__":  # pragma: no cover

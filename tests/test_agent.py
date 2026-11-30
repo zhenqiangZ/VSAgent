@@ -44,7 +44,12 @@ from vsagent.core.agent.execution.hooks import (  # noqa: E402
 )
 from vsagent.core.agent.execution.host import AgentHost
 from vsagent.core.agent.execution.loop import (  # noqa: E402
+    EXIT_EXHAUSTED,
+    EXIT_IDLE,
+    EXIT_TOOL_FAILED,
     EXIT_TOPIC_FULL,
+    IDLE_EXIT,
+    MAX_FAILED_STREAK,
     MAX_RETRIES,
     MAX_STOP_RETRIES,
     ROOT_CLOSING,
@@ -192,6 +197,8 @@ from vsagent.core.agent.tools import (  # noqa: E402
     BatchFailure,
     BatchOutcome,
     BashTool,
+    DependencyError,
+    FailureKind,
     GrepTool,
     PatchTool,
     ReadTool,
@@ -1635,28 +1642,29 @@ def check_permission() -> None:
     )
 
     # ---- 计费配额：前 10 次放行，第 11 次起每次都问 ----
-    # 两个联网工具用真的（配额是照着工具名判的，名字写错就等于没拦）。
+    # 联网工具用真的（配额是照着工具名判的，名字写错就等于没拦）。
     from vsagent.core.agent.domain import websearch as websearch_module
 
     for tool in websearch_module.domain_tools():
         registry.register(tool)
     quota = PermissionPolicy()
     for index in range(BILLED_ASK_AFTER):
-        decision = judge(quota, "search_web", {"query": f"q{index}"})
+        decision = judge(quota, "web", {"action": "search", "query": f"q{index}"})
         check(
             decision.verdict is Verdict.ALLOW,
             f"配额内的第 {index + 1} 次直接放行：{decision.note()}",
         )
-        quota.note_tool_run("search_web")
+        quota.note_tool_run("web")
     check(quota.billed_runs == BILLED_ASK_AFTER, f"计数按执行次数走：{quota.billed_runs}")
-    over = judge(quota, "search_web", {"query": "q-over"})
+    over = judge(quota, "web", {"action": "search", "query": "q-over"})
     check(
         over.verdict is Verdict.ASK and "计费" in over.reason,
         f"第 {BILLED_ASK_AFTER + 1} 次开始问，理由说的是钱：{over.reason}",
     )
     check(
-        judge(quota, "fetch_webpage", {"url": "https://example.com"}).verdict is Verdict.ASK,
-        "抓取与搜索共用一个配额（两种都按次计费）",
+        judge(quota, "web", {"action": "fetch", "url": "https://example.com"}).verdict
+        is Verdict.ASK,
+        "抓取与搜索共用一个配额（同一个联网工具，两种动作都按次计费）",
     )
     check(
         judge(quota, "read", {"path": "a.py"}).verdict is Verdict.ALLOW,
@@ -1665,7 +1673,7 @@ def check_permission() -> None:
     # 被拒的那一次不算：`check` 只判定，计数由循环层在执行前调 `note_tool_run`。
     before = quota.billed_runs
     check(
-        judge(quota, "search_web", {"query": "q-denied"}).verdict is Verdict.ASK,
+        judge(quota, "web", {"action": "search", "query": "q-denied"}).verdict is Verdict.ASK,
         "再判定一次仍然是问（没有「问过一次就放行」）",
     )
     check(
@@ -1675,13 +1683,13 @@ def check_permission() -> None:
     # 按过 a 之后计费配额也一并跳过：a 的语义是本会话不再询问。
     quota.allow_all()
     check(
-        judge(quota, "search_web", {"query": "q-all"}).verdict is Verdict.ALLOW,
+        judge(quota, "web", {"action": "search", "query": "q-all"}).verdict is Verdict.ALLOW,
         "全放行之后计费工具不再问",
     )
     quota.clear_session()
     check(quota.billed_runs == 0, "换会话把配额清零")
     check(
-        judge(quota, "search_web", {"query": "q-new"}).verdict is Verdict.ALLOW,
+        judge(quota, "web", {"action": "search", "query": "q-new"}).verdict is Verdict.ALLOW,
         "新会话重新从零计",
     )
 
@@ -2019,7 +2027,7 @@ def check_disabled_tools() -> None:
         live.register(tool)
     check(live.get("search_pdb") is None, "配置里关掉的领域工具，装配时真没进来")
     check(
-        live.get("search_literature") is not None and live.get("dock") is not None,
+        live.get("literature") is not None and live.get("dock") is not None,
         "没在配置里点名的工具照旧装上",
     )
     check(
@@ -2630,7 +2638,7 @@ def check_config_migrate() -> None:
     content = (
         "[tools]\n"
         "search_pdb = false\n"
-        "search_literature = false\n"
+        "literature = false\n"
         "switch_receptor = false\n"
     )
 
@@ -2709,7 +2717,7 @@ def check_config_migrate() -> None:
             )
             disabled, source = load_tool_switches(elsewhere)
             check(
-                {"search_pdb", "search_literature", "switch_receptor"} <= set(disabled),
+                {"search_pdb", "literature", "switch_receptor"} <= set(disabled),
                 f"迁移后读到了被关掉的三个工具：{sorted(disabled)}",
             )
             check(
@@ -3921,12 +3929,75 @@ async def check_loop(server: FakeModelServer) -> None:
     await check_effort(server, loop, recorder)
     await check_identity(server, loop, recorder)
     await check_step_limit(server)
+    await check_idle(server)
     await check_closing_gate(server)
     await check_wrap_up_fallbacks(server)
     await check_run_bash(server, loop, recorder)
     await check_sampling(server)
     await check_switch_model(server)
     await check_compact(server)
+
+
+async def check_idle(server: FakeModelServer) -> None:
+    """根会话反复查询没有新产物时先收束再停下；子会话不受影响。
+
+    `bash` 每次都成功、只是没有 handle 回来：失败计数永远不动，旧逻辑会一路
+    查到步数用满。子会话的整个任务就是连续查询，同样的判据会把它误伤。
+    """
+    bus = EventBus()
+    registry = ToolRegistry()
+    registry.register(BashTool(cwd=WORKSPACE_FIXTURE, timeout=30))
+    loop = build_loop(server, bus, registry)
+
+    def look(index: int) -> Reply:
+        return Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id=f"idle{index}",
+                            name="bash",
+                            arguments=json.dumps({"command": "echo 查询"}),
+                        )
+                    ]
+                ),
+                usage_chunk(1, 1),
+            ]
+        )
+
+    server.clear()
+    server.script(
+        *[look(index) for index in range(IDLE_EXIT)],
+        Reply(chunks=[*text_chunks("材料够了，给结论。", size=2), usage_chunk(1, 1)]),
+    )
+    root = Session(id="ses_idle_root", title="空转")
+    ask(root, "看看数据")
+    await loop.stream_reply(root, "")
+    check(loop.last_exit_reason == EXIT_IDLE, f"空转到上限就停下：{loop.last_exit_reason}")
+    check(
+        len(server.requests) == IDLE_EXIT + 1,
+        f"{IDLE_EXIT} 步查询之后写一份收尾总结：{len(server.requests)}",
+    )
+    check(
+        sum(len(event.steps) for event in root.events) == IDLE_EXIT,
+        f"停下来时没丢流水：{[len(event.steps) for event in root.events]}",
+    )
+
+    server.clear()
+    server.script(
+        *[look(index) for index in range(IDLE_EXIT + 1)],
+        Reply(chunks=[*text_chunks("做完了", size=2), usage_chunk(1, 1)]),
+    )
+    child = Session(id="ses_idle_child", title="子任务")
+    child.depth = 1
+    ask(child, "读语料")
+    await loop.stream_reply(child, "")
+    check(loop.last_exit_reason is None, f"子会话不按空转停：{loop.last_exit_reason}")
+    check(
+        len(server.requests) == IDLE_EXIT + 2,
+        f"子会话把查询走完再答复：{len(server.requests)}",
+    )
 
 
 async def check_sampling(server: FakeModelServer) -> None:
@@ -4332,14 +4403,14 @@ async def check_step_limit(server: FakeModelServer) -> None:
     watcher.session = session
     message = await loop.stream_reply(session, "")
     assert message is not None
-    summaries = [part.text for part in message.parts if part.type is PartType.SUMMARY]
+    texts = [part.text for part in message.parts if part.type is PartType.TEXT]
     check(
-        len(summaries) == 1,
-        f"步数用满时留一条 SUMMARY Part：{[p.type.value for p in message.parts][-4:]}",
+        len(texts) == 1,
+        f"步数用满时留一条普通正文：{[p.type.value for p in message.parts][-4:]}",
     )
     check(
-        "已经产出：没有新产物" in summaries[0],
-        f"收尾总结带上了模型写的四段正文：{summaries[0][:120]}",
+        "已经产出：没有新产物" in texts[0],
+        f"收尾答复带上了模型写的四段正文：{texts[0][:120]}",
     )
     # 收尾请求本身不带工具：它是让模型写字，不是让它接着干活。
     wrap_up_request = server.requests[-1]
@@ -4355,6 +4426,14 @@ async def check_step_limit(server: FakeModelServer) -> None:
         "给你的答复" in wrap_up_request["messages"][-1]["content"],
         "收尾指令先要求回答用户，再写状态简报",
     )
+    check(
+        "[本轮事实]" in wrap_up_request["messages"][-1]["content"],
+        "收尾指令带上本轮事实清单",
+    )
+    check(
+        "echo：completed" in wrap_up_request["messages"][-1]["content"],
+        "本轮事实清单带着工具结果",
+    )
     check(bool(watcher.names("turn.done")), "走满步数上限之后照常发 turn.done")
     check(
         bool([part for part in message.parts if part.type is PartType.STEP_FINISH]),
@@ -4365,8 +4444,8 @@ async def check_step_limit(server: FakeModelServer) -> None:
         f"正好问了 {limit} 次工具步",
     )
     check(
-        not [part for part in message.parts if part.type is PartType.TEXT],
-        "步数用满时不再往正文里插一句「先停在这里」，交代由 SUMMARY 承担",
+        texts[0] == texts[-1] and "停在哪里" in texts[0],
+        "收尾答复是唯一一段正文，不再另插一句「先停在这里」",
     )
     final_request = server.requests[-2]
     check(
@@ -4587,18 +4666,18 @@ async def check_wrap_up_fallbacks(server: FakeModelServer) -> None:
     server.script(*[Reply(status=503, body="服务暂时不可用") for _ in range(MAX_RETRIES + 1)])
     message = await loop.stream_reply(session, "")
     assert message is not None
-    summaries = [part.text for part in message.parts if part.type is PartType.SUMMARY]
-    check(len(summaries) == 1, "收尾请求失败时本地照样补出一条 SUMMARY")
+    texts = [part.text for part in message.parts if part.type is PartType.TEXT]
+    check(len(texts) == 1, "收尾请求失败时本地照样补出一条普通正文")
     check(
-        "步数用满" in summaries[0],
-        f"本地汇编的总结写明为什么停下：{summaries[0][:80]}",
+        "步数用满" in texts[0],
+        f"本地汇编的答复写明为什么停下：{texts[0][:80]}",
     )
     check(
-        "已经产出：没有新产物" in summaries[0],
-        f"本地汇编读的是真实的产出记录：{summaries[0][:160]}",
+        "已经产出：没有新产物" in texts[0],
+        f"本地汇编读的是真实的产出记录：{texts[0][:160]}",
     )
     check(
-        "本地按已有记录汇编" in summaries[0],
+        "本地按已有记录汇编" in texts[0],
         "本地汇编的那一份自己标明来源，用户能分辨它不是模型写的",
     )
 
@@ -4629,18 +4708,18 @@ async def check_wrap_up_fallbacks(server: FakeModelServer) -> None:
     loop.cancel()
     message = await asyncio.wait_for(running, timeout=5)
     assert message is not None
-    summaries = [part.text for part in message.parts if part.type is PartType.SUMMARY]
+    texts = [part.text for part in message.parts if part.type is PartType.TEXT]
     check(
-        len(summaries) == 1,
-        f"被中断时也留下收尾总结：{len(summaries)} 份（"
+        len(texts) == 1,
+        f"被中断时也留下收尾答复：{len(texts)} 份（"
         f"{[part.type.value for part in message.parts]}）",
     )
     check(
-        "被中断" in summaries[0],
-        f"中断那一份写明是中断：{summaries[0][:160]}",
+        "被中断" in texts[0],
+        f"中断那一份写明是中断：{texts[0][:160]}",
     )
     check(
-        "本地按已有记录汇编" in summaries[0],
+        "本地按已有记录汇编" in texts[0],
         "中断之后不再发请求，直接走本地汇编",
     )
 
@@ -4654,10 +4733,10 @@ async def check_wrap_up_fallbacks(server: FakeModelServer) -> None:
     message = await loop.stream_reply(session_err, "")
     assert message is not None
     errors = [part.text for part in message.parts if part.type is PartType.ERROR]
-    summaries = [part.text for part in message.parts if part.type is PartType.SUMMARY]
+    texts = [part.text for part in message.parts if part.type is PartType.TEXT]
     check(bool(errors), f"报错仍然留下 ERROR Part：{errors[:1]}")
-    check(len(summaries) == 1, "模型报错时也留下收尾总结")
-    check("请求出错" in summaries[0], f"报错那一份写明原因：{summaries[0][:80]}")
+    check(len(texts) == 1, "模型报错时也留下收尾答复")
+    check("请求出错" in texts[0], f"报错那一份写明原因：{texts[0][:80]}")
 
 
 async def check_run_bash(
@@ -5020,6 +5099,362 @@ async def check_permission_in_loop(server: FakeModelServer) -> None:
         "被拒之后这一轮照常走完",
     )
     check(not silent_loop._pending_permissions, "待答复的表清空了")
+
+
+async def check_turn_record(server: FakeModelServer) -> None:
+    """本轮事实：工具、产物、派发与用户确认都写进同一份记录。"""
+    from vsagent.core.agent.execution.turn_record import TurnRecord
+
+    class LedgerArtifactTool(Tool):
+        spec = ToolSpec(
+            name="register_artifact",
+            description="登记一个测试产物",
+            parameters={"type": "object", "properties": {}, "required": []},
+        )
+        context_argument = "context"
+
+        async def run(self, arguments: dict[str, object]) -> ToolResult:
+            ledger = arguments["context"]
+            entry = ledger.add(
+                "artifact",
+                path=str(PROBE / "turn_record_artifact.sdf"),
+                summary="候选分子",
+            )
+            return ToolResult(output=f"登记为 {entry.handle}", meta={"handle": str(entry.handle)})
+
+    class DispatchStub(Tool):
+        spec = ToolSpec(
+            name="dispatch_campaign",
+            description="返回一场派发的结局",
+            parameters={"type": "object", "properties": {}, "required": []},
+        )
+
+        async def run(self, arguments: dict[str, object]) -> ToolResult:
+            return ToolResult(
+                output="派发结束",
+                meta={
+                    "confirm": True,
+                    "outcomes": [
+                        {
+                            "task_id": "task_x:pocket",
+                            "role": "pocket",
+                            "status": "done",
+                            "session_id": "ses_pocket",
+                            "problems": [],
+                        },
+                        {
+                            "task_id": "task_x:ligand",
+                            "role": "ligand",
+                            "status": "failed",
+                            "session_id": "ses_ligand",
+                            "problems": ["接口超时"],
+                        },
+                    ],
+                    "pending": ["analysis"],
+                },
+            )
+
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        session = Session(id="ses_turn_record", title="记录")
+        ledger = SessionLedger(session_id=session.id, snapshot_path=root / "ledger.json")
+        registry = ToolRegistry()
+        registry.register(EchoTool())
+        registry.register(FailTool())
+        registry.register(LedgerArtifactTool())
+        registry.register(WriteTool(cwd=root))
+        registry.register(DispatchStub())
+        loop = build_loop(server, EventBus(), registry)
+        loop.ledger = ledger
+        ask(session, "做一件事")
+        server.clear()
+        server.script(
+            Reply(
+                chunks=[
+                    delta_chunk(
+                        tool_calls=[
+                            tool_call_delta(
+                                0,
+                                call_id="r1",
+                                name="echo",
+                                arguments=json.dumps({"text": "你好"}),
+                            ),
+                            tool_call_delta(
+                                1,
+                                call_id="r2",
+                                name="fail",
+                                arguments=json.dumps({"reason": "没找到配体"}),
+                            ),
+                            tool_call_delta(
+                                2,
+                                call_id="r3",
+                                name="register_artifact",
+                                arguments="{}",
+                            ),
+                            tool_call_delta(
+                                3,
+                                call_id="r4",
+                                name="write",
+                                arguments=json.dumps(
+                                    {"path": "out.txt", "content": "结果"}
+                                ),
+                            ),
+                            tool_call_delta(
+                                4,
+                                call_id="r5",
+                                name="dispatch_campaign",
+                                arguments="{}",
+                            ),
+                        ]
+                    ),
+                    usage_chunk(5, 5),
+                ]
+            ),
+            Reply(chunks=[*text_chunks("完成", size=2), usage_chunk(1, 1)]),
+        )
+        message = await loop.stream_reply(session, "")
+        record = loop.turn_record
+        if record is None:
+            raise AssertionError("一轮结束应当留下本轮事实")
+        check(isinstance(record, TurnRecord), "留下的是结构化的本轮记录")
+        check(
+            record.message_id == message.id and record.turn_id == message.id,
+            "本轮记录挂在这次答复的消息号上",
+        )
+        check(record.user_text == "做一件事", f"记下用户原话：{record.user_text}")
+        check(record.exit_reason == "", "正常结束的轮次不写停因")
+        check(record.finished_at >= record.started_at > 0, "记下起止时间")
+
+        tools = {item.tool_name: item for item in record.tools}
+        check(tools["echo"].status == "completed" and tools["echo"].output == "你好", "成功结果进了本轮记录")
+        check(
+            tools["fail"].status == "failed" and "没找到配体" in tools["fail"].output,
+            f"失败原因保留原文：{tools['fail'].output}",
+        )
+        check(
+            tools["register_artifact"].artifacts == ("artifact#1",),
+            f"工具产物跟着调用记下来：{tools['register_artifact'].artifacts}",
+        )
+        refs = [item.ref for item in record.artifacts]
+        paths = [item.path for item in record.artifacts]
+        check("artifact#1" in refs, f"登记项进了本轮产物：{refs}")
+        check("out.txt" in paths, f"成功写出的路径进了本轮产物：{paths}")
+
+        dispatches = {item.task_id: item for item in record.dispatches}
+        check(
+            dispatches["task_x:pocket"].status == "done"
+            and dispatches["task_x:pocket"].role == "pocket",
+            f"派发成功结局：{dispatches}",
+        )
+        check(
+            dispatches["task_x:ligand"].status == "failed"
+            and "接口超时" in dispatches["task_x:ligand"].problems,
+            f"派发失败原因跟着结局：{dispatches}",
+        )
+        check(record.pending_roles == ["analysis"], f"没派的角色也记下来：{record.pending_roles}")
+
+        facts = record.render_facts()
+        check("[本轮事实]" in facts, "本轮事实能压成收尾用的清单")
+        check("echo：completed" in facts, f"工具成功写进事实清单：{facts[:200]}")
+        check("没找到配体" in facts, f"工具失败原因写进事实清单：{facts[:200]}")
+        check(
+            "artifact#1" in facts and "out.txt" in facts,
+            f"本轮产物写进事实清单：{facts[:300]}",
+        )
+        check(
+            "task_x:ligand" in facts and "接口超时" in facts,
+            f"派发结局写进事实清单：{facts[:300]}",
+        )
+        check("未派发：analysis" in facts, f"没派出的角色写进事实清单：{facts[:300]}")
+        check("用户确认：无" in facts, "没有确认时事实清单照实写")
+
+        server.clear()
+        server.script(
+            Reply(chunks=[*text_chunks("模型写的简报", size=4), usage_chunk(1, 1)])
+        )
+        await loop._wrap_up(session, message, EXIT_EXHAUSTED)
+        wrap_request = server.requests[-1]
+        wrap_prompt = wrap_request["messages"][-1]["content"]
+        check(not wrap_request.get("tools"), "收尾请求仍然不带工具")
+        check("[本轮事实]" in wrap_prompt, "收尾请求带上本轮事实")
+        check("没找到配体" in wrap_prompt, "收尾请求带上工具失败原因")
+        check(
+            "artifact#1" in wrap_prompt and "out.txt" in wrap_prompt,
+            "收尾请求带上本轮产物",
+        )
+        check(
+            "task_x:ligand" in wrap_prompt and "接口超时" in wrap_prompt,
+            "收尾请求带上派发结局",
+        )
+        check("未派发：analysis" in wrap_prompt, "收尾请求带上没派出的角色")
+        texts = [
+            part.text for part in message.parts if part.type is PartType.TEXT
+        ]
+        check(
+            bool(texts) and texts[-1] == "模型写的简报",
+            f"模型写的收尾正文按普通正文发布：{texts[-1:]!r}",
+        )
+
+        server.clear()
+        server.script(
+            *[Reply(status=503, body="服务暂时不可用") for _ in range(MAX_RETRIES + 1)]
+        )
+        await loop._wrap_up(session, message, EXIT_EXHAUSTED)
+        local_answer = [
+            part.text for part in message.parts if part.type is PartType.TEXT
+        ][-1]
+        check(
+            "没找到配体" in local_answer,
+            f"本地汇编取本轮记录里的失败原因：{local_answer[:200]}",
+        )
+        check(
+            "artifact#1" in local_answer and "out.txt" in local_answer,
+            f"本地汇编取本轮记录里的产物：{local_answer[:300]}",
+        )
+        check(
+            "接口超时" in local_answer and "未派发：analysis" in local_answer,
+            f"本地汇编取本轮记录里的派发缺口：{local_answer[:300]}",
+        )
+
+        shell_registry = ToolRegistry()
+        shell_registry.register(BashTool(cwd=WORKSPACE_FIXTURE, timeout=30))
+        shell_loop = build_loop(server, EventBus(), shell_registry)
+        shell_session = Session(id="ses_turn_bash", title="命令")
+        await shell_loop.run_bash(shell_session, "echo turn_record")
+        shell_record = shell_loop.turn_record
+        check(shell_record is not None, "直接命令也留下本轮记录")
+        if shell_record is not None:
+            check(shell_record.user_text == "echo turn_record", "直接命令记原话")
+            check(
+                len(shell_record.tools) == 1
+                and shell_record.tools[0].tool_name == "bash"
+                and shell_record.tools[0].status == "completed",
+                f"直接命令的结果也记下来：{shell_record.tools}",
+            )
+            check(shell_record.finished_at > 0, "直接命令记下结束时间")
+
+    config = ProviderConfig(base_url="http://127.0.0.1:1", api_key="x", model="fake")
+    clarify_loop = AgentLoop(
+        EventBus(),
+        SilentProvider(),  # type: ignore[arg-type]
+        ToolRegistry(),
+        config,
+        context_window=200_000,
+        workspace_root=WORKSPACE_FIXTURE,
+    )
+    clarify_session = Session(id="ses_turn_clarify", title="澄清")
+    clarify_session.pending_intent = {
+        "clarification": ["只用实验结构吗"],
+        "goal": "找口袋",
+    }
+    ask(clarify_session, "对，只用实验结构")
+    await clarify_loop.stream_reply(clarify_session, "")
+    clarify_record = clarify_loop.turn_record
+    check(clarify_record is not None, "澄清答复也留下本轮记录")
+    if clarify_record is not None:
+        replies = [
+            item
+            for item in clarify_record.confirmations
+            if item.kind == "clarification"
+        ]
+        check(len(replies) == 1, f"记下用户对上一轮问题的答复：{clarify_record.confirmations}")
+        check(
+            replies[0].source == "user"
+            and replies[0].decision == "replied"
+            and replies[0].detail == "对，只用实验结构",
+            f"澄清记录写到用户与原文：{replies}",
+        )
+        check("只用实验结构吗" in replies[0].subject, f"记下回答的是哪个问题：{replies[0].subject}")
+        clarify_facts = clarify_record.render_facts()
+        check(
+            "clarification" in clarify_facts
+            and "只用实验结构吗" in clarify_facts
+            and "对，只用实验结构" in clarify_facts,
+            f"澄清答复写进事实清单：{clarify_facts[:300]}",
+        )
+
+    permission_registry = ToolRegistry()
+    permission_registry.register(BashTool(cwd=WORKSPACE_FIXTURE, timeout=30))
+    permission_bus = EventBus()
+    Recorder(permission_bus)  # 有人订阅 permission.ask，询问才会真的等答复。
+    permission_loop = build_loop(
+        server,
+        permission_bus,
+        permission_registry,
+        policy=PermissionPolicy(
+            workspace_root=WORKSPACE_FIXTURE,
+            default_ask=frozenset({"bash"}),
+        ),
+    )
+    permission_session = Session(id="ses_turn_permission", title="确认")
+    ask(permission_session, "跑一条命令")
+    server.clear()
+    server.script(
+        Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id="p1",
+                            name="bash",
+                            arguments=json.dumps({"command": "echo turn_record_permission"}),
+                        )
+                    ]
+                ),
+                usage_chunk(2, 2),
+            ]
+        ),
+        Reply(chunks=[*text_chunks("跑完了", size=2), usage_chunk(1, 1)]),
+    )
+    running = asyncio.create_task(permission_loop.stream_reply(permission_session, ""))
+    waiting = []
+    for _ in range(50):
+        await asyncio.sleep(0.05)
+        waiting = [
+            part
+            for part in permission_session.messages[-1].parts
+            if part.type is PartType.TOOL and part.tool_status is ToolStatus.AWAITING
+        ]
+        if waiting:
+            break
+    check(bool(waiting), "询问权限时停下来等答复")
+    if waiting:
+        check(
+            permission_loop.resolve_permission(waiting[0].id, Verdict.ALLOW, remember=True),
+            "把允许交回给等着的判定",
+        )
+    else:
+        permission_loop.cancel()
+    await running
+    permission_record = permission_loop.turn_record
+    check(permission_record is not None, "询问权限的轮次也留下记录")
+    if permission_record is not None:
+        confirmations = [
+            item for item in permission_record.confirmations if item.kind == "permission"
+        ]
+        check(len(confirmations) == 1, f"用户点允许也记下来：{permission_record.confirmations}")
+        check(
+            confirmations[0].decision == "allow"
+            and confirmations[0].subject == "bash"
+            and confirmations[0].source == "user",
+            f"确认记录写到工具与结论：{confirmations}",
+        )
+        check(
+            confirmations[0].detail == "本会话所有工具放行",
+            f"按下全放行时写清范围：{confirmations[0].detail}",
+        )
+        check(
+            confirmations[0].message_id == permission_record.message_id,
+            "确认记录挂在它回答的那一轮上",
+        )
+        permission_facts = permission_record.render_facts()
+        check(
+            "permission" in permission_facts
+            and "bash" in permission_facts
+            and "本会话所有工具放行" in permission_facts,
+            f"权限确认写进事实清单：{permission_facts[:300]}",
+        )
 
 
 def rendered_lines(widget: object) -> list[str]:
@@ -5931,7 +6366,7 @@ def check_intent_block() -> None:
         task_relation="new",
         conversation_action="execute",
         objects=(ObjectRef(type="target", label="HA2"),),
-        operations=("research", "pocket", "ligand"),
+        operations=("research", "pocket"),
         constraints=("针对 HA2 进行配体筛选",),
         confidence=0.8,
     )
@@ -5947,7 +6382,7 @@ def check_intent_block() -> None:
             },
             {
                 "goal": "汇总已知配体、活性与化学空间",
-                "agent": "ligand",
+                "agent": "research",
                 "stage": "ligand_analysis",
             },
         ],
@@ -5962,13 +6397,13 @@ def check_intent_block() -> None:
         ],
         approval_points=("受体结构确认",),
     )
-    plan = AgentPlan(task_id="task_x", selected_agents=("research", "pocket", "ligand"))
+    plan = AgentPlan(task_id="task_x", selected_agents=("research", "pocket"))
     block = render_intent(intent, task, plan, mode="enforce")
     for text in (
         "本轮任务规格",
         "目标：",
         "对象：HA2",
-        "操作：research、pocket、ligand",
+        "操作：research、pocket",
         "子目标：",
         "约束：",
         "交付：ResearchDossier",
@@ -6308,7 +6743,70 @@ async def check_ligand_import() -> None:
             f"读取阶段就坏掉的记录单独一档原因：{sdf_skipped}",
         )
 
-        # ---- 八、接口与装配 ----
+        # ---- 八、PDBQT 目录：直接登记成 prepared，dock 能读 ----
+        # PDBQT 的原子行按列宽摆放，元素落在第 77–78 列；读不出原子的文件要记成无效。
+        def pdbqt_line(serial: int, element: str, x: float) -> str:
+            text = (
+                f"ATOM  {serial:5d}  C   LIG A   1    "
+                f"{x:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00     0.000"
+            )
+            return text.ljust(76) + f"{element:>2}"
+
+        pdbqt_dir = work / "pdbqt_lib"
+        pdbqt_dir.mkdir(parents=True, exist_ok=True)
+        (pdbqt_dir / "ligand_a.pdbqt").write_text(
+            pdbqt_line(1, "C", 0.0) + "\n" + pdbqt_line(2, "O", 1.5) + "\n",
+            encoding="utf-8",
+        )
+        (pdbqt_dir / "ligand_b.pdbqt").write_text(
+            pdbqt_line(1, "C", 0.0) + "\n", encoding="utf-8"
+        )
+        (pdbqt_dir / "empty.pdbqt").write_text("REMARK empty\n", encoding="utf-8")
+
+        prepared_result = await tool.execute({"path": str(pdbqt_dir)}, context=ledger)
+        check(not prepared_result.failed, f"PDBQT 目录导入成功：{prepared_result.output}")
+        prepared_entry = ledger.get(prepared_result.meta["handle"])
+        check(
+            prepared_entry.meta.get("stage") == "prepared"
+            and prepared_entry.meta.get("tool") == "import_ligandset",
+            f"PDBQT 目录登记成 prepared：{prepared_entry.meta}",
+        )
+        prepared_manifest = json.loads(
+            (prepared_entry.path / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            prepared_manifest["counts"]["prepared"] == 2
+            and prepared_manifest["counts"]["invalid"] == 1,
+            f"有效 2、无效 1：{prepared_manifest['counts']}",
+        )
+        check(
+            all(
+                (prepared_entry.path / item["pdbqt"]).is_file()
+                for item in prepared_manifest["records"]
+                if item["status"] == "ok"
+            ),
+            "PDBQT 文件复制进产物目录",
+        )
+        dockable = docking_module._ligand_records(prepared_entry)
+        check(
+            len(dockable) == 2 and dockable[0]["heavy_atoms"] > 0,
+            f"dock 能读出这批复用记录：{dockable}",
+        )
+        again_prepared = await tool.execute({"path": str(pdbqt_dir)}, context=ledger)
+        check(
+            again_prepared.meta["handle"] == prepared_result.meta["handle"]
+            and again_prepared.meta["reused"],
+            f"同内容同参数回到同一个 handle：{again_prepared.meta}",
+        )
+        single = await tool.execute(
+            {"path": str(pdbqt_dir / "ligand_a.pdbqt")}, context=ledger
+        )
+        check(
+            not single.failed and single.meta["count"] == 1,
+            f"单个 .pdbqt 也能导入：{single.output}",
+        )
+
+        # ---- 九、接口与装配 ----
         properties = tool.spec.parameters.get("properties") or {}
         check(
             tool.spec.parameters.get("required") == ["path"],
@@ -6332,10 +6830,12 @@ async def check_ligand_import() -> None:
             no_file.failed and "找不到" in no_file.output,
             f"文件不存在时说清：{no_file.output}",
         )
-        as_dir = await tool.execute({"path": str(work)}, context=ledger)
+        empty_dir = work / "no_pdbqt"
+        empty_dir.mkdir()
+        as_dir = await tool.execute({"path": str(empty_dir)}, context=ledger)
         check(
-            as_dir.failed and "不是目录" in as_dir.output,
-            f"传目录时说清要的是文件：{as_dir.output}",
+            as_dir.failed and "没有 .pdbqt" in as_dir.output,
+            f"目录里没有 .pdbqt 时说清：{as_dir.output}",
         )
         bad_limit = await tool.execute({"path": str(library), "limit": 0}, context=ledger)
         check(
@@ -12262,7 +12762,7 @@ async def check_mmcif() -> None:
         failed = await fetch.execute({"pdb_id": "7ABC", "refresh": True}, context=ledger)
         check(failed.failed, "转换失败要报失败")
         check(
-            "转换成 PDB 失败" in failed.output and "import_structure" in failed.output,
+            "转换成 PDB 失败" in failed.output and "load_structure(source=file)" in failed.output,
             f"说清失败原因并给出替代做法：{failed.output}",
         )
         check(
@@ -15193,7 +15693,7 @@ async def check_europepmc() -> None:
               "块标签换空格、行内标签不留空格（second-<i>line</i> 不该变成 second- line）")
         check("预印本" in result.output and "bioRxiv" in result.output, "预印本标出来源")
         check(
-            "可读全文：read_fulltext article=PMC12545111" in result.output,
+            "可读全文：literature action=read article=PMC12545111" in result.output,
             "OA 条目给出全文入口",
         )
         check("被引 0" not in result.output and "预印本 · 被引" not in result.output,
@@ -15218,7 +15718,7 @@ async def check_europepmc() -> None:
         check(not listing.failed, f"读全文清单成功：{listing.output[:120]}")
         check("Journal of Stub · 2024 · cc by" in listing.output, "首行给期刊、年份与许可")
         check("3 Results" in listing.output and "2 Methods" in listing.output, "章节清单列出了正文各节")
-        check('取某一节：read_fulltext article="PMC12545111" section="results"' in listing.output,
+        check('取某一节：literature action=read article="PMC12545111" section="results"' in listing.output,
               "清单后面给下一步怎么取")
 
         # ---- 5. 取一节：子章节的段落也要在 ----
@@ -16184,7 +16684,7 @@ async def check_websearch() -> None:
             and search_config_module.SEARCH_ENV_KEY in missing.output,
             f"说清缺什么、怎么配：{missing.output[:120]}",
         )
-        check("search_literature" in missing.output, "给出不联网也能走的那条路")
+        check("literature action=search" in missing.output, "给出不联网也能走的那条路")
         check(not calls, f"没凭据时一次请求都不发：{calls}")
         search_config_module.resolve = lambda: config
 
@@ -16801,7 +17301,7 @@ async def check_corpus() -> None:
 
         empty = await searcher.run({"query": "zzz 完全不存在的词 zzz"})
         check(not empty.failed and empty.meta["reason"] == "empty", f"没命中不是失败：{empty.meta}")
-        check("search_web" in empty.output, "没命中时提示可以联网查（那条是计费的）")
+        check("web action=search" in empty.output, "没命中时提示可以联网查（那条是计费的）")
 
         # ---- 七、按引用号读原文 ----
         reader = corpus_tools.ReadSourceTool()
@@ -17433,7 +17933,7 @@ async def check_structure_tools() -> None:
             if "path" in (tool.spec.parameters.get("properties") or {})
         ]
         check(
-            path_takers == ["import_structure", "import_ligandset", "import_documents"],
+            path_takers == ["load_structure", "import_ligandset", "corpus"],
             f"全库只有三个动作收路径（其余一律收 handle 或引用号）：{path_takers}",
         )
 
@@ -17759,10 +18259,13 @@ async def check_chembl_tools() -> None:
     chembl_module.chembl_cache_dir = lambda: store
     try:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+
+        workspace = ResearchWorkspace(session_id="ses_chembl")
 
         # ---- search_actives ----
         search = chembl_module.SearchActivesTool()
-        result = await search.execute({"accession": "P00533"}, context=ledger)
+        result = await search.execute({"accession": "P00533"}, context=ledger, workspace=workspace)
         check(not result.failed, f"取已知活性成功：{result.output.splitlines()[0]}")
         check(
             "ChEMBL 靶点 CHEMBL203" in result.output and "单一蛋白" in result.output,
@@ -17849,7 +18352,7 @@ async def check_chembl_tools() -> None:
 
         # 核心不变量：同一组条件第二次调用纯读盘，一次都不联网。
         before = len(calls)
-        again = await search.execute({"accession": "P00533"}, context=ledger)
+        again = await search.execute({"accession": "P00533"}, context=ledger, workspace=workspace)
         check(not again.failed, "第二次取同一组条件成功")
         check(
             len(calls) == before,
@@ -17861,7 +18364,7 @@ async def check_chembl_tools() -> None:
 
         # 换一组条件要另起一份文件，不能盖掉前一份。
         before_paths = len(list(store.glob("*_actives_*.csv")))
-        strict = await search.execute({"accession": "P00533", "min_pchembl": 8.0}, context=ledger)
+        strict = await search.execute({"accession": "P00533", "min_pchembl": 8.0}, context=ledger, workspace=workspace)
         check(not strict.failed, "换一组条件也能跑")
         check(
             len(list(store.glob("*_actives_*.csv"))) == before_paths + 1,
@@ -17904,7 +18407,7 @@ async def check_chembl_tools() -> None:
             return {"page_meta": {"total_count": 0}, "activities": []}
 
         chembl_module._request_json = empty_transport
-        orphan = await search.execute({"accession": "Q9Y6K9"}, context=ledger)
+        orphan = await search.execute({"accession": "Q9Y6K9"}, context=ledger, workspace=workspace)
         chembl_module._request_json = transport
         check(not orphan.failed, "孤儿靶点不是失败，是一条要先说清楚的结论")
         check(
@@ -17922,7 +18425,7 @@ async def check_chembl_tools() -> None:
 
         # 参数校验与装配问题。
         calls.clear()
-        bad = await search.execute({"accession": "EGFR"}, context=ledger)
+        bad = await search.execute({"accession": "EGFR"}, context=ledger, workspace=workspace)
         check(bad.failed and "UniProt" in bad.output, f"基因名被拦下：{bad.output[:40]}")
         check(calls == [], f"编号非法时一次请求都不发：{calls}")
 
@@ -18106,30 +18609,572 @@ async def check_chembl_tools() -> None:
         except chembl_module.http.ToolError as error:
             check("CHEMBL939" in str(error), f"非编号输入被拦下并指路：{error}")
 
-        # ---- 装配：模块导出两个工具，两个都要登记表 ----
-        # ---- 装配：模块导出三个工具，收登记表的只有前两个 ----
+        # ---- 口袋层级：口袋对象带 ChEMBL 编号时，把能归入它的配体单独登记 ----
+        pocket = workspace.register(
+            "pocket",
+            "target:P00533:ATP",
+            label="ATP 位点",
+            source="test",
+            refs=["CHEMBL939"],
+        )
+        mapped = await search.execute(
+            {"accession": "P00533", "pocket": pocket.id},
+            context=ledger,
+            workspace=workspace,
+        )
+        check(not mapped.failed, f"带口袋取活性成功：{mapped.output[:120]}")
+        check(
+            mapped.meta.get("scope") == "target" and mapped.meta.get("pocket") == pocket.id,
+            f"蛋白层级那一份标出对应的口袋：{mapped.meta.get('scope')} / {mapped.meta.get('pocket')}",
+        )
+        check(
+            mapped.meta.get("pocket_assigned", 0) >= 1,
+            f"有 ChEMBL 编号的配体归入口袋层级：{mapped.meta.get('pocket_assigned')}",
+        )
+        check(
+            mapped.meta.get("pocket_unassigned") == mapped.meta.get("molecule_count", -1) - mapped.meta.get("pocket_assigned", 0),
+            f"归入与未归入加起来等于总数：{mapped.meta}",
+        )
+        pocket_handle = str(mapped.meta.get("pocket_handle") or "")
+        check(pocket_handle.startswith("ligandset#"), f"口袋层级单独登记成配体集：{pocket_handle}")
+        pocket_entry = next(
+            item for item in ledger.entries() if str(item.handle) == pocket_handle
+        )
+        check(
+            pocket_entry.meta.get("pocket") == pocket.id
+            and pocket_entry.meta.get("scope") == "pocket",
+            f"口袋层级配体集的元数据指向口袋对象：{pocket_entry.meta}",
+        )
+        check(
+            "留在蛋白层级（pocket_unassigned）" in mapped.output,
+            f"输出里说明其余配体的归属：{mapped.output[-160:]}",
+        )
+
+        empty_pocket = workspace.register(
+            "pocket",
+            "target:P00533:ALLOSTERIC",
+            label="别构位点",
+            source="test",
+            refs=["CHEMBL000000"],
+        )
+        none_mapped = await search.execute(
+            {"accession": "P00533", "pocket": empty_pocket.id},
+            context=ledger,
+            workspace=workspace,
+        )
+        check(not none_mapped.failed, f"没有配体能归入时不算失败：{none_mapped.output[-120:]}")
+        check(
+            not none_mapped.meta.get("pocket_handle"),
+            f"没有归入就不登记空的口袋层级配体集：{none_mapped.meta.get('pocket_handle')}",
+        )
+        check(
+            none_mapped.meta.get("pocket_unassigned") == none_mapped.meta.get("molecule_count"),
+            f"全部标为未归入：{none_mapped.meta}",
+        )
+
+        # ---- 装配：模块导出一个按 action 分派的外层工具 ----
         tools = chembl_module.domain_tools()
         check(
-            [tool.spec.name for tool in tools]
-            == ["search_actives", "search_analogs"],
-            f"模块导出两个工具（画像的入口在 pubchem 族）：{[t.spec.name for t in tools]}",
+            [tool.spec.name for tool in tools] == ["chembl"],
+            f"模块导出一个外层工具：{[t.spec.name for t in tools]}",
         )
         check(
-            [tool.context_argument for tool in tools] == ["ledger", "ledger"],
-            f"两个都会登记，都要登记表：{[t.context_argument for t in tools]}",
+            [tool.context_argument for tool in tools] == ["ledger"],
+            f"外层工具要登记表：{[t.context_argument for t in tools]}",
         )
         for tool in tools:
+            properties = tool.spec.parameters.get("properties") or {}
+            required = tool.spec.parameters.get("required") or []
             check(
-                "ledger" not in (tool.spec.parameters.get("properties") or {}),
+                "ledger" not in properties,
                 f"{tool.spec.name} 的参数模式里不列 ledger（那是内核注入的）",
             )
             check(
-                tool.primary_argument in (tool.spec.parameters.get("required") or []),
-                f"{tool.spec.name} 的定位参数是必填：{tool.primary_argument}",
+                "action" in required and "action" in properties,
+                f"{tool.spec.name} 的 action 是必填参数",
+            )
+            check(
+                tool.primary_argument in properties,
+                f"{tool.spec.name} 的定位参数出现在参数表里：{tool.primary_argument}",
             )
     finally:
         chembl_module._request_json = original_json
         chembl_module.chembl_cache_dir = original_dir
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def check_research_intelligence() -> None:
+    """口袋情报只出模型先验；校验不过不登记，档案接进交付合同。"""
+    import json
+
+    from vsagent.core import local_llm
+    from vsagent.core.agent.domain import dossier as dossier_module
+    from vsagent.core.agent.domain import pocket_intel as pocket_module
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.ledger import SessionLedger
+    from vsagent.core.agent.validators.output_contract import verify
+
+    work = PROBE / "research_intelligence"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+
+    prior_calls: list[dict[str, str]] = []
+    prior_payload: dict | None = None
+
+    def complete_json(prompt: str, schema_hint: str = "", timeout: float | None = None):
+        prior_calls.append({"prompt": prompt, "schema": schema_hint})
+        return prior_payload
+
+    originals = (
+        pocket_module.pocket_intel_dir,
+        dossier_module.dossier_dir,
+        local_llm.complete_json,
+        local_llm.model_name,
+    )
+    pocket_module.pocket_intel_dir = lambda: work / "pocket_intel"
+    dossier_module.dossier_dir = lambda: work / "dossiers"
+    local_llm.complete_json = complete_json
+    local_llm.model_name = lambda: "local-test"
+    try:
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        workspace = ResearchWorkspace(session_id="ses_intel", path=work / "objects.json")
+        pocket_tool = pocket_module.SearchPocketInformationTool()
+        dossier_tool = dossier_module.SubmitDossierTool()
+
+        # ---- 唯一来源：模型先验，列出所有口袋 ----
+        prior_payload = {
+            "overview": "EGFR 的已知口袋集中在 ATP 位点与一个别构面。",
+            "pockets": [
+                {
+                    "name": "ATP",
+                    "confidence": "high",
+                    "structural_basis": "1M17（EGFR+erlotinib）；4HJO（EGFR+gefitinib）",
+                    "group_preference": "野生型与常见突变型",
+                    "key_residues": ["L718", "T790", "M793"],
+                    "overview": "位于 N 叶与 C 叶之间的铰链区，适合 ATP 竞争性抑制剂。",
+                    "other_information": "别名：ATP 位点；已知配体：erlotinib、gefitinib。",
+                },
+                {
+                    "name": "别构位点",
+                    "confidence": "low",
+                    "structural_basis": "",
+                    "group_preference": "",
+                    "key_residues": [],
+                    "overview": "证据有限，具体位置未核对。",
+                    "other_information": "争议：不同构建体报道的位置不一致。",
+                },
+            ],
+        }
+        overview = await pocket_tool.execute({"target": "P00533"}, context=ledger)
+        check(not overview.failed, f"有先验时出情报：{overview.output[:160]}")
+        check(len(prior_calls) == 1, f"只问一次模型：{len(prior_calls)}")
+        check(
+            "所有已知或广泛报道的口袋" in prior_calls[0]["prompt"]
+            and "other_information" in prior_calls[0]["prompt"]
+            and "可辨认的腔壁" in prior_calls[0]["prompt"]
+            and "螺旋间凹槽" in prior_calls[0]["prompt"]
+            and "不算口袋" in prior_calls[0]["prompt"]
+            and "同一腔体只列一次" in prior_calls[0]["prompt"],
+            f"提示词只收有腔壁的口袋并排除界面：{prior_calls[0]['prompt'][:600]}",
+        )
+        check(
+            overview.meta.get("prior_count") == 2
+            and overview.meta.get("source") == "prior",
+            f"先验入了档案：{overview.meta}",
+        )
+        check(
+            all(
+                header in overview.output
+                for header in (
+                    "位点",
+                    "结构依据",
+                    "组别偏好",
+                    "关键残基 / 特点",
+                    "其他信息",
+                )
+            ),
+            f"口袋输出是五列表格：{overview.output}",
+        )
+        check(
+            "inference" in overview.output
+            and "K745" not in overview.output
+            and "L718" in overview.output
+            and "1M17" in overview.output
+            and "野生型与常见突变型" in overview.output
+            and "erlotinib" in overview.output,
+            f"结构依据、组别偏好与其他信息都进表：{overview.output}",
+        )
+        check(
+            "ATP" in overview.output and "别构位点" in overview.output,
+            f"所有先验口袋都进表：{overview.output}",
+        )
+        check("已登记为正式口袋对象" not in overview.output, "模型先验不登记正式口袋")
+        handle = str(overview.meta.get("handle") or "")
+        payload_path = Path(overview.meta["file"]) / "pocket_intel.json"
+        artifact = json.loads(payload_path.read_text(encoding="utf-8"))
+        check(
+            artifact["schema_version"] == 2 and "retrieved" not in artifact,
+            f"产物只留模型先验：{artifact}",
+        )
+        check(
+            len(artifact["prior"]["pockets"]) == 2
+            and artifact["prior"]["pockets"][0]["structural_basis"]
+            == "1M17（EGFR+erlotinib）；4HJO（EGFR+gefitinib）"
+            and artifact["prior"]["pockets"][0]["other_information"],
+            f"产物里留存结构依据与其他信息：{artifact['prior']['pockets']}",
+        )
+        check(
+            verify("ResearchDossier", ledger=ledger) is not None,
+            "只有口袋情报时还没有调研档案",
+        )
+
+        # ---- 模型不可用：直接失败，不给替代答案，也不登记 ----
+        before = len(ledger.entries())
+        prior_payload = None
+        unavailable = await pocket_tool.execute({"target": "P00533"}, context=ledger)
+        check(
+            unavailable.failed
+            and "只使用模型先验" in unavailable.output
+            and "没有替代答案" in unavailable.output,
+            f"模型不可用时没有替代路径：{unavailable.output[:200]}",
+        )
+        check(len(ledger.entries()) == before, "模型不可用时不留下半份产物")
+
+        # ---- 先验不合规：字段、置信度、残基任一不对都失败 ----
+        prior_payload = {
+            "overview": "说明",
+            "pockets": [
+                {
+                    "name": "ATP",
+                    "confidence": "certain",
+                    "key_residues": ["K745"],
+                    "overview": "说明",
+                }
+            ],
+        }
+        invalid = await pocket_tool.execute({"target": "P00533"}, context=ledger)
+        check(
+            invalid.failed and "不合规" in invalid.output and "confidence" in invalid.output,
+            f"模型先验不合规时失败：{invalid.output[:160]}",
+        )
+        check(len(ledger.entries()) == before, "不合规的先验不登记")
+
+        # ---- 调研档案：目标层级可交，先验口袋接进交付合同 ----
+        prior_pocket = {
+            "name": "ATP",
+            "confidence": "high",
+            "structural_basis": "1M17（EGFR+erlotinib）",
+            "group_preference": "野生型与常见突变型",
+            "key_residues": ["L718", "T790", "M793"],
+            "overview": "铰链区 ATP 位点。",
+            "other_information": "已知配体：erlotinib、gefitinib。",
+            "artifact_ref": handle,
+            "evidence_class": "inference",
+        }
+        dossier = {
+            "schema_version": 1,
+            "question": "EGFR 有哪些可用的结合口袋？",
+            "pocket_overview": "模型先验集中在 ATP 位点与一个别构面。",
+            "targets": ["P00533"],
+            "pockets": [],
+            "prior_pockets": [prior_pocket],
+            "ligands": [],
+            "conclusions": ["ATP 位点有较多结构与配体证据。"],
+            "evidence_refs": [handle],
+            "limitations": ["口袋信息全部来自模型先验，未用结构核对。"],
+            "unresolved_questions": ["别构位点的具体残基还没有实测数据。"],
+        }
+        submitted = await dossier_tool.execute(dossier, context=ledger, workspace=workspace)
+        check(not submitted.failed, f"调研档案提交成功：{submitted.output[:200]}")
+        check(
+            submitted.meta.get("limitations") == ["口袋信息全部来自模型先验，未用结构核对。"]
+            and submitted.meta.get("unresolved_questions") == ["别构位点的具体残基还没有实测数据。"],
+            f"局限与未决问题进了结果元数据：{submitted.meta}",
+        )
+        check(
+            verify("ResearchDossier", ledger=ledger) is None,
+            "交付合同能在登记表里验到调研档案",
+        )
+        dossier_file = Path(submitted.meta["file"]) / "dossier.json"
+        saved = json.loads(dossier_file.read_text(encoding="utf-8"))
+        check(
+            saved["limitations"] and saved["unresolved_questions"],
+            f"档案文件里留着局限与未决问题：{saved}",
+        )
+        check(
+            saved["prior_pockets"][0]["group_preference"] == "野生型与常见突变型"
+            and saved["prior_pockets"][0]["other_information"],
+            f"档案留存先验口袋的结构依据与其他信息：{saved['prior_pockets']}",
+        )
+        reports = [item for item in workspace.find("report") if item.source == "submit_dossier"]
+        check(
+            len(reports) == 1 and str(submitted.meta["handle"]) in reports[0].refs,
+            f"档案同时登记成报告对象：{[item.id for item in reports]}",
+        )
+
+        # ---- 口袋层级：证据支持的口袋可交，推断只能进先验 ----
+        pocket_obj = workspace.register(
+            "pocket",
+            "target:P00533:ATP",
+            label="ATP · database",
+            source="manual-test",
+            refs=[handle],
+            agent_role="research",
+        )
+        supported = {
+            **dossier,
+            "scope": "pocket",
+            "pockets": [
+                {
+                    "ref": pocket_obj.id,
+                    "artifact_ref": handle,
+                    "evidence_class": "database",
+                }
+            ],
+        }
+        pocket_scope = await dossier_tool.execute(
+            supported, context=ledger, workspace=workspace
+        )
+        check(not pocket_scope.failed, f"有数据库位点支持时可交口袋层级档案：{pocket_scope.output[:160]}")
+        check(
+            pocket_scope.meta.get("scope") == "pocket"
+            and pocket_scope.meta.get("pockets") == [pocket_obj.id],
+            f"档案范围与口袋对象都写进去：{pocket_scope.meta}",
+        )
+
+        inferred_pocket = {
+            **dossier,
+            "scope": "pocket",
+            "pockets": [
+                {
+                    "ref": pocket_obj.id,
+                    "artifact_ref": handle,
+                    "evidence_class": "inference",
+                }
+            ],
+        }
+        rejected = await dossier_tool.execute(
+            inferred_pocket, context=ledger, workspace=workspace
+        )
+        check(
+            rejected.failed and "prior_pockets" in rejected.output,
+            f"推断的口袋不能混进入口袋层级：{rejected.output[:160]}",
+        )
+
+        bad_prior = {
+            **dossier,
+            "prior_pockets": [
+                {
+                    "name": "别构面",
+                    "confidence": "medium",
+                    "key_residues": ["K745"],
+                    "overview": "模型记得的别构面",
+                    "artifact_ref": handle,
+                    "evidence_class": "prediction",
+                }
+            ],
+        }
+        bad_prior_result = await dossier_tool.execute(
+            bad_prior, context=ledger, workspace=workspace
+        )
+        check(
+            bad_prior_result.failed and "只能是 inference" in bad_prior_result.output,
+            f"先验口袋的证据类别只能是 inference：{bad_prior_result.output[:160]}",
+        )
+
+        # 一次提交里的各分区问题要一次列全：模型照着一次报错补齐，
+        # 不走「修一个、撞下一个」的多轮来回。
+        multi_bad = {
+            **dossier,
+            "pockets": [{"name": "ATP", "key_residues": ["L718"]}],
+            "prior_pockets": [
+                {
+                    "name": "ATP",
+                    "confidence": "certain",
+                    "key_residues": ["L718"],
+                    "artifact_ref": handle,
+                    "evidence_class": "inference",
+                }
+            ],
+            "ligands": [{"ref": handle, "pocket": "ATP"}],
+        }
+        multi_result = await dossier_tool.execute(
+            multi_bad, context=ledger, workspace=workspace
+        )
+        check(
+            multi_result.failed
+            and "pockets 第 1 条" in multi_result.output
+            and "prior_pockets 第 1 条" in multi_result.output
+            and "ligands 第 1 条" in multi_result.output,
+            f"一次提交列出各分区全部字段问题：{multi_result.output[:300]}",
+        )
+        check(
+            "可用字段" in multi_result.output and "artifact_ref" in multi_result.output,
+            f"未知字段的报错带上可用字段名：{multi_result.output[:300]}",
+        )
+
+        # 字段名必须出现在 schema 里：嵌套条目只有 {"type": "object"} 时，
+        # 模型只能靠报错逐个猜，这正是三次子 agent 反复失败的起点。
+        declared = dossier_tool.spec.parameters["properties"]
+        for name, allowed in (
+            ("pockets", dossier_module.POCKET_FIELDS),
+            ("prior_pockets", dossier_module.PRIOR_POCKET_FIELDS),
+            ("ligands", dossier_module.LIGAND_FIELDS),
+        ):
+            visible = set((declared[name].get("items") or {}).get("properties") or {})
+            check(
+                visible == allowed,
+                f"{name} 的条目字段在 schema 里可见：{sorted(visible)}",
+            )
+
+        # 先验残基上限与口袋情报工具的生成上限一致，照抄输出不会被拒。
+        many_residues = [f"V{index}" for index in range(1, 21)]
+        within_cap = {
+            **dossier,
+            "prior_pockets": [{**prior_pocket, "key_residues": many_residues}],
+        }
+        within_result = await dossier_tool.execute(
+            within_cap, context=ledger, workspace=workspace
+        )
+        check(
+            not within_result.failed,
+            f"与口袋情报上限一致的 20 条关键残基可提交：{within_result.output[:200]}",
+        )
+        over_cap = {
+            **dossier,
+            "prior_pockets": [
+                {**prior_pocket, "key_residues": many_residues + ["V21"]}
+            ],
+        }
+        over_result = await dossier_tool.execute(
+            over_cap, context=ledger, workspace=workspace
+        )
+        check(
+            over_result.failed and "至多 20 条" in over_result.output,
+            f"超过先验口袋的残基上限被拒：{over_result.output[:200]}",
+        )
+
+        bad_ref = {**dossier, "evidence_refs": ["artifact#999"]}
+        bad_ref_result = await dossier_tool.execute(
+            bad_ref, context=ledger, workspace=workspace
+        )
+        check(bad_ref_result.failed, f"不存在的证据引用被拦下：{bad_ref_result.output[:120]}")
+
+        no_workspace = await dossier_tool.execute(dossier, context=ledger)
+        check(
+            no_workspace.failed and "内核装配问题" in no_workspace.output,
+            "漏传工作区时报装配问题",
+        )
+    finally:
+        (
+            pocket_module.pocket_intel_dir,
+            dossier_module.dossier_dir,
+            local_llm.complete_json,
+            local_llm.model_name,
+        ) = originals
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def check_local_llm() -> None:
+    """本地模型调用：与 agent 共用 connection.toml 的地址、模型与密钥。"""
+    import httpx
+
+    from vsagent.core import local_llm
+    from vsagent.core.connection import Connection, connection_path_for, save_connection
+
+    work = PROBE / "local_llm"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    state = work / "state.toml"
+    save_connection(
+        connection_path_for(state),
+        Connection(base_url="http://model.test/v1", api_key="test-key", model="test"),
+    )
+    captured: dict[str, Any] = {}
+
+    class Response:
+        status_code = 200
+
+        @staticmethod
+        def json() -> dict[str, Any]:
+            return {"choices": [{"message": {"content": '{"ok": true}'}}]}
+
+    def fake_post(url: str, **kwargs: Any) -> Response:
+        captured["url"] = url
+        captured["headers"] = kwargs.get("headers")
+        captured["timeout"] = kwargs.get("timeout")
+        captured["json"] = kwargs.get("json")
+        return Response()
+
+    original_state = local_llm.default_state_path
+    original_post = httpx.post
+    original_timeout_env = os.environ.pop("VSA_LOCAL_LLM_TIMEOUT", None)
+    original_url_env = os.environ.get("VSA_LOCAL_LLM_URL")
+    original_model_env = os.environ.get("VSA_LOCAL_LLM_MODEL")
+    local_llm.default_state_path = lambda: state
+    os.environ["VSA_LOCAL_LLM_URL"] = "http://env.test"
+    os.environ["VSA_LOCAL_LLM_MODEL"] = "env-model"
+    httpx.post = fake_post
+    try:
+        check(
+            local_llm.complete_json("问题", schema_hint="{}") == {"ok": True},
+            "本地模型返回 JSON 对象",
+        )
+        check(
+            (captured.get("headers") or {}).get("Authorization") == "Bearer test-key",
+            f"本地模型与 agent 共用密钥：{captured.get('headers')}",
+        )
+        check(
+            str((captured.get("headers") or {}).get("x-opencode-session") or "").startswith(
+                "ses_"
+            ),
+            f"本地模型带上网关要求的会话头：{captured.get('headers')}",
+        )
+        check(
+            (captured.get("json") or {}).get("model") == "test",
+            f"模型名取 connection.toml：{(captured.get('json') or {}).get('model')}",
+        )
+        check(
+            captured.get("url") == "http://model.test/v1/chat/completions",
+            f"地址取 connection.toml：{captured.get('url')}",
+        )
+        check(
+            captured.get("timeout") == 30.0,
+            f"默认超时 30 秒：{captured.get('timeout')}",
+        )
+        check(
+            "reasoning_effort" not in (captured.get("json") or {}),
+            "非 OpenCode 端点不发送网关私有参数",
+        )
+        save_connection(
+            connection_path_for(state),
+            Connection(
+                base_url="https://opencode.ai/inference/go/openai/v1",
+                api_key="test-key",
+                model="test",
+            ),
+        )
+        check(
+            local_llm.complete_json("问题", schema_hint="{}") == {"ok": True},
+            "OpenCode 网关也返回 JSON 对象",
+        )
+        check(
+            (captured.get("json") or {}).get("reasoning_effort") == "none",
+            f"OpenCode 网关关闭推理，避免等过 30 秒：{captured.get('json')}",
+        )
+    finally:
+        local_llm.default_state_path = original_state
+        httpx.post = original_post
+        if original_timeout_env is not None:
+            os.environ["VSA_LOCAL_LLM_TIMEOUT"] = original_timeout_env
+        if original_url_env is None:
+            os.environ.pop("VSA_LOCAL_LLM_URL", None)
+        else:
+            os.environ["VSA_LOCAL_LLM_URL"] = original_url_env
+        if original_model_env is None:
+            os.environ.pop("VSA_LOCAL_LLM_MODEL", None)
+        else:
+            os.environ["VSA_LOCAL_LLM_MODEL"] = original_model_env
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -18914,7 +19959,8 @@ async def check_receptor_tool() -> None:
         )
         check(unreadable.failed, "读不出来的坐标文件失败")
         check(
-            "fetch_structure" in unreadable.output and "import_structure" in unreadable.output,
+            "load_structure(source=pdb)" in unreadable.output
+            and "load_structure(source=file)" in unreadable.output,
             f"指路：重新取一份，或规整后再导入：{unreadable.output[:100]}",
         )
 
@@ -18935,7 +19981,7 @@ async def check_receptor_tool() -> None:
             f"来源文件丢了要说清：{vanished.output[:80]}",
         )
         check(
-            "fetch_structure" in vanished.output,
+            "load_structure(source=pdb)" in vanished.output,
             "并指路（重新取一份）",
         )
     finally:
@@ -19203,12 +20249,9 @@ async def check_listing_tools() -> None:
     )
     for expected in (
         "search_pdb",
-        "search_literature",
-        "search_web",
-        "fetch_webpage",
-        "import_documents",
-        "search_corpus",
-        "read_source",
+        "literature",
+        "web",
+        "corpus",
         "import_ligandset",
         "prepare_ligands",
         "dock",
@@ -19223,11 +20266,9 @@ async def check_listing_tools() -> None:
 
     for readonly in (
         "search_pdb",
-        "search_literature",
-        "search_web",
-        "fetch_webpage",
-        "search_corpus",
-        "read_source",
+        "literature",
+        "web",
+        "corpus",
         "open_viewer",
         "analyze_pose",
     ):
@@ -19940,7 +20981,7 @@ async def check_intent_hint() -> None:
 
     hint = intent_rules.render(intent_rules.detect("上次那个结合位点的文献怎么说"))
     check(hint.startswith("（可能相关的来源："), f"提示的形状：{hint}")
-    check("recall_event" not in hint and "search_corpus" not in hint, "不点名工具")
+    check("recall_event" not in hint and "corpus" not in hint, "不点名工具")
     check(estimate_tokens(hint) <= HINT_LIMIT, f"提示不超过上限：{estimate_tokens(hint)}")
 
     session = Session(id="ses_intent")
@@ -20231,8 +21272,64 @@ async def check_task_state() -> None:
     check(blank is not None, f"空内容被挡下：{blank}")
 
     check(fresh.clear(), "清空返回 True")
-    check(fresh.is_empty(), "清空之后五个字段都空了")
+    check(fresh.is_empty(), "清空之后各字段都空了")
     check(fresh.clear() is False, "已经空的再清一次返回 False")
+
+    # 完成记录按工作项存：同角色同工作项只留一条，换了内容就整条替换。
+    records = TaskState()
+    row = {
+        "role": "pocket",
+        "goal_id": "goal-pocket",
+        "goals": ["找口袋"],
+        "inputs": {"receptor": "receptor#1"},
+        "outputs": ["pocket#1"],
+        "fingerprints": {"pocket#1": "abc"},
+        "status": "done",
+        "at": "2026-11-30T00:00:00+00:00",
+    }
+    check(records.record_completion(row), "写一条完成记录")
+    check(not records.is_empty(), "有完成记录就不是空状态")
+    check(
+        "已完成工作（可复用）：" in records.render()
+        and "- pocket：pocket#1（找口袋）" in records.render(),
+        f"完成记录渲染出来了：{records.render()}",
+    )
+    version_before = records.version
+    check(records.record_completion(dict(row)) is False, "同一条记录重报不算变更")
+    check(records.version == version_before, "重报不涨版本")
+    check(
+        records.record_completion({**row, "outputs": ["pocket#1", "pocket#2"]}),
+        "同工作项换了产物算变更",
+    )
+    check(len(records.completed) == 1, "换产物是整条替换，不追加")
+    check(
+        records.completed[0]["outputs"] == ["pocket#1", "pocket#2"],
+        f"产物换成了新的：{records.completed[0]}",
+    )
+    check(
+        records.record_completion({**row, "stale_reason": "受体换了"}),
+        "标失效算变更",
+    )
+    check("已失效：受体换了" in records.render(), "失效原因渲染出来")
+    broken = None
+    try:
+        records.record_completion({"role": "pocket"})
+    except ValueError as error:
+        broken = str(error)
+    check(broken is not None, f"缺工作项号的记录被挡下：{broken}")
+    check(
+        TaskState.from_dict(records.to_dict()).completed == records.completed,
+        "完成记录进字典再读回来一致",
+    )
+    check(
+        TaskState.from_dict({"completed": [{"role": "x"}]}).completed == [],
+        "缺工作项号的记录读回时被跳过",
+    )
+    check(records.clear_completed(), "清完成记录返回 True")
+    check(records.completed == [], "清掉之后没有完成记录")
+    check(records.clear_completed() is False, "已经空的再清一次返回 False")
+    records.record_completion(row)
+    check(records.clear() and records.completed == [], "整表清空连完成记录一起清")
 
     # 序列化：进 TOML 的是字典，老状态文件里没有这一段也要能读。
     payload = state.to_dict()
@@ -20808,7 +21905,8 @@ async def check_tool_family_loop(server: FakeModelServer) -> None:
     check("dock" in names and "validate_docking" in names, f"对接角色拿到两件对接工具：{sorted(names)}")
     check("search_pdb" not in names, "别的角色的工具不在清单里")
     check("dispatch_campaign" not in names, "子会话没有派发工具")
-    check("registry" in names and "bash" in names, "共享设施与基础工具都在")
+    check("registry" in names, "共享设施在清单里")
+    check("bash" not in names and "write" not in names, "只读档不给写盘工具")
 
     ask(session, "接着说")
     server.script(Reply(chunks=[*text_chunks("好"), usage_chunk(130, 10)]))
@@ -20823,7 +21921,7 @@ async def check_tool_family_loop(server: FakeModelServer) -> None:
     research_names = {
         item["function"]["name"] for item in server.requests[-1].get("tools") or []
     }
-    check("search_literature" in research_names, "调研角色拿到文献工具")
+    check("literature" in research_names, "调研角色拿到文献工具")
     check("dock" not in research_names, "调研角色拿不到对接工具")
 
 
@@ -21279,27 +22377,34 @@ def check_debug_tools() -> None:
     )
 
     # **一条 CALLS 就是一次调用**，同名工具可以出现多次（三次 import_ligandset 各导入
-    # 一份夹具，两次 fetch_structure 各取一套结构）。原先把同名工具从池子里 pop 掉、
+    # 一份夹具，四次 load_structure 各取/导一套结构）。原先把同名工具从池子里 pop 掉、
     # 参数按名字查，于是三条合成一条、用的是最后那条的参数：链看起来跑满 42 个，
     # 实际 ligands.smi 与 actives.csv 一次都没导入，参考集、指纹筛选、pose 分析全建在错的库上。
     plan = debug_tools._plan(debug_tools._tool_modules())
     check(len(plan) == len(debug_tools.CALLS), f"CALLS 有几条就跑几次：{len(plan)}/{len(debug_tools.CALLS)}")
     repeated = [name for name, _ in debug_tools.CALLS if names.count(name) > 1]
     check(
-        len(repeated) == 19
+        len(repeated) == 41
         and set(repeated)
         == {
             "registry",
             "target_lookup",
-            "search_literature",
-            "rank_library",
-            "scaffold_analysis",
+            "target_profile",
+            "literature",
+            "corpus",
+            "web",
+            "chembl",
+            "pubchem",
+            "screen",
+            "sar",
             "import_ligandset",
-            "fetch_compound",
-            "fetch_structure",
+            "load_structure",
+            "compare_pockets",
+            "pose",
         },
-        "同名的那几条都还在计划里（查表、查靶点、两种文献来源、三种排序、"
-        f"分组与共同子结构、三次导入、两个方向的合并入口、两套结构）：{repeated}",
+        "同名的那几条都还在计划里（查表、查靶点与靶点档案、三种文献动作、"
+        "三种语料动作、两种网页动作、两种 ChEMBL、三种 PubChem、三种排序与挑选、"
+        "四种构效关系、三次导入、四种取结构、两种口袋比较、四种位姿读法）：{repeated}",
     )
     by_position = [arguments for _label, tool, arguments in plan if tool.spec.name == "import_ligandset"]
     check(
@@ -21385,10 +22490,10 @@ async def check_contracts() -> None:
         objects=(
             ObjectRef(type="target", label="EGFR", origin="new"),
         ),
-        operations=("pocket", "ligand"),
+        operations=("pocket", "research"),
         subgoals=(
             {"agent": "pocket", "goal": "列出 EGFR 的候选口袋"},
-            {"agent": "ligand", "goal": "盘点适配口袋的已知配体"},
+            {"agent": "research", "goal": "盘点适配口袋的已知配体"},
         ),
         acceptance_criteria=(
             {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"},
@@ -21430,9 +22535,9 @@ async def check_contracts() -> None:
 
     plan = AgentPlan(
         task_id="task_001",
-        selected_agents=("pocket", "ligand"),
-        dependencies=[{"from": "pocket", "to": "ligand"}],
-        parallel_groups=[["pocket", "ligand"]],
+        selected_agents=("pocket", "research"),
+        dependencies=[{"from": "pocket", "to": "research"}],
+        parallel_groups=[["pocket", "research"]],
     )
     check(AgentPlan.from_dict(plan.to_dict()) == plan, "AgentPlan 往返一致")
 
@@ -21463,7 +22568,7 @@ async def check_contracts() -> None:
     rejected(lambda: IntentSpec(goal=""), "空目标")
     rejected(
         lambda: IntentSpec(goal="x", operations=("nope",)),
-        "操作不在九个角色里",
+        "操作不在八个角色里",
     )
     rejected(
         lambda: IntentSpec(goal="x", task_relation="none", operations=("pocket",)),
@@ -21494,13 +22599,14 @@ async def check_contracts() -> None:
         ),
         "验收条件的 kind 不认识",
     )
-    rejected(
-        lambda: IntentSpec(
-            goal="x",
-            operations=("pocket", "ligand"),
-            subgoals=({"agent": "pocket", "goal": "取结构"},),
-        ),
-        "操作没有对应的子目标",
+    partial = IntentSpec(
+        goal="x",
+        operations=("pocket", "research"),
+        subgoals=({"agent": "pocket", "goal": "取结构"},),
+    )
+    check(
+        partial.operations == ("pocket", "research"),
+        "操作不再要求逐个写子目标",
     )
     rejected(
         lambda: ObjectRef(type="pocket", label="第二个口袋", origin="existing"),
@@ -21531,29 +22637,23 @@ async def check_contracts() -> None:
     )
     rejected(
         lambda: AgentPlan(
-            task_id="t", selected_agents=("pocket",), dependencies=[{"from": "pocket", "to": "ligand"}]
+            task_id="t", selected_agents=("pocket",), dependencies=[{"from": "pocket", "to": "research"}]
         ),
         "依赖指向没选中的角色",
     )
     rejected(
         lambda: AgentPlan(
-            task_id="t", selected_agents=("pocket", "ligand"),
+            task_id="t", selected_agents=("pocket", "research"),
             dependencies=[{"from": "pocket", "to": "pocket"}],
         ),
         "依赖指向自己",
     )
     rejected(
         lambda: AgentPlan(
-            task_id="t", selected_agents=("pocket", "ligand"),
-            parallel_groups=[["pocket", "ligand"], ["pocket"]],
+            task_id="t", selected_agents=("pocket", "research"),
+            parallel_groups=[["pocket", "research"], ["pocket"]],
         ),
         "角色出现在两个并行组",
-    )
-    rejected(
-        lambda: AgentPlan(
-            task_id="t", selected_agents=("pocket",), denied_agents=("pocket",)
-        ),
-        "同一个角色既选中又拒绝",
     )
     rejected(lambda: AgentReport(task_id="t", agent_role="r"), "空报告标 completed")
     allowed = AgentReport(task_id="t", agent_role="r", status="partial")
@@ -21575,15 +22675,15 @@ async def check_contracts() -> None:
 
 
 async def check_catalog() -> None:
-    """角色目录：九个角色、九项操作、工作与权限都写在一处。"""
+    """角色目录：八个角色、八项操作、工作与权限都写在一处。"""
     from vsagent.core.agent.roles import catalog
     from vsagent.core.agent.roles.profiles import PROFILES, profile, validate
 
     check(catalog.validate() == [], f"角色目录自身一致：{catalog.validate()}")
     check(validate() == [], f"说明书与目录一致：{validate()}")
-    check(len(catalog.AGENTS) == 9, f"九个专业角色：{catalog.AGENTS}")
-    check(len(catalog.ROLES) == 10 and catalog.ROLES[0] == "principal", "主控加九个角色")
-    check(tuple(catalog.OPERATIONS) == catalog.AGENTS, "操作就是九个角色")
+    check(len(catalog.AGENTS) == 8, f"八个专业角色：{catalog.AGENTS}")
+    check(len(catalog.ROLES) == 9 and catalog.ROLES[0] == "principal", "主控加八个角色")
+    check(tuple(catalog.OPERATIONS) == catalog.AGENTS, "操作就是八个角色")
     check("principal" not in catalog.OPERATIONS, "主控不进入操作")
     check(set(catalog.ROLE_STAGES) == set(catalog.AGENTS), "每个角色都有阶段表")
     for role, stages in catalog.ROLE_STAGES.items():
@@ -21595,11 +22695,14 @@ async def check_catalog() -> None:
         check(catalog.DUTIES.get(role), f"{role} 有工作说明")
         check(catalog.PERMISSIONS.get(role), f"{role} 有权限")
         check(profile(role).duties == catalog.DUTIES[role], f"{role} 的说明书读的是同一份工作")
-    check(len(PROFILES) == 10, "一个主控加九个专业角色")
+    check(len(PROFILES) == 9, "一个主控加八个专业角色")
 
     research = set(agents.role_tools("research", ROOT))
     docking = set(agents.role_tools("docking", ROOT))
-    check("search_literature" in research and "dock" not in research, "调研角色只拿情报工具")
+    check(
+        {"literature", "chembl", "pubchem"} <= research and "dock" not in research,
+        "调研角色拿走情报与配体检索工具",
+    )
     check("dock" in docking and "search_pdb" not in docking, "对接角色只拿对接工具")
 
 
@@ -21617,46 +22720,52 @@ async def check_router() -> None:
     task = compiler.compile(
         IntentSpec(
             goal="获取 EGFR 的所有候选结合口袋，分析口袋特征和适配分子",
-            operations=("pocket", "ligand"),
+            operations=("pocket", "research"),
             objects=(ObjectRef(type="target", label="EGFR", origin="new"),),
             exclusions=("不要直接进行分子对接",),
-            **_plan_kwargs(("pocket", "ligand")),
+            **_plan_kwargs(("pocket", "research")),
         )
     ).task
     routed = router.route(task)
     plan = routed.plan
-    check(plan.selected_agents == ("pocket", "ligand"), f"按角色去重：{plan.selected_agents}")
+    check(plan.selected_agents == ("research", "pocket"), f"按角色去重：{plan.selected_agents}")
     check(not plan.dependencies, f"互不依赖：{plan.dependencies}")
     check(
-        plan.parallel_groups == [["pocket", "ligand"]],
+        plan.parallel_groups == [["research", "pocket"]],
         f"互不依赖的两个角色可以并行：{plan.parallel_groups}",
     )
     check(not plan.unresolved_inputs, f"前置齐全时没有未决：{plan.unresolved_inputs}")
-    check("docking" in plan.denied_agents, "用户禁止对接，计划里标明它被排除")
+    check(
+        task.exclusions == ("不要直接进行分子对接",)
+        and plan.selected_agents == ("research", "pocket"),
+        "排除项按原话保留，不参与角色取舍",
+    )
     check(plan.task_id == task.task_id and plan.revision == task.revision, "计划挂着任务号与版本")
 
     twice = router.route(task).plan.to_dict()
     check(twice == plan.to_dict(), "同一份任务两次路由字节一致")
 
-    # 筛选缺口袋：计划自己把上游补成节点。
+    # 筛选缺口袋与配体：计划自己把上游补成节点，配体由 research 先取。
     screening_task = compiler.compile(
         IntentSpec(
             goal="针对 HA2 做配体筛选",
-            operations=("ligand", "docking"),
+            operations=("analysis", "docking"),
             objects=(ObjectRef(type="target", label="HA2", origin="new"),),
-            **_plan_kwargs(("ligand", "docking")),
+            **_plan_kwargs(("analysis", "docking")),
         )
     ).task
     screening_route = router.route(screening_task)
     screening_plan = screening_route.plan
     check(
-        screening_plan.selected_agents == ("ligand", "pocket", "prepare", "docking"),
+        screening_plan.selected_agents
+        == ("pocket", "research", "prepare", "docking", "analysis"),
         f"补出来的角色一起进计划：{screening_plan.selected_agents}",
     )
     check(
         {"from": "pocket", "to": "prepare"} in screening_plan.dependencies
+        and {"from": "research", "to": "prepare"} in screening_plan.dependencies
         and {"from": "prepare", "to": "docking"} in screening_plan.dependencies,
-        f"准备依赖口袋、对接依赖准备：{screening_plan.dependencies}",
+        f"准备依赖口袋与配体，对接依赖准备：{screening_plan.dependencies}",
     )
     check(
         not screening_plan.unresolved_inputs,
@@ -21709,7 +22818,7 @@ async def check_router() -> None:
         "自带输入的计划能过派发前的硬闸门",
     )
     check(
-        set(supplied_plan.provided_agents) == {"pocket", "ligand"},
+        set(supplied_plan.provided_agents) == {"pocket"},
         f"计划里记下哪些是用户给的：{supplied_plan.provided_agents}",
     )
 
@@ -21722,9 +22831,158 @@ async def check_router() -> None:
     )
     partial_plan = router.route(partial).plan
     check("prepare" in partial_plan.selected_agents, "准备角色仍然进计划")
+    check("research" in partial_plan.selected_agents, "缺配体集时调研角色也补进来")
+    check(
+        {"from": "research", "to": "prepare"} in partial_plan.dependencies,
+        f"配体检索排在准备之前：{partial_plan.dependencies}",
+    )
     check(
         missing_prerequisites(partial_plan) == [],
         f"准备补上之后不缺前置：{partial_plan.unresolved_inputs}",
+    )
+
+    # 口袋与配体都由用户给出：准备不必等调研角色。
+    no_research = TaskSpec(
+        task_id="task_no_research",
+        objective="用我给的配体集准备受体",
+        roles=("prepare",),
+        available_inputs={"pocket": "pocketset#1", "ligand_set": "ligandset#1"},
+    )
+    no_research_plan = router.route(no_research).plan
+    check(
+        no_research_plan.selected_agents == ("prepare",),
+        f"自带配体集时不再补 research：{no_research_plan.selected_agents}",
+    )
+    check(
+        not any(edge["from"] == "research" for edge in no_research_plan.dependencies),
+        f"也不连调研依赖边：{no_research_plan.dependencies}",
+    )
+
+    # 受体与配体都已准备好：准备角色整段跳过，直接对接。
+    prepared = TaskSpec(
+        task_id="task_prepared",
+        objective="用准备好的受体与配体直接对接",
+        roles=("docking",),
+        available_inputs={
+            "prepared_receptor": "receptor#1",
+            "prepared_ligand_set": "ligandset#2",
+        },
+    )
+    prepared_route = router.route(prepared)
+    prepared_plan = prepared_route.plan
+    check(
+        prepared_plan.selected_agents == ("docking",),
+        f"输入已备好就不再补准备：{prepared_plan.selected_agents}",
+    )
+    check(
+        set(prepared_plan.provided_agents) == {"prepare"},
+        f"准备好的输入记在计划里：{prepared_plan.provided_agents}",
+    )
+    check(
+        not prepared_plan.dependencies and not prepared_plan.unresolved_inputs,
+        f"跳过准备后没有依赖也没有未决：{prepared_plan.dependencies} "
+        f"{prepared_plan.unresolved_inputs}",
+    )
+    check(
+        missing_prerequisites(prepared_plan) == [],
+        "跳过准备的计划能过派发前的硬闸门",
+    )
+    check(
+        any("prepare" in item for item in prepared_route.warnings),
+        f"跳过哪一步要说明：{prepared_route.warnings}",
+    )
+
+    # 登记表里的口袋与已准备产物经 provided 传入：下游派发不再重复补上游。
+    reroute = TaskSpec(
+        task_id="task_reroute",
+        objective="用已有的口袋与产物跑一轮对接",
+        roles=("docking",),
+    )
+    reroute_route = router.route(
+        reroute,
+        provided={
+            "pocket": "artifact#20",
+            "prepared_receptor": "receptor#3",
+            "prepared_ligand_set": "ligandset#6",
+        },
+    )
+    reroute_plan = reroute_route.plan
+    check(
+        reroute_plan.selected_agents == ("docking",),
+        f"已有口袋与已准备产物就不再补上游：{reroute_plan.selected_agents}",
+    )
+    check(
+        set(reroute_plan.provided_agents) == {"pocket", "prepare"},
+        f"provided 算作用户已有：{reroute_plan.provided_agents}",
+    )
+    check(
+        not reroute_plan.dependencies and not reroute_plan.unresolved_inputs,
+        f"跳过上游后没有依赖与未决：{reroute_plan.dependencies} "
+        f"{reroute_plan.unresolved_inputs}",
+    )
+    check(
+        missing_prerequisites(reroute_plan) == [],
+        "provided 的计划能过派发前的硬闸门",
+    )
+    check(
+        any("不再补 prepare" in item for item in reroute_route.warnings),
+        f"跳过的上游要说明：{reroute_route.warnings}",
+    )
+
+    # 只给口袋与配体、没给已准备产物：准备仍补，口袋不再重复补。
+    mechanism_route = router.route(
+        TaskSpec(
+            task_id="task_mechanism_provided",
+            objective="用已有口袋与配体解释结合模式",
+            roles=("mechanism",),
+        ),
+        provided={"pocket": "artifact#20", "ligand_set": "ligandset#6"},
+    )
+    mechanism_plan = mechanism_route.plan
+    check(
+        mechanism_plan.selected_agents == ("prepare", "docking", "mechanism"),
+        f"已有的口袋不再重复补：{mechanism_plan.selected_agents}",
+    )
+    check(
+        not mechanism_plan.unresolved_inputs,
+        f"口袋与配体算已有，不算缺：{mechanism_plan.unresolved_inputs}",
+    )
+    check(
+        any("不再补 pocket" in item for item in mechanism_route.warnings),
+        f"跳过口袋要说明：{mechanism_route.warnings}",
+    )
+
+    # 只有角色、没有子目标时也照常路由。
+    lazy = router.route(
+        TaskSpec(task_id="task_lazy", objective="取口袋", roles=("pocket",))
+    )
+    check(
+        lazy.plan.selected_agents == ("pocket",),
+        f"没有子目标时按 roles 路由：{lazy.plan.selected_agents}",
+    )
+
+    # 已完成的上游角色算「已有」：本轮只补机制，不把它们再派一遍。
+    resumed = router.route(
+        TaskSpec(
+            task_id="task_resume",
+            objective="用已有结果解释机制",
+            roles=("mechanism",),
+        ),
+        active_roles=["mechanism"],
+        satisfied_roles=["pocket", "prepare", "docking"],
+    )
+    check(
+        resumed.plan.selected_agents == ("mechanism",),
+        f"已完成上游不再补派：{resumed.plan.selected_agents}",
+    )
+    check(
+        not resumed.plan.dependencies and not resumed.plan.unresolved_inputs,
+        f"完成的上游算齐了输入：{resumed.plan.dependencies} "
+        f"{resumed.plan.unresolved_inputs}",
+    )
+    check(
+        missing_prerequisites(resumed.plan) == [],
+        "复用完成上游的计划能过派发前的硬闸门",
     )
 
     # 展示是汇点：同计划里其他角色都跑完才轮到它。
@@ -21745,7 +23003,7 @@ async def check_router() -> None:
     check(bare.warnings and bare.plan.selected_agents == (), "没有子目标时计划为空并报警")
 
     try:
-        router._check_cycle(["pocket", "ligand"], [{"from": "pocket", "to": "ligand"}, {"from": "ligand", "to": "pocket"}])
+        router._check_cycle(["pocket", "research"], [{"from": "pocket", "to": "research"}, {"from": "research", "to": "pocket"}])
     except RouterError as error:
         check("环" in str(error), f"环要被指出来：{error}")
     else:
@@ -21763,11 +23021,11 @@ async def check_task_compiler() -> None:
 
     intent = IntentSpec(
         goal="获取 EGFR 的所有候选结合口袋，分析口袋特征和适配分子",
-        operations=("pocket", "ligand"),
+        operations=("pocket", "research"),
         objects=(ObjectRef(type="target", label="EGFR", origin="new"),),
         subgoals=(
             {"agent": "pocket", "goal": "列出 EGFR 的候选口袋"},
-            {"agent": "ligand", "goal": "盘点适配口袋的已知配体"},
+            {"agent": "research", "goal": "盘点适配口袋的已知配体"},
         ),
         acceptance_criteria=(
             {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"},
@@ -21780,8 +23038,9 @@ async def check_task_compiler() -> None:
     compiled = compiler.compile(intent)
     task = compiled.task
     check(
-        set(task.required_outputs) == {"PocketAtlas", "LigandDossier"},
-        f"两个角色两份交付物：{task.required_outputs}",
+        set(task.required_outputs)
+        == {"PocketAtlas", "ResearchDossier", "LigandDossier"},
+        f"调研角色的两份档案也要交：{task.required_outputs}",
     )
     check(task.uncovered_outputs() == [], "每个交付物都有验收条件")
     check(
@@ -21790,7 +23049,7 @@ async def check_task_compiler() -> None:
     )
     check(task.exclusions == ("不要直接进行分子对接",), "禁止项原样继承")
     check(task.constraints == ("只看人类",), "约束原样继承")
-    check({row["agent"] for row in task.subgoals} == {"pocket", "ligand"}, "子目标带角色")
+    check({row["agent"] for row in task.subgoals} == {"pocket", "research"}, "子目标带角色")
     check(
         {row["goal"] for row in task.subgoals}
         == {"列出 EGFR 的候选口袋", "盘点适配口袋的已知配体"},
@@ -21809,10 +23068,14 @@ async def check_task_compiler() -> None:
         exclusions=("不要对接",),
         **_plan_kwargs(("pocket", "docking")),
     )
-    dropped = compiler.compile(changed)
-    agents_now = {row["agent"] for row in dropped.task.subgoals}
-    check("docking" not in agents_now, f"说了不要对接，对接角色就不在计划里：{agents_now}")
-    check(dropped.warnings and "docking" in dropped.warnings[0], "删掉角色要记警告")
+    kept = compiler.compile(changed)
+    agents_now = {row["agent"] for row in kept.task.subgoals}
+    check(agents_now == {"pocket", "docking"}, f"排除项不参与角色取舍：{agents_now}")
+    check(kept.task.exclusions == ("不要对接",), "排除项按原话留在任务里")
+    check(
+        not any(item.code == "role_excluded" for item in kept.warnings),
+        f"不再因排除项删角色：{kept.warnings}",
+    )
 
     pocket_only = compiler.compile(
         IntentSpec(
@@ -21864,13 +23127,13 @@ async def check_task_compiler() -> None:
         IntentSpec(
             goal="继续",
             task_relation="continue",
-            operations=("pocket", "ligand"),
-            **_plan_kwargs(("pocket", "ligand")),
+            operations=("pocket", "research"),
+            **_plan_kwargs(("pocket", "research")),
         ),
         current=running,
     ).task
     check(
-        {"pocket", "ligand"} <= {row["agent"] for row in continued.subgoals},
+        {"pocket", "research"} <= {row["agent"] for row in continued.subgoals},
         "延续任务把新角色并进来",
     )
 
@@ -21884,14 +23147,15 @@ async def check_task_compiler() -> None:
     else:
         raise AssertionError("只补约束时应当提示沿用当前任务")
 
-    try:
-        compiler.compile(
-            IntentSpec(goal="取结构", operations=("pocket",))
-        )
-    except CompileError as error:
-        check("没有子目标" in str(error), f"没有子目标时拒绝编译：{error}")
-    else:
-        raise AssertionError("没有子目标时应当拒绝编译，不用模板兜底")
+    lazy = compiler.compile(
+        IntentSpec(goal="取结构", operations=("pocket",))
+    ).task
+    check(lazy.roles == ("pocket",), f"没有子目标时仍保留角色：{lazy.roles}")
+    check(lazy.subgoals == [], "没有子目标时不再编造步骤")
+    check(
+        lazy.uncovered_outputs() == [],
+        f"没有模型验收条件时补一条下限：{lazy.acceptance_criteria}",
+    )
 
     try:
         compiler.compile(
@@ -21974,10 +23238,10 @@ def check_projection_single_source() -> None:
 
     plan = AgentPlan(
         task_id="task_proj",
-        selected_agents=("pocket", "ligand", "prepare", "docking"),
+        selected_agents=("pocket", "research", "prepare", "docking"),
         dependencies=[
             {"from": "pocket", "to": "prepare"},
-            {"from": "ligand", "to": "prepare"},
+            {"from": "research", "to": "prepare"},
             {"from": "prepare", "to": "docking"},
         ],
     )
@@ -21997,7 +23261,7 @@ def check_projection_single_source() -> None:
                 {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"},
             ),
         ),
-        "ligand": RolePlan(
+        "research": RolePlan(
             goals=("盘点配体",),
             acceptance_criteria=(
                 {"kind": "artifact_exists", "target": "LigandDossier", "output": "LigandDossier"},
@@ -22006,10 +23270,20 @@ def check_projection_single_source() -> None:
         "prepare": RolePlan(goals=("准备受体与配体",)),
     }
     filled = project(plan, spec, role_plans=plans)
+    prepare = filled.slice_for("prepare")
     check(
-        filled.slice_for("prepare").required_outputs
+        prepare.required_outputs
         == ("PreparedReceptor", "PreparedLigandSet"),
-        f"补出来的上游从模板拿到交付物：{filled.slice_for('prepare').required_outputs}",
+        f"补出来的上游从模板拿到交付物：{prepare.required_outputs}",
+    )
+    check(
+        {row["output"] for row in prepare.acceptance_criteria}
+        == {"PreparedReceptor", "PreparedLigandSet"},
+        f"补出来的上游也按合同拿到验收条件：{prepare.acceptance_criteria}",
+    )
+    check(
+        all(row["kind"] == "handle_registered" for row in prepare.acceptance_criteria),
+        "准备角色的两件交付物按句柄验收",
     )
     check(
         filled.slice_for("pocket").goals == ("找出口袋",),
@@ -22109,9 +23383,9 @@ async def check_task_context() -> None:
     same = resolver.resolve(intent("continue"), task)
     check(same.task.revision == task.revision, "没有变化就不加版本号")
 
-    new_role = resolver.resolve(intent("continue", operations=("ligand",)), task)
+    new_role = resolver.resolve(intent("continue", operations=("research",)), task)
     check(new_role.recompile, "延续任务出现新角色时要重新编译")
-    check("pocket" in new_role.intent.operations and "ligand" in new_role.intent.operations, "新角色与旧角色都在")
+    check("pocket" in new_role.intent.operations and "research" in new_role.intent.operations, "新角色与旧角色都在")
 
     changed = resolver.resolve(
         intent("modify", operations=("pocket",), goal="获取 EGFR T790M 的结构"),
@@ -22283,7 +23557,7 @@ async def check_intent_validator() -> None:
     )
     check(with_result.decision == "accept", f"有上游结果时可以分析：{with_result.decision}")
 
-    conflict = validator.validate(
+    free_form = validator.validate(
         IntentSpec(
             goal="筛选但不要对接",
             operations=("docking",),
@@ -22293,9 +23567,104 @@ async def check_intent_validator() -> None:
         bundle,
     )
     check(
-        conflict.decision == "accept"
-        and any(item.code == "excluded_operation" for item in conflict.reasons),
-        f"禁止项与操作冲突时记一条提示：{conflict.reasons}",
+        free_form.decision == "accept"
+        and not any(item.code == "excluded_operation" for item in free_form.reasons),
+        f"自由文本排除项不映射成角色：{free_form.reasons}",
+    )
+
+    database_ref = validator.validate(
+        IntentSpec(
+            goal="查 CHEMBL12345 的活性",
+            operations=("research",),
+            objects=(
+                ObjectRef(
+                    type="ligand", label="CHEMBL12345", ref="CHEMBL12345", origin="existing"
+                ),
+            ),
+        ),
+        bundle,
+    )
+    check(
+        database_ref.decision == "accept"
+        and any(item.code == "unregistered_reference" for item in database_ref.reasons),
+        f"数据库编号不先登记也能继续：{database_ref.decision} {database_ref.reasons}",
+    )
+
+    free_name = validator.validate(
+        IntentSpec(
+            goal="比较阿司匹林和布洛芬",
+            task_relation="compare",
+            operations=("analysis",),
+            objects=(
+                ObjectRef(type="ligand", label="阿司匹林", ref="阿司匹林", origin="existing"),
+                ObjectRef(type="ligand", label="布洛芬", ref="布洛芬", origin="existing"),
+                ObjectRef(type="pocket", label="口袋", ref="pocket#1", origin="existing"),
+            ),
+        ),
+        bundle,
+    )
+    check(
+        free_name.decision == "accept"
+        and not free_name.clarification,
+        f"自由文本名称由领域工具核对，不阻断本轮：{free_name.decision} {free_name.reasons}",
+    )
+
+    bare_file = validator.validate(
+        IntentSpec(
+            goal="导入这个结构文件",
+            operations=("pocket",),
+            objects=(
+                ObjectRef(
+                    type="structure", label="本地结构", ref="inputs/egfr.pdb", origin="existing"
+                ),
+            ),
+        ),
+        bundle,
+    )
+    check(
+        bare_file.decision == "clarify" and bare_file.clarification,
+        f"没登记的文件要求确认路径：{bare_file.decision}",
+    )
+
+    given_file = validator.validate(
+        IntentSpec(
+            goal="导入这个结构文件",
+            operations=("pocket",),
+            objects=(
+                ObjectRef(
+                    type="structure", label="本地结构", ref="inputs/egfr.pdb", origin="existing"
+                ),
+            ),
+            inputs={"structure": "inputs/egfr.pdb"},
+        ),
+        bundle,
+    )
+    check(given_file.decision == "accept", f"写进 inputs 的文件不再追问：{given_file.decision}")
+
+    pronoun = validator.validate(
+        IntentSpec(
+            goal="看这个口袋的残基",
+            operations=("pocket",),
+            objects=(ObjectRef(type="pocket", label="这个口袋", origin="new"),),
+        ),
+        bundle,
+    )
+    check(
+        pronoun.decision == "clarify" and pronoun.clarification,
+        f"指代没解开时要问：{pronoun.decision}",
+    )
+
+    anchored = validator.validate(
+        IntentSpec(
+            goal="分析 EGFR 的候选口袋",
+            operations=("analysis",),
+            objects=(target,),
+        ),
+        empty_bundle,
+    )
+    check(
+        anchored.decision == "accept",
+        f"有对象就不用追问去处：{anchored.decision} {anchored.clarification}",
     )
 
 
@@ -22312,7 +23681,7 @@ async def check_profiles() -> None:
 
     problems = validate()
     check(not problems, f"说明书与能力表一致：{problems}")
-    check(len(PROFILES) == 10, f"一个主 Agent 加九个角色：{len(PROFILES)}")
+    check(len(PROFILES) == 9, f"一个主 Agent 加八个角色：{len(PROFILES)}")
 
     principal = profile("principal")
     check(not principal.duties, "主 Agent 不承担具体工作")
@@ -22328,8 +23697,8 @@ async def check_profiles() -> None:
             f"{item.role} 有时限：{item.timeout_minutes}",
         )
     check(
-        profile("prepare").timeout_minutes > profile("ligand").timeout_minutes,
-        "对接给的时间比配体盘点长（它是真在算）",
+        profile("prepare").timeout_minutes > profile("research").timeout_minutes,
+        "对接给的时间比配体检索长（它是真在算）",
     )
 
     for item in PROFILES:
@@ -22388,7 +23757,7 @@ async def check_profiles() -> None:
         f"缺出处与产物时要指出来：{issues}",
     )
 
-    wrong = AgentReport(task_id="t1", agent_role="ligand", findings=[{"text": "x"}])
+    wrong = AgentReport(task_id="t1", agent_role="research", findings=[{"text": "x"}])
     check(
         any("署名" in item for item in profile("pocket").check_report(wrong)),
         "报告署名与说明书不一致要指出来",
@@ -22398,7 +23767,7 @@ async def check_profiles() -> None:
         AgentProfile(role="nope", title="x"),
         AgentProfile(role="research", title="x", duties=("别的角色的事",)),
         AgentProfile(
-            role="ligand", title="x", duties=("已知配体",),
+            role="mechanism", title="x", duties=("已知配体",),
             report_requirements=("whatever",),
         ),
     )
@@ -22418,9 +23787,9 @@ async def check_profiles() -> None:
         any("write" in item for item in profile("research").check_task(greedy)),
         "没授权的动作要拦下",
     )
-    wrong_role = AgentTask(task_id="t4", role="ligand", objective="找口袋")
+    wrong_role = AgentTask(task_id="t4", role="research", objective="找口袋")
     check(
-        any("ligand" in item for item in profile("pocket").check_task(wrong_role)),
+        any("research" in item for item in profile("pocket").check_task(wrong_role)),
         "派错角色要拦下",
     )
 
@@ -22455,8 +23824,8 @@ async def check_delivery() -> None:
     # 结构全景、口袋集、配体集都能按登记条目机械验了（P-83）。
     remaining = sorted(set(unverifiable(outputs)))
     check(
-        remaining == ["MechanismReport", "ResearchDossier", "TaskReport"],
-        f"只剩这三个确实只能评审：{remaining}",
+        remaining == ["MechanismReport", "TaskReport"],
+        f"只剩这两个确实只能评审：{remaining}",
     )
 
     class _Entry:
@@ -22560,6 +23929,176 @@ async def check_delivery() -> None:
     check("MechanismReport" in seen[0]["manual"], "事件里说明哪个交付物没有机械验证")
 
 
+def check_acceptance() -> None:
+    """子任务合同验收：五种条件各有真实判据，缺东西时点名缺哪一件。"""
+    from vsagent.core.agent.roles.contracts import AgentReport, AgentTask
+    from vsagent.core.agent.validators import acceptance
+    from vsagent.core.agent.validators.output_contract import default_criterion
+
+    check(
+        default_criterion("PocketAtlas")
+        == {
+            "kind": "handle_registered",
+            "target": "artifact:pockets",
+            "output": "PocketAtlas",
+        },
+        "口袋图谱按句柄验收",
+    )
+    check(
+        default_criterion("ScoringReport")["target"] == "path:runs",
+        "评分报告按路径验收",
+    )
+    check(
+        default_criterion("MechanismReport")["kind"] == "review_required",
+        "机制报告交给评审",
+    )
+
+    class _Entry:
+        def __init__(self, kind: str, meta: dict | None = None, seq: int = 1) -> None:
+            self.kind = kind
+            self.meta = meta or {}
+            self.handle = f"{kind}#{seq}"
+
+    class _Ledger:
+        def __init__(self, entries: list[Any]) -> None:
+            self._entries = entries
+
+        def entries(self) -> list[Any]:
+            return self._entries
+
+    def task() -> Any:
+        return AgentTask(
+            task_id="task_accept",
+            role="research",
+            objective="核对交付",
+            required_outputs=(
+                "PocketAtlas",
+                "ScoringReport",
+                "ResearchDossier",
+                "PreparedReceptor",
+                "MechanismReport",
+            ),
+            acceptance_criteria=[
+                {
+                    "kind": "handle_registered",
+                    "target": "artifact:pockets",
+                    "output": "PocketAtlas",
+                },
+                {
+                    "kind": "artifact_exists",
+                    "target": "path:reports",
+                    "output": "ScoringReport",
+                },
+                {
+                    "kind": "evidence_ref",
+                    "target": "文献来源",
+                    "output": "ResearchDossier",
+                },
+                {
+                    "kind": "approval_recorded",
+                    "target": "受体准备确认",
+                    "output": "PreparedReceptor",
+                },
+                {
+                    "kind": "review_required",
+                    "target": "机制解释是否合理",
+                    "output": "MechanismReport",
+                },
+            ],
+        )
+
+    report = AgentReport(
+        task_id="task_accept",
+        agent_role="research",
+        findings=[{"text": "找到 3 个口袋"}],
+        evidence_refs=("https://example.org/pockets",),
+    )
+    session = Session(id="ses_accept", agent_role="research")
+    message = session.add_message(Message(role="assistant", session_id=session.id))
+    message.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="prepare_receptor",
+            tool_status=ToolStatus.COMPLETED,
+            tool_output="已经准备好",
+            permission="用户允许",
+        )
+    )
+
+    with tempfile.TemporaryDirectory() as raw:
+        workspace = Path(raw)
+        (workspace / "reports").mkdir()
+        passed = acceptance.check(
+            task(),
+            report=report,
+            ledger=_Ledger([_Entry("artifact", {"kind": "pockets"})]),
+            workspace=workspace,
+            session=session,
+        )
+        check(passed.ok, f"五条都满足时通过：{passed.problems()}")
+        check(passed.review == ("机制解释是否合理",), "评审条目不混进机械判定")
+        check(len(passed.checked) == 5, "每条条件都记下验了什么")
+
+        empty_report = AgentReport(
+            task_id="task_accept",
+            agent_role="research",
+            findings=[{"text": "做完了，但没有留下出处"}],
+        )
+        failed = acceptance.check(
+            task(),
+            report=empty_report,
+            ledger=_Ledger([]),
+            workspace=workspace,
+            session=Session(id="ses_accept_empty", agent_role="research"),
+        )
+        codes = {item.code for item in failed.findings}
+        check(
+            {"missing_handle", "missing_evidence", "missing_approval"} <= codes,
+            f"缺句柄、证据与放行记录都要报：{codes}",
+        )
+        no_report = acceptance.check(
+            task(),
+            report=None,
+            ledger=_Ledger([]),
+            workspace=workspace,
+            session=Session(id="ses_accept_no_report", agent_role="research"),
+        )
+        check(
+            any(item.code == "missing_report" for item in no_report.findings),
+            "没有报告时指出报告缺失",
+        )
+        check("验收未通过" in " ".join(failed.problems()), "退回时写成一句可读的话")
+
+        (workspace / "reports").rmdir()
+        missing_path = acceptance.check(
+            task(),
+            report=report,
+            ledger=_Ledger([_Entry("artifact", {"kind": "pockets"})]),
+            workspace=workspace,
+            session=session,
+        )
+        check(
+            any(item.code == "missing_path" for item in missing_path.findings),
+            f"路径条件按目录判定：{missing_path.findings}",
+        )
+
+    # 没有放行说明的工具不算审批：模型不能自己声明“确认过了”。
+    silent = Session(id="ses_accept_silent", agent_role="research")
+    silent_message = silent.add_message(Message(role="assistant", session_id=silent.id))
+    silent_message.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="prepare_receptor",
+            tool_status=ToolStatus.COMPLETED,
+            tool_output="已经准备好",
+        )
+    )
+    check(
+        acceptance.recorded_approvals(silent) == (),
+        "没有 permission 记录的工具不进审批账",
+    )
+
+
 def _report_session(answer: str, *, exit_reason: str = "") -> Session:
     """造一份跑完的子会话：一次成功的结构调用、一次失败的口袋调用、一段回答。"""
     session = Session(id="ses_report")
@@ -22657,9 +24196,8 @@ async def check_reports() -> None:
         f"退回时指出缺哪几项：{bare.problems}",
     )
 
-    # 非正常结束时，搜索增强会把正文压到总结之后才发布。按“最后一个部件”
-    # 取会拿到一句「本轮写入：…」，报告结论也跟着变成一行路径
-    # （2026-11-18 的 ses_0060）。这里要求优先取收尾总结。
+    # 旧记录把收尾答复写成 `summary` 类型。读取状态时它还原成普通正文，
+    # 放在最后一段，报告仍取它，不会退回到前一句「本轮写入：…」。
     from vsagent.core.agent.execution.reports import answer_text
 
     summary = (
@@ -22670,11 +24208,18 @@ async def check_reports() -> None:
     late.messages[-1].parts = [
         part for part in late.messages[-1].parts if part.type is not PartType.TEXT
     ]
-    late.messages[-1].add_part(Part(type=PartType.SUMMARY, text=summary))
     late.messages[-1].add_part(
         Part(type=PartType.TEXT, text="本轮写入：runs/ha2_structure_catalog.md")
     )
-    check(answer_text(late).startswith("结构清单"), "非正常结束优先取收尾总结")
+    legacy = Part.from_dict({"type": "summary", "text": summary})
+    late.messages[-1].add_part(legacy)
+    check(legacy.type is PartType.TEXT, "旧记录的 summary 类型按正文还原")
+    check(answer_text(late) == summary, "旧记录的最后一段正文仍是收尾答复")
+
+    # 新记录把收尾答复直接写成普通正文：最后一段正文就是最终答复。
+    current = _report_session("最后一步的草稿", exit_reason="exhausted")
+    current.messages[-1].add_part(Part(type=PartType.TEXT, text=summary))
+    check(answer_text(current) == summary, "新记录取最后一段正文作为答复")
     late_built = build(late, profile("pocket"))
     check(
         late_built.report.conclusions
@@ -23017,8 +24562,8 @@ async def check_route() -> None:
         f"计划里写明主 agent 不直接执行：{route_text}",
     )
     check(
-        "工具：" in route_text and "来自 agents.toml" in route_text,
-        "每个角色的工具数按配置现数",
+        "工具：" not in route_text and "来自 agents.toml" not in route_text,
+        f"计划里不逐角色列工具配置：{route_text}",
     )
     # 它是给人看的过程记录，不进模型请求：翻回来读的人不该在正文里看到它。
     translated = json.dumps(translate_message(enforce_message), ensure_ascii=False)
@@ -23413,7 +24958,7 @@ async def check_core_tools_profile() -> None:
         config = root / ".vsagent" / "agents.toml"
         config.write_text(
             '[core.probe]\ntools = ["read", "registry"]\n\n'
-            '[agents.ligand]\ncore = "probe"\ntools = ["search_actives"]\n',
+            '[agents.research]\ncore = "probe"\ntools = ["chembl"]\n',
             encoding="utf-8",
         )
         agents.reset()
@@ -23423,17 +24968,17 @@ async def check_core_tools_profile() -> None:
                 "项目配置加的档读得到",
             )
             check(
-                agents.role_tools("ligand", root)
-                == ("read", "registry", "search_actives"),
+                agents.role_tools("research", root)
+                == ("read", "registry", "chembl"),
                 "角色可以指向自定义档",
             )
             config.write_text(
-                '[agents.ligand]\ncore = "probe_typo"\ntools = ["search_actives"]\n',
+                '[agents.research]\ncore = "probe_typo"\ntools = ["chembl"]\n',
                 encoding="utf-8",
             )
             agents.reset()
             try:
-                agents.role_tools("ligand", root)
+                agents.role_tools("research", root)
             except agents.ConfigError as error:
                 check(
                     "probe_typo" in str(error) and "worker_ro" in str(error),
@@ -23454,7 +24999,7 @@ async def check_core_tools_profile() -> None:
     check("dock" in docking and "validate_docking" in docking, "对接角色的名单")
     mechanism = agents.role_tools("mechanism", ROOT)
     check("hypothesis" in mechanism, "机制角色要 hypothesis")
-    check("hypothesis" not in agents.role_tools("ligand", ROOT), "别的角色不多拿 hypothesis")
+    check("hypothesis" not in agents.role_tools("research", ROOT), "别的角色不多拿 hypothesis")
 
     # VSA_TOOLSET=full：不裁剪，调试与回滚用。
     os.environ[agents.ENV] = "full"
@@ -23479,6 +25024,19 @@ class BrokenTool(Tool):
     async def run(self, arguments: dict[str, object]) -> ToolResult:
         self.calls += 1
         raise ToolError("参数写错了")
+
+
+class DependencyFailTool(Tool):
+    """按依赖缺失失败，用来验恢复预算不再等三次。"""
+
+    spec = ToolSpec(
+        name="dep_fail",
+        description="报依赖缺失",
+        parameters={"type": "object", "properties": {}},
+    )
+
+    async def run(self, arguments: dict[str, object]) -> ToolResult:
+        raise DependencyError("缺依赖：Vina 不在 PATH 上")
 
 
 async def check_tool_retry() -> None:
@@ -23587,6 +25145,204 @@ async def check_tool_retry() -> None:
         check(not download.startswith("WRAPPED"), f"下载同样穿得出去：{download}")
     finally:
         http_module.get_text = original_get
+
+
+async def check_failure_kinds(server: FakeModelServer) -> None:
+    """失败类别与恢复预算：权限拒绝不计数，依赖缺失整步即停。"""
+    from vsagent.core.web.routes import part_json
+
+    check(ToolError("普通失败").failure_kind is FailureKind.TOOL, "普通工具失败归到 TOOL")
+    check(
+        RetryableToolError("网络抖动").failure_kind is FailureKind.NETWORK,
+        "瞬时故障归到 NETWORK",
+    )
+    check(
+        DependencyError("缺依赖").failure_kind is FailureKind.DEPENDENCY,
+        "依赖缺失单独成一档",
+    )
+    check(
+        DependencyError("缺依赖").as_result().failure_kind is FailureKind.DEPENDENCY,
+        "接住 ToolError 再返回结果时类别不丢",
+    )
+    check(ToolResult(failed=True).failure_kind is None, "旧的失败结果没有类别时不猜")
+
+    part = Part(
+        type=PartType.TOOL,
+        tool_name="x",
+        tool_status=ToolStatus.FAILED,
+        tool_failure=FailureKind.PERMISSION.value,
+    )
+    check(part_json(part)["toolFailure"] == "permission", "网页端拿得到失败类别")
+    check(
+        Part.from_dict(part.to_dict()).tool_failure == "permission",
+        "失败类别跟着状态文件存回来",
+    )
+
+    def failed(kind: str) -> Part:
+        return Part(
+            type=PartType.TOOL,
+            tool_status=ToolStatus.FAILED,
+            tool_failure=kind,
+        )
+
+    check(
+        AgentLoop._step_failure([failed("permission")]) == "permission",
+        "整步都是权限拒绝时单独归为一档",
+    )
+    check(
+        AgentLoop._step_failure([failed("dependency")]) == "unrecoverable",
+        "依赖缺失整步失败归到不可恢复",
+    )
+    check(
+        AgentLoop._step_failure([failed("internal")]) == "unrecoverable",
+        "内部错误整步失败归到不可恢复",
+    )
+    check(
+        AgentLoop._step_failure([failed("argument")]) == "recoverable",
+        "参数错误算可恢复",
+    )
+    check(
+        AgentLoop._step_failure([failed("tool"), failed("permission")])
+        == "recoverable",
+        "同一步里只要有一类可恢复，就按可恢复算",
+    )
+    check(
+        AgentLoop._step_failure(
+            [Part(type=PartType.TOOL, tool_status=ToolStatus.COMPLETED)]
+        )
+        == "",
+        "有一步成功时不算整步失败",
+    )
+
+    WORKSPACE_FIXTURE.mkdir(parents=True, exist_ok=True)
+    bus = EventBus()
+
+    # 依赖缺失：第一次整步失败就把这一轮停下，不再等三次。
+    registry = ToolRegistry()
+    registry.register(DependencyFailTool())
+    loop = build_loop(server, bus, registry)
+    session = Session(id="ses_dep_failure", title="缺依赖")
+    ask(session, "跑对接")
+    server.clear()
+    server.script(
+        Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id="d1",
+                            name="dep_fail",
+                            arguments="{}",
+                        )
+                    ]
+                ),
+                usage_chunk(2, 2),
+            ]
+        ),
+        Reply(chunks=[*text_chunks("收尾说明", size=2), usage_chunk(1, 1)]),
+    )
+    await loop.stream_reply(session, "")
+    tools = [part for part in session.messages[-1].parts if part.type is PartType.TOOL]
+    check(loop.last_exit_reason == EXIT_TOOL_FAILED, f"依赖缺失当场停：{loop.last_exit_reason}")
+    check(len(tools) == 1, f"没有再试第二次：调了 {len(tools)} 次")
+    check(
+        tools[0].tool_failure == FailureKind.DEPENDENCY.value,
+        f"卡片上写着依赖：{tools[0].tool_failure}",
+    )
+    record = loop.turn_record
+    check(
+        bool(record) and record.tools[0].failure_kind == "dependency",
+        "本轮事实带着失败类别",
+    )
+    check(
+        bool(record) and "失败类别：依赖" in record.render_facts(),
+        "收尾事实能区分缺依赖与普通失败",
+    )
+
+    # 普通工具失败：仍然要连续三步整步失败才停。
+    registry = ToolRegistry()
+    registry.register(FailTool())
+    loop = build_loop(server, EventBus(), registry)
+    session = Session(id="ses_tool_failure", title="普通失败")
+    ask(session, "找配体")
+    server.clear()
+    server.script(
+        *[
+            Reply(
+                chunks=[
+                    delta_chunk(
+                        tool_calls=[
+                            tool_call_delta(
+                                0,
+                                call_id=f"f{index}",
+                                name="fail",
+                                arguments=json.dumps({"reason": "没找到配体"}),
+                            )
+                        ]
+                    ),
+                    usage_chunk(2, 2),
+                ]
+            )
+            for index in range(MAX_FAILED_STREAK)
+        ],
+        Reply(chunks=[*text_chunks("收尾说明", size=2), usage_chunk(1, 1)]),
+    )
+    await loop.stream_reply(session, "")
+    tools = [part for part in session.messages[-1].parts if part.type is PartType.TOOL]
+    check(len(tools) == MAX_FAILED_STREAK, f"普通失败走满 {MAX_FAILED_STREAK} 步才停：{len(tools)}")
+    check(loop.last_exit_reason == EXIT_TOOL_FAILED, f"普通失败最后停下：{loop.last_exit_reason}")
+    check(
+        all(part.tool_failure == FailureKind.TOOL.value for part in tools),
+        "普通失败的类别都是 TOOL",
+    )
+
+    # 权限拒绝：用户拒绝不是工具反复失败，不消耗连续失败数。
+    registry = ToolRegistry()
+    registry.register(BashTool(cwd=WORKSPACE_FIXTURE, timeout=30))
+    loop = build_loop(
+        server,
+        EventBus(),
+        registry,
+        policy=PermissionPolicy(default_ask=frozenset({"bash"})),
+    )
+    session = Session(id="ses_permission_failure", title="一直拒绝")
+    ask(session, "跑命令")
+    steps = MAX_FAILED_STREAK + 1
+    server.clear()
+    server.script(
+        *[
+            Reply(
+                chunks=[
+                    delta_chunk(
+                        tool_calls=[
+                            tool_call_delta(
+                                0,
+                                call_id=f"p{index}",
+                                name="bash",
+                                arguments=json.dumps({"command": "echo x"}),
+                            )
+                        ]
+                    ),
+                    usage_chunk(2, 2),
+                ]
+            )
+            for index in range(steps)
+        ],
+        Reply(chunks=[*text_chunks("没跑", size=2), usage_chunk(1, 1)]),
+    )
+    await loop.stream_reply(session, "")
+    tools = [part for part in session.messages[-1].parts if part.type is PartType.TOOL]
+    check(len(tools) == steps, f"权限拒绝之后这一轮继续走：{len(tools)} 步")
+    check(loop.last_exit_reason is None, f"权限拒绝不判成工具卡住：{loop.last_exit_reason}")
+    check(
+        all(
+            part.tool_status is ToolStatus.FAILED
+            and part.tool_failure == FailureKind.PERMISSION.value
+            for part in tools
+        ),
+        "拒绝仍是失败状态，类别是权限",
+    )
 
 
 def _event_fixture(steps: int) -> Session:
@@ -23719,7 +25475,7 @@ def check_topic_views() -> None:
     tail = _event_fixture(1)
     check(seal_range(tail, upto=2) is not None, "先封一条主题")
     closing = tail.add_message(Message(role="assistant"))
-    closing.add_part(Part(type=PartType.SUMMARY, text="给你的答复：做完了。"))
+    closing.add_part(Part.from_dict({"type": "summary", "text": "给你的答复：做完了。"}))
     check(len(topic_views(tail, running=False)) == 2, "封存之后还剩一段未封存的尾巴")
     absorbed = absorb_tail(tail)
     check(absorbed is not None and absorbed.cut == (3, 0), f"尾巴并进了上一条：{absorbed}")
@@ -23992,7 +25748,8 @@ async def check_event_log() -> None:
         event_runtime=runtime,
     )
     check(not recorded.failed and "已记下" in recorded.output, f"记下标题：{recorded.output}")
-    check(manual_session.events == [], "记名字不当场封存，封存在步末")
+    check("封存留到轮末" in recorded.output, f"本轮还没有正文时只记账：{recorded.output}")
+    check(manual_session.events == [], "记名字不当场封存，封存在步末或轮末")
     check(
         (
             manual_session.topic_title,
@@ -24002,22 +25759,41 @@ async def check_event_log() -> None:
         == ("跑完两轮对接", "两轮都产出了 docking", "下一段用 docking#0 做排序"),
         "标题、结论与交接挂在会话上，等封存时取",
     )
+    # 第一次调用记在最后一条助手消息上，模拟内核写回的 Part。
+    manual_session.messages[-1].add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="close_topic",
+            tool_status=ToolStatus.COMPLETED,
+            tool_output=recorded.output,
+        )
+    )
     again = await CloseTopicTool().execute({"title": "再来一次"}, event_runtime=runtime)
     check(
-        "已记下" in again.output and manual_session.topic_title == "再来一次",
-        f"再调一次是覆盖，不是报错：{again.output}",
+        again.failed and "本轮已经收过一次主题" in again.output,
+        f"答复前不许连着收两次：{again.output}",
     )
     check(
-        manual_session.topic_title == "再来一次",
-        "标题写错时不留下半个标题，下一步不会被它触发封存",
+        manual_session.topic_title == "跑完两轮对接",
+        "被拒的第二次不改写第一次的标题",
     )
-    await CloseTopicTool().execute(
+    # 写过正文之后再收：这时封存不再推迟，回执说的是「这一步结束时封存」。
+    manual_session.messages[-1].add_part(Part(type=PartType.TEXT, text="结论如上。"))
+    final = await CloseTopicTool().execute(
         {
             "title": "跑完两轮对接",
             "summary": "两轮都产出了 docking",
             "handoff": "下一段用 docking#0 做排序",
         },
         event_runtime=runtime,
+    )
+    check(
+        not final.failed and "这一步结束时封存" in final.output,
+        f"答复之后收主题才当场封存：{final.output}",
+    )
+    check(
+        "已产出的对象" in final.output and "还没有产物" not in final.output,
+        f"有 handle 时照实列出来：{final.output}",
     )
     manual = seal_range(manual_session, upto=4)
     check(manual is not None and not manual.degraded, "封存时取用模型给的那份，不标降级")
@@ -24034,6 +25810,31 @@ async def check_event_log() -> None:
     check(
         closed_again.failed and "还没有记下任何一步" in closed_again.output,
         f"封完之后没有新步，再调就拒绝：{closed_again.output}",
+    )
+
+    # 工具的 meta 没带 handle 时，产物仍可能在登记表里。回执不能写「还没有
+    # 产物」：模型会据此以为白做了一轮，接着重复同样的查询。
+    bare = Session(id="ses_bare_topic", title="没有登记")
+    bare.add_message(
+        Message(role="user", parts=[Part(type=PartType.TEXT, text="查一下")])
+    )
+    bare_reply = bare.add_message(Message(role="assistant"))
+    bare_reply.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="read",
+            tool_status=ToolStatus.COMPLETED,
+            tool_output="文件内容",
+        )
+    )
+    record_step(bare, step_no=1, parts=[bare_reply.parts[0]], message_index=1)
+    bare_result = await CloseTopicTool().execute(
+        {"title": "查过了"}, event_runtime=EventRuntime(session=bare)
+    )
+    check(
+        "本主题没有新登记的产物" in bare_result.output
+        and "已有产物看 registry" in bare_result.output,
+        f"没有新 handle 时指向登记表：{bare_result.output}",
     )
 
     # 主 agent 这一轮只编排：不直接调领域工具，工具由计划里的角色拿（P-83）。
@@ -24494,13 +26295,24 @@ async def check_topic(server: FakeModelServer) -> None:
     check(sealed.actions == ["echo"], f"流水里是那一步的工具：{sealed.actions if sealed else None}")
     check(sealed.handoff.startswith("下一步"), f"交接跟着写进去：{sealed.handoff}")
     final_body = json.dumps(server.requests[-1]["messages"], ensure_ascii=False)
-    check(marker not in final_body, "封存之后，那一步的工具原文不再随请求发出")
-    check("查口袋" in final_body, "摘要顶上了原文的位置")
+    check(
+        marker in final_body,
+        "答复前收主题只记账：下一步仍能看见工具原文，答案才引得到里面的数字",
+    )
     recalled = await RecallEventTool().execute(
         {"event": sealed.id, "step": 1}, session=live
     )
     check(marker in recalled.output, "原文一条没删，按步召得回来")
     check(seen and seen[0]["title"] == "查口袋", f"封存时给界面发一条总线事件：{seen}")
+
+    # 轮末封存之后，下一轮的请求里不再有那一步的原文，摘要顶上它的位置。
+    server.clear()
+    server.script(Reply(chunks=[*text_chunks("接着说", size=2), usage_chunk(1, 1)]))
+    ask(live, "继续")
+    await loop.stream_reply(live, "")
+    follow_body = json.dumps(server.requests[0]["messages"], ensure_ascii=False)
+    check(marker not in follow_body, "轮末封存之后，工具原文不再随请求发出")
+    check("查口袋" in follow_body, "摘要顶上了原文的位置")
 
     # 封存会把这一段的答复原文从 RECENT 里拿走。下一段必须还能看到它，
     # 否则模型会以为「用户没再说话」，把同一件事重写一遍。
@@ -24581,6 +26393,45 @@ async def check_topic(server: FakeModelServer) -> None:
     check(
         _last_reply_text(user_only, (0, 0), (1, 0)) == ("", (0, 0)),
         "用户消息不会被当成上一段的答复",
+    )
+
+    # 旧记录把收尾答复写成 summary 类型，读取状态时按正文还原，封存时
+    # 也要把它当成答复承接下去。
+    legacy = Session(id="ses_legacy_reply")
+    legacy.add_message(
+        Message(role="user", parts=[Part(type=PartType.TEXT, text="做完了吗")])
+    )
+    legacy_reply = legacy.add_message(Message(role="assistant"))
+    legacy_part = legacy_reply.add_part(
+        Part.from_dict({"type": "summary", "text": "旧格式的答复：停在步数上限。"})
+    )
+    check(legacy_part.type is PartType.TEXT, "旧记录的 summary 类型按正文还原")
+    check(
+        _last_reply_text(legacy, (0, 0), (2, 0)) == ("旧格式的答复：停在步数上限。", (1, 0)),
+        "旧格式的收尾答复也能成为承接答复",
+    )
+
+    # 下一轮重建模型消息时，旧格式的收尾答复同样要进正文，不能整段丢掉。
+    from vsagent.core.agent.roles.prompt import translate_parts
+
+    translated = translate_parts(
+        "assistant",
+        [Part.from_dict({"type": "summary", "text": "旧格式的答复"})],
+    )
+    check(
+        translated and translated[0].get("content") == "旧格式的答复",
+        f"旧格式的收尾答复进入模型上下文：{translated}",
+    )
+    translated = translate_parts(
+        "assistant",
+        [
+            Part(type=PartType.TEXT, text="草稿"),
+            Part.from_dict({"type": "summary", "text": "旧格式的答复"}),
+        ],
+    )
+    check(
+        translated and translated[0].get("content") == "草稿旧格式的答复",
+        f"旧格式的收尾答复与正文一起进入上下文：{translated}",
     )
 
 
@@ -24964,18 +26815,30 @@ def check_plan_deny() -> None:
         ("registry", {"handles": ["receptor#1"]}),
         ("target_lookup", {"query": "EGFR"}),
         ("target_lookup", {"accession": "P00533"}),
-        ("fetch_structure", {"pdb_id": "1M17"}),
-        ("import_structure", {"path": "model.pdb"}),
-        ("search_actives", {"accession": "P00533"}),
-        ("search_analogs", {"smiles": "CCO"}),
-        # 分子画像的入口现在在 fetch_compound（合并之后没有 describe_molecule 了）
-        ("fetch_compound", {"compound": "CHEMBL25"}),
+        ("load_structure", {"source": "pdb", "pdb_id": "1M17"}),
+        ("load_structure", {"source": "file", "path": "model.pdb"}),
+        ("chembl", {"action": "actives", "accession": "P00533"}),
+        ("chembl", {"action": "analogs", "query": "CCO"}),
+        # 分子画像的入口现在在 pubchem（合并之后没有 describe_molecule 了）
+        ("pubchem", {"action": "identity", "compound": "CHEMBL25"}),
     ):
         decision = judge(name, arguments)
         check(
             decision.verdict is Verdict.ALLOW,
             f"Plan 方式下 {name} 仍放行（它是只读或只取）：{decision.verdict} {decision.reason}",
         )
+
+    # 合并后的 screen 与 sar 都会写产物：Plan 方式下一律拒绝，包括挑选那一支。
+    for name, arguments in (
+        ("screen", {"action": "pick", "source": "ligandset#1"}),
+        ("sar", {"action": "pairs", "source": "ligandset#1"}),
+    ):
+        decision = judge(name, arguments)
+        check(
+            decision.verdict is Verdict.DENY and "Plan" in decision.reason,
+            f"Plan 方式下 {name} 被拒：{decision.reason}",
+        )
+        check(name in PLAN_DENY, f"{name} 确实在计划拒绝那一档里")
 
     # Build 方式下 prepare_receptor 不额外拦（它本来要走默认判定）。
     build = judge("prepare_receptor", {"structure": "receptor#1"}, agent_name="Build")
@@ -25089,7 +26952,7 @@ async def check_dispatch() -> None:
 
     message = refusal(
         lambda: dispatcher.dispatch(
-            parent, AgentTask(task_id="task_pocket", role="ligand", objective="换成配体角色")
+            parent, AgentTask(task_id="task_pocket", role="research", objective="换成调研角色")
         ),
         "同一任务号换角色",
     )
@@ -25263,6 +27126,14 @@ async def check_scheduler() -> None:
             self.failing = set(failing)
             self.thin = set(thin)
             self.handles = 0
+            self.ledger_entries: list[Any] = []
+            self.workspace_root = WORKSPACE_FIXTURE
+
+        def ledger_for(self, session: Session) -> "_Host":
+            return self
+
+        def entries(self) -> list[Any]:
+            return self.ledger_entries
 
         def spawn(self, session: Session, **kwargs: Any) -> Session:
             self.calls.append(kwargs)
@@ -25315,6 +27186,19 @@ async def check_scheduler() -> None:
                         text=f"结论：见 https://example.org/{child.task_id}",
                     )
                 )
+                if child.agent_role == "research":
+                    message.add_part(
+                        Part(
+                            type=PartType.TOOL,
+                            tool_name="submit_dossier",
+                            tool_status=ToolStatus.COMPLETED,
+                            tool_output=f"调研档案已登记为 artifact#{self.handles}",
+                            tool_meta={
+                                "limitations": ["只查了公开数据库"],
+                                "unresolved_questions": ["口袋层级活性尚无实测数据"],
+                            },
+                        )
+                    )
             else:
                 message.add_part(Part(type=PartType.TEXT, text="做完了"))
             child.add_message(message)
@@ -25324,13 +27208,13 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=2, poll=0.01)
     tasks = [
         task("t_struct", "pocket"),
-        task("t_ligand", "ligand"),
+        task("t_pocket2", "pocket"),
         task("t_lit", "research"),
-        task("t_screen", "prepare", "t_struct", "t_ligand"),
+        task("t_screen", "prepare", "t_struct", "t_pocket2"),
     ]
     result = await scheduler.run(parent, tasks)
     check(
-        [result.outcomes[key].status for key in ("t_struct", "t_ligand", "t_lit")]
+        [result.outcomes[key].status for key in ("t_struct", "t_pocket2", "t_lit")]
         == ["done", "done", "done"],
         f"三个并行任务都完成：{[(k, v.status) for k, v in result.outcomes.items()]}",
     )
@@ -25343,13 +27227,13 @@ async def check_scheduler() -> None:
     check(len(host.batches[0]) == 2, f"第一轮只派两个（并行上限）：{host.batches}")
     order = [call["task_id"] for call in host.calls]
     check(order.index("t_screen") > order.index("t_struct"), "下游排在上游之后派")
-    check(order.index("t_screen") > order.index("t_ligand"), "下游要等两个上游都完成")
+    check(order.index("t_screen") > order.index("t_pocket2"), "下游要等两个上游都完成")
 
     screen_book = next(
         call["task"] for call in host.calls if call["task_id"] == "t_screen"
     )
     check("上游产物 t_struct" in screen_book, f"上游产物写进下游任务书：{screen_book}")
-    check("上游证据 t_ligand" in screen_book, "上游证据也写进下游任务书")
+    check("上游证据 t_pocket2" in screen_book, "上游证据也写进下游任务书")
     check(
         all(item.status == "pending" for item in tasks),
         "调度不把运行状态写回任务对象（同一份计划要能重跑）",
@@ -25387,7 +27271,7 @@ async def check_scheduler() -> None:
     stuck = _StuckHost()
     stuck_scheduler = AgentScheduler(AgentDispatcher(stuck), max_parallel=1, poll=0.01)
     timed = await stuck_scheduler.run(
-        parent, [task("t_slow", "ligand")], role_timeouts={"ligand": 0.01}
+        parent, [task("t_slow", "pocket")], role_timeouts={"pocket": 0.01}
     )
     check(
         timed.outcomes["t_slow"].status == "failed",
@@ -25402,7 +27286,7 @@ async def check_scheduler() -> None:
     # --- 整场超时：不再等，也要把还在跑的子会话停掉 ---
     stuck = _StuckHost()
     stuck_scheduler = AgentScheduler(AgentDispatcher(stuck), max_parallel=1, poll=0.01)
-    expired = await stuck_scheduler.run(parent, [task("t_slow", "ligand")], timeout=0.01)
+    expired = await stuck_scheduler.run(parent, [task("t_slow", "pocket")], timeout=0.01)
     check(
         expired.outcomes["t_slow"].status == "failed",
         f"整场超时记失败：{expired.outcomes['t_slow']}",
@@ -25418,7 +27302,7 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=2, poll=0.01)
     result = await scheduler.run(
         parent,
-        [task("t_struct", "pocket"), task("t_next", "ligand", "t_struct")],
+        [task("t_struct", "pocket"), task("t_next", "pocket", "t_struct")],
     )
     check(result.outcomes["t_struct"].status == "partial", "缺产物与证据的报告算 partial")
     check(
@@ -25429,6 +27313,45 @@ async def check_scheduler() -> None:
     check("t_struct" in result.done(), "partial 也算结束，同时进 done")
     check("t_struct" not in result.unfinished(), "partial 不算没来得及跑")
     check(result.partial() == ["t_struct"], f"partial 单列：{result.partial()}")
+
+    # --- 合同验收：报告合格但交付条件不满足时也要标 partial ---
+    class _AcceptEntry:
+        kind = "ligandset"
+        meta: dict = {}
+        handle = "ligandset#1"
+
+    accept_task = AgentTask(
+        task_id="t_accept",
+        role="research",
+        objective="交一份配体集",
+        acceptance_criteria=[
+            {
+                "kind": "handle_registered",
+                "target": "handle:ligandset",
+                "output": "LigandDossier",
+            }
+        ],
+    )
+    host = _Host()
+    host.ledger_entries = [_AcceptEntry()]
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
+    accepted = await scheduler.run(parent, [accept_task])
+    check(
+        accepted.outcomes["t_accept"].status == "done",
+        f"合同条件满足时照常完成：{accepted.outcomes['t_accept']}",
+    )
+
+    host = _Host()
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
+    rejected = await scheduler.run(parent, [accept_task])
+    check(
+        rejected.outcomes["t_accept"].status == "partial",
+        "交付条件不满足时标 partial",
+    )
+    check(
+        any("验收未通过" in item for item in rejected.outcomes["t_accept"].problems),
+        f"partial 要说明验收没过：{rejected.outcomes['t_accept'].problems}",
+    )
 
     # --- 图不成立时一个都不派 ---
     host = _Host()
@@ -25517,7 +27440,7 @@ async def check_coordinator() -> None:
         objective="给 4HJO 找一批新骨架",
         subgoals=[
             {"goal": "找出可用的口袋", "agent": "pocket"},
-            {"goal": "汇总已知配体与活性", "agent": "ligand"},
+            {"goal": "汇总已知配体与活性", "agent": "research"},
             {"goal": "对接并给出候选集", "agent": "docking"},
         ],
         constraints=("只用已上市药物",),
@@ -25528,14 +27451,24 @@ async def check_coordinator() -> None:
     )
     plan = AgentRouter().route(spec).plan
     check(
-        plan.selected_agents == ("pocket", "ligand", "prepare", "docking"),
+        plan.selected_agents == ("pocket", "research", "prepare", "docking"),
         f"路由出四个角色（准备与对接各一个）：{plan.selected_agents}",
     )
 
     tasks, warnings = build_tasks(plan, spec)
     check(
-        {item.code for item in warnings} == {"plan_missing_goals", "acceptance_uncovered"},
+        {item.code for item in warnings} == {"plan_missing_goals"},
         f"补出来的上游角色先要求派发时补写计划：{[str(item) for item in warnings]}",
+    )
+    prepared_first = {item.role: item for item in tasks}["prepare"]
+    check(
+        {row["output"] for row in prepared_first.acceptance_criteria}
+        == {"PreparedReceptor", "PreparedLigandSet"},
+        f"补出来的上游角色也按合同带默认验收：{prepared_first.acceptance_criteria}",
+    )
+    check(
+        all(row["kind"] == "handle_registered" for row in prepared_first.acceptance_criteria),
+        "准备角色的默认验收按句柄判定",
     )
     tasks, warnings = build_tasks(
         plan,
@@ -25600,12 +27533,12 @@ async def check_coordinator() -> None:
         objective="摸清结构与配体",
         subgoals=[
             {"goal": "找口袋", "agent": "pocket"},
-            {"goal": "查配体", "agent": "ligand"},
+            {"goal": "查配体", "agent": "research"},
         ],
         constraints=(
             "全局都要看",
             "pocket：结构清单七项",
-            "ligand: 不生成新分子",
+            "research: 不生成新分子",
         ),
     )
     routed_plan = AgentRouter().route(routed).plan
@@ -25615,18 +27548,18 @@ async def check_coordinator() -> None:
         constraints={
             "global": ["所有角色共用"],
             "pocket": ["只要实验结构"],
-            "ligand": ["不生成新分子"],
+            "research": ["不生成新分子"],
         },
     )
     routed_by_role = {item.role: item for item in routed_tasks}
     check(
         "只要实验结构" in routed_by_role["pocket"].constraints
-        and "只要实验结构" not in routed_by_role["ligand"].constraints,
+        and "只要实验结构" not in routed_by_role["research"].constraints,
         f"角色专属限制只进那个角色：{[(t.role, t.constraints) for t in routed_tasks]}",
     )
     check(
         "所有角色共用" in routed_by_role["pocket"].constraints
-        and "所有角色共用" in routed_by_role["ligand"].constraints,
+        and "所有角色共用" in routed_by_role["research"].constraints,
         f"global 进每一份：{[(t.role, t.constraints) for t in routed_tasks]}",
     )
     check(
@@ -25687,7 +27620,7 @@ async def check_coordinator() -> None:
         objective="摸清结构与配体",
         subgoals=[
             {"goal": "找口袋", "agent": "pocket"},
-            {"goal": "查配体", "agent": "ligand"},
+            {"goal": "查配体", "agent": "research"},
         ],
         required_outputs=("PocketAtlas", "LigandDossier"),
         acceptance_criteria=[
@@ -25708,7 +27641,7 @@ async def check_coordinator() -> None:
     two_by_role = {item.role: item for item in two_tasks}
     check(
         two_by_role["pocket"].required_outputs == ("PocketAtlas",)
-        and two_by_role["ligand"].required_outputs == ("LigandDossier",),
+        and two_by_role["research"].required_outputs == ("LigandDossier",),
         f"两个终点各领自己的交付物："
         f"{[(t.role, t.required_outputs) for t in two_tasks]}",
     )
@@ -25720,7 +27653,7 @@ async def check_coordinator() -> None:
         objective="摸清结构与配体",
         subgoals=[
             {"goal": "找口袋", "agent": "pocket"},
-            {"goal": "查配体", "agent": "ligand"},
+            {"goal": "查配体", "agent": "research"},
         ],
         required_outputs=("CandidateSet",),
     )
@@ -25879,7 +27812,7 @@ async def check_campaign_dispatch() -> None:
     reports_module.report_root = lambda: report_root
 
     class _Loop:
-        """等到门开就写一条回答；配体角色故意失败，用来验"卡住"的写法。"""
+        """等到门开就写一条回答；调研角色故意失败，用来验"卡住"的写法。"""
 
         context_window = 128_000
         last_exit_reason = None
@@ -25894,7 +27827,7 @@ async def check_campaign_dispatch() -> None:
 
         async def stream_reply(self, session: Session, prompt: str) -> None:
             await self.gate.wait()
-            if session.agent_role == "ligand":
+            if session.agent_role == "research":
                 raise RuntimeError("配体接口超时")
             message = Message(role="assistant", session_id=session.id)
             message.add_part(
@@ -25919,7 +27852,7 @@ async def check_campaign_dispatch() -> None:
             objective="摸清 4HJO 的口袋与已知配体",
             subgoals=[
                 {"goal": "找口袋", "agent": "pocket"},
-                {"goal": "查配体", "agent": "ligand"},
+                {"goal": "查配体", "agent": "research"},
             ],
             required_outputs=("PocketCatalog",),
         )
@@ -25931,7 +27864,7 @@ async def check_campaign_dispatch() -> None:
             objective="从口袋走到候选集",
             subgoals=[
                 {"goal": "找口袋", "agent": "pocket"},
-                {"goal": "查配体", "agent": "ligand"},
+                {"goal": "查配体", "agent": "research"},
                 {"goal": "跑筛选", "agent": "docking"},
             ],
             required_outputs=("CandidateSet",),
@@ -25953,7 +27886,73 @@ async def check_campaign_dispatch() -> None:
         )
         root = manager.new_session("根")
         root.task_spec = spec_for("task_camp").to_dict()
-        tool = DispatchCampaignTool()
+
+        class _LedgerTool(DispatchCampaignTool):
+            """循环层会注入登记表；这里直接调用，补一份空的。"""
+
+            async def execute(self, arguments: dict[str, Any], **kwargs: Any):
+                kwargs.setdefault(
+                    "context",
+                    SessionLedger(session_id="", snapshot_path=PROBE / "campaign_dispatch_ledger.json"),
+                )
+                return await super().execute(arguments, **kwargs)
+
+        tool = _LedgerTool()
+
+        # 登记表里已有的口袋与已准备产物要算输入：下游派发不再重复补上游。
+        from vsagent.core.agent.execution.spawn import _existing_inputs
+
+        seeded = SessionLedger(
+            session_id="", snapshot_path=Path(raw) / "seeded_ledger.json"
+        )
+        original = seeded.add(
+            "receptor",
+            path=Path(raw) / "original.pdb",
+            summary="原始受体",
+            fingerprint="seed-original",
+            meta={"stage": "raw"},
+        )
+        seeded.add(
+            "artifact",
+            path=Path(raw) / "foreign_pocket",
+            summary="别的受体的口袋",
+            fingerprint="seed-foreign",
+            meta={"kind": "pocket", "receptor": "receptor#99"},
+        )
+        check(_existing_inputs(seeded) == {}, "别的受体的口袋不算已有")
+        own_pocket = seeded.add(
+            "artifact",
+            path=Path(raw) / "own_pocket",
+            summary="当前受体的口袋",
+            fingerprint="seed-own",
+            meta={"kind": "pocket", "receptor": str(original.handle)},
+        )
+        prepared_receptor = seeded.add(
+            "receptor",
+            path=Path(raw) / "prepared_receptor",
+            summary="准备好的受体",
+            fingerprint="seed-prepared-receptor",
+            parents=[original.handle],
+            meta={"stage": "prepared", "prepared_from": str(original.handle)},
+        )
+        prepared_ligands = seeded.add(
+            "ligandset",
+            path=Path(raw) / "prepared_ligands",
+            summary="准备好的配体集",
+            fingerprint="seed-prepared-ligands",
+            meta={"stage": "prepared"},
+            link_current_receptor=False,
+        )
+        provided_inputs = _existing_inputs(seeded)
+        check(
+            provided_inputs
+            == {
+                "pocket": str(own_pocket.handle),
+                "prepared_receptor": str(prepared_receptor.handle),
+                "prepared_ligand_set": str(prepared_ligands.handle),
+            },
+            f"已有产物按输入报给路由：{provided_inputs}",
+        )
 
         # 没有任务规格时不猜要做什么。
         bare = manager.new_session("没有规格")
@@ -25981,7 +27980,7 @@ async def check_campaign_dispatch() -> None:
         # 预演：说清派谁，不建会话。
         preview = await tool.execute({"confirm": False}, session=root, spawner=host)
         check("这次会派 2 个角色" in preview.output, f"预演列出角色数：{preview.output}")
-        check("口袋" in preview.output and "配体" in preview.output, "预演列出角色名")
+        check("口袋" in preview.output and "调研" in preview.output, "预演列出角色名")
         check("只是预览" in preview.output, "预演要说明还没启动")
         # 整场时限：给了就写进预览，别让用户以为它会一直等（P-83）。
         timed_preview = await tool.execute(
@@ -26083,7 +28082,7 @@ async def check_campaign_dispatch() -> None:
             await tool.execute(
                 {
                     "confirm": False,
-                    "roles": ["ligand", "docking"],
+                    "roles": ["research", "docking"],
                     "task": "随便写一句",
                 },
                 session=subset,
@@ -26206,7 +28205,7 @@ async def check_campaign_dispatch() -> None:
             objective="先做配体与口袋",
             subgoals=[
                 {"goal": "找口袋", "agent": "pocket"},
-                {"goal": "查配体", "agent": "ligand"},
+                {"goal": "查配体", "agent": "research"},
             ],
         ).to_dict()
         try:
@@ -26215,7 +28214,7 @@ async def check_campaign_dispatch() -> None:
             )
         except ToolError as error:
             check("不在这份计划里" in str(error), f"计划外角色被拒：{error}")
-            check("pocket、ligand" in str(error), f"说清计划里有什么：{error}")
+            check("pocket、research" in str(error), f"说清计划里有什么：{error}")
         else:
             raise AssertionError("计划外的角色不应当被接受")
         check(not host.children_of(grown.id), "被拒之后不建子会话")
@@ -26226,7 +28225,7 @@ async def check_campaign_dispatch() -> None:
                 {
                     "confirm": False,
                     "roles": ["pocket"],
-                    "constraints": {"ligand": ["不生成新分子"]},
+                    "constraints": {"research": ["不生成新分子"]},
                 },
                 session=grown,
                 spawner=host,
@@ -26249,7 +28248,7 @@ async def check_campaign_dispatch() -> None:
 
         # 只派一个角色时，计划里剩下的要点名（P-83）。
         partial = await tool.execute(
-            {"confirm": False, "roles": ["ligand"]}, session=grown, spawner=host
+            {"confirm": False, "roles": ["research"]}, session=grown, spawner=host
         )
         check(
             "计划里还有没派的角色" in partial.output,
@@ -26257,31 +28256,31 @@ async def check_campaign_dispatch() -> None:
         )
         check("口袋" in partial.output, "点名剩下的是谁")
 
-        # 缺前置不能派：预览标出来，confirm=true 直接拒。
-        # 用机制做样本：它要读口袋、配体与位姿，路由不会自动补这一串上游。
-        broken = manager.new_session("缺前置")
-        broken.task_spec = TaskSpec(
+        # 机制只写一句子目标时，路由把口袋、调研、准备、对接一起补进来；
+        # 上游不再需要手写进任务规格，预览就能派。
+        mechanism_only = manager.new_session("机制缺上游")
+        mechanism_only.task_spec = TaskSpec(
             task_id="task_missing",
             objective="直接解释机制",
             subgoals=[{"goal": "解释机制", "agent": "mechanism"}],
             required_outputs=("MechanismReport",),
         ).to_dict()
-        blocked = await tool.execute({"confirm": False}, session=broken, spawner=host)
-        check("不可派发" in blocked.output, f"预览标出不可派发：{blocked.output}")
-        check(
-            "docking" in blocked.output,
-            f"说清缺哪一步：{blocked.output}",
+        filled = await tool.execute(
+            {"confirm": False}, session=mechanism_only, spawner=host
         )
-        check(not host.children_of(broken.id), "缺前置时不建子会话")
-        try:
-            await tool.execute(
-                {"confirm": True, "constraints": {}}, session=broken, spawner=host
-            )
-        except ToolError as error:
-            check("缺前置" in str(error), f"确认时直接拒绝：{error}")
-        else:
-            raise AssertionError("缺前置时 confirm=true 应当被拒")
-        check(not host.children_of(broken.id), "拒绝之后也没有建会话")
+        check("不可派发" not in filled.output, f"上游补完后可以派：{filled.output}")
+        check(
+            "补上了缺的前置角色" in filled.output,
+            f"补了哪些角色要写在预览里：{filled.output}",
+        )
+        check(not host.children_of(mechanism_only.id), "预览不建子会话")
+        # 闸门本身仍在：绕过路由手拼的计划缺前置时过不去。
+        raw_plan = AgentPlan(task_id="task_missing", selected_agents=("mechanism",))
+        blocked = missing_prerequisites(raw_plan)
+        check(
+            bool(blocked) and "pocket" in blocked[0],
+            f"缺前置的计划过不了硬闸门：{blocked}",
+        )
 
         # 只派上游时不该被另一个分支的缺前置拦住。
         upstream_only = manager.new_session("只派配体")
@@ -26289,12 +28288,12 @@ async def check_campaign_dispatch() -> None:
             task_id="task_upstream",
             objective="只做配体盘点",
             subgoals=[
-                {"goal": "查配体", "agent": "ligand"},
+                {"goal": "查配体", "agent": "research"},
                 {"goal": "跑筛选", "agent": "docking"},
             ],
         ).to_dict()
         only = await tool.execute(
-            {"confirm": False, "roles": ["ligand"]},
+            {"confirm": False, "roles": ["research"]},
             session=upstream_only,
             spawner=host,
         )
@@ -26323,6 +28322,26 @@ async def check_campaign_dispatch() -> None:
             f"派发结果给出报告索引的绝对路径：{started.output}",
         )
         check(index_file.exists(), f"索引写出来了：{index_file}")
+        outcomes = {
+            row["task_id"]: row for row in started.meta.get("outcomes", [])
+        }
+        check(
+            set(outcomes) == {"task_camp:pocket", "task_camp:research"},
+            f"派发结果按任务号回传：{outcomes}",
+        )
+        check(
+            outcomes["task_camp:pocket"]["status"] == "done"
+            and outcomes["task_camp:pocket"]["role"] == "pocket",
+            f"成功的任务带回角色与状态：{outcomes['task_camp:pocket']}",
+        )
+        check(
+            outcomes["task_camp:research"]["status"] == "failed",
+            f"失败的任务带回状态：{outcomes['task_camp:research']}",
+        )
+        check(
+            "配体接口超时" in " ".join(outcomes["task_camp:research"]["problems"]),
+            f"失败原因从子会话带回来：{outcomes['task_camp:research']}",
+        )
         full_files = sorted((report_root / root.id).glob("ses_*.md"))
         check(len(full_files) == 2, f"每个子 agent 都有一份全文：{full_files}")
         check(
@@ -26356,12 +28375,12 @@ async def check_campaign_dispatch() -> None:
             f"口袋的任务书带上给它的限制：{books['pocket']}",
         )
         check(
-            "先看 4HJO 的 A 链" not in books["ligand"],
-            f"限制没有串到配体：{books['ligand']}",
+            "先看 4HJO 的 A 链" not in books["research"],
+            f"限制没有串到调研：{books['research']}",
         )
         check(
-            "只用实验结构" in books["ligand"],
-            f"global 限制进了配体：{books['ligand']}",
+            "只用实验结构" in books["research"],
+            f"global 限制进了调研：{books['research']}",
         )
 
         # 结果写回任务状态：完成的一行、失败的一行进"卡住"。
@@ -26370,12 +28389,36 @@ async def check_campaign_dispatch() -> None:
             f"完成的角色写进任务状态：{root.task_state.done}",
         )
         check(
-            any("配体：失败" in item for item in root.task_state.blockers),
+            any("调研：失败" in item for item in root.task_state.blockers),
             f"失败的角色写进卡住：{root.task_state.blockers}",
         )
         check(root.task_state.version > 0, "任务状态版本号涨了")
 
-        # 同一份计划再发起一次：上一场两个角色都结束了，这一轮重新派发。
+        # 完成记录按工作项记：成功的口袋留下，失败的调研不记，下一轮仍要跑。
+        completed = {row["role"]: row for row in root.task_state.completed}
+        check(
+            set(completed) == {"pocket"},
+            f"只给跑成的角色写完成记录：{completed}",
+        )
+        check(
+            completed["pocket"]["status"] == "done"
+            and completed["pocket"]["goal_id"]
+            and completed["pocket"]["outputs"],
+            f"完成记录带工作项、产物与状态：{completed['pocket']}",
+        )
+
+        # 同一份计划再发起一次：口袋已完成，产物按已有上游复用，只补调研。
+        reuse_preview = await tool.execute(
+            {"confirm": False}, session=root, spawner=host
+        )
+        check(
+            "已完成并复用：口袋（pocket）" in reuse_preview.output,
+            f"预览点名复用的角色：{reuse_preview.output}",
+        )
+        check(
+            "这次会派 1 个角色" in reuse_preview.output,
+            f"预览只剩没完成的调研：{reuse_preview.output}",
+        )
         before = [c.id for c in host.children_of(root.id) if c.task_id]
         second = await tool.execute(
             {"confirm": True, "constraints": {}}, session=root, spawner=host
@@ -26387,15 +28430,19 @@ async def check_campaign_dispatch() -> None:
         )
         children_after = [c for c in host.children_of(root.id) if c.task_id]
         check(
-            len(children_after) == 4,
-            f"跑完后再派要开新的子会话：{[c.task_id for c in children_after]}",
+            len(children_after) == 3,
+            f"跑完后再派只补没完成的角色：{[c.task_id for c in children_after]}",
         )
         check(
             sorted(c.task_id for c in children_after if c.task_id.endswith("#2"))
-            == ["task_camp:ligand#2", "task_camp:pocket#2"],
-            f"新一轮的任务号带代号：{[c.task_id for c in children_after]}",
+            == ["task_camp:research#2"],
+            f"只有调研开了新子会话：{[c.task_id for c in children_after]}",
         )
         check("已全部结束" in second.output, "第二轮也带回了结果")
+        check(
+            {row["role"] for row in root.task_state.completed} == {"pocket"},
+            f"再失败一次也不给调研记完成：{root.task_state.completed}",
+        )
 
     # --- 取消战役：连它派出的子会话一起停 ---
     with tempfile.TemporaryDirectory() as raw:
@@ -26407,7 +28454,7 @@ async def check_campaign_dispatch() -> None:
         root = manager.new_session("根")
         root.task_spec = spec_for("task_stop").to_dict()
         running = asyncio.create_task(
-            DispatchCampaignTool().execute(
+            _LedgerTool().execute(
                 {"confirm": True, "constraints": {}}, session=root, spawner=host
             )
         )
@@ -26420,6 +28467,12 @@ async def check_campaign_dispatch() -> None:
         check(stopped >= 3, f"取消战役连子会话一起停：{stopped}")
         result = await asyncio.wait_for(running, 5)
         check("已中断" in result.output, f"阻塞中的派发要返回中断：{result.output}")
+        stopped_rows = result.meta.get("outcomes", [])
+        check(
+            bool(stopped_rows)
+            and all(row["status"] == "cancelled" for row in stopped_rows),
+            f"中断时每个子任务都带回取消状态：{stopped_rows}",
+        )
         stop_index = report_root / root.id / "index-task_stop.md"
         check(stop_index.exists(), f"中断也要把报告写下来：{stop_index}")
         check(
@@ -26448,7 +28501,7 @@ async def check_campaign_dispatch() -> None:
         root = manager.new_session("根")
         root.task_spec = spec_for("task_interrupt").to_dict()
         running = asyncio.create_task(
-            DispatchCampaignTool().execute(
+            _LedgerTool().execute(
                 {"confirm": True, "constraints": {}}, session=root, spawner=host
             )
         )
@@ -27265,7 +29318,9 @@ async def check_subagent() -> None:
     report_child.add_message(answer)
     probe_reports = ROOT / ".probe" / "reports"
     reports_module.report_root = lambda: probe_reports
-    answer.add_part(Part(type=PartType.SUMMARY, text="收尾总结：本轮停在步数上限。"))
+    answer.add_part(
+        Part.from_dict({"type": "summary", "text": "本轮停在步数上限。"})
+    )
     rel = reports_module.save_report(
         report_parent, report_child, _report_markdown(report_parent, report_child)
     )
@@ -27275,7 +29330,8 @@ async def check_subagent() -> None:
     body = saved.read_text(encoding="utf-8")
     check(long_answer in body, f"全文没有被 800 字截断：{len(body)} 字")
     check("## 结论" in body and "角色：research" in body, "文件里有结构化摘要")
-    check("## 收尾总结" in body and "停在步数上限" in body, "收尾总结单独成段")
+    check("停在步数上限" in body, "旧记录的收尾答复也写进全文")
+    check("## 收尾总结" not in body, "收尾答复不再单独起一段")
 
     # 索引按计划号分文件：同一父会话再跑另一场，不会把上一场的索引盖掉。
     from vsagent.core.agent.execution import reports as report_files
@@ -27582,7 +29638,7 @@ async def check_subagent_ui() -> None:
             start=0,
             end=0,
             origin="agent",
-            agent_role="ligand",
+            agent_role="research",
         )
         role_message, role_part = _pending_ask(role_child)
         app.event_bus.publish(
@@ -27596,7 +29652,7 @@ async def check_subagent_ui() -> None:
         await pilot.pause()
         check(isinstance(app.screen, PermissionDialog), "带角色的询问也弹得出来")
         check(
-            "配体（ligand）" in app.screen._agent_name,
+            "调研（research）" in app.screen._agent_name,
             f"弹窗写清是哪个角色在问：{app.screen._agent_name}",
         )
         check(
@@ -28137,6 +30193,75 @@ async def check_id_sequences() -> None:
     )
 
 
+def check_state_cache() -> None:
+    """同一版状态只解析一次，换了一版必须重新读。
+
+    历史页会同时取十几个主题的正文；每次请求都重新解析二十多 MB 时，
+    并发请求排在 GIL 后面，后到的分析请求会等到超时。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vsagent.core.web import routes
+
+    root = PROBE / "state_cache"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "state.toml"
+
+    def write(title: str) -> None:
+        manager = SessionManager(path)
+        manager.create_session(title)
+        manager.save_to_toml(path)
+
+    write("第一版")
+    first = routes.load_manager(path)
+    check(
+        [session.title for session in first.list_sessions()] == ["第一版"],
+        "第一次读取拿到磁盘上的内容",
+    )
+
+    original = routes.read_settled
+    calls = 0
+
+    def counted(target: Path):
+        nonlocal calls
+        calls += 1
+        time.sleep(0.05)
+        return original(target)
+
+    routes.read_settled = counted
+    try:
+        again = routes.load_manager(path)
+        check(again is first, "同一版状态直接复用解析结果")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            loaded = list(pool.map(lambda _: routes.load_manager(path), range(4)))
+        check(calls == 0, f"同一版并发请求不再解析：解析了 {calls} 次")
+        check(all(item is first for item in loaded), "并发请求拿到同一份结果")
+
+        write("第二版")
+        second = routes.load_manager(path)
+        check(second is not first, "状态文件换了就重新解析")
+        check(
+            [session.title for session in second.list_sessions()] == ["第二版"],
+            "重新解析拿到新内容",
+        )
+        check(calls == 1, f"换版只解析一次：解析了 {calls} 次")
+
+        burst = root / "burst.toml"
+        manager = SessionManager(burst)
+        manager.create_session("并发首读")
+        manager.save_to_toml(burst)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            loaded = list(pool.map(lambda _: routes.load_manager(burst), range(4)))
+        check(calls == 2, f"首读并发请求只解析一次：解析了 {calls} 次")
+        check(
+            len({id(item) for item in loaded}) == 1,
+            "首读并发请求拿到同一份结果",
+        )
+    finally:
+        routes.read_settled = original
+
+
 # 检查组：名字给 `--only` 过滤用，函数一律零参数（同步与异步混着，调用处看返回值）。
 # 名字取函数名里有意义的那一段，`--only permission` 能直接命中。
 GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
@@ -28156,6 +30281,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("config-paths", check_config_paths),
     ("config-migrate", check_config_migrate),
     ("id-sequence", check_id_sequences),
+    ("state-cache", check_state_cache),
     ("paths", check_paths),
     ("ledger", check_ledger),
     ("ledger-digest", check_ledger_digest),
@@ -28212,6 +30338,8 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("structure-tools", check_structure_tools),
     ("alphafold", check_alphafold),
     ("chembl", check_chembl_tools),
+    ("research-intel", check_research_intelligence),
+    ("local-llm", check_local_llm),
     ("chemistry-gate", check_chemistry_gate),
     ("receptor", check_receptor_tool),
     ("ligand-import", check_ligand_import),
@@ -28257,6 +30385,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("hypothesis-review", check_hypothesis_review),
     ("research-tools", check_research_tools),
     ("delivery", check_delivery),
+    ("acceptance", check_acceptance),
     ("router", check_router),
     ("route", check_route),
     ("task-compiler", check_task_compiler),
@@ -28285,7 +30414,9 @@ SERVER_GROUPS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
     ("provider", check_provider),
     ("route-intent", check_route_intent),
     ("loop", check_loop),
+    ("failure-kinds", check_failure_kinds),
     ("permission-in-loop", check_permission_in_loop),
+    ("turn-record", check_turn_record),
     ("hooks-in-loop", check_hooks_in_loop),
     ("context-metrics", check_context_metrics),
     ("tool-family-loop", check_tool_family_loop),

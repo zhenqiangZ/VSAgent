@@ -13,22 +13,22 @@ from ..models import SearchEvidence
 from .base import clip, meta_of, one
 
 DATABASE_TOOLS = (
-    "target_lookup",
-    "search_actives", "search_analogs",
-    "fetch_compound", "search_similar_compounds",
+    "target_lookup", "target_profile",
+    "chembl", "pubchem",
     "disease_targets", "check_druggability",
-    "search_pdb", "fetch_structure", "fetch_alphafold", "assess_structure",
-    "define_pocket", "detect_pockets", "compare_pockets", "similar_pockets",
+    "search_pocket_information",
+    "search_pdb", "load_structure", "assess_structure",
+    "define_pocket", "detect_pockets", "compare_pockets",
 )
 
 COMPUTATIONAL_TOOLS = (
     "dock",
     "fit_affinity", "score_affinity",
-    "analyze_pose", "analyze_hydrophobic", "contact_map", "alternative_poses",
+    "pose",
     "efficiency_profile", "validate_docking", "rank_candidates",
-    "rank_library", "pick_diverse",
+    "screen",
     "build_pharmacophore",
-    "enumerate_analogs", "matched_pairs", "scaffold_analysis",
+    "sar",
 )
 
 # 预测类结果是模型给的判断，不能按实验事实评价。

@@ -22,6 +22,14 @@ APPROVAL_ORDER: tuple[str, ...] = (
     PREPARE_APPROVAL,
     DOCKING_APPROVAL,
 )
+# 确认点要对应一个具体工具才能机械核对：验收条件写确认点的名字，
+# 收口时看这个工具有没有用户放行记录。没列出的确认点只能人工判断。
+APPROVAL_TOOLS: dict[str, tuple[str, ...]] = {
+    STRUCTURE_APPROVAL: ("switch_receptor",),
+    POCKET_APPROVAL: ("define_pocket",),
+    PREPARE_APPROVAL: ("prepare_receptor", "prepare_ligands"),
+    DOCKING_APPROVAL: ("dock", "score_affinity", "fit_affinity"),
+}
 
 
 @dataclass(frozen=True)
@@ -34,12 +42,11 @@ class RoleTemplate:
 
 
 TEMPLATES: dict[str, RoleTemplate] = {
-    "research": RoleTemplate(required_outputs=("ResearchDossier",)),
+    "research": RoleTemplate(required_outputs=("ResearchDossier", "LigandDossier")),
     "pocket": RoleTemplate(
         required_outputs=("PocketAtlas",),
         approval_points=(STRUCTURE_APPROVAL, POCKET_APPROVAL),
     ),
-    "ligand": RoleTemplate(required_outputs=("LigandDossier",)),
     "prepare": RoleTemplate(
         required_outputs=("PreparedReceptor", "PreparedLigandSet"),
         approval_points=(PREPARE_APPROVAL,),

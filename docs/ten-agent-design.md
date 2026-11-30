@@ -13,30 +13,29 @@
 | 领域工具 | 54 个，分 23 个模块 | `domain/all_tools.MODULES` |
 | 常驻核心工具 | 17 个 | `coretools.build_core_tools()` |
 | 常驻工具开销 | 主会话 6,996（上限 8,000），子会话 4,869（上限 5,300） | `tools/check_toolset.py` |
-| 角色 | 10 个：`principal` 加 9 个专业角色 | `roles/catalog.ROLES` |
-| 操作 | 9 项，就是九个子 Agent 名 | `roles/catalog.AGENTS` |
+| 角色 | 9 个：`principal` 加 8 个专业角色 | `roles/catalog.ROLES` |
+| 操作 | 8 项，就是八个子 Agent 名 | `roles/catalog.AGENTS` |
 | 合同对象 | `IntentSpec`、`TaskSpec`、`AgentPlan`、`AgentTask`、`AgentReport` | `roles/contracts/` |
 | 科研对象 | 9 类：`target` `structure` `pocket` `ligand` `pose` `score` `evidence` `hypothesis` `report` | `research/research_objects.KINDS` |
 | 证据类别 | 7 类；另有 4 种论断性质 | `research/evidence_registry` |
 | 多角色执行状态 | 13 个，从「理解需求」到「交付」 | `execution/campaign_state.STATES` |
 | 登记表条目 | 三类：`receptor` `ligandset` `artifact`，带 `parents` 来源关系 | `state/ledger.py` |
 
-一个职责单元对应一个运行角色，一共十个：主控加九个专业角色。
+一个职责单元对应一个运行角色，一共九个：主控加八个专业角色。
 
 | 职责单元 | 运行角色 | 管什么 |
 | --- | --- | --- |
 | Principal | `principal` | 解析需求、派发、汇总交付 |
-| Research | `research` | 靶点、受体与配体调研 |
+| Research | `research` | 靶点、受体、已知配体与类似物调研 |
 | Pocket | `pocket` | 口袋发现与画像 |
-| Ligand | `ligand` | 配体发现与化学空间 |
 | Prepare | `prepare` | 受体与配体准备 |
 | Docking | `docking` | 对接与构象搜索 |
 | Affinity | `affinity` | 亲和力预测与模型微调 |
 | Analysis | `analysis` | 结果整合与候选评价 |
-| Mechanism | `mechanism` | 构象关系与作用机制 |
+| Mechanism | `mechanism` | 构象关系、化学空间与作用机制 |
 | Visualization | `visualization` | 交互与展示 |
 
-Research 的两条检索线、Pocket 的发现与画像，都在同一个会话里先后做。合起来之后单步的定义开销见 §18.8。
+Research 的两条检索线、Pocket 的发现与画像，都在同一个会话里先后做。配体的检索与化学空间分析分给 `research` 与 `mechanism`：前者只取证，后者只解释。合起来之后单步的定义开销见 §18.8。
 
 `hypothesis` 不是独立角色：它的两件工具在 `mechanism` 的名单里，机制解释与假设状态在同一份报告里收口，两者用同一份 `hypothesis` 对象表串起来。
 
@@ -51,8 +50,8 @@ Research 的两条检索线、Pocket 的发现与画像，都在同一个会话�
 | 职责 | 做的事 |
 | --- | --- |
 | 理解需求 | 判断这次是调研、结构分析、配体发现、筛选还是机制解释 |
-| 定规格 | 写 `TaskSpec`：目标、范围、子目标、约束、排除项、验收条件、确认点 |
-| 排计划 | 写 `AgentPlan`：每个子目标交给哪个角色、谁等谁、哪些能并行 |
+| 定规格 | 写 `TaskSpec`：目标、范围、角色、约束、排除项、验收条件、确认点；子目标可留空，派发时补任务书 |
+| 排计划 | 写 `AgentPlan`：每个角色负责哪一段、谁等谁、哪些能并行 |
 | 派发 | `dispatch_campaign` 派 `AgentTask`，同一个任务号只派一次 |
 | 等待与验收 | 按依赖与并行调度，收集 `AgentReport`，核对验收条件 |
 | 汇总 | 合成交付；报告里标的局限与未答问题必须原样带到用户面前 |
@@ -62,7 +61,7 @@ Research 的两条检索线、Pocket 的发现与画像，都在同一个会话�
 ### 1.3 不做的事
 
 - 不调用领域工具。主会话的名单是 `orchestrator` 档，里面没有领域工具；路由关掉时才换 `full` 档，那时它本来就该自己干活。
-- 不做开工盘点。盘点交给 `pocket` 与 `ligand`；根会话只留 `survey_structures` 这一件取结构全景的工具，宽泛的问题发生在第一轮，那时还没有角色可派。
+- 不做开工盘点。盘点交给 `pocket` 与 `research`；根会话只留 `survey_structures` 这一件取结构全景的工具，宽泛的问题发生在第一轮，那时还没有角色可派。
 - 假设的写法有分工。`hypothesis` 工具在主会话也可见，汇总与收束由主控做；机制解释、证据核对与状态变更由 `mechanism` 做。这一条靠职责约束，工具层不拦。
 - 不编造结构编号、化合物编号与活性数值。所有事实必须来自工具返回或工作区对象。
 
@@ -79,6 +78,8 @@ Research 的两条检索线、Pocket 的发现与画像，都在同一个会话�
 同一个会话接着回答「文献与本地语料里写过什么」：`search_literature`（`source` 取 `europepmc` 或 `pubmed`）、`read_fulltext`、`search_corpus`、`read_source`、`search_web`、`fetch_webpage`。
 
 这个角色只读，报告必须带 `evidence_refs`。
+
+Research 的改造方案见 `research-intelligence-plan.md`：工具合并为 12 件，口袋情报增加模型先验总览，正式交付改为结构化 dossier。该方案尚未实施。
 
 ### 2.2 检索次序
 
@@ -150,35 +151,31 @@ flowchart TD
 
 一份 `report` 对象，列出每个口袋的来源档位、几何、残基、共晶配体、与其它结构的对应关系，并给出「本次研究选哪一处、为什么」的说明。`pocket` 只描述，选择由主控在用户确认后写进 `TaskSpec`。
 
-## 4 Ligand：配体发现与化学空间
+## 4 配体：检索归 research，分析归 mechanism
 
 ### 4.1 边界
 
-`research` 回答「已知有什么、有没有实验依据」。`ligand` 回答「沿这些已知分子还能往哪扩、扩出来的像不像同一类」。
+`research` 回答「已知有什么、有没有实验依据」，用 `chembl` 与 `pubchem` 取证，并交付一份已登记的配体集。
+`mechanism` 回答「这些分子还能往哪扩、扩出来的像不像同一类」，用 `sar`、`build_pharmacophore`、`align_ligands`、`record_assay` 做化学空间分析。
 
-### 4.2 现有实现与要补的权限
+### 4.2 工具归属
 
-现在 `ligand` 只读：`search_actives`、`search_analogs`、`fetch_compound`、`search_similar_compounds`。
-
-要承担你方案 §4.2 D、E 的两块，名单里要加八件工具：
-
-| 用途 | 工具 | 理由 |
+| 用途 | 角色 | 工具 |
 | --- | --- | --- |
-| 化学空间筛选 | `rank_library`、`pick_diverse` | `rank_library` 按相似度、形状或药效团给库排序；`pick_diverse` 挑一批互不重复的 |
-| 构效关系 | `scaffold_analysis`、`matched_pairs`、`enumerate_analogs`、`record_assay`、`align_ligands` | `enumerate_analogs` 会登记新配体集，所以要 `write`；`align_ligands` 把类似物叠到同一参考系，供骨架对照 |
-| 药效团 | `build_pharmacophore` | 从已知活性提炼共识特征，交给 `rank_library(method=pharmacophore)` 排序 |
-
-加上之后连同常驻约 10,400 token（见 §18.8），是十个 agent 里第二贵的一个。
+| 已知活性、类似物与化合物身份 | `research` | `chembl`、`pubchem` |
+| 库筛选与多样性挑选 | `analysis` | `screen`、`rank_candidates` |
+| 构效关系、药效团、叠合与实验回填 | `mechanism` | `sar`、`build_pharmacophore`、`align_ligands`、`record_assay` |
 
 ### 4.3 不做的事
 
+- `research` 不生成没有结构依据的分子；类似物检索只返回数据库中已有的化合物。
+- `mechanism` 不重新检索配体：已知配体、类似物与活性由 `research` 提供，它只做分析与回填。
 - 不决定哪些分子进正式对接。候选集交给主控，进入计算由 `prepare` 与 `docking` 承担。
-- 不生成没有结构依据的分子。`enumerate_analogs` 只做骨架与基团的交叉组合，生成物没有活性值。
 - 不把 `record_assay` 的输入当成自己算出来的。那一列来自用户，证据类别是 `user_data`。
 
 ### 4.4 Ligand Dossier
 
-`report` 对象，包含：来源与出处、规范化结构与唯一标识、活性值与测定条件、相似度与骨架分组、匹配分子对给出的构效关系、药效团特征、候选集与推荐理由。
+`report` 对象，归属 `research`，包含：来源与出处、规范化结构与唯一标识、活性值与测定条件。化学空间分组、药效团与候选推荐写在 `MechanismReport` 里。
 
 ## 5 Prepare：受体与配体准备
 
@@ -194,7 +191,7 @@ flowchart TD
 
 `curate_ligands`：PAINS 与 Brenk 过滤、理化性质过滤、去重、非法结构清理。
 
-`build_reference_set`：把 `search_actives` 的产物整理成参考活性集，供后续比较与微调。
+`build_reference_set`：把 `chembl(action=actives)` 的产物整理成参考活性集，供后续比较与微调。
 
 ### 5.3 两段式准备与确认点
 
@@ -367,7 +364,7 @@ flowchart TD
 | `expected_outputs` | `required_outputs` | 文本元组 |
 | `completion_criteria` | `acceptance_criteria` | 每项带 `kind`，只有五种取值 |
 
-`kind` 的取值：`artifact_exists`、`handle_registered`、`evidence_ref`、`approval_recorded`、`review_required`。前四种能机器判定，第五种是显式的人工入口，不许拿它冒充已验收。
+`kind` 的取值：`artifact_exists`、`handle_registered`、`evidence_ref`、`approval_recorded`、`review_required`。前四种能机器判定，第五种是显式的人工入口，不许拿它冒充已验收。`target` 用固定写法：`artifact:pockets`、`handle:receptor`、`path:runs`、`approval:受体准备确认`；`evidence_ref` 写证据来源，`review_required` 写要评审的问题。编译器和投影按输出合同为没有条件的交付物补默认条件，`manual` 合同转成 `review_required`。
 
 约束有两个来源：
 
@@ -389,7 +386,7 @@ flowchart TD
 | 角色 | 不能空 |
 | --- | --- |
 | `research` | `evidence_refs` |
-| `pocket`、`ligand` | `evidence_refs`、`artifact_refs` |
+| `pocket` | `evidence_refs`、`artifact_refs` |
 | `prepare`、`docking`、`affinity` | `artifact_refs`、`limitations` |
 | `analysis` | `evidence_refs`、`artifact_refs` |
 | `mechanism` | `evidence_refs`、`unresolved_questions` |
@@ -420,14 +417,13 @@ Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResul
 
 | 角色 | 能写 | 不能写 |
 | --- | --- | --- |
-| `research` | 靶点、证据、报告 | 结构、配体集、位姿 |
+| `research` | 靶点、证据、报告、已知配体集 | 结构、位姿 |
 | `pocket` | 结构、口袋、当前受体、报告 | 已准备的受体 |
-| `ligand` | 配体集、证据 | 位姿、分数 |
 | `prepare` | 新受体、新配体集 | 原始结构与原始配体集 |
 | `docking` | 位姿、结果表 | 受体、配体原始数据 |
 | `affinity` | 模型、预测表 | 对接结果 |
 | `analysis` | 候选表 | 任何计算产物 |
-| `mechanism` | 报告、假设对象 | 对接结果、配体集 |
+| `mechanism` | 报告、假设对象、叠合后的配体集、实验回填记录 | 对接结果 |
 | `visualization` | 视图页 | 科研产物 |
 
 这条现在只有一半的检查：工具清单按角色定，清单外的调用会被拒；动作类只在派发前核对（`AgentProfile.check_task`），跑起来之后不逐次核对，所以同一批工具里越权改别人对象的情况拦不住。要补的是对象级的归属检查，判据是「跨角色改写已有对象的调用被拒绝」。
@@ -445,7 +441,7 @@ Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResul
 ```mermaid
 flowchart LR
   subgraph 情报
-    R[research] --- G[ligand]
+    R[research] --- P
   end
   subgraph 结构
     P[pocket]
@@ -460,17 +456,16 @@ flowchart LR
   end
   V[visualization]
   W[(共享工作区)]
-  G --> PR
+  R --> PR
   P --> PR
   DK --> AN
   AF --> AN
   P --> ME
-  G --> ME
+  R --> ME
   DK --> ME
   AN --> V
   ME --> V
   R -.-> W
-  G -.-> W
   P -.-> W
   PR -.-> W
   DK -.-> W
@@ -507,10 +502,10 @@ flowchart LR
 
 | 现象 | 回到哪里 |
 | --- | --- |
-| 对接结果整体不理想 | `ligand` 扩类似物 |
+| 对接结果整体不理想 | `research` 找类似物，`mechanism` 看构效关系 |
 | 多数配体进不了口袋 | `pocket` 复查口袋 |
 | 对接与亲和力名次差别大 | `mechanism` 比构象 |
-| 规则层性质明显不合格 | `ligand` 换骨架 |
+| 规则层性质明显不合格 | `mechanism` 按构效关系换骨架 |
 | 假设无法由现有结构解释 | `research` 补文献与其它结构 |
 
 主控把战役推回 `replanning`，改计划后重新派发；改的是计划与任务号，旧结果留在工作区不覆盖。
@@ -526,7 +521,7 @@ flowchart LR
 | 产物登记 | 领域工具返回 handle 并写登记表 | 各领域组 |
 | 证据来源 | `add_evidence` 登记，`EvidenceRegistry.check()` 核对 | `research` 组 |
 | 参数确认 | `permission.DEFAULT_ASK` 逐次询问 | `permission` 组 |
-| 任务验收 | `validators/delivery.py` 核对验收条件，`reports.py` 从子会话抽报告 | `delivery`、`reports` 组 |
+| 任务验收 | `validators/acceptance.py` 在子任务收口按 `AgentTask.acceptance_criteria` 判，`validators/delivery.py` 在轮末核对 `TaskSpec.required_outputs`，`reports.py` 从子会话抽报告 | `acceptance`、`delivery`、`reports` 组 |
 | 假设约束 | `hypothesis` 对象七项必填；只有实验级证据能改状态 | `hypothesis` 组 |
 | 失败透明 | `AgentReport.status` 与 `limitations` 是一等字段，各角色必填项不同 | `profiles` 组 |
 
@@ -778,30 +773,28 @@ flowchart LR
 
 ### 18.6 目标清单
 
-名单按 §1 到 §12 的职责分给十个 agent。主控不装领域工具，其余九个各有一份名单。54 个领域工具里，51 件写进角色名单，3 件共享设施（`registry`、`add_evidence`、`workspace`）放进子会话常驻档。`survey_structures`、`open_viewer`、`hypothesis` 三件是常驻工具，只写进下面点名的角色名单。
+名单按 §1 到 §12 的职责分给八个专业角色。主控不装领域工具，其余八个各有一份名单。共享设施（`registry`、`add_evidence`、`workspace`）放进子会话常驻档。`survey_structures`、`open_viewer`、`hypothesis` 三件是常驻工具，只写进下面点名的角色名单。
 
 | agent | 职责 | 清单 | 件数 | 能写 |
 | --- | --- | --- | --- | --- |
 | `principal` | §1 | 不装领域工具，名单见 §17.2 | 0 | 任务状态 |
-| `research` | §2.1 | `target_lookup`、`check_druggability`、`disease_targets`、`search_literature`、`read_fulltext`、`import_documents`、`search_corpus`、`read_source`、`search_web`、`fetch_webpage` | 10 | 靶点、证据、报告 |
-| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`fetch_structure`、`fetch_alphafold`、`import_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`similar_pockets`、`switch_receptor`、`analyze_pose`、`contact_map`、`analyze_hydrophobic` | 14 | 结构、口袋、当前受体、报告 |
-| `ligand` | §4.2 | `search_actives`、`search_analogs`、`fetch_compound`、`search_similar_compounds`、`rank_library`、`pick_diverse`、`scaffold_analysis`、`matched_pairs`、`enumerate_analogs`、`record_assay`、`build_pharmacophore`、`align_ligands` | 12 | 配体集、证据 |
+| `research` | §2.1、§4.1 | `target_lookup`、`target_profile`、`search_pocket_information`、`chembl`、`pubchem`、`literature`、`corpus`、`web`、`submit_dossier` | 9 | 靶点、证据、报告、已知配体集 |
+| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`switch_receptor`、`pose` | 9 | 结构、口袋、当前受体、报告 |
 | `prepare` | §5.2 | `prepare_receptor`、`prepare_ligands`、`curate_ligands`、`import_ligandset`、`build_reference_set` | 5 | 新受体、新配体集 |
 | `docking` | §6.2、§6.3 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
 | `affinity` | §7.1 | `fit_affinity`、`score_affinity` | 2 | 模型、预测表 |
-| `analysis` | §8.2、§8.3、§8.4 | `rank_candidates`、`analyze_pose`、`alternative_poses`、`contact_map`、`analyze_hydrophobic`、`efficiency_profile`、`predict_admet` | 7 | 候选表 |
-| `mechanism` | §9.2、§9.3 | `hypothesis`、`review_hypothesis`、`analyze_pose`、`alternative_poses`、`contact_map`、`analyze_hydrophobic`、`compare_poses`、`compare_pockets`、`similar_pockets`、`align_structures` | 10 | 报告、假设对象 |
+| `analysis` | §8.2、§8.3、§8.4 | `rank_candidates`、`pose`、`efficiency_profile`、`predict_admet`、`screen` | 5 | 候选表 |
+| `mechanism` | §4.2、§9.2、§9.3 | `hypothesis`、`review_hypothesis`、`pose`、`compare_poses`、`compare_pockets`、`align_structures`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 10 | 报告、假设对象、叠合后的配体集、实验回填记录 |
 | `visualization` | §10.2 | `open_viewer` | 1 | 视图页 |
 
 「能写」这一列照 §12.2 写，用来核对清单：写登记表的工具只给一个角色，共用的一律是只读工具；常驻工具另算。
 
 `pocket` 的两段在同一个会话里做：发现段写结构与口袋，画像段只读。清单按并集写，配置里不分两次。
 
-几件共用的工具，配置里各写一次：
+共用的工具，配置里各写一次：
 
-- `compare_pockets`、`similar_pockets`：`pocket`、`mechanism`；
-- `analyze_pose`、`contact_map`、`analyze_hydrophobic`：`pocket`、`analysis`、`mechanism`；
-- `alternative_poses`：`analysis`、`mechanism`。
+- `compare_pockets`：`pocket`、`mechanism`；
+- `pose`：`pocket`、`analysis`、`mechanism`。
 
 `mechanism` 的 `analyze_pose` 要带 `interactions=true`，才有盐桥、π 堆积、金属配位这些键级判断（§9.2）。这一条写进它的角色说明，不另开工具。
 
@@ -893,8 +886,8 @@ flowchart LR
 
 分三块量，数字各自出处不同：
 
-1. **结构不变量（离线）**：`tools/eval_system.py` 跑四份任务规格（结构与口袋、配体准备与对接、机制解释、证据整理），32/32 条判据通过。
-2. **意图解析（真实模型）**：`tools/eval_intent_parser.py` 跑 15 条标注样例，15/15 通过。
+1. **结构不变量（离线）**：`tools/eval_system.py` 跑六份任务规格（结构与口袋、配体准备与对接、机制解释、证据整理、只有角色没有子目标、输入已备好直接对接），66/66 条判据通过。
+2. **意图解析（真实模型）**：`tools/eval_intent_parser.py` 跑 23 条标注样例，覆盖简单、复合、探索型与「输入已备好」四类。
 3. **一场真实运行**：`.probe/eval_live.py`，同一句话跑两档。多角色档由根会话路由后调 `dispatch_campaign`；单 Agent 档设 `VSA_ROUTE=off`，根会话拿全部工具自己做。
 
 任务原话：取 4HJO 的结构并找出候选结合口袋；同时汇总这个结构里的已知配体与活性。只查数据，不对接，不做亲和力。

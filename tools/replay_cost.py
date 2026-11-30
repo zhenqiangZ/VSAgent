@@ -106,7 +106,7 @@ def strip_parts(session: Session) -> None:
         message.parts = [
             part
             for part in message.parts
-            if part.type not in (PartType.COMPACTION, PartType.SUMMARY)
+            if part.type is not PartType.COMPACTION
         ]
 
 

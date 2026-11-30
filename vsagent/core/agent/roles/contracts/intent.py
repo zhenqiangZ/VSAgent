@@ -4,7 +4,7 @@
 
 - `goal`：用户最终想解决什么问题。
 - `objects`：涉及哪些科研对象，尽量带已有引用。
-- `operations`：要哪些子 Agent，取值就是九个角色名。
+- `operations`：要哪些子 Agent，取值就是八个角色名。
 - `constraints` / `exclusions`：用户明确提出的要求与禁止。
 - `expected_outputs`：用户希望拿到什么。
 
@@ -82,7 +82,7 @@ NON_EXECUTING_ACTIONS: frozenset[str] = frozenset(
 """这些行为不选操作，也不编译任务。"""
 
 OPERATIONS: tuple[str, ...] = AGENTS
-"""操作的取值就是九个子 Agent。"""
+"""操作的取值就是八个子 Agent。"""
 
 
 def _plan_rows(value: Any, field: str, keys: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -249,14 +249,6 @@ class IntentSpec:
                 "子目标的角色必须同时出现在 operations 里："
                 f"多出来的是 {'、'.join(extra)}"
             )
-        if relation in ("new", "modify", "compare") and subgoals:
-            covered = {row["agent"] for row in subgoals}
-            missing = [name for name in kinds if name not in covered]
-            if missing:
-                raise ContractError(
-                    "这些操作没有对应的子目标："
-                    f"{'、'.join(missing)}。每个操作至少写一条子目标"
-                )
 
         questions = texts(self.clarification_required, "IntentSpec.clarification_required")
 

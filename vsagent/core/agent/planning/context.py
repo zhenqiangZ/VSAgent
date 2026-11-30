@@ -187,6 +187,7 @@ _EXIT_TEXT = {
     "error": "请求出错",
     "tool_failed": "工具连续失败",
     "topic_full": "这个主题已经足够长，先收了一段",
+    "idle": "原地打转，先收一段",
 }
 
 # 降级链的固定顺序。`degraded` 按这个顺序排，读的人一眼看出削到了第几级。
@@ -543,8 +544,6 @@ def render_part(part: Part, with_reasoning: bool = True) -> str:
         return f"[改动] {part.text}"
     if part.type is PartType.ERROR:
         return f"[错误] {part.text}"
-    if part.type is PartType.SUMMARY:
-        return f"[总结]\n{part.text}"
     if part.type is PartType.COMPACTION:
         return f"[压缩] {part.text}"
     if part.type is PartType.RETRY:
@@ -1341,23 +1340,24 @@ class ContextAssembler:
         )
         if steps >= TOPIC_LONG_HINT and idle:
             tail = (
-                "最近 4 步没有新产物。先判断：目标完成就收；"
-                "没完成就把缺什么写进 summary，继续做。步数多不是收的理由。"
+                "最近 4 步没有新产物。目标完成就直接答复；没完成就把缺什么写进 summary，"
+                "继续做。步数多不是收的理由。"
             )
             if open_items:
                 tail += "任务状态里还有待办或阻塞时不要收，先把缺口写进 summary 或 handoff。"
             return (
                 head
                 + tail
-                + "收的时候 title 写做成了什么，summary 写产物、关键数字与放弃过的路，"
-                "handoff 写后续依赖什么。封存之后这一段的原文不再随请求发出，"
-                "要看细节用 recall_event。）"
+                + "只有转去做另一件不相干的事才调 close_topic；答复前调用只记账。"
+                "title 写做成了什么，summary 写产物、关键数字与放弃过的路，"
+                "handoff 写后续依赖什么。要看细节用 recall_event。）"
             )
         return (
             head
-            + "目标做完或工作方向实质改变时调一次 close_topic；步数多不是收的理由。"
+            + "目标做完就直接给用户答复；只有转去做另一件不相干的事才调 close_topic，"
+            "本轮还没有答复时它只记账，封存留到轮末。步数多不是收的理由。"
             "title 写做成了什么，summary 写结论与关键数字，handoff 写后续依赖什么。"
-            "封存之后这一段的原文不再随请求发出，只留摘要，要看细节用 recall_event。）"
+            "要看细节用 recall_event。）"
         )
 
     def _focus_block(self, session: Session) -> str:

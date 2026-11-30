@@ -37,6 +37,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from ..tools import (
+    DependencyError,
     Tool,
     ToolError,
     ToolResult,
@@ -127,7 +128,7 @@ def dta_root() -> Path:
         if (candidate / "virtual_screen.py").is_file():
             return candidate
     tried = "、".join(str(item) for item in candidates)
-    raise ToolError(f"找不到 DTA/virtual_screen.py。试过：{tried}。{INSTALL_HINT}")
+    raise DependencyError(f"找不到 DTA/virtual_screen.py。试过：{tried}。{INSTALL_HINT}")
 
 
 def dta_python() -> str:
@@ -140,7 +141,7 @@ def dta_python() -> str:
     if raw:
         path = Path(raw).expanduser()
         if not path.is_file():
-            raise ToolError(f"{PYTHON_ENV} 指向的文件不存在：{path}。{INSTALL_HINT}")
+            raise DependencyError(f"{PYTHON_ENV} 指向的文件不存在：{path}。{INSTALL_HINT}")
         return str(path)
 
     root = dta_root()
@@ -153,7 +154,7 @@ def dta_python() -> str:
         candidate = base / relative
         if candidate.is_file():
             return str(candidate)
-    raise ToolError(
+    raise DependencyError(
         f"没有找到 DTA 的解释器（试过 {root}/.venv 与 {root.parent}/.venv-dta）。"
         f"{INSTALL_HINT}")
 
@@ -721,7 +722,9 @@ class ScoreAffinityTool(Tool):
             receptor_pdb, center = _receptor_inputs(receptor_entry)
             source_kind, records = _ligand_records(ligand_entry)
             model_entry, model_config, model_pocket = _model_inputs(ledger, raw_model)
-        except Exception as error:          # LedgerError / ToolError / OSError
+        except ToolError as error:
+            return error.as_result()
+        except Exception as error:          # LedgerError / OSError
             return ToolResult(output=str(error), failed=True)
 
         if not records:

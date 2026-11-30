@@ -37,6 +37,7 @@ MODULE_TITLES: dict[str, str] = {
     "rsearch": "实验结构检索",
     "structure": "实验结构与预测结构",
     "pockets": "结合口袋",
+    "pocket_intel": "口袋情报",
     "pocketcmp": "口袋比较",
     "chembl": "已知活性",
     "pubchem": "化合物身份",
@@ -55,6 +56,7 @@ MODULE_TITLES: dict[str, str] = {
     "sar": "构效关系",
     "pharmacophore": "药效团",
     "research": "研究对象与证据",
+    "dossier": "调研档案",
 }
 
 READING = """## 0. 怎么读这份清单
@@ -65,25 +67,25 @@ READING = """## 0. 怎么读这份清单
 
 **参数表的读法。** 「必填」指请求里必须带这个键，缺了工具直接报错；「选填」指可以不带，不带时按说明里的默认值处理。类型取自工具声明的 JSON Schema，`array` 表示字符串数组。
 
-**引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里只有 `import_structure`、`import_ligandset`、`import_documents`、`record_assay` 收本机路径，因为这几样的来源在磁盘上，模型编不出来。其余领域工具收路径一律视为错误用法。
+**引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里只有 `load_structure`（source=file）、`import_ligandset`、`corpus`（action=import）、`record_assay` 收本机路径，因为这几样的来源在磁盘上，模型编不出来。其余领域工具收路径一律视为错误用法。
 
 **写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 的 `confirm` 是必填项，传 `false` 只返回计划预览。第一次调用不带 `confirm`，看过影响范围再决定。
 
-**需要本机依赖的工具。** 化学相关的工具（准备受体、准备配体、相似度、形状、对接、类药性、构效关系、药效团）需要 RDKit、Meeko、Vina 等依赖；亲和力那两件需要独立的 DTA 环境；`analyze_pose` 的相互作用指纹需要 PLIP。缺依赖时工具返回安装指引，不抛异常。
+**需要本机依赖的工具。** 化学相关的工具（准备受体、准备配体、相似度、形状、对接、类药性、构效关系、药效团）需要 RDKit、Meeko、Vina 等依赖；亲和力那两件需要独立的 DTA 环境；`pose(action=contacts)` 的相互作用指纹需要 PLIP。缺依赖时工具返回安装指引，不抛异常。
 """
 
 BY_TASK = """### 3.2 按任务找工具
 
 | 你要做什么 | 先看这几个 |
 |---|---|
-| 查靶点是谁、有哪些结构 | `target_lookup`、`check_druggability`、`search_pdb`、`survey_structures`、`search_literature` |
-| 找口袋、比两个口袋 | `detect_pockets`、`define_pocket`、`compare_pockets`、`similar_pockets` |
+| 查靶点是谁、有哪些结构 | `target_lookup`、`target_profile`、`search_pdb`、`survey_structures`、`literature` |
+| 找口袋、比两个口袋 | `detect_pockets`、`define_pocket`、`compare_pockets` |
 | 准备受体与配体 | `prepare_receptor`、`import_ligandset`、`prepare_ligands`、`curate_ligands` |
-| 从库里挑一批候选 | `search_actives`、`search_analogs`、`rank_library`、`pick_diverse`、`build_reference_set` |
+| 从库里挑一批候选 | `chembl`、`pubchem`、`screen`、`build_reference_set` |
 | 对接与打分 | `dock`、`validate_docking`、`rank_candidates`、`rank_candidates(with_controls=true)` |
-| 看位姿对不对 | `analyze_pose`、`contact_map`、`alternative_poses`、`compare_poses`、`analyze_hydrophobic` |
+| 看位姿对不对 | `pose`（action=contacts / alternatives / coverage / hydrophobic）、`compare_poses` |
 | 亲和力 | `fit_affinity`（先微调）、`score_affinity`（再打分） |
-| 构效关系 | `scaffold_analysis`、`matched_pairs`、`enumerate_analogs`、`record_assay` |
+| 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
 | 画图与交付 | `write_run`、`open_viewer` |
 

@@ -28,6 +28,7 @@ from rich.text import Text  # noqa: E402
 from textual import events  # noqa: E402
 from textual.app import App, ComposeResult  # noqa: E402
 from textual.css.stylesheet import Stylesheet  # noqa: E402
+from textual.drivers import web_driver  # noqa: E402
 from textual.scrollbar import ScrollTo  # noqa: E402
 from textual.screen import Screen  # noqa: E402
 from textual.widget import Widget  # noqa: E402
@@ -1382,7 +1383,35 @@ async def run_chat_rail_checks() -> None:
     path.unlink(missing_ok=True)
 
 
+def run_input_decode_checks() -> None:
+    """输入解码：坏字节按替换字符处理，输入线程不退出。
+
+    Textual 8.x 的终端驱动按严格 UTF-8 解码 stdin（上游 issue #6456）。终端送来
+    GBK 字节或管道里的二进制时，增量解码抛出 UnicodeDecodeError，输入线程随之退出，
+    键盘与鼠标一起失灵。启动前换上的解码器要真的接管这三个驱动模块。
+    """
+    from vsagent.__main__ import tolerate_invalid_input
+
+    tolerate_invalid_input()
+    modules = [web_driver]
+    if sys.platform != "win32":
+        from textual.drivers import linux_driver, linux_inline_driver
+
+        modules += [linux_driver, linux_inline_driver]
+    for module in modules:
+        decode = module.getincrementaldecoder("utf-8")().decode
+        check(
+            decode(b"ab\x8fcd") == "ab\ufffdcd",
+            f"{module.__name__} 的坏字节按替换字符解码",
+        )
+        check(
+            decode(b"ab\xe4", final=True) == "ab\ufffd",
+            f"{module.__name__} 的截断字节按替换字符解码",
+        )
+
+
 async def run() -> None:
+    run_input_decode_checks()
     server = FakeModelServer()
     server.start()
     # 接口参数写进与状态文件同目录的 connection.toml：所有测试应用的 state_path

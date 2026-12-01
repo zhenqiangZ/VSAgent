@@ -1331,6 +1331,21 @@ def _render_pockets(
         lines.append(f"已算出 {total} 处口袋，登记为 {handle}。")
     if note:
         lines.append(note)
+    labels = {"ligand": "共晶配体", "complex": "复合物", "prior": "先验"}
+    counts: dict[str, int] = {}
+    for pocket in pockets:
+        layer = str(pocket.get("layer") or "")
+        counts[layer] = counts.get(layer, 0) + 1
+    if len(counts) > 1:
+        lines.append(
+            "来源分布："
+            + "、".join(
+                f"{labels.get(layer, layer)} {count}"
+                for layer, count in sorted(
+                    counts.items(), key=lambda item: LAYER_PRIORITY.get(item[0], 9)
+                )
+            )
+        )
     for pocket in pockets[:shown]:
         center = pocket.get("center") or [0.0, 0.0, 0.0]
         residues = pocket.get("residues") or []
@@ -1343,6 +1358,15 @@ def _render_pockets(
         if support.get("complexes"):
             line += f" · 支持 {support['complexes']} 个复合物"
         line += f" · 盒子 {size[0]:g}×{size[1]:g}×{size[2]:g}"
+        overlaps = [
+            str(other.get("index"))
+            for other in pockets
+            if other is not pocket
+            and str(other.get("layer") or "") != str(pocket.get("layer") or "")
+            and math.dist(_center_of(other), _center_of(pocket)) <= 4.0
+        ]
+        if overlaps:
+            line += f" · 与 #{'、#'.join(overlaps[:3])} 区域重叠（候选保留）"
         lines.append(line)
         lines.extend(profile_lines(pocket.get("profile") or {}))
     rest = total - min(shown, total)
@@ -1364,7 +1388,8 @@ class DetectPocketsTool(Tool):
         name="detect_pockets",
         description=(
             "这个受体上有哪些结合口袋，各自长什么样？\n"
-            "输入：receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的，也可写 ligand,complex 叠加。\n"
+            "输入：receptor 必填；sources 选来源。auto（默认）按共晶配体、先验编号、"
+            "复合物的顺序取第一个非空的；all 叠加全部可用来源；也可写 ligand,complex 指定。\n"
             "输出：口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。\n"
             "边界：不接受模型传的坐标；脂质、磷脂与去垢剂先剔掉并报数；空集不是失败，会分清「确实没有」与「没查成」；画像里没有分数。"
         ),
@@ -1392,8 +1417,8 @@ class DetectPocketsTool(Tool):
                 "sources": {
                     "type": "string",
                     "description": (
-                        "来源，逗号分隔：auto / ligand / complex / prior。"
-                        "auto 只取第一个非空的来源"
+                        "来源，逗号分隔：auto / all / ligand / complex / prior。"
+                        "auto 只取第一个非空的来源；all 叠加全部可用来源"
                     ),
                 },
                 "uniprot": {
@@ -1459,13 +1484,13 @@ class DetectPocketsTool(Tool):
             except ValueError:
                 pdb_id = ""
 
-        if sources_raw == "auto":
+        if sources_raw in ("auto", "all"):
             plan = ["ligand"]
             if candidates:
                 plan.append("prior")
             if uniprot:
                 plan.append("complex")
-            auto = True
+            auto = sources_raw == "auto"
         else:
             plan = [token.lower() for token in _split_tokens(sources_raw)]
             unknown = [token for token in plan if token not in KNOWN_LAYERS]
@@ -1473,7 +1498,7 @@ class DetectPocketsTool(Tool):
                 return ToolResult(
                     output=(
                         f"sources 里有不认识的值：{'、'.join(unknown)}。"
-                        f"只能是 {' / '.join(KNOWN_LAYERS)}，或 auto"
+                        f"只能是 {' / '.join(KNOWN_LAYERS)}，或 auto / all"
                     ),
                     failed=True,
                 )
@@ -1501,6 +1526,16 @@ class DetectPocketsTool(Tool):
 
         collected: list[dict[str, Any]] = []
         notes: list[str] = []
+        if sources_raw == "all":
+            missing = []
+            if not uniprot:
+                missing.append("复合物（缺 uniprot）")
+            if not candidates:
+                missing.append("先验（缺 candidates）")
+            if missing:
+                notes.append(
+                    f"sources=all 未包含 {'、'.join(missing)}；其余来源按可用情况查询"
+                )
         excluded_total: dict[str, int] = {}
         for layer in plan:
             if auto and collected:

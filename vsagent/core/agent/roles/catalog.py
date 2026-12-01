@@ -68,7 +68,7 @@ TITLES: dict[str, str] = {
 NOTES: dict[str, str] = {
     "principal": "只做拆解、派发与汇总，不亲自执行领域动作。",
     "research": "只做检索、证据分级与档案撰写；不选定正式口袋或受体，不生成新分子，不把模型先验写成实验事实。",
-    "pocket": "结构、口袋与画像；改共享状态的动作由父会话确认后执行。",
+    "pocket": "结构、口袋与画像；只描述结构与口袋，不解释对接位姿或配体机制；改共享状态的动作由父会话确认后执行。",
     "prepare": "把原始结构准备成可对接的产物；每个动作先预演再确认。",
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
     "affinity": "微调模型并预测亲和力；样本不足时直说做不了。",
@@ -91,6 +91,8 @@ DUTIES: dict[str, tuple[str, ...]] = {
         "实验结构检索与结构目录",
         "候选结合口袋识别与口袋目录",
         "口袋几何与理化画像",
+        "结构叠合与构象差异比较",
+        "口袋选择性与相似口袋比较",
     ),
     "prepare": (
         "受体准备",
@@ -209,11 +211,11 @@ ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
     "docking": ("docking_result",),
     "affinity": ("affinity_scores",),
 }
-"""用户自带哪些输入时，对应角色整段不必再跑。
+"""用户自带哪些输入时，对应角色不再被自动补进计划。
 
 键名与 `intent_prompt.INTENT_PROMPT` 里的 `inputs` 说明一致。
 一个角色列了多个键时，全部给出才算自带；例如只给准备好的受体、没给配体集，
-`prepare` 仍要跑。
+`prepare` 仍要跑。显式写进 `roles` 或子目标的角色不受这张表影响。
 """
 
 INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {

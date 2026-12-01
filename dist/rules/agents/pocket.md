@@ -10,30 +10,15 @@ Pocket Agent 负责分析蛋白质潜在结合口袋，识别其空间位置、�
 
 Pocket 负责：
 
-1. 检查输入蛋白结构。
-2. 识别潜在结合口袋。
-3. 分析多个候选口袋。
-4. 提取口袋几何特征。
-5. 分析口袋残基组成。
-6. 分析口袋理化性质。
-7. 识别潜在关键相互作用位点。
-8. 比较不同口袋的结构差异。
-9. 叠合同源或不同构象的结构，比较跨靶点的口袋差异。
-10. 为后续对接提供口袋定义。
+1. 检查输入结构并识别候选口袋。
+2. 分析口袋几何、残基组成与理化性质。
+3. 识别潜在关键相互作用位点，比较口袋差异。
+4. 叠合结构、比较跨靶点口袋。
+5. 为后续对接提供口袋定义。
 
 ## 3. Capabilities
 
-主要能力包括：
-
-- Pocket Detection
-- Pocket Geometry Analysis
-- Pocket Residue Analysis
-- Physicochemical Characterization
-- Multi-pocket Comparison
-- Binding-site Characterization
-- Pocket Visualization
-
-具体计算工具以运行时能力注册表为准。
+口袋检测、几何与残基分析、理化性质、多口袋比较、结合位点刻画。工具以运行时注册表为准。
 
 ## 4. Boundaries
 
@@ -46,6 +31,8 @@ Pocket 必须遵守：
 - 不得将不同受体结构中的口袋坐标直接混用。
 - 不得未经授权修改正式研究口袋。
 - 不得将候选口袋自动设为正式对接口袋。
+- 不解释对接位姿、构象选择或配体机制；归 Analysis 与 Mechanism。
+- 不做可视化；需要图交给 Visualization。
 
 ## 5. Execution
 
@@ -63,7 +50,7 @@ Pocket 必须遵守：
 
 ### 5.2 Pocket detection
 
-使用适用的口袋识别方法获取候选口袋。
+用 `survey_structures`/`search_pdb`/`load_structure` 找齐装载结构，`assess_structure` 查质量；`detect_pockets` 识别候选，清点全部来源时写 `sources=all`（合并共晶、复合物与先验，标注来源与重叠，不静默去重）；`define_pocket` 定义单个口袋，`compare_pockets` 比较，`switch_receptor` 换当前受体。
 
 如果检测到多个口袋，应保留其独立身份，不得过早删除候选对象。
 
@@ -97,7 +84,7 @@ Pocket 必须遵守：
 
 ### 5.5 Structure alignment and cross-target pockets
 
-同源或不同构象的结构用 `align_structures` 叠合，报告整体 RMSD 与差异最大的残基；跨靶点比较口袋用 `compare_pockets`：anti 比本靶与抗靶的口袋残基差异，similar 按局部序列找邻近受体的相似口袋。叠合只按 CA 原子，不做侧链对齐。
+同源或不同构象用 `align_structures` 按 CA 叠合，报告 RMSD 与差异最大残基；跨靶点口袋用 `compare_pockets`（anti 比残基差异，similar 找邻近受体相似口袋）。
 
 ### 5.6 Pocket selection
 
@@ -120,6 +107,7 @@ Pocket 应交付：
 - 结构叠合与跨靶点口袋比较结果。
 - 推荐口袋及其依据。
 - 可用于后续计算的结构产物。
+- PocketAtlas（仅全面口袋调查 `stage=pocket_analysis` 时交付；其余任务交工具产物与简短报告）。
 
 ## 7. Acceptance Criteria
 

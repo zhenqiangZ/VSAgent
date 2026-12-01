@@ -1181,6 +1181,7 @@ def check_rules_tier() -> None:
     english_headers = {
         "principal": "Principal Agent",
         "research": "Research Agent",
+        "docking": "Docking Agent",
         "mechanism": "Mechanism Agent",
         "visualization": "Visualization Agent",
     }
@@ -9599,6 +9600,15 @@ async def check_pocket_tools() -> None:
         check(
             bad_src.failed and "ligand" in bad_src.output,
             f"坏来源要列出允许值：{bad_src.output}",
+        )
+        all_src = await detect.execute(
+            {"receptor": str(bare_entry.handle), "sources": "all"}, context=ledger
+        )
+        check(not all_src.failed, f"all 是合法来源：{all_src.output}")
+        check(all_src.meta.get("count") == 0, f"没有来源时仍是空集：{all_src.meta}")
+        check(
+            "sources=all 未包含" in all_src.output and "复合物" in all_src.output,
+            f"all 缺少来源要说明：{all_src.output}",
         )
 
         # ---- 五、define_pocket 三路 ----
@@ -22199,7 +22209,10 @@ def _plan_kwargs(operations: tuple[str, ...]) -> dict[str, Any]:
     subgoals: list[dict[str, str]] = []
     criteria: list[dict[str, str]] = []
     for role in operations:
-        subgoals.append({"agent": role, "goal": f"{role} 这一段"})
+        row = {"agent": role, "goal": f"{role} 这一段"}
+        if role == "pocket":
+            row["stage"] = "pocket_analysis"
+        subgoals.append(row)
         for name in template_for(role).required_outputs:
             criteria.append(
                 {"kind": "artifact_exists", "target": name, "output": name}
@@ -22433,6 +22446,15 @@ async def check_catalog() -> None:
         "调研角色拿走情报与配体检索工具",
     )
     check("dock" in docking and "search_pdb" not in docking, "对接角色只拿对接工具")
+    pocket = set(agents.role_tools("pocket", ROOT))
+    analysis = set(agents.role_tools("analysis", ROOT))
+    mechanism = set(agents.role_tools("mechanism", ROOT))
+    check("pose" not in pocket, f"口袋角色不再分析对接位姿：{pocket}")
+    check("align_structures" in pocket, "结构叠合仍归口袋角色")
+    check(
+        "pose" in analysis and "pose" in mechanism,
+        "位姿分析留给分析与机制角色",
+    )
 
 
 async def check_router() -> None:
@@ -23030,7 +23052,11 @@ async def check_task_compiler() -> None:
         operations=("pocket", "research"),
         objects=(ObjectRef(type="target", label="EGFR", origin="new"),),
         subgoals=(
-            {"agent": "pocket", "goal": "列出 EGFR 的候选口袋"},
+            {
+                "agent": "pocket",
+                "goal": "列出 EGFR 的候选口袋",
+                "stage": "pocket_analysis",
+            },
             {"agent": "research", "goal": "盘点适配口袋的已知配体"},
         ),
         acceptance_criteria=(
@@ -23062,6 +23088,59 @@ async def check_task_compiler() -> None:
         f"子目标是模型写的那几句：{task.subgoals}",
     )
     check(not compiled.uncovered, f"覆盖到的角色不报未覆盖：{compiled.uncovered}")
+
+    # PocketAtlas 只在口袋分析阶段要求；只查结构时不要求，也不认领模型误写的 Atlas。
+    simple = compiler.compile(
+        IntentSpec(
+            goal="取 EGFR 的实验结构",
+            operations=("pocket",),
+            subgoals=(
+                {
+                    "agent": "pocket",
+                    "goal": "列出 EGFR 的实验结构",
+                    "stage": "structure_discovery",
+                },
+            ),
+            acceptance_criteria=(
+                {
+                    "kind": "artifact_exists",
+                    "target": "PocketAtlas",
+                    "output": "PocketAtlas",
+                },
+            ),
+        )
+    )
+    check(simple.task.required_outputs == (), f"只查结构不要求 Atlas：{simple.task.required_outputs}")
+    check(not simple.task.acceptance_criteria, "没有交付物就不生成验收条件")
+    check(
+        any(note.code == "acceptance_output_unknown" for note in simple.warnings),
+        f"模型误写的 Atlas 验收要留痕：{simple.warnings}",
+    )
+
+    survey = compiler.compile(
+        IntentSpec(
+            goal="清点 EGFR 的全部候选口袋并比较",
+            operations=("pocket",),
+            subgoals=(
+                {
+                    "agent": "pocket",
+                    "goal": "清点并比较候选口袋",
+                    "stage": "pocket_analysis",
+                },
+            ),
+        )
+    )
+    check(
+        set(survey.task.required_outputs) == {"PocketAtlas"},
+        f"全面口袋调查要交 Atlas：{survey.task.required_outputs}",
+    )
+    check(
+        any(
+            row["kind"] == "handle_registered" and row["target"] == "artifact:pockets"
+            for row in survey.task.acceptance_criteria
+        ),
+        f"Atlas 有默认句柄验收：{survey.task.acceptance_criteria}",
+    )
 
     twice = compiler.compile(intent).task.to_dict()
     check(twice == task.to_dict(), "同一意图两次编译字节一致")
@@ -23231,6 +23310,45 @@ async def check_task_compiler() -> None:
         "没声明输入的机制不预设上游",
     )
 
+    validation = TaskSpec(
+        task_id="task_validate",
+        objective="检验这套对接协议",
+        subgoals=[
+            {
+                "agent": "docking",
+                "goal": "重对接验证",
+                "inputs": ["prepared_receptor", "docking_result"],
+            }
+        ],
+    )
+    check(
+        validation.required_inputs_for("docking")
+        == ("prepared_receptor", "docking_result"),
+        f"声明的输入覆盖对接默认：{validation.required_inputs_for('docking')}",
+    )
+    check(
+        validation.prepare_scopes() == ("receptor",),
+        f"只做验证时 Prepare 只准备受体：{validation.prepare_scopes()}",
+    )
+    check(
+        validation.produced_inputs_for("prepare") == ("prepared_receptor",),
+        f"受体准备不产出配体集：{validation.produced_inputs_for('prepare')}",
+    )
+    screening = TaskSpec(
+        task_id="task_screen",
+        objective="整库对接",
+        subgoals=[{"agent": "docking", "goal": "跑对接"}],
+    )
+    check(
+        screening.required_inputs_for("docking")
+        == ("prepared_receptor", "prepared_ligand_set"),
+        f"没声明输入时按对接默认：{screening.required_inputs_for('docking')}",
+    )
+    check(
+        screening.prepare_scopes() == ("both",),
+        f"默认对接要准备受体与配体：{screening.prepare_scopes()}",
+    )
+
     input_base = pocket_only.with_updates(status="done", revision=2)
     input_patch = TaskPatch.from_dict(
         {"add_subgoals": [{"agent": "pocket", "goal": "pocket 这一段", "inputs": ["ligand_set"]}]}
@@ -23330,6 +23448,14 @@ def check_templates_typed() -> None:
             f"{role} 的固定约束目前为空：{template.constraints}",
         )
     check(GENERIC_TEMPLATE.required_outputs == ("TaskReport",), "通用模板也交一份报告")
+    check(
+        template_for("docking").approval_points == ("对接确认",),
+        f"对接只确认执行：{template_for('docking').approval_points}",
+    )
+    check(
+        template_for("affinity").approval_points == ("亲和力确认",),
+        f"亲和力单独确认：{template_for('affinity').approval_points}",
+    )
 
 
 def check_projection_single_source() -> None:
@@ -23387,12 +23513,7 @@ def check_projection_single_source() -> None:
         ],
     )
     plans = {
-        "pocket": RolePlan(
-            goals=("找出口袋",),
-            acceptance_criteria=(
-                {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"},
-            ),
-        ),
+        "pocket": RolePlan(goals=("找出口袋",)),
         "research": RolePlan(
             goals=("盘点配体",),
             acceptance_criteria=(
@@ -24052,6 +24173,16 @@ async def check_delivery() -> None:
         verify("LigandCatalog", ledger=_Ledger([_Entry("ligandset")])) is None,
         "有配体集就验过",
     )
+    check(
+        verify("DockingRun", ledger=_Ledger([_Entry("artifact", {"kind": "validation"})]))
+        is not None,
+        "验证产物不能当对接产物",
+    )
+    check(
+        verify("DockingRun", ledger=_Ledger([_Entry("artifact", {"kind": "docking"})]))
+        is None,
+        "有对接产物就验过",
+    )
 
     with tempfile.TemporaryDirectory() as raw:
         workspace = Path(raw)
@@ -24068,17 +24199,23 @@ async def check_delivery() -> None:
         ).task
         check(
             list(task.required_outputs)
-            == ["PreparedReceptor", "PreparedLigandSet", "CandidateSet"],
-            f"筛选任务的交付物（准备两件加候选集）：{task.required_outputs}",
+            == ["PreparedReceptor", "PreparedLigandSet", "DockingRun"],
+            f"筛选任务的交付物（准备两件加对接产物）：{task.required_outputs}",
         )
         findings = check_delivery(task, ledger=_Ledger([]), workspace=workspace)
         check(
             any(item.code == "missing_handle" for item in findings),
-            f"交付验收报出缺配体集：{[f.code for f in findings]}",
+            f"交付验收报出缺对接产物：{[f.code for f in findings]}",
         )
         clean = check_delivery(
             task,
-            ledger=_Ledger([_Entry("receptor"), _Entry("ligandset")]),
+            ledger=_Ledger(
+                [
+                    _Entry("receptor"),
+                    _Entry("ligandset"),
+                    _Entry("artifact", {"kind": "docking"}),
+                ]
+            ),
             workspace=workspace,
         )
         check(not clean, f"交付物齐全时没有发现：{clean}")
@@ -24661,13 +24798,6 @@ async def check_route() -> None:
             subgoals=(
                 {"agent": "pocket", "goal": "获取符合范围的实验结构并建立结构目录"},
             ),
-            acceptance_criteria=(
-                {
-                    "kind": "artifact_exists",
-                    "target": "PocketAtlas",
-                    "output": "PocketAtlas",
-                },
-            ),
         )
     ).task
     plan = AgentRouter().route(built).plan
@@ -24951,13 +25081,11 @@ async def check_route_intent(server: FakeModelServer) -> None:
         ],
         "operations": ["pocket"],
         "subgoals": [{"agent": "pocket", "goal": "获取符合范围的实验结构并建立结构目录"}],
-        "acceptance_criteria": [
-            {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"}
-        ],
+        "acceptance_criteria": [],
         "constraints": ["只要实验结构"],
         "exclusions": ["不得使用预测结构"],
         "inputs": {},
-        "expected_outputs": ["PocketAtlas"],
+        "expected_outputs": [],
         "missing_information": ["具体结构编号尚未指定"],
         "clarification_required": [],
         "confidence": 0.8,
@@ -28377,6 +28505,17 @@ async def check_campaign_dispatch() -> None:
                 },
                 "验收条件指向别的角色的交付物",
                 "不在这个角色的交付物里",
+            ),
+            (
+                {
+                    "pocket": {
+                        "acceptance_criteria": [
+                            {"kind": "artifact_exists", "target": "x"}
+                        ]
+                    }
+                },
+                "给没有固定交付物的角色挂验收",
+                "没有固定交付物",
             ),
         ):
             try:

@@ -228,20 +228,59 @@ class TaskSpec:
                 row["kind"], ACCEPTANCE_KINDS, f"TaskSpec.acceptance_criteria[{index}].kind"
             )
 
+    def _requested_inputs(self, role: str) -> tuple[str, ...]:
+        """这个角色在当前子目标里声明的输入；没声明时退回角色默认。
+
+        声明即覆盖：验证类对接只写 `prepared_receptor` 与 `docking_result`
+        时，不再顺带要求准备后的配体集。
+        """
+        declared: list[str] = []
+        for row in self.subgoals:
+            if str(row.get("agent") or "") != role:
+                continue
+            for key in row.get("inputs") or ():
+                key = str(key)
+                if key not in declared:
+                    declared.append(key)
+        if declared:
+            return tuple(declared)
+        return ROLE_REQUIRED_INPUTS.get(role, ())
+
     def prepare_scopes(self) -> tuple[str, ...]:
-        """这份任务要求 Prepare 做哪几段；没有 Prepare 子目标时按默认范围。"""
+        """这份任务要求 Prepare 做哪几段。
+
+        写了 Prepare 子目标就按子目标的范围；路由自动补出来的 Prepare 没有
+        子目标，按下游角色实际需要的产物推范围：只要准备受体就不准备配体。
+        """
         scopes = [
             str(row.get("scope") or PREPARE_DEFAULT_SCOPE)
             for row in self.subgoals
             if str(row.get("agent") or "") == "prepare"
         ]
-        return tuple(dict.fromkeys(scopes)) or (PREPARE_DEFAULT_SCOPE,)
+        if scopes:
+            return tuple(dict.fromkeys(scopes))
+        keys = {
+            key
+            for role in self.roles
+            if role != "prepare"
+            for key in self._requested_inputs(role)
+        }
+        needs_receptor = "prepared_receptor" in keys
+        needs_ligands = "prepared_ligand_set" in keys
+        if needs_receptor and needs_ligands:
+            return ("both",)
+        if needs_ligands:
+            return ("ligands",)
+        if needs_receptor:
+            return ("receptor",)
+        return (PREPARE_DEFAULT_SCOPE,)
 
     def required_inputs_for(self, role: str) -> tuple[str, ...]:
-        """某个角色开工前实际需要的输入键：角色级默认加上子目标声明的部分。
+        """某个角色开工前实际需要的输入键。
 
-        Mechanism 没有角色级默认，由每个子目标自己写 `inputs`：只做假设分析时
-        什么都不用，解释位姿时写 `docking_result`。Prepare 仍按子目标范围取。
+        Mechanism 没有角色级默认，由每个子目标自己写 `inputs`；Docking 与
+        Affinity 有默认，子目标声明了就按声明的来。Prepare 仍按子目标范围取，
+        声明额外的输入再并进去。
         """
         out: list[str] = []
         if role == "prepare":
@@ -250,7 +289,7 @@ class TaskSpec:
                     if key not in out:
                         out.append(key)
         else:
-            out.extend(ROLE_REQUIRED_INPUTS.get(role, ()))
+            out.extend(self._requested_inputs(role))
         for row in self.subgoals:
             if str(row.get("agent") or "") != role:
                 continue

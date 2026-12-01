@@ -124,9 +124,9 @@ flowchart TD
 
 ### 3.1 一个角色做两段
 
-`pocket` 先做发现：`search_pdb`、`fetch_structure`、`fetch_alphafold`、`import_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`similar_pockets`，外加常驻的 `survey_structures`。这一段会写（登记结构、定义口袋、切换当前受体），切换当前受体要用户点一次头。
+`pocket` 先做发现：`survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`align_structures`、`switch_receptor`。这一段会写（登记结构、定义口袋、切换当前受体），切换当前受体要用户点一次头。
 
-同一个会话接着做画像：`compare_pockets`、`similar_pockets`、`assess_structure`，加 `analyze_pose`、`contact_map`、`analyze_hydrophobic` 这类与几何有关的只读工具。画像只描述，不改产物，报告必须给出 `artifact_refs` 与 `limitations`。
+同一个会话接着做画像：`compare_pockets`、`assess_structure`、`align_structures` 这类与结构几何有关的只读工具。画像只描述口袋与结构，不改产物；解释对接位姿、配体机制与出图不在这一段，分别交给 `analysis`/`mechanism` 与 `visualization`。报告必须给出 `artifact_refs` 与 `limitations`。
 
 ### 3.2 口袋来源分级
 
@@ -148,7 +148,7 @@ flowchart TD
 
 ### 3.4 Pocket Atlas
 
-一份 `report` 对象，列出每个口袋的来源档位、几何、残基、共晶配体、与其它结构的对应关系，并给出「本次研究选哪一处、为什么」的说明。`pocket` 只描述，选择由主控在用户确认后写进 `TaskSpec`。
+一份 `report` 对象，列出每个口袋的来源档位、几何、残基、共晶配体、与其它结构的对应关系，并给出「本次研究选哪一处、为什么」的说明。只在任务要求全面口袋调查、子目标带 `stage=pocket_analysis` 时要求交付；只查结构、只定义单个口袋等任务交工具产物与简短报告即可。`pocket` 只描述，选择由主控在用户确认后写进 `TaskSpec`。
 
 ## 4 配体：检索归 research，分析归 mechanism
 
@@ -237,7 +237,7 @@ flowchart TD
 
 ### 6.3 质量检查
 
-`validate_docking` 做共晶配体重新对接与 RMSD 判定。它输出的 RMSD 作为门禁，与分数并列看。
+`validate_docking` 把这次对接里共晶配体的位姿与晶体参照比 RMSD：受体要是准备产物且保存了共晶配体，被验证的那次对接里也要含这个分子。它输出的 RMSD 作为门禁，与分数并列看。
 
 失败要分类记账：配体准备失败、盒子不覆盖、对接超时、引擎报错。报告里的成功率按条数写，不写「大部分成功」。
 
@@ -281,7 +281,7 @@ flowchart TD
 
 ### 8.3 其它分析
 
-`analyze_pose` 看单个位姿的接触，`alternative_poses` 看同一分子的其它构象，`contact_map` 出残基接触表，`analyze_hydrophobic` 算疏水账，`efficiency_profile` 做配体效率体检，`rank_candidates(with_controls=true)` 从候选表里挑正向、阴性、背离三类对照并写明理由。
+`pose(action=contacts)` 看单个位姿的接触，`pose(action=hydrophobic)` 算疏水账，`pose(action=alternatives)` 看同一分子的其它构象，`pose(action=coverage)` 看口袋残基覆盖；`efficiency_profile` 做配体效率体检，`rank_candidates(with_controls=true)` 从候选表里挑正向、阴性、背离三类对照并写明理由。
 
 ### 8.4 ADMET
 
@@ -395,7 +395,7 @@ flowchart TD
 
 ### 11.3 九份交付档案
 
-Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResult、CandidateAssessment、MechanismReport 七份是 `report` 科研对象；`PreparedReceptor` 与 `PreparedLigandSet` 直接就是 `receptor` 与 `ligandset` 条目。
+Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResult、CandidateAssessment、MechanismReport 七份是 `report` 科研对象；`PreparedReceptor` 与 `PreparedLigandSet` 直接就是 `receptor` 与 `ligandset` 条目。Pocket Atlas 只在全面口袋调查（子目标带 `stage=pocket_analysis`）时要求交付，其余 Pocket 任务不生成这份档案。
 
 新增一类研究对象时才动 `KINDS`。档案之间靠 `refs` 指过去，不靠复制内容。
 
@@ -744,7 +744,7 @@ flowchart LR
 
 `search_similar_compounds`（PubChem）与 `search_analogs`（ChEMBL）不合并：一个回答「哪里能买到、有没有人做过」，一个回答「已知的类似物带什么活性」，输出与用途都不同。
 
-`analyze_pose`、`alternative_poses`、`contact_map` 也不合并：一个看单个位姿，一个看同一分子的多个摆法，一个看整批分子的残基接触；合成一个工具会让参数变成条件式，模型更容易给错搭配。
+`pose` 把单个位姿的接触、同一分子的多摆法与残基覆盖合成一个入口，用 `action` 区分；`compare_poses` 仍独立，因为它比的是两个具体位姿。
 
 `switch_receptor` 不并进 `registry`：它改的是会话的当前受体，属于写操作，与读表是两件事，按 §12.2 归 `pocket`。
 
@@ -778,7 +778,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | `principal` | §1 | 不装领域工具，名单见 §17.2 | 0 | 任务状态 |
 | `research` | §2.1、§4.1 | `target_lookup`、`target_profile`、`search_pocket_information`、`chembl`、`pubchem`、`literature`、`corpus`、`web`、`submit_dossier` | 9 | 靶点、证据、报告、已知配体集 |
-| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`align_structures`、`switch_receptor`、`pose` | 10 | 结构、口袋、当前受体、报告 |
+| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`align_structures`、`switch_receptor` | 9 | 结构、口袋、当前受体、报告 |
 | `prepare` | §5.2 | `prepare_receptor`、`prepare_ligands`、`curate_ligands`、`import_ligandset`、`build_reference_set` | 5 | 新受体、新配体集 |
 | `docking` | §6.2、§6.3 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
 | `affinity` | §7.1 | `fit_affinity`、`score_affinity` | 2 | 模型、预测表 |
@@ -794,9 +794,9 @@ flowchart LR
 
 - `compare_pockets`：`pocket`；
 - `align_structures`：`pocket`；
-- `pose`：`pocket`、`analysis`、`mechanism`。
+- `pose`：`analysis`、`mechanism`（`analysis` 用 `alternatives`/`coverage` 做批量位姿比较，`mechanism` 用 `contacts`/`hydrophobic` 解释单个位姿）。
 
-`mechanism` 的 `analyze_pose` 要带 `interactions=true`，才有盐桥、π 堆积、金属配位这些键级判断（§9.2）。这一条写进它的角色说明，不另开工具。
+`mechanism` 的 `pose(action=contacts)` 要带 `interactions=true`，才有盐桥、π 堆积、金属配位这些键级判断（§9.2）。这一条写进它的角色说明，不另开工具。
 
 子会话常驻因此是 13 件：`bash`、`read`、`write`、`patch`、`grep`、`recall`、`task`、`close_topic`、`recall_event`、`write_run` 十件，加 `registry`、`add_evidence`、`workspace` 三件共享设施，实测 4,771，在 5,300 的额度内。主会话是另一张 18 件的名单：多出 `read_turn`、`search_history`、`remember`、`hypothesis`、`open_viewer` 与派发那一对，少 `add_evidence`、`workspace`，实测 7,108。
 
@@ -808,7 +808,7 @@ flowchart LR
 
 | 前文位置 | 前文写法 | 本节口径 |
 | --- | --- | --- |
-| §8.3 | 四个位姿工具写在「其它分析」 | 留在 `analysis`，另给 `pocket` 与 `mechanism` 共用 |
+| §8.3 | 四个位姿工具写在「其它分析」 | 合并为 `pose`，留在 `analysis`；`mechanism` 共用，`pocket` 不再持有 |
 | §9.2 | 跨结构比较 | `align_structures` 归 `pocket`；机制需要时请上游提供叠合结果 |
 | §1.3 | `assess_campaign` 在 `ORCHESTRATOR_EXCLUDED` 里 | 工具删除，这条豁免随之取消 |
 

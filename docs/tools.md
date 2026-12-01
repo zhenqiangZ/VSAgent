@@ -426,7 +426,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 这个受体上有哪些结合口袋，各自长什么样？
 
-**输入：** receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的，也可写 ligand,complex 叠加。
+**输入：** receptor 必填；sources 选来源。auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的；all 叠加全部可用来源；也可写 ligand,complex 指定。
 
 **输出：** 口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。
 
@@ -437,7 +437,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 | `receptor` | string | 是 | 受体 handle（raw 或 prepared 都收），例如 receptor#1 |
 | `radius` | number | 否 | 口袋残基判据（埃），默认 5，范围 3–8 |
 | `padding` | number | 否 | 由中心算盒子时四周留多少埃，默认 8，上限 20 |
-| `sources` | string | 否 | 来源，逗号分隔：auto / ligand / complex / prior。auto 只取第一个非空的来源 |
+| `sources` | string | 否 | 来源，逗号分隔：auto / all / ligand / complex / prior。auto 只取第一个非空的来源；all 叠加全部可用来源 |
 | `uniprot` | string | 否 | 蛋白编号（如 P00519），复合物来源要用；不给就只能看手上这份结构 |
 | `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY"） |
 | `limit` | integer | 否 | 最多列几处，默认 5，上限 20 |
@@ -931,11 +931,11 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 这套对接参数把共晶配体放回原位了吗？
 
-**输入：** receptor 填准备后的受体（必须有 ligand.pdb），docking 填对接产物；cutoff 是 RMSD 阈值。
+**输入：** receptor 填准备后的受体（必须有 ligand.pdb），docking 填包含共晶配体的那次对接产物；cutoff 是 RMSD 阈值。
 
 **输出：** 重对接 RMSD，作为 gates.redock_rmsd 进候选表，超过阈值的分子降到 below_cutoff。
 
-**边界：** 这是对协议体检，不是对候选打分；没有参照结构时直接说做不了；原子数或元素对不上时逐条说明，不给一个假的数。
+**边界：** 这是对协议体检，不是对候选打分；没有参照结构、或对接里没有共晶配体时直接说做不了；原子数或元素对不上时逐条说明，不给一个假的数。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|

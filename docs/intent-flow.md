@@ -66,6 +66,10 @@
 它决定路由补哪些上游：机制解释位姿写 `docking_result`，做构效关系写 `ligand_set`；
 只写假设时不必写。下面的顶层 `inputs` 仍只记录用户已经给出的值，两者不混用。
 
+对 `docking` 与 `affinity`，写了 `inputs` 就按声明的来，不再叠加角色默认：重对接验证
+写 `prepared_receptor` 与 `docking_result`，不需要准备后的配体集。Prepare 没有子目标时
+按下游需要的产物推范围：下游只要准备后的受体，就只准备受体。
+
 另外保留 `inputs`，记录用户已经给出的靶点、结构、口袋、配体集等。常用键包括
 `target`、`structure`、`pocket`、`ligand_set`、`prepared_receptor`、
 `prepared_ligand_set`、`docking_result`、`affinity_scores`。它直接决定要不要补

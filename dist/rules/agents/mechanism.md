@@ -24,7 +24,7 @@
 
 ### 4.1 按问题选方法
 
-- 解释结合模式：`pose`；比较两个位姿：`compare_poses`。
+- 解释单个位姿的结合模式：`pose`，`action=contacts` 看残基接触、`action=hydrophobic` 看疏水接触；比较两个位姿：`compare_poses`。同一分子多个摆法的批量比较交给 Analysis。
 - 构效关系：`sar` 的 groups、mcs、pairs；配体叠合：`align_ligands`；共识药效团：`build_pharmacophore`，至少需要 5 个可用分子。
 - 假设：用户要求提出、修改或关闭时用 `hypothesis`；评估已有假设用 `review_hypothesis`；只要求解释结合模式时不强制建假设。
 - 实验回填：只有用户提供实测数据并要求记录时才用 `record_assay`；不把对接分数或预测值当成实验结果。

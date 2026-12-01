@@ -3072,15 +3072,15 @@ def _render_validation(
 
 
 class ValidateDockingTool(Tool):
-    """把共晶配体重新对接一次，用它判断这套对接参数靠不靠谱。"""
+    """把这个对接产物里共晶配体的位姿与晶体参照比对，判断这套对接参数靠不靠谱。"""
 
     spec = ToolSpec(
         name="validate_docking",
         description=(
             "这套对接参数把共晶配体放回原位了吗？\n"
-            "输入：receptor 填准备后的受体（必须有 ligand.pdb），docking 填对接产物；cutoff 是 RMSD 阈值。\n"
+            "输入：receptor 填准备后的受体（必须有 ligand.pdb），docking 填包含共晶配体的那次对接产物；cutoff 是 RMSD 阈值。\n"
             "输出：重对接 RMSD，作为 gates.redock_rmsd 进候选表，超过阈值的分子降到 below_cutoff。\n"
-            "边界：这是对协议体检，不是对候选打分；没有参照结构时直接说做不了；原子数或元素对不上时逐条说明，不给一个假的数。"
+            "边界：这是对协议体检，不是对候选打分；没有参照结构、或对接里没有共晶配体时直接说做不了；原子数或元素对不上时逐条说明，不给一个假的数。"
         ),
         parameters={
             "type": "object",

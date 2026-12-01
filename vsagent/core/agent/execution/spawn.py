@@ -24,7 +24,7 @@ from vsagent.core.agent.planning.decision import active_roles, completed_roles
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS
 from vsagent.core.agent.roles.prompt import estimate_tokens, translate_message
-from vsagent.core.agent.roles.templates import template_for
+from vsagent.core.agent.roles.templates import outputs_for
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
 
@@ -523,7 +523,7 @@ class DispatchCampaignTool(Tool):
                 "按角色写成一张表，键是角色名或 global，值是字符串数组；"
                 "这一场没有额外限制就传 {}。"
             )
-        plans = _role_plans(arguments.get("plans"), chosen)
+        plans = _role_plans(arguments.get("plans"), chosen, spec)
         single = list(roles) if roles is not None else list(routing.plan.selected_agents)
         if custom and len(single) == 1:
             target = single[0]
@@ -923,11 +923,13 @@ def _requested_roles(arguments: dict[str, Any]) -> list[str] | None:
     return roles
 
 
-def _role_plans(raw: Any, chosen: Iterable[str]) -> dict[str, RolePlan] | None:
+def _role_plans(
+    raw: Any, chosen: Iterable[str], spec: Any
+) -> dict[str, RolePlan] | None:
     """把派发时补写的计划理成 {角色: RolePlan}。没写返回 None。
 
-    键只认这一场实际派发的角色。验收条件指向的交付物必须在这个角色的模板里；
-    角色只有一个交付物时可以省 `output`，多个就必须写明，不替它猜。
+    键只认这一场实际派发的角色。验收条件指向的交付物必须是这个角色这一场
+    实际要交的；只有一个交付物时可以省 `output`，多个就必须写明，不替它猜。
     """
     if raw is None:
         return None
@@ -969,7 +971,7 @@ def _role_plans(raw: Any, chosen: Iterable[str]) -> dict[str, RolePlan] | None:
         rows = value.get("acceptance_criteria") or []
         if not isinstance(rows, (list, tuple)):
             raise ToolError(f"plans 里 {role}.acceptance_criteria 要写成数组")
-        outputs = template_for(role).required_outputs
+        outputs = outputs_for(role, spec.subgoals, spec.required_outputs)
         criteria: list[dict[str, str]] = []
         for index, row in enumerate(rows):
             if not isinstance(row, dict):
@@ -995,12 +997,24 @@ def _role_plans(raw: Any, chosen: Iterable[str]) -> dict[str, RolePlan] | None:
                 )
             output = str(row.get("output") or "").strip()
             if output:
+                if not outputs:
+                    raise ToolError(
+                        f"plans 里 {role}.acceptance_criteria[{index}] 不能挂验收条件："
+                        f"{role} 这一场没有固定交付物。把验收写到下游角色，或省略 "
+                        "acceptance_criteria。"
+                    )
                 if output not in outputs:
                     raise ToolError(
                         f"plans 里 {role}.acceptance_criteria[{index}].output 不在"
                         f"这个角色的交付物里：{output!r}。"
                         f"可用：{'、'.join(outputs)}"
                     )
+            elif not outputs:
+                raise ToolError(
+                    f"plans 里 {role}.acceptance_criteria[{index}] 不能挂验收条件："
+                    f"{role} 这一场没有固定交付物。把验收写到下游角色，或省略 "
+                    "acceptance_criteria。"
+                )
             elif len(outputs) == 1:
                 output = outputs[0]
             else:

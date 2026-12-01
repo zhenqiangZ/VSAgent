@@ -37,7 +37,7 @@ tools = ["target_lookup", "target_profile", "search_pocket_information",
 core = "worker_ro"
 tools = ["survey_structures", "search_pdb", "load_structure",
          "assess_structure", "detect_pockets", "define_pocket",
-         "compare_pockets", "align_structures", "switch_receptor", "pose"]
+         "compare_pockets", "align_structures", "switch_receptor"]
 
 [agents.prepare]
 core = "worker_ro"

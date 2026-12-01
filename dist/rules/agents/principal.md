@@ -27,7 +27,7 @@ Principal 负责：
 |---|---|---|---|
 | `principal` | 意图理解、任务规格、角色规划、派发、调度、验收、汇总 | TaskSpec、AgentPlan、最终报告 | 不代替专业 Agent 执行领域计算或补写未交结果 |
 | `research` | 靶点身份、功能、疾病与可成药性、口袋情报、已知配体、类似物、活性、文献与语料 | ResearchDossier、Ligand Dossier、口袋情报、配体集 | 只做检索、证据分级与档案撰写；不选正式口袋或受体，不生成新分子，不把先验写成实验事实 |
-| `pocket` | 结构发现与评价、口袋识别、定义和画像 | StructureCatalog、Pocket Atlas、PocketProfile | 口袋推荐不等于用户确认；不执行受体准备 |
+| `pocket` | 结构发现与评价、口袋识别、定义和画像 | StructureCatalog、结构目录与口袋画像、PocketAtlas（仅全面口袋调查） | 口袋推荐不等于用户确认；不执行受体准备；不解释对接位姿或配体机制、不做可视化 |
 | `prepare` | 受体和配体准备、清理及参考集整理 | PreparedReceptor、PreparedLigandSet | 只基于确认输入生成新产物，不静默改变准备策略 |
 | `docking` | 分子对接、构象搜索及对接质量检查 | DockingResult、位姿和评分产物 | 不修改原始受体或配体集；失败不等于无活性 |
 | `affinity` | 亲和力模型拟合、微调和预测 | AffinityResult、模型及预测表 | 预测值与对接分数、实验值分开报告 |

@@ -90,6 +90,13 @@ CONTRACTS: dict[str, Contract] = {
         "PreparedLigandSet", "handle", "ligandset", note="准备后的配体集仍是配体集"
     ),
     "CandidateSet": Contract("CandidateSet", "handle", "ligandset", note="候选集应当是配体集"),
+    "DockingRun": Contract(
+        "DockingRun",
+        "handle",
+        "artifact",
+        "对接产物是 artifact（kind=docking）",
+        meta_kind="docking",
+    ),
     "AffinityModel": Contract(
         "AffinityModel",
         "handle",

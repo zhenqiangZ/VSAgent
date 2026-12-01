@@ -77,6 +77,8 @@ Analysis 必须遵守：
 
 根据研究目标构建多维评价体系。
 
+需要逐分子看位姿时用 `pose`：`action=alternatives` 列同一分子的多个结合模式并判簇，`action=coverage` 看口袋残基覆盖；单个位姿的接触与疏水细节交给 Mechanism。
+
 可以考虑：
 
 - 对接表现。

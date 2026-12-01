@@ -2,7 +2,7 @@
 
 This file provides guidance to the AI agent when working with code in this repository.
 
-本文件是编码指引。运行时规则在 `dist/AGENTS.md` 与 `dist/rules/`（主控以 `dist/rules/agents/principal.md` 为准），由 `roles/prompt.py:rules_directory()` 定位、`vsagent.spec` 打包；两份不要互相复制或移动。用户说「AGENTS.md」指根目录这份，重读再继续。
+本文件是编码指引，主控与子 agent 都不读它。运行时规则在 `dist/AGENTS.md` 与 `dist/rules/`（主控以 `dist/rules/agents/principal.md` 为准），由 `roles/prompt.py:rules_directory()` 定位、`vsagent.spec` 打包；两份不要互相复制或移动。用户说「AGENTS.md」指根目录这份，重读再继续。
 
 ## 强制规则
 
@@ -45,11 +45,11 @@ Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，�
 
 - `core/` 不 import textual；`core/agent/` 不认识界面，只通过 `EventBus` 发事件，界面翻译在 `ChatScreen`。
 - 领域层可选依赖（rdkit / meeko / gemmi / fastembed / torch）不在顶层 import；`domain/chemistry.py` 是守门人，`tests/test_agent.py` 用 AST 断言这一条。DTA 只在 `models/DTA/.venv` 里通过子进程调用，主仓不 import torch。
-- `domain/http.py` 是全仓唯一网络出口，测试整体替换它；新增网络请求走这里。
+- `domain/http.py` 是领域工具的唯一网络出口，测试整体替换它；新增领域请求走这里。
 - `core/paths.py:project_root()`：源码运行是仓库根，打包后是启动目录，不能按 `__file__` 算；`corpus/`、`runs/`、`logs/` 都以它为根。
 - 状态真相是 `~/.vsagent/state.toml`，写入走原子替换；网页端每个请求重新读磁盘，没有 websocket。
 - Web 路由的唯一真相是 `core/web/routes.py` 的 `SPEC`，包内服务与 `tools/serve_web.py` 都从它取，不另写一份。
-- 能力层已删除：路由直接指向八个角色名，工具名单在 `roles/agents.toml`，角色说明在 `roles/catalog.py`；不再引入能力名或能力路由。
+- 能力层已删除：路由直接指向八个专业角色名（主控之外），工具名单在 `roles/agents.toml`，角色说明在 `roles/catalog.py`；不再引入能力名或能力路由。
 
 ## 工具与产物约定
 

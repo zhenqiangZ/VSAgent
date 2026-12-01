@@ -16,7 +16,7 @@
 按前缀切句子——「这条要求该给谁」只有派发的那一刻、看着子任务才判得准。
 
 `RolePlan` 是派发时补写的一段计划。它不写回任务规格，只影响这一次投影：
-任务规格里没有子目标的角色靠它拿到目标与验收条件，交付物由模板补上。
+任务规格里没有子目标的角色靠它拿到目标与验收条件，交付物按这一场的实际要求补上。
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from typing import Any, Iterable, Mapping
 from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.roles.contracts import AgentPlan, AgentTask, TaskSpec
 from vsagent.core.agent.roles.profiles import profile
-from vsagent.core.agent.roles.templates import template_for
+from vsagent.core.agent.roles.templates import outputs_for, template_for
 from vsagent.core.agent.validators.output_contract import default_criterion
 
 # 写给所有角色的那一格。派发工具也收「全局」，归一化之后用这个键。
@@ -134,7 +134,7 @@ def _claim_outputs(
     for role in chosen:
         if role in baseline:
             continue
-        for name in template_for(role).required_outputs:
+        for name in outputs_for(role, spec.subgoals, spec.required_outputs):
             if name not in claimed[role]:
                 claimed[role].append(name)
     return {role: tuple(names) for role, names in claimed.items()}, notes

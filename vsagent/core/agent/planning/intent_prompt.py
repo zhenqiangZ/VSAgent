@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from vsagent.core.agent.roles.catalog import AGENTS, DUTIES, NOTES, ROLE_STAGES, TITLES, WHEN
-from vsagent.core.agent.roles.templates import template_for
+from vsagent.core.agent.roles.templates import POCKET_ATLAS_STAGE, template_for
 
 HEAD = """你是科研意图解析器。读用户这一句，输出结构化意图，供本轮分工使用。
 
@@ -26,7 +26,8 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
   · agent 只能取 operations 里的角色名。
   · goal 是一句可执行的子目标；stage 只能取角色目录里该角色列出的阶段。
   · inputs 写这一步需要的输入键，决定补哪些上游。机制解释位姿写 docking_result，
-    做构效关系写 ligand_set；只做假设或文献解释时不必写。
+    做构效关系写 ligand_set；只做假设或文献解释时不必写。docking 写了就按声明的来：
+    重对接验证写 prepared_receptor 与 docking_result；普通对接不必写。
   · scope 只用于 prepare：receptor 只准备受体，ligands 只准备配体，both 两件都做。
     只做其中一段时务必写对应 scope，否则按 both 同时准备两件；两段分开写时各带各的 scope。
 - acceptance_criteria：可选。每条写 kind、target、output。
@@ -81,6 +82,10 @@ TAIL = """四条硬规则：
 - 用户给出准备好的受体与配体时，`inputs` 写 prepared_receptor、prepared_ligand_set，
   不必再选 prepare。
 - 用户给出对接结果时，`inputs` 写 docking_result；给出亲和力结果时写 affinity_scores。
+- 用户已有口袋 handle 只表示不必再自动补 pocket；还要叠合、比较或重新识别口袋时，
+  照常选 pocket 并写子目标。
+- 只查结构、只定义单个口袋，不写 `stage=pocket_analysis`；要清点并比较全部候选口袋、
+  交 PocketAtlas 时才写。
 
 关于“缺什么”与“问什么”的区别（最容易错的一处）：
 - missing_information 是**信息状态**：现在还缺哪些输入。可以写“结构与口袋尚未指定”。
@@ -100,7 +105,13 @@ def role_catalog() -> str:
         duties = "、".join(DUTIES[role]) or "无"
         when = WHEN[role] or "用户明确要这一类工作时。"
         note = NOTES.get(role) or "无额外边界。"
-        outputs = "、".join(template_for(role).required_outputs) or "无"
+        if role == "pocket":
+            outputs = (
+                f"PocketAtlas（仅子目标写 stage={POCKET_ATLAS_STAGE} 时；"
+                "其余任务交工具产物与简短报告）"
+            )
+        else:
+            outputs = "、".join(template_for(role).required_outputs) or "无"
         stages = "、".join(ROLE_STAGES.get(role, ())) or "无"
         lines.append(
             f"- {role}（{title}）：{duties}。\n"

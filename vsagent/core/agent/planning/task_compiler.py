@@ -40,6 +40,7 @@ from vsagent.core.agent.roles.templates import (
     APPROVAL_ORDER,
     PREPARE_SCOPE_OUTPUTS,
     TEMPLATES,
+    outputs_for,
     template_for,
 )
 from vsagent.core.agent.validators.output_contract import default_criterion
@@ -389,7 +390,7 @@ class TaskCompiler:
     def _assets(
         roles: list[str], subgoals: list[dict[str, object]]
     ) -> tuple[list[str], list[str]]:
-        """从模板取交付物与确认点；Prepare 按子目标范围只取要交的那几件。"""
+        """取交付物与确认点；Pocket 按阶段收窄，Prepare 按子目标范围只取要交的那几件。"""
         outputs: list[str] = []
         approvals: list[str] = []
         scopes = [
@@ -406,7 +407,7 @@ class TaskCompiler:
                     for name in PREPARE_SCOPE_OUTPUTS[scope]
                 )
                 if role == "prepare"
-                else template.required_outputs
+                else outputs_for(role, subgoals)
             )
             for name in names:
                 if name not in outputs:

@@ -149,16 +149,16 @@ PERMISSIONS: dict[str, tuple[str, ...]] = {
 
 REPORT_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "principal": (),
-    "research": ("evidence_refs", "artifact_refs", "limitations", "unresolved_questions"),
-    "pocket": ("evidence_refs", "artifact_refs"),
-    "prepare": ("artifact_refs", "limitations"),
-    "docking": ("artifact_refs", "limitations"),
-    "affinity": ("artifact_refs", "limitations"),
-    "analysis": ("evidence_refs", "artifact_refs"),
-    "mechanism": ("evidence_refs", "unresolved_questions"),
-    "visualization": ("artifact_refs",),
+    "research": (),
+    "pocket": (),
+    "prepare": (),
+    "docking": (),
+    "affinity": (),
+    "analysis": (),
+    "mechanism": (),
+    "visualization": (),
 }
-"""每个角色交报告时不能空的字段。"""
+"""报告字段清单。子 agent 看不到这些字段，不能再拿它们当扣分项。"""
 
 TIMEOUT_MINUTES: dict[str, float | None] = {
     "principal": None,

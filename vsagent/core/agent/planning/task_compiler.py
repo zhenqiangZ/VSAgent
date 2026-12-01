@@ -15,11 +15,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from vsagent.core.agent.planning.notes import Note
-from vsagent.core.agent.roles.catalog import OPERATIONS
+from vsagent.core.agent.roles.catalog import AGENTS, OPERATIONS, ROLE_STAGES
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
+from vsagent.core.agent.roles.contracts.base import (
+    ContractError,
+    choice,
+    mapping,
+    records,
+    reject_unknown,
+    text,
+    texts,
+)
 from vsagent.core.agent.roles.templates import APPROVAL_ORDER, TEMPLATES, template_for
 from vsagent.core.agent.validators.output_contract import default_criterion
 
@@ -40,6 +50,84 @@ class Compilation:
     warnings: tuple[Note, ...] = ()
     covered: tuple[str, ...] = ()
     uncovered: tuple[str, ...] = ()
+    affected_roles: tuple[str, ...] = ()
+    """这次修订新增了子目标的角色；派发时让它们的旧完成不再复用。"""
+
+
+@dataclass(frozen=True)
+class TaskPatch:
+    """主控在派发时对当前任务规格提出的一组增量。
+
+    只支持新增。它解决的是「意图解析没有识别出任务扩展」这一情形：主控看到
+    用户的新要求后，可以在派发前把新的子目标写进任务规格，而不必要求用户
+    重新说一遍。修改目标、删除子目标不在这里，前者仍走 `modify`。
+    """
+
+    add_subgoals: tuple[dict[str, Any], ...] = ()
+    add_constraints: tuple[str, ...] = ()
+    add_exclusions: tuple[str, ...] = ()
+    add_inputs: dict[str, Any] = field(default_factory=dict)
+
+    def is_empty(self) -> bool:
+        return not (
+            self.add_subgoals
+            or self.add_constraints
+            or self.add_exclusions
+            or self.add_inputs
+        )
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "TaskPatch":
+        """读工具参数。字段名或取值不认识时当场报出来。"""
+        row = mapping(data, "task_patch")
+        reject_unknown(
+            row,
+            {"add_subgoals", "add_constraints", "add_exclusions", "add_inputs"},
+            name="task_patch",
+        )
+        subgoals: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for index, item in enumerate(
+            records(row.get("add_subgoals"), "task_patch.add_subgoals")
+        ):
+            where = f"task_patch.add_subgoals[{index}]"
+            extra = set(item) - {"agent", "goal", "stage"}
+            if extra:
+                raise ContractError(f"{where} 里有不认识的字段：{'、'.join(sorted(extra))}")
+            agent = choice(item.get("agent"), AGENTS, f"{where}.agent")
+            goal = text(item.get("goal"), f"{where}.goal")
+            stage = item.get("stage")
+            if stage is None or (isinstance(stage, str) and not stage.strip()):
+                stage = ""
+            else:
+                stage = text(stage, f"{where}.stage")
+                allowed = ROLE_STAGES.get(agent, ())
+                if stage not in allowed:
+                    raise ContractError(
+                        f"{where}.stage={stage!r} 对 {agent} 不可用。"
+                        f"可用：{'、'.join(allowed) or '不挂阶段'}"
+                    )
+            key = (agent, goal)
+            if key in seen:
+                continue
+            seen.add(key)
+            entry: dict[str, Any] = {"agent": agent, "goal": goal}
+            if stage:
+                entry["stage"] = stage
+            subgoals.append(entry)
+
+        patch = cls(
+            add_subgoals=tuple(subgoals),
+            add_constraints=texts(row.get("add_constraints"), "task_patch.add_constraints"),
+            add_exclusions=texts(row.get("add_exclusions"), "task_patch.add_exclusions"),
+            add_inputs=mapping(row.get("add_inputs"), "task_patch.add_inputs"),
+        )
+        if patch.is_empty():
+            raise ContractError(
+                "task_patch 是空的：至少写 add_subgoals、add_constraints、"
+                "add_exclusions 或 add_inputs 之一"
+            )
+        return patch
 
 
 def default_task_id(intent: IntentSpec) -> str:
@@ -138,6 +226,65 @@ class TaskCompiler:
             covered=tuple(covered),
             uncovered=tuple(uncovered),
         )
+
+    def apply_patch(self, current: TaskSpec | None, patch: TaskPatch) -> Compilation:
+        """把主控提出的一组增量并进当前任务规格。
+
+        新增子目标复用 `compile`：角色范围、交付物与验收条件仍由模板生成，
+        避免派发工具另写一份资产推导。同一子目标、同一句要求或同一个输入值
+        重复写入时任务规格不变，版本也不涨。
+        """
+        if current is None:
+            raise CompileError("没有当前任务规格，不能修订")
+
+        existing = {
+            (str(row.get("agent") or ""), str(row.get("goal") or ""))
+            for row in current.subgoals
+        }
+        fresh: list[dict[str, Any]] = []
+        for row in patch.add_subgoals:
+            key = (str(row["agent"]), str(row["goal"]))
+            if key in existing:
+                continue
+            existing.add(key)
+            fresh.append(dict(row))
+        constraints = tuple(
+            item for item in patch.add_constraints if item not in current.constraints
+        )
+        exclusions = tuple(
+            item for item in patch.add_exclusions if item not in current.exclusions
+        )
+        inputs = {
+            key: value
+            for key, value in patch.add_inputs.items()
+            if current.available_inputs.get(key) != value
+        }
+        if not (fresh or constraints or exclusions or inputs):
+            return Compilation(task=current)
+
+        affected = tuple(dict.fromkeys(str(row["agent"]) for row in fresh))
+        if not fresh:
+            updated = current.with_updates(
+                constraints=tuple(current.constraints) + constraints,
+                exclusions=tuple(current.exclusions) + exclusions,
+                available_inputs={**current.available_inputs, **inputs},
+                status=current.status if current.status in ("running", "blocked") else "ready",
+                revision=current.revision + 1,
+            )
+            return Compilation(task=updated)
+
+        intent = IntentSpec(
+            goal=current.objective,
+            task_relation="continue",
+            conversation_action="execute",
+            operations=affected,
+            subgoals=tuple(fresh),
+            constraints=constraints,
+            exclusions=exclusions,
+            inputs=inputs,
+        )
+        compiled = self.compile(intent, current=current)
+        return replace(compiled, affected_roles=affected)
 
     @staticmethod
     def _objective(intent: IntentSpec, current: TaskSpec | None) -> str:

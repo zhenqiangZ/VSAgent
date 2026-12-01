@@ -30,8 +30,8 @@ from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherE
 from vsagent.core.agent.execution.reports import Built
 from vsagent.core.agent.validators import acceptance
 
-# 调度结果里的状态。比 `AgentTask` 多一个 `partial`：任务跑完了，但报告按角色
-# 判不合格（缺产物或缺出处），它既不是成功，也不该让下游直接停掉。
+# 调度结果里的状态。比 `AgentTask` 多一个 `partial`：任务跑完了，但报告没有
+# 一条能判断的结论，它既不是成功，也不该让下游直接停掉。
 SCHEDULE_STATUSES: tuple[str, ...] = (
     "done",
     "partial",
@@ -53,6 +53,9 @@ class Outcome:
     status: str
     session_id: str = ""
     problems: tuple[str, ...] = ()
+    # 主控侧的交付核对结果。子 agent 看不到验收条件，这些只能作建议，
+    # 不能改它的状态。
+    advisories: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in SCHEDULE_STATUSES:
@@ -272,6 +275,7 @@ class AgentScheduler:
             if on_report is not None:
                 on_report(task, built)
 
+        advisories: list[str] = []
         if task.acceptance_criteria:
             host = self.dispatcher.host
             ledger_for = getattr(host, "ledger_for", None)
@@ -283,7 +287,9 @@ class AgentScheduler:
                 workspace=getattr(host, "workspace_root", None),
                 session=session,
             )
-            problems.extend(checked.problems())
+            # 验收条件没有下发到任务书，只能作为主控的核对建议；拿它改状态，
+            # 子 agent 会因为没看见的要求被判 partial。
+            advisories.extend(checked.problems())
 
         status = str(session.status or "")
         if status == "cancelled":
@@ -302,6 +308,7 @@ class AgentScheduler:
             status=outcome,
             session_id=session.id,
             problems=tuple(problems),
+            advisories=tuple(advisories),
         )
         if outcome in ("done", "partial"):
             done.add(task_id)

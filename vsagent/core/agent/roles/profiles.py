@@ -4,17 +4,12 @@ Profile 是“角色说明书”，不是运行期对象。数据全部来自 `r
 
 - **工作**：`DUTIES` 说明这个角色能做什么，只用于展示与提示词。
 - **权限**：`PERMISSIONS` 说明它允许哪几类动作，派发前核对任务授权。
-- **报告要求**：这一层回答“这个角色交回的报告里，哪些字段不能空”。
+- **报告底线**：署名一致，且报告里至少有一条结论；非正常结束时结论要能
+  说清做到哪一步。字段清单不再作为扣分项：任务书不下发这些字段，子 agent
+  补不补由任务需要决定。
 
-报告要求的取值只允许四种，对应 `AgentReport` 里“能说明可信程度”的字段：
-
-- `evidence_refs`：结论要有出处（结构、文献、产物）。
-- `artifact_refs`：产物要能被找到。
-- `limitations`：要说明这次哪里没做到。
-- `unresolved_questions`：要留下没答的问题。
-
-不要求 `findings` 与 `conclusions`：它们在 `AgentReport` 的构造校验里已经管住了。
-但“非空”不等于“能用”：非正常结束的报告还要再说一条，见 `check_report`。
+`findings` 与 `conclusions` 的非空由 `AgentReport` 的构造校验管住。但“非空”
+不等于“能用”：非正常结束的报告还要再说一条，见 `check_report`。
 """
 
 from __future__ import annotations
@@ -80,26 +75,25 @@ class AgentProfile:
     timeout_minutes: float | None = None
 
     def check_report(self, report: AgentReport) -> list[str]:
-        """报告是否满足这个角色的要求。返回问题清单，空列表表示合格。"""
+        """报告是否满足这个角色的底线。返回问题清单，空列表表示合格。
+
+        只判两件事：署名是否对得上，结论是否说得清。产物、证据与局限有就带上，
+        没有也不扣分：任务书没有向子 agent 下发这些字段。
+        """
         problems: list[str] = []
         if report.agent_role != self.role:
             problems.append(f"报告署名是 {report.agent_role}，这张说明书是 {self.role} 的")
-        for field in self.report_requirements:
-            value = getattr(report, field, None)
-            if not value:
-                problems.append(f"{self.role} 的报告缺 {field}：{note_for(field)}")
-        if self.report_requirements:
-            rows = _conclusions(report)
-            if not rows:
-                problems.append(f"{self.role} 的报告缺结论：父会话拿不到可以判断的东西")
-            elif report.status != "completed" and not any(
-                _readable_length(row) >= CONCLUSION_MIN_CHARS for row in rows
-            ):
-                problems.append(
-                    f"{self.role} 的报告结论没有一条说清一件事"
-                    f"（去掉路径与编号后不足 {CONCLUSION_MIN_CHARS} 字）；"
-                    "非正常结束时要把做到哪一步、还差什么写清楚"
-                )
+        rows = _conclusions(report)
+        if not rows:
+            problems.append(f"{self.role} 的报告缺结论：父会话拿不到可以判断的东西")
+        elif report.status != "completed" and not any(
+            _readable_length(row) >= CONCLUSION_MIN_CHARS for row in rows
+        ):
+            problems.append(
+                f"{self.role} 的报告结论没有一条说清一件事"
+                f"（去掉路径与编号后不足 {CONCLUSION_MIN_CHARS} 字）；"
+                "非正常结束时要把做到哪一步、还差什么写清楚"
+            )
         return problems
 
     def check_task(self, task: AgentTask) -> list[str]:
@@ -118,18 +112,6 @@ class AgentProfile:
                 f"它能做的只有 {'、'.join(self.permissions) or '无'}"
             )
         return problems
-
-
-FIELD_NOTES: dict[str, str] = {
-    "evidence_refs": "结论要能追溯到结构、文献或产物",
-    "artifact_refs": "产物要能被找到",
-    "limitations": "要说明这次哪里没做到",
-    "unresolved_questions": "要留下没答的问题",
-}
-
-
-def note_for(field: str) -> str:
-    return FIELD_NOTES.get(field, "说明为什么没做")
 
 
 def profile(role: str) -> AgentProfile:

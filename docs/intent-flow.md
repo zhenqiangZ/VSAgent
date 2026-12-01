@@ -72,7 +72,7 @@
 | 取值 | 含义 | 处理 |
 |---|---|---|
 | `new` | 新任务 | 新任务号，编译并路由 |
-| `continue` | 延续当前任务 | 沿用任务号；只补约束不重编译，出现新角色才重编译 |
+| `continue` | 延续当前任务 | 沿用任务号；只补约束时合并即可，出现新角色或同一角色的新子目标时重编译 |
 | `modify` | 改目标或对象 | 沿用任务号，版本加一，保留已有产物 |
 | `compare` | 比较两组对象或结果 | 沿用任务号，版本加一，补 `analysis`，不重跑上游 |
 | `resume` | 恢复以前的任务 | 找回原任务号与产物 |
@@ -121,15 +121,22 @@
 
 - 目标、范围、可用输入；
 - 角色清单 `roles`；
-- 交付物与验收条件；
+- 交付物与验收条件（只作主控核对，不下发）；
 - 确认点；
 - 子目标与负责角色（模型没写就留空）。
 
 `TaskSpec.roles` 记本轮要哪些角色，子目标可以留空。没有子目标的角色在确认派发时
-由 `dispatch_campaign` 的 `plans` 补一句 `goals`（可以再附验收条件），任务书因此
-仍然完整；派发前没补会直接拒绝。验收条件也可以留空，编译器会按输出合同为每件
-没有条件的交付物补一条默认条件：`handle` 合同给 `handle_registered`，`path` 合同给
-`artifact_exists`，`manual` 合同给 `review_required`。
+由 `dispatch_campaign` 的 `plans` 补一句 `goals`，派发前没补会直接拒绝。任务书只下发
+目标、背景、输入引用与限制；交付物与验收条件留在主控侧。验收条件可以留空，编译器会
+按输出合同为每件没有条件的交付物补一条默认条件：`handle` 合同给
+`handle_registered`，`path` 合同给 `artifact_exists`，`manual` 合同给
+`review_required`，供主控核对。
+
+意图解析没识别出的任务扩展，由主控在派发时用 `dispatch_campaign` 的 `task_patch`
+补进任务规格：`add_subgoals`、`add_constraints`、`add_exclusions`、`add_inputs`
+只增不减，重复项不抬高版本。预览不写盘；`confirm=true` 才写回
+`session.task_spec`，并把新增子目标涉及角色的完成记录标成失效，让这一步重新派。
+`roles` 仍然只能从计划里减；要增加角色，先写 `task_patch`。
 
 每个子目标带 `agent` 与可选的 `stage`。`AgentRouter` 按角色补齐前置、排依赖、
 算并行组，产出 `AgentPlan`。计划里只有角色、依赖、未决输入与确认点，没有能力名。
@@ -206,7 +213,7 @@
 4. **`roles` 只能从计划里减**：
    - 只给一部分角色：`build_tasks` 会把这些角色的上游闭包一起带上，计划里其余角色
      记成“没派”；
-   - 给了计划外的角色：直接报错，提示先改任务规格、下一轮重新解析再派；
+   - 给了计划外的角色：直接报错，提示用 `task_patch` 把子目标补进任务规格；
    - 给了不存在的名字：直接报错。
 5. **一个角色都没有**：工具报“这份任务规格里没有可派的角色”。
 
@@ -264,10 +271,11 @@ AgentPlan
 - `background`：父任务目标，只作上下文，明确不要重复完成；
 - `constraints`、`input_refs`：这个角色的限制（父 agent 在派发时写进
   `dispatch_campaign.constraints`，键是角色名或 `global`；不写不下发）、不做的事、缺的输入；
-- `required_outputs`、`acceptance_criteria`：挂给认领该交付物的角色；验收条件可由
-  任务规格、派发参数 `plans[角色].acceptance_criteria` 与输出合同默认条件合成；
-  验收条件的 `target` 用固定写法：`artifact:pockets`、`handle:receptor`、
-  `path:runs`、`approval:受体准备确认`。子任务收口时按这些条件逐条判定；
+- `required_outputs`、`acceptance_criteria`：挂给认领该交付物的角色，只用于主控核对；
+  验收条件可由任务规格、派发参数 `plans[角色].acceptance_criteria` 与输出合同默认条件
+  合成，`target` 用固定写法：`artifact:pockets`、`handle:receptor`、`path:runs`、
+  `approval:受体准备确认`。任务书不下发这些字段，子任务收口时按这些条件逐条核对，
+  结果只作建议，不改子任务状态；
 - `dependencies`：上游任务号；
 - `permissions`：角色说明书里的动作类别。
 
@@ -298,6 +306,8 @@ AgentPlan
 这样做的后果：
 
 - 预览与确认如果分在两轮，中间任务规格被修改，确认时派出的角色可能和预览不同；
+- `task_patch` 在这一次调用里先生效于计算，`confirm=true` 才写回任务规格；预览与确认
+  各带一次 patch 时以确认那次为准；
 - 任务规格是唯一合同，计划是它的计算结果；
 - 计划戳记只在一场正在跑时用于判断“这份计划是不是过期了”。
 
@@ -307,7 +317,7 @@ AgentPlan
 |---|---|---|
 | 要不要派 | 主控模型 | 系统提示、用户这一句、任务状态、阶段规则、`route_note`、工具说明 |
 | 派哪些角色 | `AgentRouter` | `TaskSpec.roles`（没有时回退子目标）、自动前置、用户自带输入 |
-| 只派其中几个 | 主控模型 | `roles` 参数 |
+| 只派其中几个 | 主控模型 | `roles` 参数（只能减；要加角色用 `task_patch`） |
 | 能不能真派 | `DispatchCampaignTool` | 任务规格、前置闸门、战役状态、路由拒绝标记 |
 | 怎么跑 | `AgentScheduler` | 依赖边、并行组、每个角色的时限 |
 | 结果怎么取 | 主控模型 | `dispatch_campaign` 的返回（阻塞到全部结束） |

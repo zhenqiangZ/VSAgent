@@ -1318,8 +1318,8 @@ class ContextAssembler:
             if steps_left == DELIVERY_CHECK_LEFT:
                 return (
                     head
-                    + f"还有 {DELIVERY_CHECK_LEFT} 步。先对照任务书的验收条件："
-                    "齐了就下一步写结论并停止；没齐只补缺的几件，不要扩大范围。）"
+                    + f"还有 {DELIVERY_CHECK_LEFT} 步。先核对任务目标是否已经实现："
+                    "实现了就下一步写结论并停止；没实现只补缺的必要步骤，不要扩大范围。）"
                 )
             return head + "）"
 

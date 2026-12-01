@@ -49,6 +49,8 @@ DESCRIPTION = (
 - 用户还没说清、不回答就无法开始时，把问题写进 clarification_required；
   能靠检索或计算自己得到的缺口，写进 missing_information，不要追问。
 - 同一个目标改了对象或范围时用 task_relation=modify；只补要求或加禁止用 continue。
+- task_relation 只说明与当前任务的关系，不限制 operations 与 subgoals；
+  用 continue 追加新工作时，照样把新增的角色与子目标写出来。
 """
 )
 

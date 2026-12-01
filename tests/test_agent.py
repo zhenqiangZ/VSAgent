@@ -23012,7 +23012,8 @@ async def check_router() -> None:
 
 async def check_task_compiler() -> None:
     """规则编译：同一意图两次一致、每条交付物有验收条件、禁止项能删掉冲突角色。"""
-    from vsagent.core.agent.planning.task_compiler import default_task_id
+    from vsagent.core.agent.planning.task_compiler import TaskPatch, default_task_id
+    from vsagent.core.agent.roles.contracts.base import ContractError
     from vsagent.core.agent.roles.templates import TEMPLATES
     from vsagent.core.agent.roles import catalog
 
@@ -23156,6 +23157,80 @@ async def check_task_compiler() -> None:
         lazy.uncovered_outputs() == [],
         f"没有模型验收条件时补一条下限：{lazy.acceptance_criteria}",
     )
+
+    # --- 任务修订：主控在派发时补进新的子目标 ---
+    base = pocket_only.with_updates(status="done", revision=2)
+    patch = TaskPatch.from_dict(
+        {
+            "add_subgoals": [
+                {"agent": "pocket", "goal": "补一张口袋理化画像"},
+                {"agent": "pocket", "goal": "补一张口袋理化画像"},
+                {"agent": "research", "goal": "盘点已知活性配体"},
+            ],
+            "add_constraints": ["只看链 A", "只看链 A"],
+            "add_inputs": {"target": "EGFR"},
+        }
+    )
+    patched = compiler.apply_patch(base, patch)
+    check(
+        patched.affected_roles == ("pocket", "research"),
+        f"修订点出涉及的角色：{patched.affected_roles}",
+    )
+    check(patched.task.roles == ("pocket", "research"), f"新角色并进范围：{patched.task.roles}")
+    goals = {row["goal"] for row in patched.task.subgoals}
+    check(
+        {"pocket 这一段", "补一张口袋理化画像", "盘点已知活性配体"} <= goals,
+        f"旧子目标不丢、新的并进去：{patched.task.subgoals}",
+    )
+    check(patched.task.revision == base.revision + 1, f"真改了才加版本：{patched.task.revision}")
+    check(patched.task.status == "ready", f"跑完的任务修订后回到就绪：{patched.task.status}")
+    check(
+        patched.task.constraints.count("只看链 A") == 1,
+        f"重复的要求只收一条：{patched.task.constraints}",
+    )
+    check(
+        patched.task.available_inputs.get("target") == "EGFR",
+        f"新输入并进去：{patched.task.available_inputs}",
+    )
+    again = compiler.apply_patch(patched.task, patch)
+    check(again.task is patched.task, "重复的修订不改任务，也不涨版本")
+    check(again.affected_roles == (), "重复的修订没有涉及角色")
+
+    running = pocket_only.with_updates(status="running", revision=5)
+    only_constraints = compiler.apply_patch(
+        running, TaskPatch.from_dict({"add_constraints": ["只看链 A"]})
+    )
+    check(only_constraints.task.revision == 6, "只补要求也加版本")
+    check(only_constraints.task.status == "running", "正在跑的任务保留状态")
+    check(only_constraints.task.subgoals == running.subgoals, "只补要求时子目标原样保留")
+    check(only_constraints.affected_roles == (), "只补要求时没有角色要重跑")
+
+    for raw, wanted, label in (
+        ({}, "是空的", "空修订"),
+        ({"nope": []}, "不认识的字段", "顶层不认识的字段"),
+        (
+            {"add_subgoals": [{"agent": "pocket", "goal": "x", "extra": 1}]},
+            "不认识的字段",
+            "子目标里不认识的字段",
+        ),
+        (
+            {"add_subgoals": [{"agent": "visualization", "goal": "x", "stage": "evaluation"}]},
+            "不可用",
+            "角色不允许的阶段",
+        ),
+    ):
+        try:
+            TaskPatch.from_dict(raw)
+        except ContractError as error:
+            check(wanted in str(error), f"{label}被拒：{error}")
+        else:
+            raise AssertionError(f"{label}应当被拒")
+    try:
+        compiler.apply_patch(None, patch)
+    except CompileError as error:
+        check("当前任务规格" in str(error), f"没有当前规格时拒绝修订：{error}")
+    else:
+        raise AssertionError("没有当前任务规格时应当拒绝修订")
 
     try:
         compiler.compile(
@@ -23386,6 +23461,39 @@ async def check_task_context() -> None:
     new_role = resolver.resolve(intent("continue", operations=("research",)), task)
     check(new_role.recompile, "延续任务出现新角色时要重新编译")
     check("pocket" in new_role.intent.operations and "research" in new_role.intent.operations, "新角色与旧角色都在")
+
+    same_role = resolver.resolve(
+        intent(
+            "continue",
+            operations=("pocket",),
+            subgoals=({"agent": "pocket", "goal": "补一张口袋理化画像"},),
+        ),
+        task,
+    )
+    check(same_role.recompile, "同一角色的新子目标也要重新编译")
+    check("pocket" in same_role.intent.operations, "原有角色留在操作里")
+
+    repeated = resolver.resolve(
+        intent(
+            "continue",
+            operations=("pocket",),
+            subgoals=({"agent": "pocket", "goal": "取结构"},),
+        ),
+        task,
+    )
+    check(not repeated.recompile, "重复的子目标不算新工作")
+
+    roles_only = TaskSpec(
+        task_id="task_roles",
+        objective="先做两件事",
+        roles=("pocket", "research"),
+        subgoals=[{"agent": "pocket", "goal": "取结构"}],
+    )
+    known_role = resolver.resolve(intent("continue", operations=("research",)), roles_only)
+    check(
+        not known_role.recompile,
+        f"roles 里已有、没有子目标的角色不算新角色：{known_role.intent.operations}",
+    )
 
     changed = resolver.resolve(
         intent("modify", operations=("pocket",), goal="获取 EGFR T790M 的结构"),
@@ -23749,12 +23857,19 @@ async def check_profiles() -> None:
     )
     check(not profile("pocket").check_report(brief), "正常完成的短结论不判不合格")
 
+    lean = AgentReport(
+        task_id="t1",
+        agent_role="pocket",
+        conclusions=[{"text": "三处候选口袋都位于铰链区，按体积排序后取前两个。"}],
+    )
+    check(not profile("pocket").check_report(lean), "有结论时不再要求产物与证据")
+
     bare = AgentReport(task_id="t1", agent_role="pocket", findings=[{"text": "做完了"}])
     issues = profile("pocket").check_report(bare)
+    check(any("结论" in item for item in issues), f"缺结论时要指出来：{issues}")
     check(
-        any("evidence_refs" in item for item in issues)
-        and any("artifact_refs" in item for item in issues),
-        f"缺出处与产物时要指出来：{issues}",
+        not any("evidence_refs" in item or "artifact_refs" in item for item in issues),
+        f"产物与证据不再是扣分项：{issues}",
     )
 
     wrong = AgentReport(task_id="t1", agent_role="research", findings=[{"text": "x"}])
@@ -24130,7 +24245,7 @@ def _report_session(answer: str, *, exit_reason: str = "") -> Session:
 
 
 async def check_reports() -> None:
-    """报告生成：结论、产物、证据、局限全部机械抽取，不合格就不收。"""
+    """报告生成：结论、产物、证据、局限全部机械抽取，没有结论才不收。"""
     from vsagent.core.agent.roles.profiles import profile
     from vsagent.core.agent.execution.reports import MAX_CONCLUSIONS, MAX_REFS, build, digest
 
@@ -24179,22 +24294,22 @@ async def check_reports() -> None:
         check(got.status == want, f"停因 {reason or '空'} → {want}：{got.status}")
 
     # 没有回答却标完成，说明交付方什么也没说，降成 partial。
-    quiet = build(_report_session(""), profile("pocket")).report
+    quiet_built = build(_report_session(""), profile("pocket"))
+    quiet = quiet_built.report
     check(quiet.status == "partial", f"空报告不标完成：{quiet.status}")
     check(not quiet.conclusions, "空回答抽不出结论，不编")
+    check(
+        not quiet_built.acceptable and any("结论" in item for item in quiet_built.problems),
+        f"没有结论的报告不收：{quiet_built.problems}",
+    )
 
-    # 判据不通过时不收：没有产物与证据的报告退回。
+    # 只有一句结论也可以收：产物与证据有就带上，没有不扣分。
     bare_session = Session(id="ses_bare")
     message = Message(role="assistant", session_id=bare_session.id)
     message.add_part(Part(type=PartType.TEXT, text="做完了"))
     bare_session.add_message(message)
     bare = build(bare_session, profile("pocket"))
-    check(not bare.acceptable, "缺产物与证据的报告不收")
-    check(
-        any("artifact_refs" in item for item in bare.problems)
-        and any("evidence_refs" in item for item in bare.problems),
-        f"退回时指出缺哪几项：{bare.problems}",
-    )
+    check(bare.acceptable, f"有结论的报告收下：{bare.problems}")
 
     # 旧记录把收尾答复写成 `summary` 类型。读取状态时它还原成普通正文，
     # 放在最后一段，报告仍取它，不会退回到前一句「本轮写入：…」。
@@ -26915,12 +27030,10 @@ async def check_dispatch() -> None:
     check(first.session.title == "口袋", f"默认标题取说明书：{first.session.title}")
 
     book = str(host.calls[0]["task"])
-    for wanted in ("4HJO", "receptor#1", "PocketCatalog", "只报体积最大的三个", "证据出处"):
+    for wanted in ("4HJO", "receptor#1", "只报体积最大的三个", "按任务与限制直接作答"):
         check(wanted in book, f"任务书里有 {wanted}：{book[:80]}…")
-    check(
-        f"工具：{len(agents.role_tools('pocket'))} 件" in book,
-        f"任务书写明工具按角色配置装配：{book[:120]}",
-    )
+    for unwanted in ("PocketCatalog", "工具：", "要交的东西", "验收条件", "报告里不能空"):
+        check(unwanted not in book, f"任务书不再写 {unwanted}：{book[:120]}")
     check(
         host.calls[0]["start"] == host.calls[0]["end"] == len(parent.messages),
         "结构化派发不复制父会话历史",
@@ -27013,11 +27126,9 @@ async def check_dispatch() -> None:
 
     thin = Session(id="ses_thin", parent_id=parent.id, depth=1, agent_role="pocket")
     thin.status = "done"
-    answer = Message(role="assistant", session_id=thin.id)
-    answer.add_part(Part(type=PartType.TEXT, text="做完了"))
-    thin.add_message(answer)
+    thin.add_message(Message(role="assistant", session_id=thin.id))
     thin_built = dispatcher.collect(thin)
-    check(thin_built is not None and not thin_built.acceptable, "缺产物与证据的报告不合格")
+    check(thin_built is not None and not thin_built.acceptable, "没有结论的报告不合格")
 
     plain = Session(id="ses_plain", parent_id=parent.id, depth=1)
     check(dispatcher.collect(plain) is None, "没有角色的子会话不做角色判定")
@@ -27039,7 +27150,7 @@ async def check_dispatch() -> None:
         any("报告：不合格" in item for item in thin_lines),
         f"不合格的报告明说：{thin_lines}",
     )
-    check("artifact_refs" in "".join(thin_lines), "不合格时指出缺哪一项")
+    check("结论" in "".join(thin_lines), "不合格时指出缺结论")
 
     # 角色与任务号要能跟着状态文件活过重启。
     restored = Session.from_dict(child.to_dict())
@@ -27119,12 +27230,18 @@ async def check_scheduler() -> None:
 
     # --- 调度：并行上限、依赖顺序、引用转交 ---
     class _Host:
-        def __init__(self, failing: tuple[str, ...] = (), thin: tuple[str, ...] = ()) -> None:
+        def __init__(
+            self,
+            failing: tuple[str, ...] = (),
+            thin: tuple[str, ...] = (),
+            empty: tuple[str, ...] = (),
+        ) -> None:
             self.children: list[Session] = []
             self.calls: list[dict[str, Any]] = []
             self.batches: list[list[str]] = []
             self.failing = set(failing)
             self.thin = set(thin)
+            self.empty = set(empty)
             self.handles = 0
             self.ledger_entries: list[Any] = []
             self.workspace_root = WORKSPACE_FIXTURE
@@ -27170,6 +27287,9 @@ async def check_scheduler() -> None:
 
         def _fill(self, child: Session) -> None:
             message = Message(role="assistant", session_id=child.id)
+            if child.task_id in self.empty:
+                child.add_message(message)
+                return
             if child.task_id not in self.thin:
                 self.handles += 1
                 message.add_part(
@@ -27218,11 +27338,11 @@ async def check_scheduler() -> None:
         == ["done", "done", "done"],
         f"三个并行任务都完成：{[(k, v.status) for k, v in result.outcomes.items()]}",
     )
-    # 准备角色的说明书要求报告里写局限，而这次没有失败的工具——按角色判就是 partial。
+    # 报告字段不再是扣分项：准备角色没有失败工具也能照常完成。
     check(
-        result.outcomes["t_screen"].status == "partial"
-        and any("limitations" in item for item in result.outcomes["t_screen"].problems),
-        f"筛选角色的报告缺局限算 partial：{result.outcomes['t_screen']}",
+        result.outcomes["t_screen"].status == "done"
+        and not result.outcomes["t_screen"].problems,
+        f"缺局限不压成 partial：{result.outcomes['t_screen']}",
     )
     check(len(host.batches[0]) == 2, f"第一轮只派两个（并行上限）：{host.batches}")
     order = [call["task_id"] for call in host.calls]
@@ -27297,24 +27417,39 @@ async def check_scheduler() -> None:
     )
     check(stuck.cancelled == ["ses_t_slow"], f"整场超时也要停子会话：{stuck.cancelled}")
 
-    # --- 报告不合格：算 partial，下游仍然可以跑 ---
+    # --- 只有一句结论：算完成，下游照跑 ---
     host = _Host(thin=("t_struct",))
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=2, poll=0.01)
     result = await scheduler.run(
         parent,
         [task("t_struct", "pocket"), task("t_next", "pocket", "t_struct")],
     )
-    check(result.outcomes["t_struct"].status == "partial", "缺产物与证据的报告算 partial")
+    check(result.outcomes["t_struct"].status == "done", "只有结论的报告算完成")
     check(
-        any("artifact_refs" in item for item in result.outcomes["t_struct"].problems),
-        f"partial 要说清缺什么：{result.outcomes['t_struct'].problems}",
+        not result.outcomes["t_struct"].problems,
+        f"没有产物与证据也不报问题：{result.outcomes['t_struct'].problems}",
+    )
+    check(result.outcomes["t_next"].status == "done", "上游完成不拦下游")
+    check(result.partial() == [], f"没有 partial：{result.partial()}")
+
+    # --- 没有结论：算 partial，下游仍然可以跑 ---
+    host = _Host(empty=("t_struct",))
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=2, poll=0.01)
+    result = await scheduler.run(
+        parent,
+        [task("t_struct", "pocket"), task("t_next", "pocket", "t_struct")],
+    )
+    check(result.outcomes["t_struct"].status == "partial", "没有结论的报告算 partial")
+    check(
+        any("结论" in item for item in result.outcomes["t_struct"].problems),
+        f"partial 要说清缺结论：{result.outcomes['t_struct'].problems}",
     )
     check(result.outcomes["t_next"].status == "done", "上游 partial 不拦下游")
     check("t_struct" in result.done(), "partial 也算结束，同时进 done")
     check("t_struct" not in result.unfinished(), "partial 不算没来得及跑")
     check(result.partial() == ["t_struct"], f"partial 单列：{result.partial()}")
 
-    # --- 合同验收：报告合格但交付条件不满足时也要标 partial ---
+    # --- 合同验收：只进建议，不改任务状态 ---
     class _AcceptEntry:
         kind = "ligandset"
         meta: dict = {}
@@ -27345,12 +27480,16 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
     rejected = await scheduler.run(parent, [accept_task])
     check(
-        rejected.outcomes["t_accept"].status == "partial",
-        "交付条件不满足时标 partial",
+        rejected.outcomes["t_accept"].status == "done",
+        "交付条件不满足也不改状态",
     )
     check(
-        any("验收未通过" in item for item in rejected.outcomes["t_accept"].problems),
-        f"partial 要说明验收没过：{rejected.outcomes['t_accept'].problems}",
+        any("验收未通过" in item for item in rejected.outcomes["t_accept"].advisories),
+        f"验收结果只作建议：{rejected.outcomes['t_accept'].advisories}",
+    )
+    check(
+        not rejected.outcomes["t_accept"].problems,
+        f"建议项不混进问题清单：{rejected.outcomes['t_accept'].problems}",
     )
 
     # --- 图不成立时一个都不派 ---
@@ -28105,8 +28244,9 @@ async def check_campaign_dispatch() -> None:
         )
         check("准备 4HJO 的受体与配体" in planned.output, f"补写的目标进预览：{planned.output}")
         check(
-            "PreparedReceptor" in planned.output and "PreparedLigandSet" in planned.output,
-            f"补出来的角色从模板拿到交付物：{planned.output}",
+            "PreparedReceptor" not in planned.output
+            and "PreparedLigandSet" not in planned.output,
+            f"预览不再列交付物：{planned.output}",
         )
         try:
             await tool.execute(
@@ -28218,6 +28358,80 @@ async def check_campaign_dispatch() -> None:
         else:
             raise AssertionError("计划外的角色不应当被接受")
         check(not host.children_of(grown.id), "被拒之后不建子会话")
+
+        # 任务修订：意图解析没识别出的新工作，可以在派发前补进任务规格。
+        revise = manager.new_session("修订")
+        revise.task_spec = TaskSpec(
+            task_id="task_revise",
+            objective="先取 4HJO 的口袋",
+            subgoals=[{"goal": "找口袋", "agent": "pocket"}],
+            required_outputs=("PocketCatalog",),
+        ).to_dict()
+        revise.task_state.record_completion(
+            {
+                "role": "pocket",
+                "goal_id": "pocket-old",
+                "goals": ["找口袋"],
+                "inputs": {},
+                "outputs": ["PocketCatalog"],
+                "fingerprints": {},
+                "status": "done",
+            }
+        )
+        patch_args = {
+            "add_subgoals": [{"agent": "pocket", "goal": "补一张口袋理化画像"}],
+            "add_constraints": ["只看链 A"],
+        }
+        revise_preview = await tool.execute(
+            {"confirm": False, "task_patch": patch_args},
+            session=revise,
+            spawner=host,
+        )
+        check(
+            "这次带了任务修订" in revise_preview.output,
+            f"预览点名修订：{revise_preview.output}",
+        )
+        check(
+            "这次会派 1 个角色" in revise_preview.output,
+            f"同一角色的旧完成不再算数：{revise_preview.output}",
+        )
+        check(
+            TaskSpec.from_dict(revise.task_spec).revision == 0,
+            "预览不写任务规格",
+        )
+        check(not host.children_of(revise.id), "修订预演也不建子会话")
+
+        revised = await tool.execute(
+            {"confirm": True, "constraints": {}, "task_patch": patch_args},
+            session=revise,
+            spawner=host,
+        )
+        check(await settle(host, revise.id), "带修订的战役跑完")
+        written = TaskSpec.from_dict(revise.task_spec)
+        check(written.revision == 1, f"确认后规格版本加一：{written.revision}")
+        check(
+            any(row["goal"] == "补一张口袋理化画像" for row in written.subgoals),
+            f"新增子目标写进规格：{written.subgoals}",
+        )
+        check("只看链 A" in written.constraints, "新增要求写进规格")
+        check(revise.campaign_revision == 1, f"记下修订后的版本：{revise.campaign_revision}")
+        rows = [row for row in revise.task_state.completed if row["role"] == "pocket"]
+        check(
+            len(rows) == 2
+            and any(row["stale_reason"] for row in rows)
+            and any(not row["stale_reason"] and row["status"] == "done" for row in rows),
+            f"旧完成标失效、新完成留下：{rows}",
+        )
+        revised_children = [c for c in host.children_of(revise.id) if c.task_id]
+        check(
+            [c.task_id for c in revised_children] == ["task_revise:pocket"],
+            f"修订后重新派同一角色：{[c.task_id for c in revised_children]}",
+        )
+        check(
+            "补一张口袋理化画像" in revised_children[0].messages[0].parts[0].text,
+            "新子目标进了任务书",
+        )
+        check("已全部结束" in revised.output, "修订后的战役带回结果")
 
         # 限制也只能写给这一场要派的角色。
         try:
@@ -28463,6 +28677,25 @@ async def check_campaign_dispatch() -> None:
                 break
             await asyncio.sleep(0.01)
         check(host.campaign_running(root.id), "战役在跑")
+        before_spec = dict(root.task_spec)
+        try:
+            await _LedgerTool().execute(
+                {
+                    "confirm": True,
+                    "constraints": {},
+                    "task_patch": {"add_constraints": ["在跑时不许改规格"]},
+                },
+                session=root,
+                spawner=host,
+            )
+        except ToolError as error:
+            check(
+                "已经有一场" in str(error) or "作废" in str(error),
+                f"在跑时拒绝再次派发：{error}",
+            )
+        else:
+            raise AssertionError("战役在跑时不该接受新的派发")
+        check(root.task_spec == before_spec, "在跑的那一场期间不写任务规格")
         stopped = host.cancel_campaign(root.id)
         check(stopped >= 3, f"取消战役连子会话一起停：{stopped}")
         result = await asyncio.wait_for(running, 5)
@@ -29245,8 +29478,8 @@ async def check_subagent() -> None:
     check("不能再创建" in notice, "任务书里写明不能再派发")
     check("已作为上文复制过来" in notice, f"任务书说明历史是否复制：{notice}")
 
-    # 任务书把「步数是上限」与「验收条件满足就停」写给子 agent：倒计时本身
-    # 会被模型当成必须消耗的额度，所以停止条件要单独说清楚。
+    # 任务书只写目标、输入引用与限制：交付物与验收条件不下发，停止条件
+    # 按任务目标判断，倒计时本身不当成必须消耗的额度。
     from vsagent.core.agent.execution.dispatcher import _task_book
     from vsagent.core.agent.roles.profiles import profile as _profile
 
@@ -29255,6 +29488,8 @@ async def check_subagent() -> None:
             task_id="t-book",
             role="research",
             objective="核一遍 HA2 的结构清单",
+            input_refs={"受体": "receptor#1"},
+            constraints=("只核实验结构",),
             required_outputs=("Research Dossier",),
             acceptance_criteria=[
                 {"kind": "artifact_exists", "target": "runs/ha2.md"}
@@ -29263,8 +29498,11 @@ async def check_subagent() -> None:
         _profile("research"),
     )
     check("剩余步数是上限" in book, f"任务书写明步数是上限：{book}")
-    check("验收条件满足" in book, "任务书把验收条件写成停止条件")
-    check("不需要调用工具时直接写结论" in book, "任务书允许直接停，不必为了调用而调用")
+    check("receptor#1" in book and "只核实验结构" in book, f"任务书保留输入与限制：{book}")
+    check("按任务与限制直接作答" in book, "任务书按目标与限制驱动")
+    check("已有结果足够就停止" in book, "任务书允许直接停，不必为了调用而调用")
+    for unwanted in ("Research Dossier", "runs/ha2.md", "要交的东西", "验收条件", "工具："):
+        check(unwanted not in book, f"任务书不再写 {unwanted}：{book}")
 
     # fresh（一条历史都不复制）时把工作区索引交过去：子会话没有别的途径知道
     # 父会话手上有哪些 handle，而它要接着用那些东西。

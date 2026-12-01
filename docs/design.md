@@ -131,7 +131,7 @@ graph TD
 
 这一阶段的整步失败不计进 `MAX_FAILED_STREAK`——拒绝由内核自己发出，模型并没有卡住。
 尾部提示同时给出「最多还能做 K 步（不是必须用完）」；还剩 6 步时另给一次交付检查，
-让模型先对照任务书的验收条件，齐了就写结论并停止。
+让模型先核对任务目标是否已经实现，实现了就写结论并停止。
 
 子 agent 不显示「这一段已经很长，先调 close_topic」那一句，也不由内核按主题预算主动
 封存：它整个任务就是一个主题。实测中这句话让三个子 agent 在第 9–13 步提前封存，
@@ -509,7 +509,7 @@ agent 的引用必须存在（用户写入可以不存在，标 `unverified` 排
 | 组 | 模块 | 管什么 |
 | --- | --- | --- |
 | `planning/` | `intent.py`、`intent_prompt.py`、`route_tool.py`、`context_resolver.py`、`intent_validator.py`、`task_context.py`、`decision.py`、`notes.py`、`task_compiler.py`、`agent_router.py`、`route_adapter.py`、`stages.py`、`context.py` | 一句话怎么变成计划：主控第一步用 `route_intent` 给出 `IntentSpec`，再编译成 `TaskSpec`、路由角色；`decision.py` 是意图、任务关系与最终计划合在一起的唯一对象，`notes.py` 是带机器码的提示；`context.py` 是装配用的八层模型 |
-| `roles/` | `catalog.py`、`templates.py`、`profiles.py`、`agents.py`、`agents.toml`、`prompt.py`、`contracts/` | 角色本身：工作与权限、角色模板（子目标／交付物／验收条件／确认点）、说明书与报告必填、每个角色的工具名单、系统提示与规则注入、五类协议 |
+| `roles/` | `catalog.py`、`templates.py`、`profiles.py`、`agents.py`、`agents.toml`、`prompt.py`、`contracts/` | 角色本身：工作与权限、角色模板（子目标／交付物／验收条件／确认点）、说明书与报告底线、每个角色的工具名单、系统提示与规则注入、五类协议 |
 | `execution/` | `projection.py`、`coordinator.py`、`scheduler.py`、`dispatcher.py`、`dependency.py`、`spawn.py`、`host.py`、`campaign_state.py`、`reports.py`、`report.py`、`loop.py`、`hooks.py` | 跑起来的那一层：唯一投影（`TaskSpec → AgentTask`）、计划调度、建会话与判重、分层调度、子 agent 派发、会话宿主、状态机、报告抽取、唯一驱动与外部钩子 |
 | `state/` | `event_log.py`、`ledger.py`、`memory.py`、`hypothesis.py`、`hypothesis_review.py`、`history.py`、`task.py`、`topics.py`、`trace.py` | 落在磁盘上的东西：主题与步的流水、handle 登记表、跨会话记忆、假设与假设评审、任务状态、主题视图、追踪 |
 | `research/` | `research_objects.py`、`research_workspace.py`、`workspace.py`、`evidence_registry.py` | 科研对象与工作区、证据分级 |
@@ -1034,7 +1034,7 @@ CI 只有 `.github/workflows/ci.yml`：Linux 上跑两个判据脚本，两份�
 | 对象 | 回答的问题 | 什么时候产生 |
 | --- | --- | --- |
 | `IntentSpec` | 这一句话要什么：目标、对象、操作、约束、期望交付；与当前任务什么关系 | 每一轮开头解析 |
-| `TaskSpec` | 这件事怎么算做完：角色、子目标、交付物、验收条件 | 由意图编译，纯规则；子目标可以留空，派发时补任务书 |
+| `TaskSpec` | 这件事怎么算做完：角色、子目标、交付物与主控核对条件 | 由意图编译，纯规则；子目标可以留空，派发时补任务书 |
 | `AgentPlan` | 要哪几个角色、谁等谁、哪些能并行 | 由任务规格路由 |
 | `AgentTask` | 派给某个角色的一份活 | 协调器按计划生成 |
 | `AgentReport` | 它交回来什么：结论、产物、证据、局限 | 子会话结束时抽取 |
@@ -1114,8 +1114,9 @@ UNDERSTANDING → CLARIFICATION → SPECIFICATION → PLANNING → DELEGATING
 ### 12.5 验收与证据
 
 五道校验，越靠后越晚：工具守卫（这一步能不能用这个工具）→ 任务前置（输入齐不齐）→
-输出合同（交付物按什么方式验）→ 子任务验收（子会话收口时逐条判）→ 根任务交付验收
-（轮末有没有少交）。被拦一律写成「工具失败」并把原因回灌给模型，不抛异常中断整轮。
+输出合同（交付物按什么方式验）→ 子任务核对（子会话收口时逐条查，不改状态）→ 根任务交付验收
+（轮末有没有少交）。前四道写入「工具失败」或派发建议，根任务交付验收拦下缺件；
+原因都回灌给模型，不抛异常中断整轮。
 
 交付物合同分三种：`handle`（登记表里有没有这类条目）、`path`（工作区里有没有这个目录）、
 `manual`（无法机械验证，交给评审）。`handle` 还带 `meta_kind`：结构全景要
@@ -1126,11 +1127,12 @@ UNDERSTANDING → CLARIFICATION → SPECIFICATION → PLANNING → DELEGATING
 `handle:receptor`、`path:runs`、`approval:受体准备确认`；旧的自由文本仍能读，
 认不出时按交付物合同补足。
 
-子任务收口时 `validators/acceptance.py` 按 `AgentTask.acceptance_criteria` 逐条判定：
+子任务收口时 `validators/acceptance.py` 按 `AgentTask.acceptance_criteria` 逐条核对：
 `artifact_exists` 查工作区路径，`handle_registered` 查登记表，`evidence_ref` 查报告里的
 证据，`approval_recorded` 查子会话里已完成工具的放行记录，`review_required` 收进评审清单、
-不算失败。任一条不通过，子任务仍算 `partial`，问题写进派发结果回给主控。根任务轮末的
-`delivery` 只按 `TaskSpec.required_outputs` 看有没有少交，不替子任务重判。
+不算失败。这些条件没有下发到任务书，核对结果只作为主控侧建议写进派发结果，不改子任务
+状态；子任务是否完成只看报告有没有可判断的结论。根任务轮末的 `delivery` 只按
+`TaskSpec.required_outputs` 看有没有少交，不替子任务重判。
 
 证据分七级，只有 `experimental_activity` 与 `experimental_structure` 能让假设变成
 `supported` / `refuted`；计算预测最多给 `defer` 或 `inconclusive`。实测类证据必须带出处

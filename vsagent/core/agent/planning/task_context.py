@@ -11,8 +11,8 @@
 四条规则：
 
 - `new` 不接当前任务；交给编译器新建任务号。
-- `continue` 沿用任务号；新约束、新排除项、新输入并进去。出现新角色时版本加一，
-  并重新编译；只改约束时版本也加一，但不重写子目标。
+- `continue` 沿用任务号；新约束、新排除项、新输入并进去。出现新角色或同一角色
+  的新子目标时版本加一，并重新编译；只改约束时版本也加一，但不重写子目标。
 - `modify` 换目标或对象，版本加一；已有产物保留。
 - `compare` 沿用任务号，版本加一；操作与子目标由这一句的解析结果给出，
   必须包含 `analysis`，输入指向两组已有对象。
@@ -114,7 +114,10 @@ class TaskContextResolver:
             merged = self._merge(task, intent)
             known = self._agents(task)
             fresh = [agent for agent in intent.operations if agent not in known]
-            if not fresh:
+            # 同一角色的新子目标也要重新编译：`_merge` 不合并子目标，不重排就会
+            # 把这一步丢掉，派发时看起来「任务没变」。
+            new_subgoals = self._new_subgoals(task, intent)
+            if not fresh and not new_subgoals:
                 return RouteDecision(
                     relation=relation,
                     action=action,
@@ -183,11 +186,29 @@ class TaskContextResolver:
 
     @staticmethod
     def _agents(task: TaskSpec) -> list[str]:
+        """任务覆盖的角色。`roles` 是权威范围，子目标只作旧数据的兜底。"""
+        if task.roles:
+            return list(task.roles)
         out: list[str] = []
         for row in task.subgoals:
             name = str(row.get("agent") or "").strip()
             if name and name not in out:
                 out.append(name)
+        return out
+
+    @staticmethod
+    def _new_subgoals(task: TaskSpec, intent: IntentSpec) -> list[dict[str, object]]:
+        """这一句里当前任务还没有的子目标，按角色与目标去重判定。"""
+        known = {
+            (str(row.get("agent") or "").strip(), str(row.get("goal") or "").strip())
+            for row in task.subgoals
+        }
+        out: list[dict[str, object]] = []
+        for row in intent.subgoals:
+            agent = str(row.get("agent") or "").strip()
+            goal = str(row.get("goal") or "").strip()
+            if agent and goal and (agent, goal) not in known:
+                out.append(row)
         return out
 
     @staticmethod
@@ -226,13 +247,9 @@ def context_line(task: TaskSpec | None) -> str:
         return ""
     parts = [f"任务：{task.task_id}（第 {task.revision} 版）"]
     parts.append(f"目标：{task.objective}")
-    roles = [
-        str(row.get("agent") or "").strip()
-        for row in task.subgoals
-        if str(row.get("agent") or "").strip()
-    ]
+    roles = list(task.roles)
     if roles:
-        parts.append("角色：" + "、".join(dict.fromkeys(roles)))
+        parts.append("角色：" + "、".join(roles))
     if task.constraints:
         parts.append("要求：" + "；".join(task.constraints[:5]))
     if task.exclusions:

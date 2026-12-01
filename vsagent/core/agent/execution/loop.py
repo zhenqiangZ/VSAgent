@@ -131,7 +131,7 @@ CLOSING_HINT_WORKER = (
     "把已经做出来的登记好（add_evidence、workspace），"
     "把交付文件写完或核对一遍（write、patch、read、grep），"
     "{runner}"
-    "然后按任务书给出结论、产物、证据出处、没做到的部分。"
+    "然后按任务书给出结论；有产物与来源就写清楚，没做到的部分如实说明。"
     "还要记下一步就用 task；主题在轮末自动封存，不必为了交付先收主题。"
 )
 CLOSING_HINT_ROOT = (

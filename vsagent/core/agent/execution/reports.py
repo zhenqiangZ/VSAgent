@@ -10,8 +10,8 @@
 这正是报告要解决的问题。机械抽取会漏掉措辞上的润色，但漏掉的那部分本来也不该由
 父会话承担——父会话要的是结论、引用和局限。
 
-抽不出证据时**不编**：`evidence_refs` 就是空的，由 `profile.check_report()` 判不合格，
-让子 agent 去补。这条与 Phase 8 的"`manual` 不假装通过"是同一条原则。
+抽不出证据时**不编**：`evidence_refs` 就是空的。字段有就带上，没有不补；
+报告是否合格只看结论是否说得清，这条与 Phase 8 的"`manual` 不假装通过"一致。
 """
 
 from __future__ import annotations
@@ -319,6 +319,6 @@ def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
         lines.append(f"局限：{'；'.join(report.limitations[:3])}")
     if report.unresolved_questions:
         lines.append(f"未决：{'；'.join(report.unresolved_questions[:3])}")
-    lines.append("交付提示：结论、引用与产物齐了就直接交付，不必展开原始文件。")
+    lines.append("交付提示：结论说清就直接交付；有引用与产物一并带上，不必展开原始文件。")
     text = "\n".join(lines)
     return text if len(text) <= limit else text[: limit - 1] + "…"

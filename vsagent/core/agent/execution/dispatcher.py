@@ -76,13 +76,10 @@ def _task_book(task: AgentTask, spec: AgentProfile) -> str:
     写成用户消息而不是系统提示：它只该在这个子会话里出现一次，进稳定前缀会
     跟着每一次请求，而任务书是这**一个**任务的东西。
 
-    工具清单由角色配置决定，任务书只写「有几件、按配置装配」，不逐个列工具名：
-    列出来就是一份会过期的清单，改了配置还要回来改这里。
+    任务书只给目标、背景、输入引用与限制。交付物与验收条件由主控核对，不再
+    下发：子 agent 看不到的条目，不能拿来当它的停止条件或扣分依据。
     """
     lines = ["[结构化任务]", task.objective, f"角色：{spec.title}（{task.role}）"]
-    from vsagent.core.agent.roles.agents import role_tools
-
-    lines.append(f"工具：{len(role_tools(task.role))} 件，按角色配置装配，不必自己装")
     if spec.note:
         lines.append(f"边界：{spec.note}")
     if task.background:
@@ -90,26 +87,17 @@ def _task_book(task: AgentTask, spec: AgentProfile) -> str:
     if task.input_refs:
         lines.append("输入引用（已给出的对象与事实，直接用，不要重新建）：")
         lines.extend(f"- {key}：{value}" for key, value in task.input_refs.items())
-    if task.required_outputs:
-        lines.append(f"要交的东西：{'、'.join(task.required_outputs)}")
-    if task.acceptance_criteria:
-        lines.append("验收条件：")
-        lines.extend(
-            f"- {row['kind']}：{row['target']}" for row in task.acceptance_criteria
-        )
     if task.constraints:
         lines.append("限制：")
         lines.extend(f"- {item}" for item in task.constraints)
-    if spec.report_requirements:
-        lines.append(f"报告里不能空：{'、'.join(spec.report_requirements)}")
     lines.extend(
         [
+            "按任务与限制直接作答。需要工具时使用当前角色已有的工具；"
+            "已有结果足够就停止，不要为了补全流程继续调用。",
+            "完成后给出结论；有来源就写来源；没做到的部分如实说明。",
             "剩余步数是上限，不是必须用完的额度。",
-            "要交的东西齐了、验收条件满足，就直接写结论并停止；不需要调用工具时直接写结论。",
-            "每一步只补验收条件缺的那几件，不要扩大范围。",
         ]
     )
-    lines.append("完成后给出：结论、产物、证据出处、没做到的部分。")
     return "\n".join(lines)
 
 

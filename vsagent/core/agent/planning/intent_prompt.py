@@ -43,12 +43,15 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
 两条轴：
 - task_relation：new、continue、modify、compare、resume、none。
   · new：新任务。
-  · continue：目标不变，接着做，或者补一句要求 / 加一条禁止。
+  · continue：目标不变，接着做，或者补一句要求 / 加一条禁止；也可以在原有目标下
+    追加新的操作与子目标。
   · modify：目标本身变了——换对象、换突变体、换范围。
   · compare：把两组已有对象或结果放在一起比较。
   · resume：明确要恢复以前的任务。
   · none：与科研任务无关，或者只是查进度、取消、闲聊。
-  **分界线只有一条：完成的目标本身有没有变。**
+  **分界线只有一条：完成的目标本身有没有变。** task_relation 只说明关系，
+  不限制 operations 与 subgoals；`continue` 里出现新的角色或新的子目标时，
+  照样要按这一句重新选操作、写子目标。
 - conversation_action：execute、status_query、ask_result、clarify、cancel、chat。
   · execute：要执行或继续执行任务。
   · status_query：问进度、做到哪一步。
@@ -69,6 +72,8 @@ TAIL = """四条硬规则：
 怎么选角色：
 - 看角色目录的「什么时候选」与「边界」，按用户这一句要解决的问题选；
   没有固定组合，也不要为了凑齐流水线把下游角色一起选上。
+- 即使用户说「继续」「再加一步」，也要按新要求重新选角色与子目标；
+  `continue` 只表示目标没变，已经做过的角色可以再被选中去补新工作。
 - 用户给出准备好的受体与配体时，`inputs` 写 prepared_receptor、prepared_ligand_set，
   不必再选 prepare。
 - 用户给出对接结果时，`inputs` 写 docking_result；给出亲和力结果时写 affinity_scores。

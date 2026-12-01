@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
-from vsagent.core.models import Message, Part, PartType, Session
+from vsagent.core.models import Message, Part, PartType, Session, TaskState
 from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.execution.projection import RolePlan
 from vsagent.core.agent.planning.decision import active_roles, completed_roles
@@ -167,7 +167,7 @@ def task_preamble(
         [
             "你不能再创建新的子 agent；需要拆分时把建议写进结论。",
             "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
-            "完成后给出：结论、产出文件路径、未完成项。",
+            "完成后给出结论；有产物与来源就写清楚，没做到的部分如实说明。",
         ]
     )
     return "\n".join(lines)
@@ -238,14 +238,18 @@ class DispatchCampaignTool(Tool):
             "当任务规格已经明确、需要专业角色分工时，用这个工具排一次计划并派发。"
             "它按任务规格里的子目标决定派谁、谁等谁，能并行的并行。`roles` 只能从计划里选子集"
             "（上游会自动补上），不能加计划外的角色；只选一个角色时 `task` 可以改写任务书。\n"
+            "用户追加的工作不在任务规格里时，用 `task_patch` 补进去；"
+            "预览不写盘，confirm=true 才写进规格。\n"
             "`constraints` 由你按每个角色这一段的任务写：键是角色名或 global，值是要求原文。"
             "它不从父会话自动抄；没写的角色只带角色说明书里的固定限制。"
             "confirm=true 时必填，没有额外限制就传 {}。\n"
             "任务规格里没有子目标的角色（包括路由自动补出来的上游）要写 `plans`"
-            "（每个角色一段 goals 与 acceptance_criteria），否则 confirm=true 会拒绝派发。"
+            "（每个角色一段 goals），否则 confirm=true 会拒绝派发。"
             "任务规格里已经有子目标的角色也可以补写，条目只增不减。\n"
+            "任务书只写目标、背景、输入引用与限制。需要特定产物或格式，写进 goals 或 "
+            "constraints；acceptance_criteria 只作主控核对，不下发子 agent。\n"
             "不适用：一次调用就能做完的事、或下一步要用到你此刻的推理时，不要派"
-            "（子 agent 看不到你的推理）。缺任务规格时先让用户把目标、对象与交付物说清楚。\n"
+            "（子 agent 看不到你的推理）。缺任务规格时先让用户把目标、对象与限制说清楚。\n"
             "登记表里当前受体名下已有的口袋、准备好的受体与配体集会当作已给出的输入，"
             "不再补对应的上游角色；要重做某一步，就把它写进任务规格的 roles 里。\n"
             "confirm=false 只返回计划预览（角色、谁等谁），不建会话、不跑计算；"
@@ -271,8 +275,52 @@ class DispatchCampaignTool(Tool):
                     "description": (
                         "只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。"
                         "只能从当前计划里选，计划外的角色会被拒绝。"
+                        "要加计划外的角色，用 task_patch 补子目标。"
                         "不给则整份计划都派"
                     ),
+                },
+                "task_patch": {
+                    "type": "object",
+                    "description": "补进任务规格的增量，只增不减；换目标仍走 modify。",
+                    "properties": {
+                        "add_subgoals": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "agent": {
+                                        "type": "string",
+                                        "enum": list(catalog.AGENTS),
+                                    },
+                                    "goal": {
+                                        "type": "string",
+                                        "description": "一句话子目标",
+                                    },
+                                    "stage": {
+                                        "type": "string",
+                                        "description": "可省略",
+                                    },
+                                },
+                                "required": ["agent", "goal"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "add_constraints": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "新要求",
+                        },
+                        "add_exclusions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "新禁止项",
+                        },
+                        "add_inputs": {
+                            "type": "object",
+                            "description": "键与 route_intent 的 inputs 一致",
+                        },
+                    },
+                    "additionalProperties": False,
                 },
                 "constraints": {
                     "type": "object",
@@ -296,8 +344,9 @@ class DispatchCampaignTool(Tool):
                 "plans": {
                     "type": "object",
                     "description": (
-                        "按角色补写的计划。键是这次要派的角色名；每格给 goals 与 "
-                        "acceptance_criteria 至少一项。它只影响这一次投影，不写回任务规格"
+                        "按角色补写的计划。键是这次要派的角色名；每格写 goals。"
+                        "acceptance_criteria 可留作主控核对，不下发子 agent。"
+                        "它只影响这一次投影，不写回任务规格"
                     ),
                     "additionalProperties": {
                         "type": "object",
@@ -359,7 +408,13 @@ class DispatchCampaignTool(Tool):
             AgentRouter,
             missing_prerequisites,
         )
+        from vsagent.core.agent.planning.task_compiler import (
+            CompileError,
+            TaskCompiler,
+            TaskPatch,
+        )
         from vsagent.core.agent.roles.contracts import TaskSpec
+        from vsagent.core.agent.roles.contracts.base import ContractError
         from vsagent.core.agent.execution.coordinator import Coordinator, build_tasks
         from vsagent.core.agent.execution.dispatcher import AgentDispatcher
         from vsagent.core.agent.execution.scheduler import AgentScheduler
@@ -385,12 +440,24 @@ class DispatchCampaignTool(Tool):
         if not session.task_spec:
             raise ToolError(
                 "还没有任务规格，不能发起多角色执行。先把要做什么说清楚"
-                "（目标、对象、交付物），再调用一次。"
+                "（目标、对象、限制），再调用一次。"
             )
         try:
             spec = TaskSpec.from_dict(session.task_spec)
         except Exception as error:  # noqa: BLE001 - 坏状态当成"读不出来"，不往外抛协议错误
             raise ToolError(f"当前任务规格读不出来：{error}") from error
+
+        raw_patch = arguments.get("task_patch")
+        affected: tuple[str, ...] = ()
+        if raw_patch is not None:
+            # 修订只算在这一次调用里；预览与确认都按修订后的规格排，写盘留到确认之后。
+            try:
+                patch = TaskPatch.from_dict(raw_patch)
+                compiled = TaskCompiler().apply_patch(spec, patch)
+            except (ContractError, CompileError) as error:
+                raise ToolError(f"task_patch 用不了：{error}") from error
+            spec = compiled.task
+            affected = compiled.affected_roles
 
         state = getattr(session, "task_state", None)
         records = list(getattr(state, "completed", ()) or ())
@@ -398,6 +465,9 @@ class DispatchCampaignTool(Tool):
         if relation in ("new", "modify"):
             # 目标或对象换了，旧工作的产物不能算这一轮的已有上游。
             records = []
+        elif affected:
+            # 同一角色追加了子目标：旧记录代表的是上一批工作，这一轮要重新跑。
+            records = [row for row in records if row.get("role") not in affected]
         satisfied = completed_roles(records)
         active = active_roles(spec.roles, records, relation)
         reused = [role for role in spec.roles if role not in active and role in satisfied]
@@ -410,7 +480,7 @@ class DispatchCampaignTool(Tool):
         roles = _requested_roles(arguments)
         if roles:
             # 计划是这一轮的边界：roles 只能从里面减，不能加。
-            # 计划外的角色没有子目标、交付物与验收条件，派出去只能重复父任务。
+            # 计划外的角色没有子目标与限制，派出去只能重复父任务。
             from vsagent.core.agent.roles import catalog
 
             unknown = [role for role in roles if role not in catalog.AGENTS]
@@ -426,7 +496,7 @@ class DispatchCampaignTool(Tool):
                 raise ToolError(
                     f"这个角色不在这份计划里：{'、'.join(outside)}。"
                     f"这次计划只有 {'、'.join(routing.plan.selected_agents)}。"
-                    "要加角色，先让用户把要补的子目标说清楚，下一轮重新解析后再派；"
+                    "要加角色，用 task_patch 把对应的子目标写进任务规格，"
                     "不要用 roles 硬加。"
                 )
         custom = str(arguments.get("task") or "").strip()
@@ -494,10 +564,15 @@ class DispatchCampaignTool(Tool):
             raise ToolError(
                 "这些角色没有子目标，不能直接派发："
                 + "、".join(missing_plan)
-                + "。任务规格没写子目标的角色（包括路由补出来的上游）都要在 `plans` 里写 goals"
-                "（可以再加 acceptance_criteria），再调用一次。"
+                + "。任务规格没写子目标的角色（包括路由补出来的上游）都要在 `plans` 里写 goals，"
+                "再调用一次。"
             )
         preview = _campaign_preview(routing.plan, tasks, warnings, reused=reused)
+        if raw_patch is not None:
+            preview += (
+                f"\n这次带了任务修订：确认后写进任务规格（第 {spec.revision} 版），"
+                "新增子目标涉及的角色的旧完成记录会失效。"
+            )
         if written is None and spec.constraints:
             # 预览时还没写限制：把任务规格里的原话摆出来，提醒它按角色重写。
             # 这些原话不会自己流进任务书——那正是这次改动要去掉的「拼接」。
@@ -545,6 +620,14 @@ class DispatchCampaignTool(Tool):
             raise ToolError(
                 "这个会话已经有一场多角色执行在跑：等它结束，不要重复发起。"
             )
+
+        if raw_patch is not None:
+            # 预览不写盘；过了「已经有一场在跑」这道检查才写规格，免得预演一次版本就涨。
+            # 失效标注放在启动之前：子会话跑完后会追加新的完成记录，之后再标就误伤了。
+            session.task_spec = spec.to_dict()
+            if affected and isinstance(state, TaskState):
+                state.invalidate_completed(affected, "任务修订追加了子目标")
+            session.touch()
 
         _advance_state(session, campaign_state.DELEGATING)
         from vsagent.core.agent.execution.reports import prepare_report_dir
@@ -658,7 +741,7 @@ def _dispatch_outcomes(
             child = children_by_task.get(task_id)
             if child is not None and child.status_note:
                 # 调度器记的是报告缺了什么，真正让子会话失败的那句在状态说明里；
-                # 两处都带上，父 agent 才知道是接口断了还是交付物没写全。
+                # 两处都带上，父 agent 才知道是接口断了还是结论没写清。
                 if child.status_note not in problems:
                     problems.append(child.status_note)
             rows.append(
@@ -668,6 +751,7 @@ def _dispatch_outcomes(
                     "status": outcome.status,
                     "session_id": outcome.session_id,
                     "problems": problems,
+                    "advisories": list(outcome.advisories),
                 }
             )
         return rows
@@ -688,6 +772,7 @@ def _dispatch_outcomes(
                 "status": status,
                 "session_id": child.id,
                 "problems": problems,
+                "advisories": [],
             }
         )
     return rows
@@ -1017,11 +1102,7 @@ def _campaign_preview(
             role_label(roles.get(dep, dep)) for dep in task.dependencies
         )
         tail = f"；等 {waits}" if waits else ""
-        outputs = "、".join(task.required_outputs) or "无"
-        lines.append(
-            f"- {role_label(task.role)}（{task.role}）：{goal}{tail}"
-            f"；交付 {outputs}；验收 {len(task.acceptance_criteria)} 条"
-        )
+        lines.append(f"- {role_label(task.role)}（{task.role}）：{goal}{tail}")
     if warnings:
         lines.extend(f"注意：{item}" for item in warnings)
     dispatched = {task.role for task in tasks}

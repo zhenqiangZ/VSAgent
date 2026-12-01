@@ -739,6 +739,25 @@ class TaskState:
         self.version += 1
         return True
 
+    def invalidate_completed(self, roles: Iterable[str], reason: str) -> bool:
+        """把指定角色的完成记录标成失效。
+
+        任务修订在同一角色上追加了新子目标时，这条角色已经被跑过也不代表新工作
+        做过；路由与派发都按 `stale_reason` 忽略它，于是这一步会重新派。
+        """
+        names = {str(name).strip() for name in roles if str(name).strip()}
+        detail = reason.strip()
+        if not names or not detail:
+            return False
+        changed = False
+        for row in self.completed:
+            if row.get("role") in names and str(row.get("stale_reason") or "").strip() != detail:
+                row["stale_reason"] = detail
+                changed = True
+        if changed:
+            self.version += 1
+        return changed
+
     def clear(self) -> bool:
         """清空全部字段。已经空的返回 False，不必白写一次盘。"""
         if self.is_empty():

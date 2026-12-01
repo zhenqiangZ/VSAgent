@@ -209,7 +209,7 @@ def check(
 
 
 def describe(task: AgentTask | None) -> str:
-    """验收条件给模型看的一行说明，任务书与调试输出共用。"""
+    """验收条件的一行说明，供调试输出使用。"""
     if task is None or not task.acceptance_criteria:
         return "无"
     return "、".join(

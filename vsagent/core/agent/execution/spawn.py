@@ -245,13 +245,13 @@ class DispatchCampaignTool(Tool):
             "confirm=true 时必填，没有额外限制就传 {}。\n"
             "任务规格里没有子目标的角色（包括路由自动补出来的上游）要写 `plans`"
             "（每个角色一段 goals），否则 confirm=true 会拒绝派发。"
-            "任务规格里已经有子目标的角色也可以补写，条目只增不减。\n"
+            "已有子目标的角色也可补写，只增不减。\n"
             "任务书只写目标、背景、输入引用与限制。需要特定产物或格式，写进 goals 或 "
-            "constraints；acceptance_criteria 只作主控核对，不下发子 agent。\n"
-            "不适用：一次调用就能做完的事、或下一步要用到你此刻的推理时，不要派"
-            "（子 agent 看不到你的推理）。缺任务规格时先让用户把目标、对象与限制说清楚。\n"
-            "登记表里当前受体名下已有的口袋、准备好的受体与配体集会当作已给出的输入，"
-            "不再补对应的上游角色；要重做某一步，就把它写进任务规格的 roles 里。\n"
+            "constraints。\n"
+            "一次调用能做完、或下一步要用你此刻的推理时不要派（子 agent 看不到你的推理）；"
+            "缺任务规格时先让用户说清目标、对象与限制。\n"
+            "登记表里当前受体名下已有的口袋、准备好的受体与配体集算已给出，不再补上游；"
+            "要重做某一步，把它写进任务规格的 roles 里。\n"
             "confirm=false 只返回计划预览（角色、谁等谁），不建会话、不跑计算；"
             "用户同意后再用 confirm=true。同一会话同时只能有一场；计划里已经跑完的"
             "角色再派一次会开新的子会话，不会把上一轮的结论原样带回来。\n"
@@ -275,7 +275,7 @@ class DispatchCampaignTool(Tool):
                     "description": (
                         "只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。"
                         "只能从当前计划里选，计划外的角色会被拒绝。"
-                        "要加计划外的角色，用 task_patch 补子目标。"
+                        "加计划外角色用 task_patch 补子目标。"
                         "不给则整份计划都派"
                     ),
                 },
@@ -299,6 +299,14 @@ class DispatchCampaignTool(Tool):
                                     "stage": {
                                         "type": "string",
                                         "description": "可省略",
+                                    },
+                                    "inputs": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "string",
+                                            "enum": list(catalog.SUBGOAL_INPUT_KEYS),
+                                        },
+                                        "description": "需要的输入键，决定补哪些上游",
                                     },
                                 },
                                 "required": ["agent", "goal"],
@@ -326,7 +334,7 @@ class DispatchCampaignTool(Tool):
                     "type": "object",
                     "description": (
                         "每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），"
-                        "值是字符串数组。按这个角色这一段的任务写它该遵守什么；"
+                        "值是字符串数组。写它这一段该遵守什么；"
                         "不写就没有额外限制。confirm=true 时必填，没有就传 {}"
                     ),
                     "additionalProperties": {
@@ -346,7 +354,7 @@ class DispatchCampaignTool(Tool):
                     "description": (
                         "按角色补写的计划。键是这次要派的角色名；每格写 goals。"
                         "acceptance_criteria 可留作主控核对，不下发子 agent。"
-                        "它只影响这一次投影，不写回任务规格"
+                        "只影响这次投影，不写回规格"
                     ),
                     "additionalProperties": {
                         "type": "object",

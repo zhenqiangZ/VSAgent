@@ -1763,7 +1763,7 @@ class SarTool(Tool):
             "输出：groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因；"
             "pairs 给匹配分子对与两侧分数差；enumerate 给新配体集，可直接进 prepare_ligands。\n"
             "边界：这是二维骨架，三维形状用 pose；pairs 只做单侧切分；"
-            "枚举出来的分子没有算过活性，只是结构上成立。"
+            "只有用户要新分子时才用 enumerate，枚举结果没有算过活性，只是结构上成立。"
         ),
         parameters={
             "type": "object",

@@ -62,6 +62,10 @@
 `scope`：`receptor` 只准备受体，`ligands` 只准备配体，`both` 两件都做；不写按
 `both`。它决定这条子目标要哪些输入、交哪几件产物。
 
+子目标还可以写 `inputs`，声明这一步需要的输入键，例如 `docking_result`、`ligand_set`。
+它决定路由补哪些上游：机制解释位姿写 `docking_result`，做构效关系写 `ligand_set`；
+只写假设时不必写。下面的顶层 `inputs` 仍只记录用户已经给出的值，两者不混用。
+
 另外保留 `inputs`，记录用户已经给出的靶点、结构、口袋、配体集等。常用键包括
 `target`、`structure`、`pocket`、`ligand_set`、`prepared_receptor`、
 `prepared_ligand_set`、`docking_result`、`affinity_scores`。它直接决定要不要补
@@ -125,7 +129,7 @@
 - 角色清单 `roles`；
 - 交付物与验收条件（只作主控核对，不下发）；
 - 确认点；
-- 子目标与负责角色（模型没写就留空）。
+- 子目标、负责角色与每步声明的输入（模型没写就留空）。
 
 `TaskSpec.roles` 记本轮要哪些角色，子目标可以留空。没有子目标的角色在确认派发时
 由 `dispatch_campaign` 的 `plans` 补一句 `goals`，派发前没补会直接拒绝。任务书只下发
@@ -136,11 +140,12 @@
 
 意图解析没识别出的任务扩展，由主控在派发时用 `dispatch_campaign` 的 `task_patch`
 补进任务规格：`add_subgoals`、`add_constraints`、`add_exclusions`、`add_inputs`
-只增不减，重复项不抬高版本。预览不写盘；`confirm=true` 才写回
+只增不减，重复项不抬高版本。同一子目标再写一次并带上新 `inputs` 时，输入并进原步骤，
+这一步会重派。预览不写盘；`confirm=true` 才写回
 `session.task_spec`，并把新增子目标涉及角色的完成记录标成失效，让这一步重新派。
 `roles` 仍然只能从计划里减；要增加角色，先写 `task_patch`。
 
-每个子目标带 `agent` 与可选的 `stage`；`prepare` 子目标另可带 `scope`。
+每个子目标带 `agent` 与可选的 `stage`、`inputs`；`prepare` 子目标另可带 `scope`。
 `AgentRouter` 按角色补齐前置、排依赖、算并行组，产出 `AgentPlan`。计划里只有
 角色、依赖、未决输入与确认点，没有能力名。
 
@@ -208,7 +213,9 @@
 2. **补必要的前置角色**（`AUTO_PREREQUISITES`）：
    - `prepare` 缺 `pocket` 时补上；
    - `docking`、`affinity` 缺 `prepare` 时补上；
-   - 需要 `ligand_set` 的角色，计划里没有生产者时补 `research`（`INPUT_PRODUCERS`）。
+   - 需要 `ligand_set` 的角色，计划里没有生产者时补 `research`（`INPUT_PRODUCERS`）；
+   - 机制没有固定前置：子目标写了 `docking_result` 等输入时，按 `INPUT_PRODUCERS`
+     补生产角色；只写假设或文献解释时不补。
 3. **用户已经给出的输入不再补**（`ROLE_PROVIDED_INPUTS`）：
    - 给了 `pocket`，不再补 `pocket`；
    - 给了 `ligand_set`，不再补 `research`；
@@ -226,7 +233,7 @@
 prepare    ← pocket（配体集来源另按 INPUT_PRODUCERS 补 research）
 docking    ← prepare
 affinity   ← prepare
-mechanism  ← pocket、docking
+mechanism  无硬前置；按子目标 inputs 补上游
 analysis   无硬前置
 visualization 等同计划内其他角色（汇点）
 ```

@@ -37,7 +37,7 @@ tools = ["target_lookup", "target_profile", "search_pocket_information",
 core = "worker_ro"
 tools = ["survey_structures", "search_pdb", "load_structure",
          "assess_structure", "detect_pockets", "define_pocket",
-         "compare_pockets", "switch_receptor", "pose"]
+         "compare_pockets", "align_structures", "switch_receptor", "pose"]
 
 [agents.prepare]
 core = "worker_ro"
@@ -60,8 +60,7 @@ tools = ["rank_candidates", "pose", "efficiency_profile", "predict_admet",
 [agents.mechanism]
 core = "worker_ro"
 tools = ["hypothesis", "review_hypothesis", "pose", "compare_poses",
-         "compare_pockets", "align_structures", "sar", "build_pharmacophore",
-         "align_ligands", "record_assay"]
+         "sar", "build_pharmacophore", "align_ligands", "record_assay"]
 
 [agents.visualization]
 core = "worker_ro"

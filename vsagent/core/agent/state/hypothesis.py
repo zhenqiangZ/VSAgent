@@ -103,8 +103,8 @@ class HypothesisTool(Tool):
             "检验方法、可量化的预期、否证条件。\n"
             "`test` 与 `expected` 是硬门槛，缺了就是印象；`expected` 要有数、阈值或对照"
             "（例如「IC50 < 100 nM」）。\n"
-            "两类都要提：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子为什么活。"
-            "只谈机制会在错的库上做精细分析，只谈策略则永远不知道为什么要这么筛。\n"
+            "`kind` 按问题选：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子"
+            "为什么活。只解释结合模式不必建假设；建假设时写清主张、预期与否证条件。\n"
             "两条假设给出**不同预期**时写 `rivals` 与 `discriminator`；同一批竞争假设用 "
             "`action=group` 一次提出，组内用 key 互指，任何一条不合法就整组不写。"
         ),

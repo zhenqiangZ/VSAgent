@@ -197,17 +197,29 @@ class TaskContextResolver:
         return out
 
     @staticmethod
+    def _subgoal_key(row: dict[str, object]) -> tuple[str, str, tuple[str, ...]]:
+        """子目标的身份：角色、目标与声明的输入。
+
+        同一目标追加新输入时，这一步要做的事变了，不能当成旧子目标跳过。
+        """
+        return (
+            str(row.get("agent") or "").strip(),
+            str(row.get("goal") or "").strip(),
+            tuple(
+                str(item).strip()
+                for item in row.get("inputs") or ()
+                if str(item).strip()
+            ),
+        )
+
+    @staticmethod
     def _new_subgoals(task: TaskSpec, intent: IntentSpec) -> list[dict[str, object]]:
-        """这一句里当前任务还没有的子目标，按角色与目标去重判定。"""
-        known = {
-            (str(row.get("agent") or "").strip(), str(row.get("goal") or "").strip())
-            for row in task.subgoals
-        }
+        """这一句里当前任务还没有的子目标，按角色、目标与输入去重判定。"""
+        known = {TaskContextResolver._subgoal_key(row) for row in task.subgoals}
         out: list[dict[str, object]] = []
         for row in intent.subgoals:
-            agent = str(row.get("agent") or "").strip()
-            goal = str(row.get("goal") or "").strip()
-            if agent and goal and (agent, goal) not in known:
+            key = TaskContextResolver._subgoal_key(row)
+            if key[0] and key[1] and key not in known:
                 out.append(row)
         return out
 

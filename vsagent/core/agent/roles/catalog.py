@@ -61,7 +61,7 @@ TITLES: dict[str, str] = {
     "docking": "对接：位姿与构象搜索",
     "affinity": "亲和力：预测与模型微调",
     "analysis": "分析：结果整合与候选评价",
-    "mechanism": "机制：构象关系与假设",
+    "mechanism": "机制：构效关系与假设",
     "visualization": "展示：交互与视图",
 }
 
@@ -73,7 +73,7 @@ NOTES: dict[str, str] = {
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
     "affinity": "微调模型并预测亲和力；样本不足时直说做不了。",
     "analysis": "把多路结果合成候选表并做效率体检；不重新对接。",
-    "mechanism": "解释结合模式与关键残基，写假设并评审；区分证据与推断。",
+    "mechanism": "解释结合模式与构效关系，按需写假设；区分证据与推断。",
     "visualization": "只出视图页；取数与计算交给前面的角色。",
 }
 
@@ -197,7 +197,6 @@ ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
     "prepare": ("pocket", "ligand_set"),
     "docking": ("prepared_receptor", "prepared_ligand_set"),
     "affinity": ("prepared_receptor", "prepared_ligand_set"),
-    "mechanism": ("pocket", "ligand_set", "docking_result"),
 }
 """角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。
 
@@ -232,6 +231,9 @@ INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {
 `ROLE_PROVIDED_INPUTS` 里，于是不会被误判成自带；路由再按 `available_inputs`
 决定要不要补 `research`。
 """
+
+SUBGOAL_INPUT_KEYS: tuple[str, ...] = tuple(INPUT_PRODUCERS)
+"""子目标 `inputs` 能写的键。这些键都有生产角色，写了才知道该补谁。"""
 
 
 def validate() -> list[str]:

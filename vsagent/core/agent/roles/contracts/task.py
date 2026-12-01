@@ -25,6 +25,7 @@ from vsagent.core.agent.roles.catalog import (
     PREPARE_SCOPES,
     ROLE_REQUIRED_INPUTS,
     STAGES,
+    SUBGOAL_INPUT_KEYS,
 )
 from vsagent.core.agent.roles.contracts.base import (
     SCHEMA_VERSION,
@@ -79,6 +80,24 @@ def prepare_scope(value: Any, field: str, agent: str) -> str:
     if agent != "prepare":
         raise ContractError(f"{field} 只能写在 prepare 子目标上，{agent} 不接受")
     return choice(scope, PREPARE_SCOPES, field)
+
+
+def subgoal_inputs(value: Any, field: str) -> tuple[str, ...]:
+    """子目标声明这一步需要的输入键；未知键当场报出来。
+
+    这些键决定路由补哪些上游：写 `docking_result` 会补对接，写 `pocket` 会补
+    口袋。键没有生产角色时，写了也无人可补，所以只收 `INPUT_PRODUCERS` 的键。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ()
+    keys = _unique_texts(value, field)
+    unknown = [key for key in keys if key not in SUBGOAL_INPUT_KEYS]
+    if unknown:
+        raise ContractError(
+            f"{field} 里有不认识的输入键：{'、'.join(unknown)}；"
+            f"可用：{'、'.join(SUBGOAL_INPUT_KEYS)}"
+        )
+    return keys
 
 
 def _unique_texts(value: Any, field_name: str) -> tuple[str, ...]:
@@ -164,6 +183,13 @@ class TaskSpec:
                 row["scope"] = scope
             else:
                 row.pop("scope", None)
+            keys = subgoal_inputs(
+                row.get("inputs"), f"TaskSpec.subgoals[{index}].inputs"
+            )
+            if keys:
+                row["inputs"] = list(keys)
+            else:
+                row.pop("inputs", None)
         raw_roles = self.roles
         if not raw_roles and self.subgoals:
             raw_roles = tuple(str(row.get("agent") or "") for row in self.subgoals)
@@ -212,12 +238,23 @@ class TaskSpec:
         return tuple(dict.fromkeys(scopes)) or (PREPARE_DEFAULT_SCOPE,)
 
     def required_inputs_for(self, role: str) -> tuple[str, ...]:
-        """某个角色开工前实际需要的输入键；Prepare 按子目标范围取。"""
-        if role != "prepare":
-            return tuple(ROLE_REQUIRED_INPUTS.get(role, ()))
+        """某个角色开工前实际需要的输入键：角色级默认加上子目标声明的部分。
+
+        Mechanism 没有角色级默认，由每个子目标自己写 `inputs`：只做假设分析时
+        什么都不用，解释位姿时写 `docking_result`。Prepare 仍按子目标范围取。
+        """
         out: list[str] = []
-        for scope in self.prepare_scopes():
-            for key in PREPARE_SCOPE_INPUTS[scope]:
+        if role == "prepare":
+            for scope in self.prepare_scopes():
+                for key in PREPARE_SCOPE_INPUTS[scope]:
+                    if key not in out:
+                        out.append(key)
+        else:
+            out.extend(ROLE_REQUIRED_INPUTS.get(role, ()))
+        for row in self.subgoals:
+            if str(row.get("agent") or "") != role:
+                continue
+            for key in row.get("inputs") or ():
                 if key not in out:
                     out.append(key)
         return tuple(out)

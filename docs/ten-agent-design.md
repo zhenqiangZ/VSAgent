@@ -32,7 +32,7 @@
 | Docking | `docking` | 对接与构象搜索 |
 | Affinity | `affinity` | 亲和力预测与模型微调 |
 | Analysis | `analysis` | 结果整合与候选评价 |
-| Mechanism | `mechanism` | 构象关系、化学空间与作用机制 |
+| Mechanism | `mechanism` | 构效关系、化学空间与作用机制 |
 | Visualization | `visualization` | 交互与展示 |
 
 Research 的两条检索线、Pocket 的发现与画像，都在同一个会话里先后做。配体的检索与化学空间分析分给 `research` 与 `mechanism`：前者只取证，后者只解释。合起来之后单步的定义开销见 §18.8。
@@ -136,14 +136,13 @@ flowchart TD
 | --- | --- | --- |
 | `complex` | 实验复合物里的共晶配体位置 | `experimental_structure` |
 | `aligned` | 另一份复合物的口袋按结构叠合搬过来 | `experimental_structure`，注明是搬过来的 |
-| `predicted` | P2Rank／PrankWeb | `prediction` |
 | `none` | 没找到依据 | 留空，不填 |
 
-用户或用文献给的残基走 `define_pocket`，来源写在参数里。四档不能合并成一句「预测到三个口袋」。
+用户或用文献给的残基走 `define_pocket`，来源写在参数里。三档不能合并成一句「预测到三个口袋」。
 
 ### 3.3 画像能做到哪一步
 
-已经有的：中心与盒子、残基组成与四类壁（芳香、疏水、极性、带电）计数、最近残基与紧贴接触数、共晶配体的形状统计、空腔体积与包埋度（有受体坐标时才给，预测来源没有坐标就不出这两项）、实验复合物之间 6 埃以内的口袋合并、与抗靶的逐残基差异比较。
+已经有的：中心与盒子、残基组成与四类壁（芳香、疏水、极性、带电）计数、最近残基与紧贴接触数、共晶配体的形状统计、空腔体积与包埋度（有受体坐标时才给）、实验复合物之间 6 埃以内的口袋合并、与抗靶的逐残基差异比较。
 
 还没有的：溶剂可及表面积、残基保守性、动态柔性、同一蛋白多个口袋之间的定量形状比较。报告里这四项写成「未测」，不能由模型推断一个数。
 
@@ -296,15 +295,15 @@ flowchart TD
 
 每个候选带：结构、实测活性（有则写来源）、对接分数与力场、亲和力预测与模型版本、规则层性质、构效关系证据、名次与并列组、局限、建议的验证方式。
 
-## 9 Mechanism：构象关系与作用机制
+## 9 Mechanism：构效关系与作用机制
 
 ### 9.1 定位
 
-回答「为什么可能是它」。输入是受体、口袋、位姿、已知复合物与实测活性；输出是结构层面的解释与可验证的机制假设。
+回答「为什么可能是它」。输入按当前问题定：解释位姿要对接结果，做构效关系要配体集，只写假设时用已有证据即可；受体、口袋与实测活性有就一并使用，不要求同时齐备。输出是结构层面的解释与可验证的机制假设。
 
 ### 9.2 能做与不能做
 
-能做：多配体位姿比较（`compare_poses`）、与共晶配体叠合、RMSD、关键残基、氢键与疏水与盐桥与 π 堆积、金属配位、位阻、相似口袋检索与抗靶口袋的逐残基差异、跨结构比较（`align_structures`）。
+能做：多配体位姿比较（`compare_poses`）、与共晶配体叠合、RMSD、关键残基、氢键与疏水与盐桥与 π 堆积、金属配位、位阻、构效关系与配体叠合（`sar`、`align_ligands`）以及共识药效团（`build_pharmacophore`）。跨靶点口袋比较与结构叠合由 `pocket` 做（`compare_pockets`、`align_structures`），机制需要时请上游先叠合。
 
 不能做：从一张静态位姿断言真实结合机制。报告里这一句必须出现。
 
@@ -484,7 +483,7 @@ flowchart LR
 2. 对接依赖准备；
 3. 亲和力依赖准备；
 4. 候选评价依赖对接与亲和力；
-5. 机制依赖口袋、配体与位姿；
+5. 机制没有固定前置，按子目标声明的输入补上游：位姿要对接结果，构效关系要配体集；
 6. 展示排在同计划其他角色之后；
 7. 没有指定可直接用于对接的口袋时先做调研。
 
@@ -504,7 +503,7 @@ flowchart LR
 | --- | --- |
 | 对接结果整体不理想 | `research` 找类似物，`mechanism` 看构效关系 |
 | 多数配体进不了口袋 | `pocket` 复查口袋 |
-| 对接与亲和力名次差别大 | `mechanism` 比构象 |
+| 对接与亲和力名次差别大 | `mechanism` 比位姿 |
 | 规则层性质明显不合格 | `mechanism` 按构效关系换骨架 |
 | 假设无法由现有结构解释 | `research` 补文献与其它结构 |
 
@@ -756,9 +755,9 @@ flowchart LR
 | `align_structures` | 两套结构叠得上不上、哪里不一样 | 两个结构 handle、按链还是按残基配对 | 整体 RMSD、逐残基差值、变换矩阵 | §9.2 跨结构比较结合模式 |
 | `compare_poses` | 两个位姿差在哪 | 两份对接产物与各自的分子 id、受体 | 配体 RMSD（同一受体坐标系）、共同与特有接触残基、氢键差异 | §9.2 位姿叠合、比较与 RMSD |
 
-两件都只读，不出坐标、不登记产物：`mechanism` 的权限是读、分析与写假设，不写产物文件（§9）。要看叠合后的图，由 `visualization` 用 `write_run` 按变换矩阵出页。
+两件都只读，不出坐标、不登记产物。`align_structures` 归 `pocket`：跨结构比较服务口袋与受体选择；`compare_poses` 归 `mechanism`：解释同一受体上的结合差异。机制要跨结构比较时，把这一步交给 `pocket`。要看叠合后的图，由 `visualization` 用 `write_run` 按变换矩阵出页。
 
-这两件是现在真缺的：叠受体只能用 `align_ligands`（它叠配体），位姿 RMSD 只有 `validate_docking`（拿共晶配体比重对接）。机制解释最常问的两件事恰好没有工具。
+这两件补的是同一个缺口：叠受体只能用 `align_ligands`（它叠配体），位姿 RMSD 只有 `validate_docking`（拿共晶配体比重对接）。
 
 ### 18.5 本轮不做
 
@@ -779,12 +778,12 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | `principal` | §1 | 不装领域工具，名单见 §17.2 | 0 | 任务状态 |
 | `research` | §2.1、§4.1 | `target_lookup`、`target_profile`、`search_pocket_information`、`chembl`、`pubchem`、`literature`、`corpus`、`web`、`submit_dossier` | 9 | 靶点、证据、报告、已知配体集 |
-| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`switch_receptor`、`pose` | 9 | 结构、口袋、当前受体、报告 |
+| `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`align_structures`、`switch_receptor`、`pose` | 10 | 结构、口袋、当前受体、报告 |
 | `prepare` | §5.2 | `prepare_receptor`、`prepare_ligands`、`curate_ligands`、`import_ligandset`、`build_reference_set` | 5 | 新受体、新配体集 |
 | `docking` | §6.2、§6.3 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
 | `affinity` | §7.1 | `fit_affinity`、`score_affinity` | 2 | 模型、预测表 |
 | `analysis` | §8.2、§8.3、§8.4 | `rank_candidates`、`pose`、`efficiency_profile`、`predict_admet`、`screen` | 5 | 候选表 |
-| `mechanism` | §4.2、§9.2、§9.3 | `hypothesis`、`review_hypothesis`、`pose`、`compare_poses`、`compare_pockets`、`align_structures`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 10 | 报告、假设对象、叠合后的配体集、实验回填记录 |
+| `mechanism` | §4.2、§9.2、§9.3 | `hypothesis`、`review_hypothesis`、`pose`、`compare_poses`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 8 | 报告、假设对象、叠合后的配体集、实验回填记录 |
 | `visualization` | §10.2 | `open_viewer` | 1 | 视图页 |
 
 「能写」这一列照 §12.2 写，用来核对清单：写登记表的工具只给一个角色，共用的一律是只读工具；常驻工具另算。
@@ -793,7 +792,8 @@ flowchart LR
 
 共用的工具，配置里各写一次：
 
-- `compare_pockets`：`pocket`、`mechanism`；
+- `compare_pockets`：`pocket`；
+- `align_structures`：`pocket`；
 - `pose`：`pocket`、`analysis`、`mechanism`。
 
 `mechanism` 的 `analyze_pose` 要带 `interactions=true`，才有盐桥、π 堆积、金属配位这些键级判断（§9.2）。这一条写进它的角色说明，不另开工具。
@@ -809,7 +809,7 @@ flowchart LR
 | 前文位置 | 前文写法 | 本节口径 |
 | --- | --- | --- |
 | §8.3 | 四个位姿工具写在「其它分析」 | 留在 `analysis`，另给 `pocket` 与 `mechanism` 共用 |
-| §9.2 | 跨结构比较 | `align_structures` 只给 `mechanism`，只读，不出坐标 |
+| §9.2 | 跨结构比较 | `align_structures` 归 `pocket`；机制需要时请上游提供叠合结果 |
 | §1.3 | `assess_campaign` 在 `ORCHESTRATOR_EXCLUDED` 里 | 工具删除，这条豁免随之取消 |
 
 ### 18.7 说明的体例

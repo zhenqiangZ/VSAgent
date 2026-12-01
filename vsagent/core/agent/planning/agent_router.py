@@ -34,15 +34,19 @@ PREREQUISITES: dict[str, tuple[str, ...]] = {
     "affinity": ("prepare",),
     # `analysis` 读已有结果；至少有一份上游产物由验证器的完整性检查负责。
     "analysis": (),
-    "mechanism": ("pocket", "docking"),
+    # 机制没有固定前置：只做假设或构效关系时不需要口袋与对接。它需要什么由
+    # 子目标的 `inputs` 决定，再由 `INPUT_PRODUCERS` 补生产角色。
+    "mechanism": (),
     "visualization": (),
 }
 """角色之间的前置关系。
 
 **只写真正缺产物的情况**：下游角色没有能产出上游产物的工具，才算前置。
-`pocket` 不依赖 `research`——它的名单里就有取结构的工具；`mechanism` 依赖 `docking`，
-因为 `pose` 只收对接产物的 handle。配体集的来源不写在这里：`research` 与 `prepare`
-都能产出 `ligand_set`，由 `INPUT_PRODUCERS` 在 `_close` 与 `_dependencies` 里补。
+`pocket` 不依赖 `research`——它的名单里就有取结构的工具。机制的前置不写在这里：
+`pose` 需要的是对接产物，做构效关系时则不需要，所以由子目标声明的输入决定，
+见 `INPUT_PRODUCERS` 与 `missing_prerequisites`。配体集的来源同样不写在这里：
+`research` 与 `prepare` 都能产出 `ligand_set`，由 `INPUT_PRODUCERS` 在 `_close`
+与 `_dependencies` 里补。
 """
 
 SINK_ROLES: tuple[str, ...] = ("visualization",)
@@ -89,7 +93,9 @@ def missing_prerequisites(
     """这些角色缺哪些前置角色。
 
     `roles` 给定时只看这些角色：只派上游角色（例如只做配体盘点）时，计划里另一个
-    分支缺前置不该拦这一次。`task` 给定时按它的 Prepare 范围判断口袋是否必需。
+    分支缺前置不该拦这一次。`task` 给定时按它的 Prepare 范围与子目标输入判断：
+    子目标写了 `docking_result`，计划里没有对接角色就算缺；只做构效关系时写了
+    `ligand_set`，则只要调研或准备其中一个在计划里就算齐。
     **这是「限制执行」的判据**——`dispatch_campaign` 在这里判，不靠
     `unresolved_inputs` 那句告警。
     """
@@ -99,8 +105,16 @@ def missing_prerequisites(
     for role in plan.selected_agents:
         if role not in chosen:
             continue
-        needed = task.required_inputs_for(role) if task is not None else None
-        lack = [item for item in _prerequisites_for(role, needed) if item not in available]
+        keys = task.required_inputs_for(role) if task is not None else ()
+        needed = list(_prerequisites_for(role, keys))
+        given = set(task.available_inputs) if task is not None else set()
+        for key in keys:
+            if key in given:
+                continue
+            for producer in catalog.INPUT_PRODUCERS.get(key, ()):
+                if producer != role and producer not in needed:
+                    needed.append(producer)
+        lack = [item for item in needed if item not in available]
         if lack:
             out.append(f"{role} 需要 {'、'.join(lack)} 的产物")
     return out

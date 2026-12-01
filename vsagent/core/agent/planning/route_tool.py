@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from vsagent.core.agent.planning.intent_prompt import INTENT_PROMPT
 from vsagent.core.agent.planning.intent_summary import ACTION_WORDS, RELATION_WORDS
-from vsagent.core.agent.roles.catalog import AGENTS, PREPARE_SCOPES
+from vsagent.core.agent.roles.catalog import AGENTS, PREPARE_SCOPES, SUBGOAL_INPUT_KEYS
 from vsagent.core.agent.roles.contracts import (
     CONVERSATION_ACTIONS,
     OBJECT_ORIGINS,
@@ -51,6 +51,8 @@ DESCRIPTION = (
 - 同一个目标改了对象或范围时用 task_relation=modify；只补要求或加禁止用 continue。
 - task_relation 只说明与当前任务的关系，不限制 operations 与 subgoals；
   用 continue 追加新工作时，照样把新增的角色与子目标写出来。
+- 子目标的 inputs 写这一步需要的输入键（如 docking_result、ligand_set），
+  它决定补哪些上游；用户已经给出的输入仍写在顶层 inputs。
 """
 )
 
@@ -85,6 +87,11 @@ _SUBGOAL = {
             "type": "string",
             "enum": list(PREPARE_SCOPES),
             "description": "仅 prepare：receptor 只准备受体，ligands 只准备配体，both 两件都做；省略按 both",
+        },
+        "inputs": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(SUBGOAL_INPUT_KEYS)},
+            "description": "这一步需要的输入键；写了会按需补上游，不表示用户已经给出",
         },
     },
     "required": ["agent", "goal"],

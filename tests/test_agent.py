@@ -1177,11 +1177,12 @@ def check_rules_tier() -> None:
 
     # 角色规则每一轮都在前缀里：既不能空，也不能长。标题与说明书对齐，
     # 是为了让「这个角色负责什么」只有一处定义，改一处不会只改一半。
-    # 主控、调研、展示三份按英文模板重写，标题用英文；界面上的角色名
+    # 主控、调研、展示、机制四份按英文模板重写，标题用英文；界面上的角色名
     # 仍是中文，两种写法在这里各认一份。
     english_headers = {
         "principal": "Principal Agent",
         "research": "Research Agent",
+        "mechanism": "Mechanism Agent",
         "visualization": "Visualization Agent",
     }
     for role in ROLES:
@@ -22930,12 +22931,16 @@ async def check_router() -> None:
     )
 
     # 只给口袋与配体、没给已准备产物：准备仍补，口袋不再重复补。
+    mechanism_task = TaskSpec(
+        task_id="task_mechanism_provided",
+        objective="用已有口袋与配体解释结合模式",
+        roles=("mechanism",),
+        subgoals=[
+            {"agent": "mechanism", "goal": "解释结合模式", "inputs": ["docking_result"]}
+        ],
+    )
     mechanism_route = router.route(
-        TaskSpec(
-            task_id="task_mechanism_provided",
-            objective="用已有口袋与配体解释结合模式",
-            roles=("mechanism",),
-        ),
+        mechanism_task,
         provided={"pocket": "artifact#20", "ligand_set": "ligandset#6"},
     )
     mechanism_plan = mechanism_route.plan
@@ -22950,6 +22955,41 @@ async def check_router() -> None:
     check(
         any("不再补 pocket" in item for item in mechanism_route.warnings),
         f"跳过口袋要说明：{mechanism_route.warnings}",
+    )
+
+    # 机制只做假设时没有输入键，不补准备与对接；做构效关系只要配体集。
+    hypothesis_task = TaskSpec(
+        task_id="task_mechanism_hypothesis",
+        objective="基于文献提出一个可检验的结合假设",
+        roles=("mechanism",),
+        subgoals=[{"agent": "mechanism", "goal": "写一条可检验的假设"}],
+    )
+    hypothesis_route = router.route(hypothesis_task)
+    check(
+        hypothesis_route.plan.selected_agents == ("mechanism",),
+        f"只做假设不补上游：{hypothesis_route.plan.selected_agents}",
+    )
+    check(
+        missing_prerequisites(hypothesis_route.plan, task=hypothesis_task) == [],
+        "只做假设的计划能过派发前的硬闸门",
+    )
+
+    sar_task = TaskSpec(
+        task_id="task_mechanism_sar",
+        objective="总结这批配体的构效关系",
+        roles=("mechanism",),
+        subgoals=[
+            {"agent": "mechanism", "goal": "总结构效关系", "inputs": ["ligand_set"]}
+        ],
+    )
+    sar_plan = router.route(sar_task).plan
+    check(
+        sar_plan.selected_agents == ("research", "mechanism"),
+        f"构效关系只补配体来源，不补对接：{sar_plan.selected_agents}",
+    )
+    check(
+        {"from": "research", "to": "mechanism"} in sar_plan.dependencies,
+        f"机制等配体集：{sar_plan.dependencies}",
     )
 
     # 只有角色、没有子目标时也照常路由。
@@ -23433,6 +23473,53 @@ async def check_task_compiler() -> None:
     check(again.task is patched.task, "重复的修订不改任务，也不涨版本")
     check(again.affected_roles == (), "重复的修订没有涉及角色")
 
+    # --- 子目标声明输入：决定补哪些上游，修订时只增不减 ---
+    keyed = compiler.compile(
+        IntentSpec(
+            goal="解释 EGFR 的结合模式",
+            operations=("mechanism",),
+            subgoals=(
+                {"agent": "mechanism", "goal": "解释结合模式", "inputs": ["docking_result"]},
+            ),
+        )
+    ).task
+    check(
+        keyed.subgoals[0].get("inputs") == ["docking_result"],
+        f"子目标带回输入键：{keyed.subgoals}",
+    )
+    check(
+        keyed.required_inputs_for("mechanism") == ("docking_result",),
+        f"声明的输入进角色必需输入：{keyed.required_inputs_for('mechanism')}",
+    )
+    guessed = compiler.compile(
+        IntentSpec(
+            goal="基于文献写一条假设",
+            operations=("mechanism",),
+            subgoals=({"agent": "mechanism", "goal": "写假设"},),
+        )
+    ).task
+    check(
+        guessed.required_inputs_for("mechanism") == (),
+        "没声明输入的机制不预设上游",
+    )
+
+    input_base = pocket_only.with_updates(status="done", revision=2)
+    input_patch = TaskPatch.from_dict(
+        {"add_subgoals": [{"agent": "pocket", "goal": "pocket 这一段", "inputs": ["ligand_set"]}]}
+    )
+    merged_inputs = compiler.apply_patch(input_base, input_patch)
+    check(
+        merged_inputs.affected_roles == ("pocket",),
+        f"给原步骤补输入也算改动：{merged_inputs.affected_roles}",
+    )
+    check(
+        merged_inputs.task.subgoals[0].get("inputs") == ["ligand_set"],
+        f"声明的输入并进原步骤：{merged_inputs.task.subgoals}",
+    )
+    check(merged_inputs.task.revision == 3, f"补输入加版本：{merged_inputs.task.revision}")
+    repeat_inputs = compiler.apply_patch(merged_inputs.task, input_patch)
+    check(repeat_inputs.task is merged_inputs.task, "重复补同一个输入不改任务")
+
     running = pocket_only.with_updates(status="running", revision=5)
     only_constraints = compiler.apply_patch(
         running, TaskPatch.from_dict({"add_constraints": ["只看链 A"]})
@@ -23454,6 +23541,11 @@ async def check_task_compiler() -> None:
             {"add_subgoals": [{"agent": "visualization", "goal": "x", "stage": "evaluation"}]},
             "不可用",
             "角色不允许的阶段",
+        ),
+        (
+            {"add_subgoals": [{"agent": "pocket", "goal": "x", "inputs": ["nope"]}]},
+            "不认识的输入键",
+            "子目标里不认识的输入键",
         ),
     ):
         try:
@@ -23719,6 +23811,16 @@ async def check_task_context() -> None:
         task,
     )
     check(not repeated.recompile, "重复的子目标不算新工作")
+
+    input_added = resolver.resolve(
+        intent(
+            "continue",
+            operations=("pocket",),
+            subgoals=({"agent": "pocket", "goal": "取结构", "inputs": ["ligand_set"]},),
+        ),
+        task,
+    )
+    check(input_added.recompile, "同一子目标追加输入也要重新编译")
 
     roles_only = TaskSpec(
         task_id="task_roles",
@@ -28707,13 +28809,15 @@ async def check_campaign_dispatch() -> None:
         )
         check("口袋" in partial.output, "点名剩下的是谁")
 
-        # 机制只写一句子目标时，路由把口袋、调研、准备、对接一起补进来；
+        # 机制子目标声明要对接产物时，路由把口袋、调研、准备、对接一起补进来；
         # 上游不再需要手写进任务规格，预览就能派。
         mechanism_only = manager.new_session("机制缺上游")
         mechanism_only.task_spec = TaskSpec(
             task_id="task_missing",
             objective="直接解释机制",
-            subgoals=[{"goal": "解释机制", "agent": "mechanism"}],
+            subgoals=[
+                {"goal": "解释机制", "agent": "mechanism", "inputs": ["docking_result"]}
+            ],
             required_outputs=("MechanismReport",),
         ).to_dict()
         filled = await tool.execute(
@@ -28726,10 +28830,18 @@ async def check_campaign_dispatch() -> None:
         )
         check(not host.children_of(mechanism_only.id), "预览不建子会话")
         # 闸门本身仍在：绕过路由手拼的计划缺前置时过不去。
+        raw_task = TaskSpec(
+            task_id="task_missing",
+            objective="直接解释机制",
+            roles=("mechanism",),
+            subgoals=[
+                {"goal": "解释机制", "agent": "mechanism", "inputs": ["docking_result"]}
+            ],
+        )
         raw_plan = AgentPlan(task_id="task_missing", selected_agents=("mechanism",))
-        blocked = missing_prerequisites(raw_plan)
+        blocked = missing_prerequisites(raw_plan, task=raw_task)
         check(
-            bool(blocked) and "pocket" in blocked[0],
+            bool(blocked) and "docking" in blocked[0],
             f"缺前置的计划过不了硬闸门：{blocked}",
         )
 

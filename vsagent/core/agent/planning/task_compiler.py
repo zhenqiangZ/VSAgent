@@ -26,7 +26,7 @@ from vsagent.core.agent.roles.catalog import (
     ROLE_STAGES,
 )
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
-from vsagent.core.agent.roles.contracts.task import prepare_scope
+from vsagent.core.agent.roles.contracts.task import prepare_scope, subgoal_inputs
 from vsagent.core.agent.roles.contracts.base import (
     ContractError,
     choice,
@@ -102,11 +102,12 @@ class TaskPatch:
             records(row.get("add_subgoals"), "task_patch.add_subgoals")
         ):
             where = f"task_patch.add_subgoals[{index}]"
-            extra = set(item) - {"agent", "goal", "stage", "scope"}
+            extra = set(item) - {"agent", "goal", "stage", "scope", "inputs"}
             if extra:
                 raise ContractError(f"{where} 里有不认识的字段：{'、'.join(sorted(extra))}")
             agent = choice(item.get("agent"), AGENTS, f"{where}.agent")
             goal = text(item.get("goal"), f"{where}.goal")
+            keys = subgoal_inputs(item.get("inputs"), f"{where}.inputs")
             stage = item.get("stage")
             if stage is None or (isinstance(stage, str) and not stage.strip()):
                 stage = ""
@@ -128,6 +129,8 @@ class TaskPatch:
                 entry["stage"] = stage
             if scope:
                 entry["scope"] = scope
+            if keys:
+                entry["inputs"] = list(keys)
             subgoals.append(entry)
 
         patch = cls(
@@ -251,17 +254,27 @@ class TaskCompiler:
         if current is None:
             raise CompileError("没有当前任务规格，不能修订")
 
+        base_rows = [dict(row) for row in current.subgoals]
         existing = {
-            (str(row.get("agent") or ""), str(row.get("goal") or ""))
-            for row in current.subgoals
+            (str(row.get("agent") or ""), str(row.get("goal") or "")): row
+            for row in base_rows
         }
         fresh: list[dict[str, Any]] = []
+        merged: list[str] = []
         for row in patch.add_subgoals:
             key = (str(row["agent"]), str(row["goal"]))
             if key in existing:
+                target = existing[key]
+                old = list(target.get("inputs") or ())
+                keys = list(dict.fromkeys([*old, *(row.get("inputs") or ())]))
+                if keys != old:
+                    target["inputs"] = keys
+                    if key[0] not in merged:
+                        merged.append(key[0])
                 continue
-            existing.add(key)
-            fresh.append(dict(row))
+            entry = dict(row)
+            existing[key] = entry
+            fresh.append(entry)
         constraints = tuple(
             item for item in patch.add_constraints if item not in current.constraints
         )
@@ -273,19 +286,22 @@ class TaskCompiler:
             for key, value in patch.add_inputs.items()
             if current.available_inputs.get(key) != value
         }
-        if not (fresh or constraints or exclusions or inputs):
+        if not (fresh or constraints or exclusions or inputs or merged):
             return Compilation(task=current)
 
-        affected = tuple(dict.fromkeys(str(row["agent"]) for row in fresh))
+        affected = tuple(
+            dict.fromkeys([str(row["agent"]) for row in fresh] + merged)
+        )
         if not fresh:
             updated = current.with_updates(
+                subgoals=base_rows,
                 constraints=tuple(current.constraints) + constraints,
                 exclusions=tuple(current.exclusions) + exclusions,
                 available_inputs={**current.available_inputs, **inputs},
                 status=current.status if current.status in ("running", "blocked") else "ready",
                 revision=current.revision + 1,
             )
-            return Compilation(task=updated)
+            return Compilation(task=updated, affected_roles=affected)
 
         intent = IntentSpec(
             goal=current.objective,
@@ -297,7 +313,8 @@ class TaskCompiler:
             exclusions=exclusions,
             inputs=inputs,
         )
-        compiled = self.compile(intent, current=current)
+        base = replace(current, subgoals=base_rows) if merged else current
+        compiled = self.compile(intent, current=base)
         return replace(compiled, affected_roles=affected)
 
     @staticmethod
@@ -329,24 +346,36 @@ class TaskCompiler:
             and intent.task_relation in ("continue", "resume")
         )
         out: list[dict[str, object]] = []
-        seen: set[tuple[str, str]] = set()
+        by_key: dict[tuple[str, str], dict[str, object]] = {}
 
         def add(row: dict[str, object]) -> None:
             agent = str(row.get("agent") or "").strip()
             goal = str(row.get("goal") or "").strip()
             if agent not in roles or not goal:
                 return
+            keys = [
+                str(item).strip()
+                for item in row.get("inputs") or ()
+                if str(item).strip()
+            ]
             key = (agent, goal)
-            if key in seen:
+            if key in by_key:
+                item = by_key[key]
+                old = list(item.get("inputs") or ())
+                merged = list(dict.fromkeys([*old, *keys]))
+                if merged:
+                    item["inputs"] = merged
                 return
-            seen.add(key)
-            item: dict[str, object] = {"agent": agent, "goal": goal}
+            item = {"agent": agent, "goal": goal}
             stage = str(row.get("stage") or "").strip()
             if stage:
                 item["stage"] = stage
             scope = str(row.get("scope") or "").strip()
             if scope:
                 item["scope"] = scope
+            if keys:
+                item["inputs"] = list(dict.fromkeys(keys))
+            by_key[key] = item
             out.append(item)
 
         if merge:

@@ -27,7 +27,11 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from vsagent.core.agent.roles.catalog import AGENTS, ROLE_STAGES
-from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS, prepare_scope
+from vsagent.core.agent.roles.contracts.task import (
+    ACCEPTANCE_KINDS,
+    prepare_scope,
+    subgoal_inputs,
+)
 from vsagent.core.agent.roles.contracts.base import (
     SCHEMA_VERSION,
     ContractError,
@@ -98,7 +102,7 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, row in enumerate(
-        _plan_rows(value, "IntentSpec.subgoals", ("agent", "goal", "stage", "scope"))
+        _plan_rows(value, "IntentSpec.subgoals", ("agent", "goal", "stage", "scope", "inputs"))
     ):
         agent = choice(row.get("agent"), AGENTS, f"IntentSpec.subgoals[{index}].agent")
         goal = text(row.get("goal"), f"IntentSpec.subgoals[{index}].goal")
@@ -127,6 +131,11 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
             item["stage"] = stage
         if scope:
             item["scope"] = scope
+        keys = subgoal_inputs(
+            row.get("inputs"), f"IntentSpec.subgoals[{index}].inputs"
+        )
+        if keys:
+            item["inputs"] = list(keys)
         out.append(item)
     return tuple(out)
 

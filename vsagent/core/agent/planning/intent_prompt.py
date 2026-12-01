@@ -22,9 +22,11 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
   · ref 写现场里已有的引用；新对象留空。
   · origin 是 existing（已有引用）、new（本轮新提）、current（当前任务正在用的）。
 - operations：用户希望执行什么操作。取值只能是八个角色名，可以多选。
-- subgoals：可选。每项写 agent、goal，可选 stage；prepare 再写 scope。
+- subgoals：可选。每项写 agent、goal，可选 stage、inputs；prepare 再写 scope。
   · agent 只能取 operations 里的角色名。
   · goal 是一句可执行的子目标；stage 只能取角色目录里该角色列出的阶段。
+  · inputs 写这一步需要的输入键，决定补哪些上游。机制解释位姿写 docking_result，
+    做构效关系写 ligand_set；只做假设或文献解释时不必写。
   · scope 只用于 prepare：receptor 只准备受体，ligands 只准备配体，both 两件都做。
     只做其中一段时务必写对应 scope，否则按 both 同时准备两件；两段分开写时各带各的 scope。
 - acceptance_criteria：可选。每条写 kind、target、output。

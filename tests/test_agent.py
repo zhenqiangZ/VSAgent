@@ -23010,6 +23010,243 @@ async def check_router() -> None:
         raise AssertionError("依赖成环时应当抛 RouterError")
 
 
+async def check_prepare_scope() -> None:
+    """Prepare 的范围决定要哪些输入、交哪几件，缺省仍是两件都做。"""
+    from vsagent.core.agent.planning.task_compiler import TaskPatch
+    from vsagent.core.agent.roles.catalog import PREPARE_SCOPE_INPUTS, PREPARE_SCOPES
+    from vsagent.core.agent.roles.contracts.base import ContractError
+    from vsagent.core.agent.roles.templates import PREPARE_SCOPE_OUTPUTS
+
+    check(
+        set(PREPARE_SCOPES) == set(PREPARE_SCOPE_INPUTS) == set(PREPARE_SCOPE_OUTPUTS),
+        "Prepare 的取值、输入与交付物三张表覆盖同一组范围",
+    )
+
+    compiler = TaskCompiler()
+    router = AgentRouter()
+
+    def task_for(scope: str | None, goal: str = "准备这一段"):
+        subgoal: dict[str, str] = {"agent": "prepare", "goal": goal}
+        if scope is not None:
+            subgoal["scope"] = scope
+        name = scope or "both"
+        criteria = tuple(
+            {"kind": "artifact_exists", "target": item, "output": item}
+            for item in PREPARE_SCOPE_OUTPUTS[name]
+        )
+        return compiler.compile(
+            IntentSpec(
+                goal=f"准备任务：{name}",
+                operations=("prepare",),
+                subgoals=(subgoal,),
+                acceptance_criteria=criteria,
+            )
+        ).task
+
+    receptor = task_for("receptor")
+    check(
+        receptor.required_outputs == ("PreparedReceptor",),
+        f"只准备受体时只交受体：{receptor.required_outputs}",
+    )
+    check(
+        receptor.required_inputs_for("prepare") == ("pocket",),
+        f"只准备受体只需要口袋：{receptor.required_inputs_for('prepare')}",
+    )
+    check(
+        receptor.produced_inputs_for("prepare") == ("prepared_receptor",),
+        f"只准备受体不算产出配体集：{receptor.produced_inputs_for('prepare')}",
+    )
+    receptor_plan = router.route(receptor).plan
+    check(
+        receptor_plan.selected_agents == ("pocket", "prepare"),
+        f"只准备受体不补调研：{receptor_plan.selected_agents}",
+    )
+    check(
+        receptor_plan.dependencies == [{"from": "pocket", "to": "prepare"}],
+        f"只准备受体只等口袋：{receptor_plan.dependencies}",
+    )
+    check(
+        not receptor_plan.unresolved_inputs
+        and missing_prerequisites(receptor_plan, task=receptor) == [],
+        f"只准备受体的计划能派：{receptor_plan.unresolved_inputs}",
+    )
+    from vsagent.core.agent.execution.coordinator import build_tasks
+
+    receptor_tasks, _ = build_tasks(receptor_plan, receptor)
+    receptor_book = {item.role: item for item in receptor_tasks}["prepare"]
+    check(
+        receptor_book.required_outputs == ("PreparedReceptor",),
+        f"只准备受体的任务书只要受体：{receptor_book.required_outputs}",
+    )
+
+    ligands = task_for("ligands")
+    check(
+        ligands.required_outputs == ("PreparedLigandSet",),
+        f"只准备配体时只交配体：{ligands.required_outputs}",
+    )
+    check(
+        ligands.required_inputs_for("prepare") == ("ligand_set",),
+        f"只准备配体只需要配体集：{ligands.required_inputs_for('prepare')}",
+    )
+    check(
+        ligands.produced_inputs_for("prepare")
+        == ("ligand_set", "prepared_ligand_set"),
+        f"只准备配体不算产出受体：{ligands.produced_inputs_for('prepare')}",
+    )
+    ligand_plan = router.route(ligands).plan
+    check(
+        ligand_plan.selected_agents == ("research", "prepare"),
+        f"只准备配体不补口袋：{ligand_plan.selected_agents}",
+    )
+    check(
+        ligand_plan.dependencies == [{"from": "research", "to": "prepare"}],
+        f"只准备配体只等调研：{ligand_plan.dependencies}",
+    )
+    check(
+        not ligand_plan.unresolved_inputs
+        and missing_prerequisites(ligand_plan, task=ligands) == [],
+        f"只准备配体的计划能派：{ligand_plan.unresolved_inputs}",
+    )
+
+    supplied_ligands = router.route(
+        ligands,
+        provided={"ligand_set": "ligandset#7"},
+    ).plan
+    check(
+        supplied_ligands.selected_agents == ("prepare",),
+        f"已有配体集时不再补调研：{supplied_ligands.selected_agents}",
+    )
+
+    receptor_then_dock = compiler.compile(
+        IntentSpec(
+            goal="只准备受体却要对接",
+            operations=("prepare", "docking"),
+            subgoals=(
+                {"agent": "prepare", "goal": "准备受体", "scope": "receptor"},
+                {"agent": "docking", "goal": "跑对接"},
+            ),
+        )
+    ).task
+    receptor_dock_plan = router.route(receptor_then_dock).plan
+    check(
+        "research" not in receptor_dock_plan.selected_agents,
+        f"只准备受体不补调研：{receptor_dock_plan.selected_agents}",
+    )
+    check(
+        any("prepared_ligand_set" in item for item in receptor_dock_plan.unresolved_inputs),
+        f"只准备受体时对接缺配体集要报出来：{receptor_dock_plan.unresolved_inputs}",
+    )
+
+    ligands_then_dock = compiler.compile(
+        IntentSpec(
+            goal="只准备配体却要对接",
+            operations=("prepare", "docking"),
+            subgoals=(
+                {"agent": "prepare", "goal": "准备配体", "scope": "ligands"},
+                {"agent": "docking", "goal": "跑对接"},
+            ),
+        )
+    ).task
+    ligands_dock_plan = router.route(ligands_then_dock).plan
+    check(
+        any("prepared_receptor" in item for item in ligands_dock_plan.unresolved_inputs),
+        f"只准备配体时对接缺受体要报出来：{ligands_dock_plan.unresolved_inputs}",
+    )
+
+    both = task_for(None)
+    check(
+        both.required_outputs == ("PreparedReceptor", "PreparedLigandSet"),
+        f"不写范围时两件都交：{both.required_outputs}",
+    )
+    both_plan = router.route(both).plan
+    check(
+        both_plan.selected_agents == ("pocket", "research", "prepare"),
+        f"不写范围时口袋与调研都补：{both_plan.selected_agents}",
+    )
+
+    split = compiler.compile(
+        IntentSpec(
+            goal="受体与配体分开准备",
+            operations=("prepare",),
+            subgoals=(
+                {"agent": "prepare", "goal": "准备受体", "scope": "receptor"},
+                {"agent": "prepare", "goal": "准备配体", "scope": "ligands"},
+            ),
+            acceptance_criteria=(
+                {"kind": "artifact_exists", "target": "PreparedReceptor", "output": "PreparedReceptor"},
+                {"kind": "artifact_exists", "target": "PreparedLigandSet", "output": "PreparedLigandSet"},
+            ),
+        )
+    ).task
+    check(
+        split.required_outputs == ("PreparedReceptor", "PreparedLigandSet"),
+        f"两段分开写时两件都交：{split.required_outputs}",
+    )
+    split_plan = router.route(split).plan
+    check(
+        split_plan.selected_agents == ("pocket", "research", "prepare"),
+        f"两段分开写时两个上游都补：{split_plan.selected_agents}",
+    )
+
+    mixed = compiler.compile(
+        IntentSpec(
+            goal="先只准备受体，再补一段没写范围的准备",
+            operations=("prepare",),
+            subgoals=(
+                {"agent": "prepare", "goal": "准备受体", "scope": "receptor"},
+                {"agent": "prepare", "goal": "准备剩下那段"},
+            ),
+            acceptance_criteria=(
+                {"kind": "artifact_exists", "target": "PreparedReceptor", "output": "PreparedReceptor"},
+                {"kind": "artifact_exists", "target": "PreparedLigandSet", "output": "PreparedLigandSet"},
+            ),
+        )
+    ).task
+    check(
+        mixed.prepare_scopes() == ("receptor", "both"),
+        f"没写范围的子目标按 both 算：{mixed.prepare_scopes()}",
+    )
+    check(
+        mixed.required_inputs_for("prepare") == ("pocket", "ligand_set"),
+        f"混写范围时输入取并集：{mixed.required_inputs_for('prepare')}",
+    )
+
+    for label, build in (
+        (
+            "其他角色带 scope",
+            lambda: IntentSpec(
+                goal="给对接写范围",
+                operations=("docking",),
+                subgoals=({"agent": "docking", "goal": "跑对接", "scope": "both"},),
+            ),
+        ),
+        (
+            "范围取值不认识",
+            lambda: TaskSpec(
+                task_id="task_bad_scope",
+                objective="范围写错",
+                roles=("prepare",),
+                subgoals=[{"agent": "prepare", "goal": "准备", "scope": "protein"}],
+            ),
+        ),
+    ):
+        try:
+            build()
+        except ContractError as error:
+            check("scope" in str(error), f"{label} 要被拒：{error}")
+        else:
+            raise AssertionError(f"{label} 应当抛 ContractError")
+
+    try:
+        TaskPatch.from_dict(
+            {"add_subgoals": [{"agent": "docking", "goal": "跑对接", "scope": "both"}]}
+        )
+    except ContractError as error:
+        check("scope" in str(error), f"修订里的 scope 也要校验：{error}")
+    else:
+        raise AssertionError("修订里给其他角色写 scope 应当被拒")
+
+
 async def check_task_compiler() -> None:
     """规则编译：同一意图两次一致、每条交付物有验收条件、禁止项能删掉冲突角色。"""
     from vsagent.core.agent.planning.task_compiler import TaskPatch, default_task_id
@@ -30625,6 +30862,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("delivery", check_delivery),
     ("acceptance", check_acceptance),
     ("router", check_router),
+    ("prepare-scope", check_prepare_scope),
     ("route", check_route),
     ("task-compiler", check_task_compiler),
     ("templates-typed", check_templates_typed),

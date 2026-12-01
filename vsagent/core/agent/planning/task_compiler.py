@@ -19,8 +19,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from vsagent.core.agent.planning.notes import Note
-from vsagent.core.agent.roles.catalog import AGENTS, OPERATIONS, ROLE_STAGES
+from vsagent.core.agent.roles.catalog import (
+    AGENTS,
+    OPERATIONS,
+    PREPARE_DEFAULT_SCOPE,
+    ROLE_STAGES,
+)
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
+from vsagent.core.agent.roles.contracts.task import prepare_scope
 from vsagent.core.agent.roles.contracts.base import (
     ContractError,
     choice,
@@ -30,7 +36,12 @@ from vsagent.core.agent.roles.contracts.base import (
     text,
     texts,
 )
-from vsagent.core.agent.roles.templates import APPROVAL_ORDER, TEMPLATES, template_for
+from vsagent.core.agent.roles.templates import (
+    APPROVAL_ORDER,
+    PREPARE_SCOPE_OUTPUTS,
+    TEMPLATES,
+    template_for,
+)
 from vsagent.core.agent.validators.output_contract import default_criterion
 
 EVIDENCE_REQUIREMENT = "每条结论都要能追溯到结构、文献或计算产物（handle、编号或路径）"
@@ -91,7 +102,7 @@ class TaskPatch:
             records(row.get("add_subgoals"), "task_patch.add_subgoals")
         ):
             where = f"task_patch.add_subgoals[{index}]"
-            extra = set(item) - {"agent", "goal", "stage"}
+            extra = set(item) - {"agent", "goal", "stage", "scope"}
             if extra:
                 raise ContractError(f"{where} 里有不认识的字段：{'、'.join(sorted(extra))}")
             agent = choice(item.get("agent"), AGENTS, f"{where}.agent")
@@ -107,6 +118,7 @@ class TaskPatch:
                         f"{where}.stage={stage!r} 对 {agent} 不可用。"
                         f"可用：{'、'.join(allowed) or '不挂阶段'}"
                     )
+            scope = prepare_scope(item.get("scope"), f"{where}.scope", agent)
             key = (agent, goal)
             if key in seen:
                 continue
@@ -114,6 +126,8 @@ class TaskPatch:
             entry: dict[str, Any] = {"agent": agent, "goal": goal}
             if stage:
                 entry["stage"] = stage
+            if scope:
+                entry["scope"] = scope
             subgoals.append(entry)
 
         patch = cls(
@@ -179,7 +193,7 @@ class TaskCompiler:
         if current is not None and intent.task_relation in ("continue", "resume"):
             roles = list(dict.fromkeys([*current.roles, *roles]))
         subgoals = self._subgoals(intent, roles, current)
-        outputs, approvals = self._assets(roles)
+        outputs, approvals = self._assets(roles, subgoals)
         checks, check_notes = self._checks(intent, outputs, current)
         warnings.extend(check_notes)
 
@@ -330,6 +344,9 @@ class TaskCompiler:
             stage = str(row.get("stage") or "").strip()
             if stage:
                 item["stage"] = stage
+            scope = str(row.get("scope") or "").strip()
+            if scope:
+                item["scope"] = scope
             out.append(item)
 
         if merge:
@@ -340,13 +357,29 @@ class TaskCompiler:
         return out
 
     @staticmethod
-    def _assets(roles: list[str]) -> tuple[list[str], list[str]]:
-        """从模板取交付物与确认点。"""
+    def _assets(
+        roles: list[str], subgoals: list[dict[str, object]]
+    ) -> tuple[list[str], list[str]]:
+        """从模板取交付物与确认点；Prepare 按子目标范围只取要交的那几件。"""
         outputs: list[str] = []
         approvals: list[str] = []
+        scopes = [
+            str(row.get("scope") or PREPARE_DEFAULT_SCOPE)
+            for row in subgoals
+            if str(row.get("agent") or "") == "prepare"
+        ] or [PREPARE_DEFAULT_SCOPE]
         for role in roles:
             template = template_for(role)
-            for name in template.required_outputs:
+            names = (
+                tuple(
+                    name
+                    for scope in dict.fromkeys(scopes)
+                    for name in PREPARE_SCOPE_OUTPUTS[scope]
+                )
+                if role == "prepare"
+                else template.required_outputs
+            )
+            for name in names:
                 if name not in outputs:
                     outputs.append(name)
             for name in template.approval_points:

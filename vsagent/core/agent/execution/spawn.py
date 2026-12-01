@@ -586,7 +586,9 @@ class DispatchCampaignTool(Tool):
             preview += f"\n整场上限：{minutes:g} 分钟，到点未完成记失败。"
         # 前置不齐的节点不能派：调度器没有任何东西可以喂给它，跑起来也只是空转。
         # 只判**这次要派的角色**——只派上游时，另一个分支缺前置不该拦这一场。
-        missing = missing_prerequisites(routing.plan, [task.role for task in tasks])
+        missing = missing_prerequisites(
+            routing.plan, [task.role for task in tasks], task=spec
+        )
         if missing:
             blocked = (
                 "**不可派发：缺前置产物**\n- "

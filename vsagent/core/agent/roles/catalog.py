@@ -173,13 +173,36 @@ TIMEOUT_MINUTES: dict[str, float | None] = {
 }
 """单个角色的安全网（分钟）。"""
 
+PREPARE_SCOPES: tuple[str, ...] = ("receptor", "ligands", "both")
+"""Prepare 子目标的范围。不写按 `both` 处理。"""
+
+PREPARE_SCOPE_INPUTS: dict[str, tuple[str, ...]] = {
+    "receptor": ("pocket",),
+    "ligands": ("ligand_set",),
+    "both": ("pocket", "ligand_set"),
+}
+"""每种 Prepare 范围开工前需要的输入键。"""
+
+PREPARE_DEFAULT_SCOPE = "both"
+"""子目标没写范围时的默认值：受体与配体都准备。"""
+
+PREPARE_SCOPE_PRODUCES: dict[str, tuple[str, ...]] = {
+    "receptor": ("prepared_receptor",),
+    "ligands": ("ligand_set", "prepared_ligand_set"),
+    "both": ("ligand_set", "prepared_receptor", "prepared_ligand_set"),
+}
+"""每种 Prepare 范围能产出哪些输入键；范围之外的产物不算已有着落。"""
+
 ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
     "prepare": ("pocket", "ligand_set"),
     "docking": ("prepared_receptor", "prepared_ligand_set"),
     "affinity": ("prepared_receptor", "prepared_ligand_set"),
     "mechanism": ("pocket", "ligand_set", "docking_result"),
 }
-"""角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。"""
+"""角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。
+
+`prepare` 这一行是默认范围 `both` 的写法；具体任务按子目标的 `scope` 取
+`PREPARE_SCOPE_INPUTS`，见 `TaskSpec.required_inputs_for()`。"""
 
 ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
     "pocket": ("pocket",),
@@ -255,6 +278,25 @@ def validate() -> list[str]:
         for key in keys:
             if key not in INPUT_PRODUCERS:
                 problems.append(f"{role} 需要的 {key} 没有生产者")
+    if PREPARE_DEFAULT_SCOPE not in PREPARE_SCOPES:
+        problems.append(f"Prepare 的默认范围不在取值里：{PREPARE_DEFAULT_SCOPE}")
+    for scope in PREPARE_SCOPES:
+        keys = PREPARE_SCOPE_INPUTS.get(scope, ())
+        if not keys:
+            problems.append(f"Prepare 范围 {scope} 没有输入")
+        for key in keys:
+            if key not in INPUT_PRODUCERS:
+                problems.append(f"Prepare 范围 {scope} 需要的 {key} 没有生产者")
+    for scope in sorted(set(PREPARE_SCOPE_INPUTS) - set(PREPARE_SCOPES)):
+        problems.append(f"Prepare 输入表里有不认识的范围：{scope}")
+    for scope in PREPARE_SCOPES:
+        if scope not in PREPARE_SCOPE_PRODUCES:
+            problems.append(f"Prepare 范围 {scope} 没有产出表")
+        for key in PREPARE_SCOPE_PRODUCES.get(scope, ()):
+            if key not in INPUT_PRODUCERS:
+                problems.append(f"Prepare 范围 {scope} 产出的 {key} 不在生产者表里")
+    for scope in sorted(set(PREPARE_SCOPE_PRODUCES) - set(PREPARE_SCOPES)):
+        problems.append(f"Prepare 产出表里有不认识的范围：{scope}")
     for role in AGENTS:
         if role not in ROLE_STAGES:
             problems.append(f"{role} 没有阶段条目：不挂阶段也要写一行")

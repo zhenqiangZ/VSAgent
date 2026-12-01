@@ -16,7 +16,16 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from vsagent.core.agent.roles.catalog import AGENTS, STAGES
+from vsagent.core.agent.roles.catalog import (
+    AGENTS,
+    INPUT_PRODUCERS,
+    PREPARE_DEFAULT_SCOPE,
+    PREPARE_SCOPE_INPUTS,
+    PREPARE_SCOPE_PRODUCES,
+    PREPARE_SCOPES,
+    ROLE_REQUIRED_INPUTS,
+    STAGES,
+)
 from vsagent.core.agent.roles.contracts.base import (
     SCHEMA_VERSION,
     ContractError,
@@ -60,6 +69,16 @@ def _named_rows(rows: Any, field_name: str, keys: tuple[str, ...]) -> list[dict[
                 raise ContractError(f"{field_name}[{index}].{key} 不能为空")
             row[key] = value.strip()
     return out
+
+
+def prepare_scope(value: Any, field: str, agent: str) -> str:
+    """读 Prepare 子目标的范围；其他角色不接受这个字段。"""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return ""
+    scope = text(value, field)
+    if agent != "prepare":
+        raise ContractError(f"{field} 只能写在 prepare 子目标上，{agent} 不接受")
+    return choice(scope, PREPARE_SCOPES, field)
 
 
 def _unique_texts(value: Any, field_name: str) -> tuple[str, ...]:
@@ -129,13 +148,22 @@ class TaskSpec:
             stage = row.get("stage")
             if stage is None or (isinstance(stage, str) and not stage.strip()):
                 row.pop("stage", None)
-                continue
-            if not isinstance(stage, str) or stage.strip() not in STAGES:
-                raise ContractError(
-                    f"TaskSpec.subgoals[{index}].stage 不认识：{stage!r}。"
-                    f"可用：{'、'.join(STAGES)}"
-                )
-            row["stage"] = stage.strip()
+            else:
+                if not isinstance(stage, str) or stage.strip() not in STAGES:
+                    raise ContractError(
+                        f"TaskSpec.subgoals[{index}].stage 不认识：{stage!r}。"
+                        f"可用：{'、'.join(STAGES)}"
+                    )
+                row["stage"] = stage.strip()
+            scope = prepare_scope(
+                row.get("scope"),
+                f"TaskSpec.subgoals[{index}].scope",
+                row["agent"],
+            )
+            if scope:
+                row["scope"] = scope
+            else:
+                row.pop("scope", None)
         raw_roles = self.roles
         if not raw_roles and self.subgoals:
             raw_roles = tuple(str(row.get("agent") or "") for row in self.subgoals)
@@ -173,6 +201,39 @@ class TaskSpec:
             self.acceptance_criteria[index]["kind"] = choice(
                 row["kind"], ACCEPTANCE_KINDS, f"TaskSpec.acceptance_criteria[{index}].kind"
             )
+
+    def prepare_scopes(self) -> tuple[str, ...]:
+        """这份任务要求 Prepare 做哪几段；没有 Prepare 子目标时按默认范围。"""
+        scopes = [
+            str(row.get("scope") or PREPARE_DEFAULT_SCOPE)
+            for row in self.subgoals
+            if str(row.get("agent") or "") == "prepare"
+        ]
+        return tuple(dict.fromkeys(scopes)) or (PREPARE_DEFAULT_SCOPE,)
+
+    def required_inputs_for(self, role: str) -> tuple[str, ...]:
+        """某个角色开工前实际需要的输入键；Prepare 按子目标范围取。"""
+        if role != "prepare":
+            return tuple(ROLE_REQUIRED_INPUTS.get(role, ()))
+        out: list[str] = []
+        for scope in self.prepare_scopes():
+            for key in PREPARE_SCOPE_INPUTS[scope]:
+                if key not in out:
+                    out.append(key)
+        return tuple(out)
+
+    def produced_inputs_for(self, role: str) -> tuple[str, ...]:
+        """某个角色实际能产出哪些输入键；Prepare 只算这次范围里的产物。"""
+        if role != "prepare":
+            return tuple(
+                key for key, producers in INPUT_PRODUCERS.items() if role in producers
+            )
+        out: list[str] = []
+        for scope in self.prepare_scopes():
+            for key in PREPARE_SCOPE_PRODUCES[scope]:
+                if key not in out:
+                    out.append(key)
+        return tuple(out)
 
     @property
     def machine_checks(self) -> list[dict[str, Any]]:

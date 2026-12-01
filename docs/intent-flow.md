@@ -58,7 +58,9 @@
 | `expected_outputs` | 用户希望拿到什么 |
 
 `subgoals` 与 `acceptance_criteria` 可选。模型写了就沿用，没写也不拦：任务规格
-仍记下 `roles`，派发时再由主控给每个角色补一句任务书。
+仍记下 `roles`，派发时再由主控给每个角色补一句任务书。`prepare` 子目标还可以写
+`scope`：`receptor` 只准备受体，`ligands` 只准备配体，`both` 两件都做；不写按
+`both`。它决定这条子目标要哪些输入、交哪几件产物。
 
 另外保留 `inputs`，记录用户已经给出的靶点、结构、口袋、配体集等。常用键包括
 `target`、`structure`、`pocket`、`ligand_set`、`prepared_receptor`、
@@ -138,8 +140,9 @@
 `session.task_spec`，并把新增子目标涉及角色的完成记录标成失效，让这一步重新派。
 `roles` 仍然只能从计划里减；要增加角色，先写 `task_patch`。
 
-每个子目标带 `agent` 与可选的 `stage`。`AgentRouter` 按角色补齐前置、排依赖、
-算并行组，产出 `AgentPlan`。计划里只有角色、依赖、未决输入与确认点，没有能力名。
+每个子目标带 `agent` 与可选的 `stage`；`prepare` 子目标另可带 `scope`。
+`AgentRouter` 按角色补齐前置、排依赖、算并行组，产出 `AgentPlan`。计划里只有
+角色、依赖、未决输入与确认点，没有能力名。
 
 计划到任务书之间只有一次投影：`execution/projection.py` 的 `project()` 把
 `TaskSpec` 与 `AgentPlan` 合成每个角色的 `RoleSlice`，再由 `RoleSlice.to_task()`

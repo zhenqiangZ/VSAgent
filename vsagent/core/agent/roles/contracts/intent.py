@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from vsagent.core.agent.roles.catalog import AGENTS, ROLE_STAGES
-from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS
+from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS, prepare_scope
 from vsagent.core.agent.roles.contracts.base import (
     SCHEMA_VERSION,
     ContractError,
@@ -98,7 +98,7 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, row in enumerate(
-        _plan_rows(value, "IntentSpec.subgoals", ("agent", "goal", "stage"))
+        _plan_rows(value, "IntentSpec.subgoals", ("agent", "goal", "stage", "scope"))
     ):
         agent = choice(row.get("agent"), AGENTS, f"IntentSpec.subgoals[{index}].agent")
         goal = text(row.get("goal"), f"IntentSpec.subgoals[{index}].goal")
@@ -113,6 +113,11 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
                     f"IntentSpec.subgoals[{index}].stage={stage!r} 对 {agent} 不可用。"
                     f"可用：{'、'.join(allowed) or '不挂阶段'}"
                 )
+        scope = prepare_scope(
+            row.get("scope"),
+            f"IntentSpec.subgoals[{index}].scope",
+            agent,
+        )
         key = (agent, goal)
         if key in seen:
             continue
@@ -120,6 +125,8 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
         item: dict[str, Any] = {"agent": agent, "goal": goal}
         if stage:
             item["stage"] = stage
+        if scope:
+            item["scope"] = scope
         out.append(item)
     return tuple(out)
 

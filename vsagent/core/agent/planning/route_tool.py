@@ -25,7 +25,7 @@ from typing import Any, Callable
 
 from vsagent.core.agent.planning.intent_prompt import INTENT_PROMPT
 from vsagent.core.agent.planning.intent_summary import ACTION_WORDS, RELATION_WORDS
-from vsagent.core.agent.roles.catalog import AGENTS
+from vsagent.core.agent.roles.catalog import AGENTS, PREPARE_SCOPES
 from vsagent.core.agent.roles.contracts import (
     CONVERSATION_ACTIONS,
     OBJECT_ORIGINS,
@@ -81,6 +81,11 @@ _SUBGOAL = {
         "agent": {"type": "string", "enum": list(AGENTS), "description": "承担这一段工作的角色"},
         "goal": {"type": "string", "description": "可执行的一句话子目标，不抄用户原话"},
         "stage": {"type": "string", "description": "该角色允许的阶段，可省略"},
+        "scope": {
+            "type": "string",
+            "enum": list(PREPARE_SCOPES),
+            "description": "仅 prepare：receptor 只准备受体，ligands 只准备配体，both 两件都做；省略按 both",
+        },
     },
     "required": ["agent", "goal"],
 }

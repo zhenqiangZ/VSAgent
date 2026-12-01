@@ -109,7 +109,9 @@ def render_intent(
 
     if task is not None and task.subgoals:
         rows = [
-            f"- {row.get('agent') or '?'}：{_clip(row.get('goal') or '', SUBGOAL_LIMIT)}"
+            f"- {row.get('agent') or '?'}"
+            f"{'·' + str(row['scope']) if row.get('scope') else ''}"
+            f"：{_clip(row.get('goal') or '', SUBGOAL_LIMIT)}"
             for row in task.subgoals[:SUBGOAL_COUNT]
         ]
         fields["subgoals"] = "子目标：\n" + "\n".join(rows)

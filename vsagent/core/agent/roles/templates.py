@@ -15,6 +15,12 @@ from dataclasses import dataclass
 STRUCTURE_APPROVAL = "受体结构确认"
 POCKET_APPROVAL = "结合口袋确认"
 PREPARE_APPROVAL = "受体准备确认"
+PREPARE_SCOPE_OUTPUTS: dict[str, tuple[str, ...]] = {
+    "receptor": ("PreparedReceptor",),
+    "ligands": ("PreparedLigandSet",),
+    "both": ("PreparedReceptor", "PreparedLigandSet"),
+}
+"""Prepare 每种范围交什么。任务只要求一半时，不要顺手交另一半。"""
 DOCKING_APPROVAL = "对接与打分确认"
 APPROVAL_ORDER: tuple[str, ...] = (
     STRUCTURE_APPROVAL,
@@ -48,7 +54,7 @@ TEMPLATES: dict[str, RoleTemplate] = {
         approval_points=(STRUCTURE_APPROVAL, POCKET_APPROVAL),
     ),
     "prepare": RoleTemplate(
-        required_outputs=("PreparedReceptor", "PreparedLigandSet"),
+        required_outputs=PREPARE_SCOPE_OUTPUTS["both"],
         approval_points=(PREPARE_APPROVAL,),
     ),
     "docking": RoleTemplate(

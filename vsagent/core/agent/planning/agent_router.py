@@ -8,9 +8,10 @@
 
 - **角色定工具。** 路由只回答「这一步归谁」，不决定装哪些工具：
   每个角色的清单在会话建立时由 `agents.toml` 定稿，运行当中不变。
-- **前置分两类。** `analysis` 读已有结果，没有硬前置；`prepare` 没有口袋，连输入都
-  没有，缺了就把上游补成计划里的节点（`AUTO_PREREQUISITES`）。需要 `ligand_set`
-  的角色，如果计划里没有任何生产者，再按 `INPUT_PRODUCERS` 把 `research` 补进来。
+- **前置分两类。** `analysis` 读已有结果，没有硬前置；`prepare` 按子目标的
+  `scope` 取输入（`receptor` 要口袋、`ligands` 要配体集、`both` 两者都要），
+  缺了就把上游补成计划里的节点。需要 `ligand_set` 的角色，如果计划里没有任何
+  生产者，再按 `INPUT_PRODUCERS` 把 `research` 补进来。
 - **依赖必须无环。** 环意味着调度器永远启动不了任何节点，这里当场拒绝。
 """
 
@@ -48,12 +49,21 @@ SINK_ROLES: tuple[str, ...] = ("visualization",)
 """必须排在同计划其他角色之后的展示角色。"""
 
 AUTO_PREREQUISITES: dict[str, tuple[str, ...]] = {
-    # `prepare` 要有口袋才能算盒子；`docking` 要有准备好的受体；`affinity` 沿同一条链。
-    "prepare": ("pocket",),
+    # Prepare 的输入由子目标范围决定，走 `ROLE_REQUIRED_INPUTS` 与
+    # `INPUT_PRODUCERS`；这里只写角色之间有产物依赖、输入键表达不了的部分。
     "docking": ("prepare",),
     "affinity": ("prepare",),
 }
 """缺了就必须现做的前置角色：补成计划里的节点，不留成告警。"""
+
+
+def _prerequisites_for(role: str, required_inputs: Iterable[str] | None = None) -> tuple[str, ...]:
+    """角色的硬前置；Prepare 的口袋只在这次范围要口袋时算数。"""
+    needs = PREREQUISITES.get(role, ())
+    if role != "prepare" or required_inputs is None:
+        return needs
+    wanted = set(required_inputs)
+    return tuple(item for item in needs if item in wanted)
 
 
 class RouterError(RuntimeError):
@@ -71,13 +81,17 @@ def _provided_roles(inputs: Any) -> set[str]:
 
 
 def missing_prerequisites(
-    plan: AgentPlan, roles: Iterable[str] | None = None
+    plan: AgentPlan,
+    roles: Iterable[str] | None = None,
+    *,
+    task: TaskSpec | None = None,
 ) -> list[str]:
     """这些角色缺哪些前置角色。
 
     `roles` 给定时只看这些角色：只派上游角色（例如只做配体盘点）时，计划里另一个
-    分支缺前置不该拦这一次。**这是「限制执行」的判据**——`dispatch_campaign`
-    在这里判，不靠 `unresolved_inputs` 那句告警。
+    分支缺前置不该拦这一次。`task` 给定时按它的 Prepare 范围判断口袋是否必需。
+    **这是「限制执行」的判据**——`dispatch_campaign` 在这里判，不靠
+    `unresolved_inputs` 那句告警。
     """
     chosen = {str(role) for role in roles} if roles is not None else set(plan.selected_agents)
     available = set(plan.selected_agents) | set(plan.provided_agents)
@@ -85,7 +99,8 @@ def missing_prerequisites(
     for role in plan.selected_agents:
         if role not in chosen:
             continue
-        lack = [item for item in PREREQUISITES.get(role, ()) if item not in available]
+        needed = task.required_inputs_for(role) if task is not None else None
+        lack = [item for item in _prerequisites_for(role, needed) if item not in available]
         if lack:
             out.append(f"{role} 需要 {'、'.join(lack)} 的产物")
     return out
@@ -197,8 +212,14 @@ class AgentRouter:
 
         given = _provided_roles(inputs)
         ready = set(given) | {str(item) for item in satisfied_roles}
+        required = {
+            role: task.required_inputs_for(role) for role in catalog.AGENTS
+        }
+        produced = {
+            role: task.produced_inputs_for(role) for role in catalog.AGENTS
+        }
         agents, auto, skipped = self._close(
-            agents, ready, set(inputs)
+            agents, ready, set(inputs), required, produced
         )
         if auto:
             warnings.append(
@@ -219,6 +240,8 @@ class AgentRouter:
             agents,
             ready,
             set(inputs),
+            required,
+            produced,
         )
         warnings.extend(
             Note("missing_prerequisite", "dependencies", item)
@@ -233,9 +256,11 @@ class AgentRouter:
         agents: list[str],
         provided: Iterable[str],
         available_inputs: set[str],
+        required_inputs: Mapping[str, tuple[str, ...]],
+        produced_inputs: Mapping[str, tuple[str, ...]],
     ) -> tuple[AgentPlan, list[str]]:
         dependencies, unresolved = self._dependencies(
-            agents, provided, available_inputs
+            agents, provided, available_inputs, required_inputs, produced_inputs
         )
         groups = self._parallel(agents, dependencies)
         rationale = tuple(
@@ -287,6 +312,8 @@ class AgentRouter:
         roles: list[str],
         provided_roles: Iterable[str] = (),
         available_inputs: Iterable[str] = (),
+        required_inputs: Mapping[str, tuple[str, ...]] | None = None,
+        produced_inputs: Mapping[str, tuple[str, ...]] | None = None,
     ) -> tuple[list[str], list[str], list[str]]:
         """补齐前置角色：硬前置按 `AUTO_PREREQUISITES`，输入按 `INPUT_PRODUCERS`。"""
         out: list[str] = []
@@ -308,14 +335,29 @@ class AgentRouter:
                 visit(needed)
                 if fresh:
                     added.append(needed)
-            for key in catalog.ROLE_REQUIRED_INPUTS.get(role, ()):
+            keys = (
+                required_inputs.get(role, ())
+                if required_inputs is not None
+                else catalog.ROLE_REQUIRED_INPUTS.get(role, ())
+            )
+            for key in keys:
                 if key in inputs:
+                    if key in catalog.AGENTS and key not in roles and key not in added:
+                        note = f"{key} 的产物已给出，不再补 {key}"
+                        if note not in skipped:
+                            skipped.append(note)
                     continue
                 # 自己也能产这个输入时不算数：否则 `prepare` 会误以为配体集已有着落。
+                # `produced_inputs` 再按子目标范围收窄：只准备受体的 Prepare
+                # 不能算作配体集的来源。
                 producers = [
                     item
                     for item in catalog.INPUT_PRODUCERS.get(key, ())
                     if item != role
+                    and (
+                        produced_inputs is None
+                        or key in produced_inputs.get(item, ())
+                    )
                 ]
                 if any(item in roles or item in out or item in ready for item in producers):
                     continue
@@ -352,6 +394,8 @@ class AgentRouter:
         agents: list[str],
         provided_roles: Iterable[str] = (),
         available_inputs: Iterable[str] = (),
+        required_inputs: Mapping[str, tuple[str, ...]] | None = None,
+        produced_inputs: Mapping[str, tuple[str, ...]] | None = None,
     ) -> tuple[list[dict[str, str]], list[str]]:
         edges: list[dict[str, str]] = []
         unresolved: list[str] = []
@@ -360,33 +404,51 @@ class AgentRouter:
         selected = set(agents)
         produced = {
             key
-            for key, producers in catalog.INPUT_PRODUCERS.items()
-            if any(item in selected or item in given for item in producers)
+            for role in selected | given
+            for key in (
+                produced_inputs.get(role, ())
+                if produced_inputs is not None
+                else tuple(
+                    key
+                    for key, producers in catalog.INPUT_PRODUCERS.items()
+                    if role in producers
+                )
+            )
         }
         for role in agents:
+            keys = (
+                required_inputs.get(role, ())
+                if required_inputs is not None
+                else catalog.ROLE_REQUIRED_INPUTS.get(role, ())
+            )
+            needed_roles = _prerequisites_for(role, keys)
             lacking = [
                 needed
-                for needed in PREREQUISITES.get(role, ())
+                for needed in needed_roles
                 if needed != role and needed not in selected and needed not in given
             ]
             for needed in lacking:
                 unresolved.append(f"{role} 需要 {needed} 的产物，但计划里没有这一步")
             missing_inputs = [
                 key
-                for key in catalog.ROLE_REQUIRED_INPUTS.get(role, ())
+                for key in keys
                 if key not in inputs and key not in produced
             ]
             if missing_inputs and not lacking:
                 unresolved.append(f"{role} 还缺输入：{'、'.join(missing_inputs)}")
-            upstream = list(PREREQUISITES.get(role, ()))
+            upstream = list(needed_roles)
             # 必需输入在计划里由别人产出时，也得等它先跑完；用户自带的输入不算。
-            for key in catalog.ROLE_REQUIRED_INPUTS.get(role, ()):
+            for key in keys:
                 if key in inputs:
                     continue
                 upstream.extend(
                     item
                     for item in catalog.INPUT_PRODUCERS.get(key, ())
                     if item != role
+                    and (
+                        produced_inputs is None
+                        or key in produced_inputs.get(item, ())
+                    )
                 )
             for needed in upstream:
                 if needed == role or needed in lacking:

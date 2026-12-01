@@ -265,14 +265,12 @@ def evaluate(case: Case) -> list[Result]:
     # 5. 输入齐备：每个被派角色的必需输入，要么用户给出，要么由计划里的角色产出。
     given_inputs = set(spec.available_inputs)
     produced_inputs = {
-        key
-        for role in plan.selected_agents
-        for key in catalog.ROLE_PROVIDED_INPUTS.get(role, ())
+        key for role in plan.selected_agents for key in spec.produced_inputs_for(role)
     }
     lacked = sorted(
         f"{role}:{key}"
         for role in plan.selected_agents
-        for key in catalog.ROLE_REQUIRED_INPUTS.get(role, ())
+        for key in spec.required_inputs_for(role)
         if key not in given_inputs and key not in produced_inputs
     )
     results.append(

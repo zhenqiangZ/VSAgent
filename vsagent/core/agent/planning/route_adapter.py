@@ -217,7 +217,7 @@ class RouteAdapter:
                 conversation_action="execute",
                 operations=operations,
                 subgoals=_merge_rows(
-                    base.subgoals, intent.subgoals, ("agent", "goal")
+                    base.subgoals, intent.subgoals, ("agent", "goal", "scope")
                 ),
                 acceptance_criteria=_merge_rows(
                     base.acceptance_criteria,

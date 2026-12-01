@@ -218,7 +218,7 @@
 
 把一个受体（可选的对接产物）写成**运行目录**（`meta.json` / `receptor.pdb` / `ligands/`），登记成 artifact，网页端据此渲染结构页；两个 view 都会先做预处理。
 
-口袋来源三选一：给了 `pockets` 直接用那份口袋集（`detect_pockets` 的产物）；给了 `candidates` 就走先验（核对编号与链序列，按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物，一个都没有才转 p2rank。三路都拿不到就写空口袋并说明原因。
+口袋来源三选一：给了 `pockets` 直接用那份口袋集（`detect_pockets` 的产物）；给了 `candidates` 就走先验（核对编号与链序列，按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物。三路都拿不到就写空口袋并说明原因。
 
 `uniprot` 是蛋白编号（如 P00519），**不是** PDB 编号；只给 `pdb_id` 会让主来源只剩手上这一份结构。center / score / min_distance 一律现算，不要自己编。
 
@@ -231,10 +231,10 @@
 | `docking` | string | 否 | 对接产物 handle，例如 artifact#4；会写入最佳位姿与分数 |
 | `run_id` | string | 否 | 运行目录名（字母数字与 . _ -），留空按 pdb_id 生成 |
 | `uniprot` | string | 否 | 蛋白的 UniProt 编号（如 P00519），主来源据此搜全部复合物 |
-| `pdb_id` | string | 否 | PDB 条目号（如 1IEP），只在主来源为空时查预测 |
+| `pdb_id` | string | 否 | PDB 条目号（如 1IEP），用于命名运行目录与标参考配体；缺省时沿受体血缘找 |
 | `name` | string | 否 | 运行显示名 |
 | `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY,4HJO"）。给了它就不再按 UniProt 检索复合物 |
-| `pockets` | string | 否 | 口袋集 handle（detect_pockets 的产物）。给了就直接用它，不再自己算口袋——四路叠合的结果原样上网页 |
+| `pockets` | string | 否 | 口袋集 handle（detect_pockets 的产物）。给了就直接用它，不再自己算口袋——多路叠合的结果原样上网页 |
 | `affinity` | string | 否 | 亲和力产物 handle（kind=affinity，score_affinity 的产物）。与 docking 一起给；按分子 id 把 pK 写进 molecules[].affinity_pk |
 | `interactions` | string | 否 | 可选值：`none` / `top` / `all`。接触与作用：top（默认）所有位姿算几何接触与几何氢键、前 8 个再算 PLIP；all 给全部位姿加 PLIP；none 不算 |
 | `view` | string | 否 | 可选值：`pockets` / `structure`。pockets（默认）算口袋；structure 只展示结构，不联网 |
@@ -426,7 +426,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 这个受体上有哪些结合口袋，各自长什么样？
 
-**输入：** receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物、p2rank 的顺序取第一个非空的，也可写 ligand,complex 叠加。
+**输入：** receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的，也可写 ligand,complex 叠加。
 
 **输出：** 口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。
 
@@ -437,10 +437,9 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 | `receptor` | string | 是 | 受体 handle（raw 或 prepared 都收），例如 receptor#1 |
 | `radius` | number | 否 | 口袋残基判据（埃），默认 5，范围 3–8 |
 | `padding` | number | 否 | 由中心算盒子时四周留多少埃，默认 8，上限 20 |
-| `sources` | string | 否 | 来源，逗号分隔：auto / ligand / complex / prior / predicted。auto 只取第一个非空的来源 |
+| `sources` | string | 否 | 来源，逗号分隔：auto / ligand / complex / prior。auto 只取第一个非空的来源 |
 | `uniprot` | string | 否 | 蛋白编号（如 P00519），复合物来源要用；不给就只能看手上这份结构 |
 | `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY"） |
-| `pdb_id` | string | 否 | 预测来源用的 PDB 编号；不给时沿血缘找，再没有就不走预测 |
 | `limit` | integer | 否 | 最多列几处，默认 5，上限 20 |
 
 #### define_pocket

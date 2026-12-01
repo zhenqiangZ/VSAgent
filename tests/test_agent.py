@@ -248,7 +248,6 @@ from vsagent.core.agent.domain import affinity as affinity_module  # noqa: E402
 from vsagent.core.agent.domain import listing as listing_module  # noqa: E402
 from vsagent.core.agent.domain import export as export_module  # noqa: E402
 from vsagent.core.agent.domain import complexes as complexes_module  # noqa: E402
-from vsagent.core.agent.domain import prankweb as prankweb_module  # noqa: E402
 from vsagent.core.agent.domain import pockets as pockets_module  # noqa: E402
 from vsagent.core.agent.domain import align as align_module  # noqa: E402
 from vsagent.core.agent.domain import products as products_module  # noqa: E402
@@ -9393,155 +9392,6 @@ def check_complexes() -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-def check_prankweb() -> None:
-    """P1 副选：四态、假 201 陷阱、轮询上限、降级、缓存。"""
-    original_get_json = prankweb_module.http.get_json
-    original_cache = prankweb_module.prankweb_cache_dir
-    cache_dir = PROBE / "prankweb_check"
-    shutil.rmtree(cache_dir, ignore_errors=True)
-    prankweb_module.prankweb_cache_dir = lambda: cache_dir
-    try:
-        # ---- 假 201 陷阱：HTTP 200 但 status 是 queued，不能判成成功 ----
-        calls: list[str] = []
-
-        def queued_forever(url, **kwargs):
-            calls.append(url)
-            return {"status": "queued"}
-
-        prankweb_module.http.get_json = queued_forever
-        result = prankweb_module.fetch_prediction("9XYZ", poll_limit=3, poll_interval=0.0)
-        check(
-            result.status is prankweb_module.PredictionStatus.QUEUED,
-            f"一直 queued 时不能判成成功（照 HTTP 码判就会在这里无限等）：{result.status}",
-        )
-        check(not result.ok, "没算好就不算 ok")
-        check(len(calls) == 3, f"轮询到上限就停，不无限循环：{len(calls)} 次")
-
-        # ---- 四态 ----
-        for raw, expected in (
-            ("queued", prankweb_module.PredictionStatus.QUEUED),
-            ("running", prankweb_module.PredictionStatus.RUNNING),
-            ("successful", prankweb_module.PredictionStatus.SUCCESSFUL),
-            ("failed", prankweb_module.PredictionStatus.FAILED),
-        ):
-            check(
-                prankweb_module.PredictionStatus.parse(raw) is expected,
-                f"status {raw!r} 认成 {expected.value}",
-            )
-        check(
-            prankweb_module.PredictionStatus.parse("莫名其妙") is prankweb_module.PredictionStatus.FAILED,
-            "认不出的 status 当失败，不当成功",
-        )
-
-        # failed 立刻返回，不轮询。
-        calls.clear()
-
-        def failed(url, **kwargs):
-            calls.append(url)
-            return {"status": "failed", "message": "结构算不出来"}
-
-        prankweb_module.http.get_json = failed
-        result = prankweb_module.fetch_prediction("FAILED", poll_limit=5, poll_interval=0.0)
-        check(
-            result.status is prankweb_module.PredictionStatus.FAILED and len(calls) == 1,
-            f"failed 立刻返回，不重试到底：{result.status} 取了 {len(calls)} 次",
-        )
-        check("结构算不出来" in result.describe(), f"把服务端给的原因带上：{result.describe()}")
-
-        # 网络异常 → unavailable，不抛。
-        def broken(url, **kwargs):
-            raise prankweb_module.ToolError("连接失败")
-
-        prankweb_module.http.get_json = broken
-        result = prankweb_module.fetch_prediction("NETDOWN", poll_interval=0.0)
-        check(
-            result.status is prankweb_module.PredictionStatus.UNAVAILABLE,
-            f"网络异常当「没查成」：{result.status}",
-        )
-        check("没查成" in result.describe(), f"「没查成」与「查了没有」要分开：{result.describe()}")
-
-        # ---- successful 取数据 + 缓存 ----
-        payload = {"structure": {"indices": ["A_1"]}, "pockets": [{"name": "pocket1"}]}
-        calls.clear()
-
-        def success(url, **kwargs):
-            calls.append(url)
-            if url.endswith("/public/prediction.json"):
-                return payload
-            return {"status": "successful"}
-
-        prankweb_module.http.get_json = success
-        result = prankweb_module.fetch_prediction("1IEP", poll_interval=0.0)
-        check(
-            result.status is prankweb_module.PredictionStatus.SUCCESSFUL
-            and result.payload == payload,
-            f"successful 时取回结果文件：{result.status}",
-        )
-        check(not result.cached, "第一次不是缓存命中")
-        check(len(calls) == 2, f"状态 + 数据各一次：{len(calls)}")
-
-        # 缓存命中：第二次不发请求。
-        calls.clear()
-        result = prankweb_module.fetch_prediction("1IEP", poll_interval=0.0)
-        check(result.cached and result.payload == payload, "第二次走缓存")
-        check(len(calls) == 0, f"缓存命中时一个请求都不发：{len(calls)}")
-
-        report = prankweb_module.cache_report()
-        check(
-            [name for name, _ in report] == ["1IEP"],
-            f"缓存状态能列出来（给 /prankweb 命令用）：{report}",
-        )
-        check(prankweb_module.clear_cache("1IEP") == 1, "能手动清一个条目的缓存")
-
-        # ---- 解析：只留受体那条链、不引入编号换算 ----
-        sample = {
-            "pockets": [
-                {
-                    "name": "pocket1",
-                    "rank": "1",
-                    "score": "39.46",
-                    "probability": "0.957",
-                    "center": ["16.9132", "54.5702", "16.1823"],
-                    "residues": ["A_246", "B_999", "A_360"],
-                }
-            ]
-        }
-        pockets = pockets_module._pockets_from_prediction(
-            sample, receptor_chains=("A",), radius=5.0
-        )
-        check(len(pockets) == 1, f"解出一个口袋：{len(pockets)}")
-        pocket = pockets[0]
-        check(pocket["source"] == "p2rank", f"标 source=p2rank：{pocket['source']}")
-        check(pocket["center"] == [16.913, 54.57, 16.182], f"center 转成数：{pocket['center']}")
-        check(pocket["score"] == 39.46, f"score 是数不是字符串：{pocket['score']}")
-        check(pocket["probability"] == 0.957, f"probability 一并写：{pocket['probability']}")
-        numbers = [r["resseq"] for r in pocket["residues"]]
-        check(
-            numbers == [246, 360],
-            f"B 段的残基不进受体（受体链是 A），且编号直接用、不做换算：{numbers}",
-        )
-        check(
-            all("resname" not in r for r in pocket["residues"]),
-            "预测不给残基名，就不写（编一个看上去和真的一样）",
-        )
-        check(
-            all("min_distance" not in r for r in pocket["residues"]),
-            "预测不给 min_distance，就不写（那不是几何量）",
-        )
-
-        # center 缺了不能编一个出来。
-        blank = pockets_module._pockets_from_prediction(
-            {"pockets": [{"name": "pocket1", "residues": ["A_1"]}]},
-            receptor_chains=("A",),
-            radius=5.0,
-        )
-        check(blank[0]["center"] == [0.0, 0.0, 0.0], f"center 缺了给零点而不是编一个：{blank[0]['center']}")
-    finally:
-        prankweb_module.http.get_json = original_get_json
-        prankweb_module.prankweb_cache_dir = original_cache
-        shutil.rmtree(cache_dir, ignore_errors=True)
-
-
 def check_pockets() -> None:
     """两层来源的装配：优先级、三态、complexes 表、不编条目。"""
     text = IEP_FIXTURE.read_text(encoding="utf-8")
@@ -9617,64 +9467,11 @@ def check_pockets() -> None:
     )
     check(no_fetch.total == 2, f"总数仍然报出来（让用户知道搜到了几个）：{no_fetch.total}")
 
-    # ---- 优先级：P0 有货时不该去查预测 ----
-    p2rank_calls: list[str] = []
-
-    def spy_p2rank(pdb_id, **kwargs):
-        p2rank_calls.append(pdb_id)
-        raise AssertionError("P0 有货时不该调用预测")
-
-    check(
-        bundle.origin == "complex" and not p2rank_calls,
-        "有复合物就不查预测（顺序是 P0 → P1，不是两个都查）",
-    )
-
-    # ---- P1：P0 为空时才转 ----
-    class _FakePredict:
-        status = prankweb_module.PredictionStatus.SUCCESSFUL
-        payload = {
-            "pockets": [
-                {"name": "pocket1", "rank": "1", "score": "10.0", "probability": "0.8",
-                 "center": ["1.0", "2.0", "3.0"], "residues": ["A_10", "A_20"]}
-            ]
-        }
-
-        def describe(self):
-            return "stub"
-
-    predicted = pockets_module.p2rank_pockets(
-        pdb_id="1LYZ", receptor_chains=("A",), client=lambda pid: _FakePredict()
-    )
-    check(predicted.origin == "predicted", f"P1 出结果时 origin=predicted：{predicted.origin}")
-    check(predicted.pockets[0]["source"] == "p2rank", "P1 的口袋 source=p2rank")
-    check("score" in predicted.pockets[0], "P1 有 score（预测真实存在的数）")
-    check(
-        "没有任何带配体的共晶结构" in predicted.note,
-        f"note 说明为什么走了预测：{predicted.note}",
-    )
-
-    # 预测不可用 → 留空 + 说明
-    class _BrokenPredict:
-        status = prankweb_module.PredictionStatus.UNAVAILABLE
-        payload = None
-
-        def describe(self):
-            return "预测这一侧没查成：连接失败"
-
-    dead = pockets_module.p2rank_pockets(pdb_id="1LYZ", client=lambda pid: _BrokenPredict())
-    check(dead.origin == "none" and dead.is_empty, "预测不可用时留空")
-    check("没查成" in dead.note, f"三态都不编，说明是「没查成」：{dead.note}")
-
-    # 没有 PDB 编号 → 直接说没查成
-    no_id = pockets_module.p2rank_pockets(pdb_id="")
-    check(no_id.origin == "none" and "没查成" in no_id.note, f"没有编号时说明白：{no_id.note}")
-
-
 async def check_pocket_tools() -> None:
-    """口袋工具：四层装配、登记形状、三路互斥、盒子进受体。
+    """口袋工具：三层装配、登记形状、三路互斥、盒子进受体。
 
-    全程离线：只走「这份结构自带的共晶配体」那一层，复合物与预测只验**缺参数时
-    报什么**，不真的联网。准备受体那一段用假的参数化函数替掉 Meeko——替掉的
+    全程离线：只走「这份结构自带的共晶配体」那一层，复合物只验**缺参数时报什么**，
+    不真的联网。准备受体那一段用假的参数化函数替掉 Meeko——替掉的
     只有模板匹配，文本编辑、算盒子、产物目录、写盘、登记都是真的。
     """
     work = PROBE / "pocket_tools"
@@ -9793,8 +9590,8 @@ async def check_pocket_tools() -> None:
             {"receptor": str(bare_entry.handle), "sources": "predicted"}, context=ledger
         )
         check(
-            no_pred.failed and "pdb_id" in no_pred.output,
-            f"预测来源要 pdb_id：{no_pred.output}",
+            no_pred.failed and "不认识" in no_pred.output,
+            f"预测来源已移除，要当坏来源报出来：{no_pred.output}",
         )
         bad_src = await detect.execute(
             {"receptor": str(raw.handle), "sources": "bogus"}, context=ledger
@@ -10217,23 +10014,10 @@ def check_pocket_profile() -> None:
     check("ligand" not in bare, f"没有配体就没有 ligand 项：{bare}")
     check(len(pockets_module.profile_lines(bare)) == 2, "没有配体时画像两行")
 
-    # 预测口袋只有残基编号：残基名缺失时照实说算不出来，且不谈贴得紧不紧。
-    predicted = pockets_module._pockets_from_prediction(
-        {
-            "pockets": [
-                {
-                    "name": "p1",
-                    "score": "9.1",
-                    "residues": ["A_2", "A_3", "A_4"],
-                    "center": [1.0, 2.0, 3.0],
-                }
-            ]
-        },
-        receptor_chains=("A",),
-        radius=5.0,
-    )
-    predicted_profile = predicted[0]["profile"]
-    check(predicted_profile["walls"]["named"] == 0, f"预测没有残基名：{predicted_profile['walls']}")
+    # 只有残基编号（旧运行目录的口袋集）：残基名缺失时照实说算不出来，且不谈贴得紧不紧。
+    nameless = [{"chain": "A", "resseq": number} for number in (2, 3, 4)]
+    predicted_profile = pockets_module.build_profile(nameless)
+    check(predicted_profile["walls"]["named"] == 0, f"没有残基名：{predicted_profile['walls']}")
     predicted_lines = pockets_module.profile_lines(predicted_profile)
     check(
         any("残基名缺失" in line for line in predicted_lines),
@@ -14134,7 +13918,7 @@ async def check_write_run() -> None:
     export_module.runs_dir = lambda: runs_root
 
     try:
-        await _check_write_run_body(export_module, pockets_module, prankweb_module,
+        await _check_write_run_body(export_module, pockets_module,
                                     complexes_module, SessionLedger, text, runs_root,
                                     _json)
     finally:
@@ -14154,7 +13938,6 @@ async def check_write_run_docking() -> None:
     runs_root = _Path(tempfile.mkdtemp(prefix="vsa-run-dock-"))
     original_runs_dir = export_module.runs_dir
     original_complex = pockets_module.complex_pockets
-    original_p2rank = pockets_module.p2rank_pockets
 
     def stub_pockets(**kwargs):
         return pockets_module.PocketBundle(origin="none", note="stub")
@@ -14162,7 +13945,6 @@ async def check_write_run_docking() -> None:
     try:
         export_module.runs_dir = lambda: runs_root
         pockets_module.complex_pockets = stub_pockets
-        pockets_module.p2rank_pockets = stub_pockets
 
         ledger = SessionLedger(
             session_id="probe", snapshot_path=runs_root / "ledger.json"
@@ -14466,11 +14248,10 @@ async def check_write_run_docking() -> None:
     finally:
         export_module.runs_dir = original_runs_dir
         pockets_module.complex_pockets = original_complex
-        pockets_module.p2rank_pockets = original_p2rank
         shutil.rmtree(runs_root, ignore_errors=True)
 
 
-async def _check_write_run_body(export_module, pockets_module, prankweb_module,
+async def _check_write_run_body(export_module, pockets_module,
                                 complexes_module, SessionLedger, text, runs_root,
                                 _json) -> None:
     """`check_write_run` 的主体，跑完把 `runs_dir` 复原的事交给外层。"""
@@ -14491,13 +14272,7 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
             arguments, context=ledger_ref[0], task_state=TaskState(), viewer=viewer
         )
 
-    # ---- 早退：P0 有货时必须不去查预测（本步最要紧的一条）----
-    calls: list[str] = []
-
-    def spy_p2rank(**kwargs):
-        calls.append(kwargs.get("pdb_id", ""))
-        raise AssertionError("P0 有货时 write_run 不该调用预测")
-
+    # ---- 早退：P0 有货时直接用复合物结果 ----
     real_complex = pockets_module.complex_pockets
 
     def stub_complex(**kwargs):
@@ -14509,10 +14284,8 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
         )
 
     original_complex = pockets_module.complex_pockets
-    original_p2rank = pockets_module.p2rank_pockets
     try:
         pockets_module.complex_pockets = stub_complex
-        pockets_module.p2rank_pockets = spy_p2rank
 
         ledger = _make_ledger()
         ledger_ref[0] = ledger
@@ -14540,7 +14313,6 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
             "  筛掉的杂原子组" not in result.output,
             "旧的那句「筛掉的杂原子组」不再出现（它没说对象）",
         )
-        check(not calls, "P0 有货时**一次都没调用预测**（优先级真的生效）")
         # 另一个会话写同名目录：不覆盖，改存 p0-check-2 并说清（P-83）。
         # 同一会话重写同名目录是另一回事（更新那一份），由 docking 那一组守着。
         other = SessionLedger(
@@ -14687,14 +14459,12 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
         check(artifact_entry.meta.get("kind") == "run", "artifact meta.kind=run")
 
         # ---- view=structure：只展示结构，不碰任何口袋来源 ----
-        # 把两条来源都换成「一调就炸」的桩：结构模式只要碰了它们，这里就会红。
+        # 把复合物来源换成「一调就炸」的桩：结构模式只要碰了它，这里就会红。
         def _explode(**kwargs):
             raise AssertionError("view=structure 不该调用口袋来源")
 
         saved_complex = pockets_module.complex_pockets
-        saved_p2rank = pockets_module.p2rank_pockets
         pockets_module.complex_pockets = _explode
-        pockets_module.p2rank_pockets = _explode
         try:
             structure_result = await _run_tool(
                 tool,
@@ -14707,7 +14477,6 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
             )
         finally:
             pockets_module.complex_pockets = saved_complex
-            pockets_module.p2rank_pockets = saved_p2rank
         check(not structure_result.failed, f"结构模式跑通：{structure_result.output[:200]}")
         check(
             structure_result.meta.get("view") == "structure",
@@ -14763,41 +14532,19 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
         meta2 = _json.loads((runs_root / "two-check" / export_module.RUN_META).read_text(encoding="utf-8"))
         check(len(meta2["pockets"]) == 2, f"两个相距 20 埃的配体算成两个口袋：{len(meta2['pockets'])}")
 
-        # ---- P0 为空 → 转 P1，origin=predicted、source=p2rank、有 score ----
+        # ---- P0 为空 → origin=none，口袋留空并说明是哪种空 ----
         pockets_module.complex_pockets = lambda **kw: pockets_module.PocketBundle(
             origin="none", note="P61626 名下没有带配体的已发布结构（查了，确实没有）"
         )
-        pockets_module.p2rank_pockets = lambda **kw: _predicted_bundle(pockets_module)
         entry3 = _register_receptor(ledger, receptor_path, {"pdb_id": "1IEP"})
-        result3 = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "p1-check",
+        result3 = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "empty-check",
                                    "uniprot": "P61626", "pdb_id": "1IEP"})
-        check(result3.meta.get("origin") == "predicted", f"P0 为空时转预测：{result3.meta.get('origin')}")
-        check(result3.meta.get("p2rank") == "ok", f"p2rank 三态=ok：{result3.meta.get('p2rank')}")
-        meta3 = _json.loads((runs_root / "p1-check" / export_module.RUN_META).read_text(encoding="utf-8"))
-        check(meta3["pockets"][0]["source"] == "p2rank", "P1 口袋 source=p2rank")
-        check("score" in meta3["pockets"][0], "P1 有 score（预测真实存在的数）")
-        check(meta3["provenance"]["pockets"]["origin"] == "predicted", "provenance.origin=predicted")
-        check("主来源为空" in result3.output, f"返回里说明为什么走了预测：{result3.output[:300]}")
-
-        # ---- 两者都不可用 → origin=none，区分「查了没有」与「没查成」 ----
-        #
-        # 分档读的是 `reason` 这个结构化字段，不再从 note 里搜措辞
-        # （改文案不该影响分档；以前搜「没查成」四个字，prankweb 服务端报失败时
-        #  note 写的是「服务端没给原因」，搜不到，于是把「没查成」说成了「查了没有」）。
-        # 这个桩要跟着填 `reason`，否则是在验一句文案而不是验行为。
-        pockets_module.p2rank_pockets = lambda **kw: pockets_module.PocketBundle(
-            origin="none",
-            reason="failed",
-            note="预测这一侧没查成：连接失败（没查成，不是查了没有）",
-        )
-        result4 = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "none-check",
-                                   "uniprot": "P61626", "pdb_id": "1IEP"})
-        check(result4.meta.get("origin") == "none", f"两者都不可用时 origin=none：{result4.meta.get('origin')}")
-        check(result4.meta.get("p2rank") == "unavailable", f"p2rank 标 unavailable：{result4.meta.get('p2rank')}")
-        meta4 = _json.loads((runs_root / "none-check" / export_module.RUN_META).read_text(encoding="utf-8"))
-        check(meta4["pockets"] == [], "口袋留空，不编条目")
-        check("没查成" in result4.output or "确实没有" in result4.output,
-              f"三态都不编，说明白是哪种：{result4.output[:300]}")
+        check(result3.meta.get("origin") == "none", f"P0 为空时 origin=none：{result3.meta.get('origin')}")
+        check("p2rank" not in result3.meta, f"返回里不再有 p2rank 档位：{result3.meta}")
+        meta3 = _json.loads((runs_root / "empty-check" / export_module.RUN_META).read_text(encoding="utf-8"))
+        check(meta3["pockets"] == [], "口袋留空，不编条目")
+        check(meta3["provenance"]["pockets"]["origin"] == "none", "provenance.origin=none")
+        check("确实没有" in result3.output, f"说明是「查了没有」：{result3.output[:300]}")
 
         # ---- 没有 uniprot 也没有 pdb_id → 不编 ----
         result5 = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "bare-check"})
@@ -14969,7 +14716,6 @@ async def _check_write_run_body(export_module, pockets_module, prankweb_module,
                 pockets_module.prior_pockets = original_prior
     finally:
         pockets_module.complex_pockets = original_complex
-        pockets_module.p2rank_pockets = original_p2rank
 
 
 class _OutcomeStub:
@@ -14982,24 +14728,6 @@ class _OutcomeStub:
     @property
     def used(self):
         return len(self.texts)
-
-
-def _predicted_bundle(pockets_module):
-    """P1 出来的一份 `PocketBundle`，用来验 write_run 的转侧逻辑。"""
-    return pockets_module.PocketBundle(
-        pockets=[
-            {
-                "center": (1.0, 2.0, 3.0),
-                "radius": 5.0,
-                "source": "p2rank",
-                "score": 39.46,
-                "probability": 0.957,
-                "residues": [{"chain": "A", "resseq": 10, "resname": "LEU", "min_distance": 3.0}],
-            }
-        ],
-        origin="predicted",
-        note="主来源为空，改取预测：pocket1 等 1 个口袋",
-    )
 
 
 def _two_ligand_pdb() -> str:
@@ -30882,7 +30610,6 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("preprocess", check_preprocess),
     ("export-geometry", check_export_geometry),
     ("complexes", check_complexes),
-    ("prankweb", check_prankweb),
     ("pockets", check_pockets),
     ("pocket-tools", check_pocket_tools),
     ("lipid-screen", check_lipid_screen),

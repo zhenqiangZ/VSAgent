@@ -83,7 +83,7 @@ CLUSTER_GAP = 4.0
 """
 
 POCKET_RADIUS = 5.0
-"""口袋残基的圈定半径（埃）。与 `build_demo_data.py` 一致，使 P0/P1 的口袋在页面上尺度一致。"""
+"""口袋残基的圈定半径（埃）。与 `build_demo_data.py` 一致，使各来源的口袋在页面上尺度一致。"""
 
 MERGE_RADIUS = 6.0
 """跨复合物合并时，两处口袋中心相距 ≤ 这个值就算同一处（见方案稿 §2.3.5）。
@@ -695,7 +695,7 @@ def contacts_for(
 # ---------------------------------------------------------------------------
 # 运行目录：把口袋装配结果写成一页网页要的那几份文件
 #
-# 这一层是**装配点，不是算法**：口袋从哪来是 `pockets.py` 的事（P0 复合物 → P1 预测 → 空），
+# 这一层是**装配点，不是算法**：口袋从哪来是 `pockets.py` 的事（P0 复合物 → 先验清单 → 空），
 # 这里只负责按优先级去问、把答案写成 `meta.json` / `receptor.pdb` / `ligands/`，
 # 再登记成 `artifact`。网页那一侧读的就是这三样。
 # ---------------------------------------------------------------------------
@@ -779,8 +779,8 @@ class WriteRunTool(Tool):
             "登记成 artifact，网页端据此渲染结构页；两个 view 都会先做预处理。\n"
             "口袋来源三选一：给了 `pockets` 直接用那份口袋集（`detect_pockets` 的产物）；"
             "给了 `candidates` 就走先验（核对编号与链序列，"
-            "按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物，"
-            "一个都没有才转 p2rank。三路都拿不到就写空口袋并说明原因。\n"
+            "按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物。"
+            "三路都拿不到就写空口袋并说明原因。\n"
             "`uniprot` 是蛋白编号（如 P00519），**不是** PDB 编号；只给 `pdb_id` 会让主来源"
             "只剩手上这一份结构。center / score / min_distance 一律现算，不要自己编。\n"
             "返回运行目录的 artifact handle 与结构页地址，附本次处理摘要；"
@@ -811,7 +811,7 @@ class WriteRunTool(Tool):
                 },
                 "pdb_id": {
                     "type": "string",
-                    "description": "PDB 条目号（如 1IEP），只在主来源为空时查预测",
+                    "description": "PDB 条目号（如 1IEP），用于命名运行目录与标参考配体；缺省时沿受体血缘找",
                 },
                 "name": {"type": "string", "description": "运行显示名"},
                 "candidates": {
@@ -825,7 +825,7 @@ class WriteRunTool(Tool):
                     "type": "string",
                     "description": (
                         "口袋集 handle（detect_pockets 的产物）。给了就直接用它，"
-                        "不再自己算口袋——四路叠合的结果原样上网页"
+                        "不再自己算口袋——多路叠合的结果原样上网页"
                     ),
                 },
                 "affinity": {
@@ -995,14 +995,13 @@ class WriteRunTool(Tool):
                 output=f"受体坐标无法按标准 PDB 列位解析：{error}", failed=True
             )
 
-        # ---- 口袋：先验清单优先，其次 P0，为空才 P1（延迟导入避免成环）----
+        # ---- 口袋：先验清单优先，其次 P0（延迟导入避免成环）----
         from . import pockets as pockets_module
 
         note_parts: list[str] = []
         bundle = pockets_module.PocketBundle()
         p0_total = 0
         p0_used = 0
-        p1_state = "absent"
         verdicts: tuple = ()
 
         candidates = _candidates_of(arguments.get("candidates"))
@@ -1032,7 +1031,7 @@ class WriteRunTool(Tool):
             )
             note_parts.append(bundle.note)
         elif pocket_set is not None:
-            # 已经算过的口袋集优先：模型通常先 detect_pockets 叠四路、挑完再写运行目录。
+            # 已经算过的口袋集优先：模型通常先 detect_pockets 叠多路、挑完再写运行目录。
             # 再算一遍不只是浪费，还会让网页上那份与聊天里说的那份不是同一份。
             try:
                 bundle = pockets_module.bundle_from_set(pocket_set)
@@ -1060,31 +1059,6 @@ class WriteRunTool(Tool):
                 origin="none",
                 note="没有 UniProt 编号，主来源无从查起（没查成）",
             )
-
-        if view == "pockets" and bundle.is_empty:
-            # 主来源为空（或没查成）才轮到预测这一侧。
-            note_parts.append(bundle.note)
-            predicted = pockets_module.p2rank_pockets(
-                pdb_id=pdb_id, receptor_chains=chains
-            )
-            if not predicted.is_empty:
-                predicted.note = (
-                    f"主来源为空（{bundle.note}），改取预测：{predicted.note}"
-                )
-                bundle = predicted
-                p1_state = "ok"
-            else:
-                # 预测这一侧也没结果：按**结构化字段**分「查了没有」与「没查成」。
-                # 以前这里是去 `predicted.note` 里搜「没查成」这几个字，
-                # 文案一改就静默失效（实测：prankweb 服务端报失败时 note 写的是
-                # 「服务端没给原因」，搜不到那四个字，于是把「没查成」说成了「查了没有」）。
-                p1_state = (
-                    "unavailable"
-                    if (predicted.reason == "failed" or not pdb_id)
-                    else "absent"
-                )
-                note_parts.append(predicted.note)
-        # P0 有货时 p1_state 保持 absent —— 有实验事实就不该再问预测。
 
         # ---- 参考配体：与 target.ligand 同名的簇才标 is_reference ----
         reference = _reference_ligand(pdb_id, ligand_entries, meta)
@@ -1220,9 +1194,7 @@ class WriteRunTool(Tool):
             bundle=bundle,
             p0_total=p0_total,
             p0_used=p0_used,
-            p1_state=p1_state,
             uniprot=uniprot,
-            pdb_id=pdb_id,
             reference=reference,
             note_parts=note_parts,
             prior=verdicts,
@@ -1257,7 +1229,6 @@ class WriteRunTool(Tool):
                 "pockets": len(bundle.pockets),
                 "total": p0_total,
                 "used": p0_used,
-                "p2rank": p1_state,
                 "docking": docking_handle,
                 "molecules": len(molecules),
                 "best_score": (
@@ -1910,7 +1881,6 @@ def _origin_method(origin: str) -> str:
     return {
         "complex": "rcsb-complex",
         "aligned": "prior-aligned",
-        "predicted": "p2rank",
         "none": "",
     }.get(origin, "")
 
@@ -1950,9 +1920,7 @@ def _run_report(
     bundle: Any,
     p0_total: int,
     p0_used: int,
-    p1_state: str,
     uniprot: str,
-    pdb_id: str,
     reference: str,
     note_parts: list[str],
     prior: Sequence[Any] = (),
@@ -2010,15 +1978,8 @@ def _run_report(
             f"  主来源：UniProt {uniprot} 名下**搜到 {p0_total} 个**带配体复合物，"
             f"本次下载并使用 **{p0_used} 个**（只报 used 会让人以为这个蛋白只有这么多）。"
         )
-    elif bundle.origin == "predicted":
-        lines.append(
-            f"  主来源为空（P0 total={p0_total}），改取 prankweb 预测"
-            f"（PDB {pdb_id or '（缺编号）'}）。"
-        )
     else:
-        lines.append(
-            f"  两条来源都没给出结果。预测这一侧：{_p2rank_label(p1_state)}。"
-        )
+        lines.append("  来源都没有给出结果。")
     if note_parts:
         lines.append("  说明：" + "；".join(part for part in note_parts if part))
     elif bundle.note:
@@ -2065,17 +2026,8 @@ def _origin_label(origin: str) -> str:
     return {
         "complex": "实验复合物共晶配体，实测事实",
         "aligned": "先验清单取证后叠合的共晶配体，实测事实",
-        "predicted": "p2rank 预测，算出来的位置",
         "none": "没有可用来源，口袋留空",
     }.get(origin, origin)
-
-
-def _p2rank_label(state: str) -> str:
-    return {
-        "ok": "有结果",
-        "absent": "查了，确实没有",
-        "unavailable": "没查成（网络或接口不可用）",
-    }.get(state, state)
 
 
 class OpenViewerTool(Tool):

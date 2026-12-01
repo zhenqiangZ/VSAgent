@@ -1,25 +1,25 @@
-"""四层口袋来源的装配点：P0 复合物配体 → P1 预测 → 留空，另有 P2 先验清单。
+"""三层口袋来源的装配点：P0 复合物配体 → P2 先验清单 → 留空。
 
-这一层**不自己算几何**——几何在 `export.py`，网络在 `complexes.py` / `prankweb.py`，
+这一层**不自己算几何**——几何在 `export.py`，网络在 `complexes.py`，
 叠合在 `align.py`。它只做一件事：按优先级把各侧的结果装配成 `meta.json` 里
 `pockets[]` 那一种形状，并把「这个数是从哪来的」标清楚。
 
 **每个数标来源**（方案稿 §2.1 / §2.3.8）：
 
-| 字段 | P0（复合物） | P1（预测） | P2（先验清单） |
-|---|---|---|---|
-| `residues[]` | 从共晶配体圈 5 埃 | prankweb 直接给 | 从叠合后的配体圈 5 埃 |
-| `center` / `radius` | 配体聚类算，半径固定 5.0 | prankweb 给 center，半径同 5.0 | 同 P0 |
-| `score` | **不出现**（实验定位没有打分这回事） | prankweb 的 `score` 与 `probability` | **不出现** |
-| `source` | `"ligand"` | `"p2rank"` | `"ligand"` |
-| `complexes[]` | **有**（跨哪几个复合物、各哪个配体、分辨率） | 无 | **有**，另带 `rmsd` |
+| 字段 | P0（复合物） | P2（先验清单） |
+|---|---|---|
+| `residues[]` | 从共晶配体圈 5 埃 | 从叠合后的配体圈 5 埃 |
+| `center` / `radius` | 配体聚类算，半径固定 5.0 | 同 P0 |
+| `score` | **不出现**（实验定位没有打分这回事） | **不出现** |
+| `source` | `"ligand"` | `"ligand"` |
+| `complexes[]` | **有**（跨哪几个复合物、各哪个配体、分辨率） | **有**，另带 `rmsd` |
 
 P2 与 P0 的分工在**清单从哪来**：P0 拿 UniProt 编号去检索，返回的是「带配体的
 已发布复合物」，覆盖到的口袋窄；P2 拿模型凭先验知识给出的编号清单，覆盖面宽，
 代价是清单本身不可信——所以 P2 先做两道核对（编号存在、序列是受体序列），
 核对不通过的一律剔除并逐条报出来。
 
-**没有来源就留空。** 四态 `origin = "complex" | "aligned" | "predicted" | "none"` 里，
+**没有来源就留空。** 三态 `origin = "complex" | "aligned" | "none"` 里，
 `none` 还要再分「查了没有」与「没查成」——这两者对用户的含义完全不同（§2.3.9）。
 """
 
@@ -40,7 +40,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import align, complexes, export, http, pdbtext, prankweb, preprocess, products, structure
+from . import align, complexes, export, http, pdbtext, preprocess, products, structure
 
 __all__ = [
     "PocketBundle",
@@ -49,7 +49,6 @@ __all__ = [
     "bundle_from_set",
     "complex_pockets",
     "domain_tools",
-    "p2rank_pockets",
     "pockets_dir",
     "prior_pockets",
 ]
@@ -66,7 +65,7 @@ class PocketBundle:
 
     pockets: list[dict[str, Any]] = field(default_factory=list)
     origin: str = "none"
-    """`"complex"` / `"predicted"` / `"none"`（方案稿 §4.1）。"""
+    """`"complex"` / `"none"`（方案稿 §4.1）。"""
 
     note: str = ""
     """给 `provenance.pockets.note` 的一句话。`none` 时要分清「查了没有」与「没查成」。"""
@@ -127,7 +126,7 @@ def complex_pockets(
     """P0 主来源：搜该蛋白所有带配体的复合物 → 排序取前 N → 下载 → 取口袋。
 
     **这是本轮的默认路径。** 返回空 `PocketBundle` 不代表出错——它正是
-    「P0 为空」这一态，是转 P1 的唯一入口（判错就永远转不到预测）。
+    「P0 为空」这一态（`reason` 分清「查了没有」与「没查成」）。
 
     `search` / `fetch` 是给判据打桩留的注入点（默认走 `complexes.py` 的真实实现）。
     打桩的调用方**不改算法**，只是把网络那一段换掉。
@@ -634,14 +633,14 @@ def build_profile(
 ) -> dict[str, Any]:
     """一处口袋的画像。
 
-    `residues` 是 `PocketResidue.as_dict()` 那种形状；预测来源只有编号、没有残基名，
-    那时 `walls.named` 会小于总数，壁的组成**照实说算不出来**，不按编号猜残基。
+    `residues` 是 `PocketResidue.as_dict()` 那种形状；只有编号、没有残基名时，
+    `walls.named` 会小于总数，壁的组成**照实说算不出来**，不按编号猜残基。
 
-    `ligand_atoms` 为空（预测口袋、用户手给残基的口袋）时画像只有壁那一半——
+    `ligand_atoms` 为空（用户手给残基的口袋）时画像只有壁那一半——
     没有配体就没有「配体长什么样」这一项，留空而不是编一个。
 
     `protein` 是受体侧的重原子坐标，`center` 是口袋中心。两者都给了才算空腔体积与
-    包埋度；缺一个就不出现这两项——**预测来源手上没有受体坐标**，编不出来。
+    包埋度；缺一个就不出现这两项——手上没有受体坐标时，编不出来。
     """
     if not residues:
         return {}
@@ -771,7 +770,7 @@ def prior_pockets(
     不静默丢掉——「这个编号不是这个蛋白」正是用户要看的那句话。
 
     与 P0 一样，回来的是 `(PocketBundle, 逐条结论)`；空 `PocketBundle` 不代表出错，
-    它正是「清单里没有一个能用的」这一态，是转 P1 的入口之一。
+    它正是「清单里没有一个能用的」这一态。
 
     `download` / `probe` 是给判据打桩留的注入点（默认走 `complexes.py` 与 `http.py`）。
     打桩的调用方**不改算法**，只是把网络那一段换掉。
@@ -933,144 +932,6 @@ def _classify_failure(
 
 
 # ---------------------------------------------------------------------------
-# P1：prankweb 预测（仅在 P0 为空时调用）
-# ---------------------------------------------------------------------------
-def p2rank_pockets(
-    *,
-    pdb_id: str,
-    receptor_chains: tuple[str, ...] = (),
-    radius: float = POCKET_RADIUS,
-    client=None,
-) -> PocketBundle:
-    """P1 副选：prankweb.cz 的 p2rank 预测。
-
-    **只在 `complex_pockets()` 报「P0 为空」时才会被调用**（§2.3.9）——
-    主路径不走这里。有实验事实时不该拿预测当主结果。
-
-    `client` 是给判据打桩留的注入点（默认 `prankweb.fetch_prediction`）。
-    """
-    if not (pdb_id or "").strip():
-        return PocketBundle(
-            origin="none",
-            reason="failed",
-            note="没有 PDB 编号，预测这一侧无从查起（没查成）",
-        )
-
-    client = client or prankweb.fetch_prediction
-    result = client(pdb_id)
-
-    if result.status != prankweb.PredictionStatus.SUCCESSFUL:
-        # 四态里只有 successful 能取到数据；其余三态**都是没查成**——
-        # 包括服务端明确报的 failed（这一条算不出来，但仍是「没查出东西」，
-        # 不是「查了、结果就是空」）。分开的理由见 `PocketBundle.reason`。
-        return PocketBundle(origin="none", reason="failed", note=result.describe())
-
-    pockets = _pockets_from_prediction(
-        result.payload, receptor_chains=receptor_chains, radius=radius
-    )
-    if not pockets:
-        return PocketBundle(
-            origin="none",
-            reason="checked",
-            note=f"{pdb_id} 的预测里没有可用的口袋（查了，确实没有）",
-        )
-    return PocketBundle(
-        pockets=pockets,
-        origin="predicted",
-        note=f"该蛋白没有任何带配体的共晶结构，改用 prankweb 的 p2rank 预测（结构 {pdb_id}）",
-    )
-
-
-def _pockets_from_prediction(
-    payload: Any, *, receptor_chains: tuple[str, ...], radius: float
-) -> list[dict[str, Any]]:
-    """把 prankweb 的 `prediction.json` 装成 `pockets[]`。
-
-    **编号就是 PDB 作者编号，不引入任何换算**（§2.3.4）——上一版 PDBe 路线才需要
-    把 UniProt 编号换算过来，这里有这一步就是错的。
-
-    只留受体那条链：`1iep` 的 `structure.regions` 有 A / B 两段，受体链是 A 时
-    B 段的残基不能进 `residues`（否则页面上会出现一个受体里不存在的残基）。
-    """
-    if not isinstance(payload, dict):
-        return []
-
-    raw_pockets = payload.get("pockets")
-    if not isinstance(raw_pockets, list):
-        return []
-
-    wanted = set(receptor_chains) if receptor_chains else None
-    out: list[dict[str, Any]] = []
-    for rank, item in enumerate(raw_pockets, start=1):
-        if not isinstance(item, dict):
-            continue
-        residues = _prediction_residues(item, wanted)
-        center = _prediction_center(item)
-        pocket: dict[str, Any] = {
-            "id": f"P{rank}",
-            "label": f"预测口袋 {item.get('name') or rank}",
-            "rank": rank,
-            "is_reference": rank == 1,
-            "center": [round(value, 3) for value in center],
-            "radius": radius,
-            "source": "p2rank",
-            "residues": residues,
-            # 预测只给残基编号，画像的壁那一半照实说算不出来，不按编号猜残基名。
-            "profile": build_profile(residues),
-        }
-        score = _as_float(item.get("score"))
-        probability = _as_float(item.get("probability"))
-        if score is not None:
-            pocket["score"] = score
-        if probability is not None:
-            pocket["probability"] = probability
-        out.append(pocket)
-    return out
-
-
-def _prediction_residues(item: dict[str, Any], wanted: set[str] | None) -> list[dict[str, Any]]:
-    """把 `["A_246", "A_248", …]` 分成 `{chain, resseq, resname, min_distance?}`。
-
-    预测给的是 PDB 作者编号（`A_360`），**没有 `min_distance`**——那不是几何量，
-    是结构里的原子距离，prankweb 不提供。所以这里的残基条目**不带那个字段**，
-    前端按缺失降级（这是「没有来源就留空」的一个具体例子）。
-
-    `resname` 也不在 prankweb 的结果里。位置保留一个空串，不编一个三字母代号——
-    编出来的残基名看上去和真的一样，而页面上没有任何东西能暴露它是编的。
-    """
-    out: list[dict[str, Any]] = []
-    for token in item.get("residues") or []:
-        if not isinstance(token, str) or "_" not in token:
-            continue
-        chain, _, number = token.rpartition("_")
-        if wanted is not None and chain not in wanted:
-            continue
-        entry: dict[str, Any] = {"chain": chain}
-        entry["resseq"] = int(number) if number.isdigit() else number
-        out.append(entry)
-    return out
-
-
-def _prediction_center(item: dict[str, Any]) -> tuple[float, float, float]:
-    center = item.get("center")
-    if isinstance(center, (list, tuple)) and len(center) >= 3:
-        values = [_as_float(v) for v in center[:3]]
-        if all(v is not None for v in values):
-            return (values[0], values[1], values[2])  # type: ignore[return-value]
-    return (0.0, 0.0, 0.0)
-
-
-def _as_float(value: Any) -> float | None:
-    """prankweb 把数字写成**字符串**（`"39.46"`），要转一手。转不了给 None，不猜。"""
-    if value is None:
-        return None
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-# ---------------------------------------------------------------------------
 # 工具：口袋集与单个口袋
 #
 # 上面那几段只在 `write_run` 里跑，模型在对接**之前**看不到口袋；而
@@ -1092,9 +953,9 @@ MAX_POCKET_RADIUS = 8.0
 MAX_POCKETS_SHOWN = 5
 MAX_POCKETS_LISTED = 20
 
-# 层的优先级只影响**排序**，不改变来源判定。结构自带的配体最可信，预测最次。
-LAYER_PRIORITY = {"ligand": 0, "complex": 1, "prior": 2, "predicted": 3}
-LAYER_SOURCE = {"ligand": "ligand", "complex": "complex", "prior": "prior", "predicted": "p2rank"}
+# 层的优先级只影响**排序**，不改变来源判定。结构自带的配体最可信，先验清单次之。
+LAYER_PRIORITY = {"ligand": 0, "complex": 1, "prior": 2}
+LAYER_SOURCE = {"ligand": "ligand", "complex": "complex", "prior": "prior"}
 KNOWN_LAYERS = tuple(LAYER_PRIORITY)
 
 
@@ -1273,12 +1134,12 @@ def _structure_bundle(
 def bundle_from_set(entry: Any) -> PocketBundle:
     """读一份已经算好的口袋集（`detect_pockets` 的产物），交给 `write_run` 写网页。
 
-    `detect_pockets` 能一次叠四路来源，但它不写运行目录；`write_run` 能写网页，原先
+    `detect_pockets` 能一次叠多路来源，但它不写运行目录；`write_run` 能写网页，原先
     一次只取一路。这一层把两件事接上：**口袋集的每一条都带着 layer 与画像**，
     网页那边已经能逐条渲染，缺的只是有人把这份清单递过去。
 
-    `origin` 按层归并成既有三档（`complex` / `predicted` / `none`）——网页的措辞表
-    只认这三档，多一档会让它退回显示原始字符串。
+    `origin` 按层归并成既有两档（`complex` / `none`）——网页的措辞表
+    只认这两档，多一档会让它退回显示原始字符串。
     """
     path = Path(str(getattr(entry, "path", "") or ""))
     try:
@@ -1291,7 +1152,7 @@ def bundle_from_set(entry: Any) -> PocketBundle:
     if not pockets:
         raise ToolError(
             f"{entry.handle} 里一处口袋都没有。重新跑一次 detect_pockets，"
-            "或用 write_run 自己的来源参数（uniprot / candidates / pdb_id）。"
+            "或用 write_run 自己的来源参数（uniprot / candidates）。"
         )
     layers = sorted(
         {str(item.get("layer") or "") for item in pockets if item.get("layer")},
@@ -1299,8 +1160,6 @@ def bundle_from_set(entry: Any) -> PocketBundle:
     )
     if {"ligand", "complex", "prior"} & set(layers):
         origin = "complex"
-    elif "predicted" in layers:
-        origin = "predicted"
     else:
         origin = "none"
     return PocketBundle(
@@ -1313,6 +1172,16 @@ def bundle_from_set(entry: Any) -> PocketBundle:
         total=len(pockets),
         used=len(pockets),
     )
+
+
+def _as_float(value: Any) -> float | None:
+    """数字可能是字符串，转一手；转不了给 None，不猜。"""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _center_of(pocket: dict[str, Any]) -> tuple[float, float, float]:
@@ -1331,11 +1200,10 @@ def _center_of(pocket: dict[str, Any]) -> tuple[float, float, float]:
 def _normalize_pockets(
     pockets: Sequence[dict[str, Any]], *, layer: str, radius: float, padding: float
 ) -> list[dict[str, Any]]:
-    """把四层各自的形状压成同一种。
+    """把三层各自的形状压成同一种。
 
-    四层的字段本来就不同（P0 有 `complexes`、预测有 `score`/`probability`、
-    先验有 `rmsd`），这里只统一**下游真正要读的**那几个：中心、半径、残基、
-    支持度、盒子。其余字段原样带上，不丢也不编。
+    三层的字段本来就不同（P0 有 `complexes`、先验有 `rmsd`），这里只统一**下游
+    真正要读的**那几个：中心、半径、残基、支持度、盒子。其余字段原样带上，不丢也不编。
     """
     out: list[dict[str, Any]] = []
     size = round(2.0 * (radius + padding), 3)
@@ -1369,7 +1237,7 @@ def _normalize_pockets(
                 "pdb_ids": pdb_ids,
                 "ligands": ligands,
             },
-            # 盒子只由「中心 + 半径 + padding」算：四层里只有结构那一层的残基
+            # 盒子只由「中心 + 半径 + padding」算：各层里只有结构那一层的残基
             # 一定落在受体自己的编号上，其余层的残基编号未必对得上受体，
             # 拿它们的坐标算包围盒会得到一个看着合理、实际圈错位置的盒子。
             "box": {
@@ -1403,7 +1271,7 @@ def _sort_pockets(pockets: list[dict[str, Any]]) -> None:
 def _set_summary(pockets: Sequence[dict[str, Any]]) -> str:
     layers = {str(pocket.get("layer") or "") for pocket in pockets}
     labels = "、".join(
-        {"ligand": "共晶配体", "complex": "复合物", "prior": "先验", "predicted": "预测"}[layer]
+        {"ligand": "共晶配体", "complex": "复合物", "prior": "先验"}[layer]
         for layer in sorted(layers, key=lambda name: LAYER_PRIORITY.get(name, 9))
         if layer in LAYER_PRIORITY
     )
@@ -1496,7 +1364,7 @@ class DetectPocketsTool(Tool):
         name="detect_pockets",
         description=(
             "这个受体上有哪些结合口袋，各自长什么样？\n"
-            "输入：receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物、p2rank 的顺序取第一个非空的，也可写 ligand,complex 叠加。\n"
+            "输入：receptor 必填；sources 选来源，auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的，也可写 ligand,complex 叠加。\n"
             "输出：口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。\n"
             "边界：不接受模型传的坐标；脂质、磷脂与去垢剂先剔掉并报数；空集不是失败，会分清「确实没有」与「没查成」；画像里没有分数。"
         ),
@@ -1524,7 +1392,7 @@ class DetectPocketsTool(Tool):
                 "sources": {
                     "type": "string",
                     "description": (
-                        "来源，逗号分隔：auto / ligand / complex / prior / predicted。"
+                        "来源，逗号分隔：auto / ligand / complex / prior。"
                         "auto 只取第一个非空的来源"
                     ),
                 },
@@ -1535,10 +1403,6 @@ class DetectPocketsTool(Tool):
                 "candidates": {
                     "type": "string",
                     "description": "先验清单：PDB 编号，逗号或空格分隔（如 \"1M17,2ITY\"）",
-                },
-                "pdb_id": {
-                    "type": "string",
-                    "description": "预测来源用的 PDB 编号；不给时沿血缘找，再没有就不走预测",
                 },
                 "limit": {
                     "type": "integer",
@@ -1588,13 +1452,7 @@ class DetectPocketsTool(Tool):
         sources_raw = str(arguments.get("sources") or "auto").strip().lower()
         uniprot = str(arguments.get("uniprot") or "").strip()
         candidates = _split_tokens(arguments.get("candidates"))
-        pdb_id_raw = str(arguments.get("pdb_id") or "").strip()
         pdb_id = _inherited_meta(ledger, entry, "pdb_id")
-        if pdb_id_raw:
-            try:
-                pdb_id = structure.normalize_pdb_id(pdb_id_raw)
-            except ValueError as error:
-                return ToolResult(output=str(error), failed=True)
         if pdb_id:
             try:
                 pdb_id = structure.normalize_pdb_id(pdb_id)
@@ -1607,8 +1465,6 @@ class DetectPocketsTool(Tool):
                 plan.append("prior")
             if uniprot:
                 plan.append("complex")
-            if pdb_id:
-                plan.append("predicted")
             auto = True
         else:
             plan = [token.lower() for token in _split_tokens(sources_raw)]
@@ -1686,8 +1542,7 @@ class DetectPocketsTool(Tool):
                 output=(
                     "没有算出口袋。\n"
                     + "\n".join(f"  · {note}" for note in notes if note)
-                    + "\n要给复合物来源就补 uniprot，要给先验来源就补 candidates，"
-                    "要给预测来源就补 pdb_id。"
+                    + "\n要给复合物来源就补 uniprot，要给先验来源就补 candidates。"
                 ),
                 meta={"count": 0, "layers": plan},
             )
@@ -1873,19 +1728,6 @@ class DetectPocketsTool(Tool):
                     f"{item.pdb_id}（{item.state}）" for item in rejected[:5]
                 )
             return bundle
-
-        if layer == "predicted":
-            if not pdb_id:
-                return ToolResult(
-                    output=(
-                        "要走预测来源就得给 pdb_id（或让受体自己带着编号）。"
-                        "预测只在前几层都为空时才有意义——有实验事实时不该用预测。"
-                    ),
-                    failed=True,
-                )
-            return p2rank_pockets(
-                pdb_id=pdb_id, receptor_chains=chains, radius=radius
-            )
 
         return ToolResult(output=f"不认识的来源：{layer}", failed=True)
 

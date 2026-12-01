@@ -526,12 +526,12 @@ agent 的引用必须存在（用户写入可以不存在，标 `unverified` 排
 
 内核文件工具五个：`bash` / `read` / `write` / `patch` / `grep`，外加 `read_turn`
 （按 `step N` 取回一步原文，默认不含思考过程，一次最多 4,000 token）。
-领域工具里有八个模块（`complexes` / `prankweb` / `align` / `chemistry` / `pdbtext` / `http` /
+领域工具里有七个模块（`complexes` / `align` / `chemistry` / `pdbtext` / `http` /
 `products` / `preprocess`）是库层，不登记工具。
 
 ### 5.4 口袋
 
-口袋来源四层叠合：共晶配体 → 复合物 → p2rank 预测 → 先验叠合。四层在聚簇之前都先剔掉脂质与
+口袋来源三层叠合：共晶配体 → 复合物 → 先验叠合。各层在聚簇之前都先剔掉脂质与
 去垢剂（`preprocess.screen_lipids`）：碳数 ≥ 8、极性原子（N/O/S）≤ 2 或含磷、重原子 ≥ 16、
 包围盒最长边 ≥ 16 埃，四条全中才算。最后那条是类固醇药物与膜成分的分界（睾酮、地塞米松四个
 并环只有 11–13 埃）。

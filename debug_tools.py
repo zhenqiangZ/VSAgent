@@ -484,7 +484,7 @@ def _tool_modules() -> list[tuple[str, list[Tool]]]:
 
     模块名不写成一串常量：新加一个领域模块时，只要它在 `domain/__init__.py` 的 `__all__`
     里，这里自动就能看到它。没有 `domain_tools()` 的辅助模块（http / chemistry /
-    pdbtext / complexes / prankweb / products）自然被跳过。
+    pdbtext / complexes / products）自然被跳过。
 
     顺序也是**全跑时的顺序**，`__all__` 里就是依赖顺序。
     """

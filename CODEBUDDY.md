@@ -485,9 +485,9 @@ graph TD
   会把河豚毒素（9SR，3 套）挤到折叠行里。配体常用名来自 REST 的
   `rcsb_chem_comp_synonyms`——`chem_comp.name` 常常是一长串系统命名，
   「Tetrodotoxin」不在里面。它不下载坐标、不算口袋、不核对序列。
-- 不登记工具的模块（`complexes` / `prankweb` / `align` / `chemistry` / `pdbtext` / `http` / `products` / `preprocess`）
-  是库层，被 `WriteRunTool` 之类调用。口袋来源因此是四层叠合：共晶配体 → 复合物 → p2rank 预测 → 先验叠合。
-  四层在聚簇之前都先剔掉脂质与去垢剂（`preprocess.screen_lipids`）：碳数 ≥ 8、极性原子
+- 不登记工具的模块（`complexes` / `align` / `chemistry` / `pdbtext` / `http` / `products` / `preprocess`）
+  是库层，被 `WriteRunTool` 之类调用。口袋来源因此是三层叠合：共晶配体 → 复合物 → 先验叠合。
+  各层在聚簇之前都先剔掉脂质与去垢剂（`preprocess.screen_lipids`）：碳数 ≥ 8、极性原子
   （N/O/S）≤ 2 或含磷、重原子 ≥ 16、包围盒最长边 ≥ 16 埃，四条全中才算；最后那条是
   类固醇药物与膜成分的分界（睾酮、地塞米松四个并环只有 11–13 埃）。它**不进
   `screen_ligands`**——那个函数同时决定 `clean_structure` 留哪些杂原子，准备后的受体

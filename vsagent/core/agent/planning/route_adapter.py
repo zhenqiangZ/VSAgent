@@ -39,6 +39,7 @@ from vsagent.core.agent.planning.task_compiler import CompileError, TaskCompiler
 from vsagent.core.agent.planning.task_context import TaskContextResolver
 from vsagent.core.agent.roles.contracts import AgentPlan, IntentSpec, TaskSpec
 from vsagent.core.route_config import DEFAULT_MODE, MODES
+from vsagent.core.text import one_line as _clip
 
 SUBGOAL_LIMIT = 6
 WARNING_LIMIT = 4
@@ -60,12 +61,6 @@ def _merge_rows(
         seen.add(key)
         out.append(dict(row))
     return tuple(out)
-
-
-def _clip(text: str, limit: int) -> str:
-    """压成一行再截断：折叠块的正文按行排，换行会把一条要求拆成两行。"""
-    flat = " ".join(str(text).split())
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 class RouteAdapter:

@@ -118,6 +118,14 @@ MAX_BATCH_DELETE = 50
 FOLDER_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 """文件夹编号的形状。它只用来在 `labels.json` 里指认，不进路径。"""
 
+CORPUS_WRITE_LOCK = threading.Lock()
+"""语料的组织数据只有一份文件，读改写要串行。
+
+网页服务是多线程的：两个请求同时「读到旧内容、改一处、整份写回」时，后写
+的那一份会把先写的那一份盖掉；同名上传还会两边都拿到同一个可用名字，后一个
+覆盖前一个，两边都回成功。上传只在落文件那一段持锁，读请求体不占锁。
+"""
+
 LEDGER_DIRECTORY = "ledgers"
 """登记表快照所在目录，与 `ledger.ledger_root()` 同一个名字。"""
 
@@ -221,6 +229,10 @@ def load_manager(state_path: Path) -> SessionManager:
 
 
 def _load_manager_locked(state_path: Path) -> SessionManager:
+    # 还没有状态文件（新装的机器先开网页）：回一份空表，别等到 1.5 秒上限
+    # 再报错。桌面端第一次写盘之前一直是这个状态。
+    if not state_path.exists():
+        return SessionManager(state_path)
     deadline = time.monotonic() + READ_DEADLINE
     last_signature: tuple[int, int, int, int] | None = None
     settled_at = time.monotonic()
@@ -809,8 +821,9 @@ def _library_upload(request: "WebHandler", _rest: str) -> dict:
         except HttpError as error:
             saved.append({"name": filename, "saved": False, "reason": str(error)})
             continue
-        target = _unique_path(inbox, name)
-        corpus.atomic_write_bytes(target, data)
+        with CORPUS_WRITE_LOCK:
+            target = _unique_path(inbox, name)
+            corpus.atomic_write_bytes(target, data)
         saved.append({"name": target.name, "saved": True, "bytes": len(data)})
 
     accepted = [item for item in saved if item["saved"]]
@@ -1126,6 +1139,16 @@ def _trash_target(trash: Path, kind: str, source_id: str) -> Path:
 def _library_labels(request: "WebHandler", rest: str) -> dict:
     """`<kind>:<id>/labels`：写标签、收藏、文件夹。
 
+    持锁跑完整段读改写：两个请求各读到旧内容再各写回，后写的那一份会把
+    先写的那一份改掉的那一项抹掉。
+    """
+    with CORPUS_WRITE_LOCK:
+        return _library_labels_locked(request, rest)
+
+
+def _library_labels_locked(request: "WebHandler", rest: str) -> dict:
+    """`<kind>:<id>/labels`：写标签、收藏、文件夹。
+
     **只写 `labels.json`**。这三样都是组织数据，与索引无关：写完之后版本号不变，
     也不需要重新切块。`display_title` 原样保留，改名与标签共用一份文件。
     """
@@ -1234,6 +1257,16 @@ def _library_folders(request: "WebHandler", _rest: str) -> dict:
 
 
 def _library_folder_create(request: "WebHandler", _rest: str) -> dict:
+    """`POST /api/library/folders`：新建一个文件夹。
+
+    持锁跑完整段读改写：两个请求同时建文件夹时，各自读到的旧清单都一样，
+    会算出同一个 `folder-N`，最后只剩一个。
+    """
+    with CORPUS_WRITE_LOCK:
+        return _library_folder_create_locked(request, _rest)
+
+
+def _library_folder_create_locked(request: "WebHandler", _rest: str) -> dict:
     """`POST /api/library/folders`：新建一个文件夹。
 
     编号可以由调用方给（`research` 这种），不给就按顺序生成 `folder-1`。

@@ -1840,6 +1840,9 @@ def _vector(raw: str, *, label: str) -> tuple[float, float, float]:
             values.append(float(part))
         except ValueError:
             raise ToolError(f"{label} 里的 {part!r} 不是数字") from None
+    # NaN 与任何数比较都是假，后面的范围检查挡不住它。
+    if not all(math.isfinite(value) for value in values):
+        raise ToolError(f"{label} 里有 NaN 或无穷大：{raw!r}")
     return (values[0], values[1], values[2])
 
 

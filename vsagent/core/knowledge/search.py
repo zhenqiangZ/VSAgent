@@ -47,7 +47,11 @@ def search(query: KnowledgeQuery, *, root: Path | None = None) -> SearchResult:
     if mode not in SEARCH_MODES:
         raise ValueError(f"未知的检索模式：{mode!r}；可用 {'、'.join(SEARCH_MODES)}")
 
-    conn = index.connect(root)
+    # 只读打开：检索不该建库、建表或等入库那把写锁。库还没建时返回空结果，
+    # 页面上是「没有命中」，与「索引是空的」在诊断读数上一致。
+    conn = index.open_readonly(root)
+    if conn is None:
+        return SearchResult(reason="empty")
     try:
         config = corpus_config.load(root.parent if root is not None else None)
         channels: dict[str, list[int]] = {}

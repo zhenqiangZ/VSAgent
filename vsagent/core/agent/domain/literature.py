@@ -154,6 +154,10 @@ def esearch(
     }
     try:
         payload = http.get_json(ESEARCH_URL, params, timeout=timeout)
+    except http.RetryableToolError:
+        # 瞬时故障按可重试往外传，内核会再试一次；包成 LiteratureError
+        # 就等于把「网络抖了一下」判成「这一次搜不成」。
+        raise
     except Exception as error:  # 4xx / 5xx / 连不上都归为「这次没搜成」
         raise LiteratureError(f"PubMed 检索没成：{error}") from error
 
@@ -184,6 +188,8 @@ def fetch_details(
     params = {"db": "pubmed", "id": ",".join(wanted), "retmode": "xml"}
     try:
         text = http.get_text(EFETCH_URL, params, timeout=timeout)
+    except http.RetryableToolError:
+        raise
     except Exception as error:
         raise LiteratureError(f"PubMed 详情没取到：{error}") from error
 
@@ -569,6 +575,8 @@ def search_europepmc(
         params["sort"] = order
     try:
         payload = http.get_json(EUROPEPMC_SEARCH_URL, params, timeout=timeout)
+    except http.RetryableToolError:
+        raise
     except Exception as error:  # 4xx / 5xx / 连不上都算「这次没搜成」
         raise LiteratureError(f"Europe PMC 检索没成：{error}") from error
 
@@ -619,6 +627,8 @@ def _resolve_article(article: str, *, timeout: float = http.DEFAULT_TIMEOUT) -> 
             {"query": query, "format": "json", "resultType": "lite", "pageSize": "1"},
             timeout=timeout,
         )
+    except http.RetryableToolError:
+        raise
     except Exception as error:
         raise LiteratureError(f"查 {text} 的条目没成：{error}") from error
 

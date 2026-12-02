@@ -220,6 +220,14 @@ class AgentScheduler:
                 break
 
             finished = await host.wait(list(live), self.poll)
+            # 任务可能在 wait 之前就结束了，或者被删除时移出了任务表：这两种
+            # 都不会出现在返回值里。只按返回值结算的话，live 永不减少，这一轮
+            # 就再也走不出去。按会话自己的状态补一次，仍在跑的不受影响。
+            for session_id, (_task, session) in list(live.items()):
+                if session_id in finished:
+                    continue
+                if str(getattr(session, "status", "")) != "running":
+                    finished.append(session_id)
             for session_id in finished:
                 entry = live.pop(session_id, None)
                 if entry is None:

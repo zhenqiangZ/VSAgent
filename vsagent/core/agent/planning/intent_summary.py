@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from vsagent.core.agent.roles.contracts import AgentPlan, IntentSpec, TaskSpec
 from vsagent.core.agent.roles.prompt import estimate_tokens
+from vsagent.core.text import one_line as _clip
 
 BLOCK_LIMIT = 500
 """整块的上限，按 `estimate_tokens` 算。三角色、三交付物的一轮约 260。"""
@@ -59,12 +60,6 @@ DROP_ORDER: tuple[str, ...] = (
     "exclusions",
 )
 """超长时按这个顺序整行丢弃。越靠前越先丢，越不重要的越先走。"""
-
-
-def _clip(text: str, limit: int) -> str:
-    """压成一行再截断。换行会把一条要求分成两行，读起来像两件事。"""
-    flat = " ".join(str(text).split())
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 def _mode_word(mode: str) -> str:

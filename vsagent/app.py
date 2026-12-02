@@ -167,9 +167,25 @@ class VSAgentApp(App[None]):
         self.keybind_manager = KeybindManager(self.command_registry)
         self.event_bus = EventBus()
         trace_directory = log_directory or log_directory_for(self.session_manager.state_path)
+
+        def trace_file_id(session_id: str) -> str:
+            """日志落到事件所属的根会话。
+
+            子 agent 的步骤跟着根会话走；事件没带编号，或者会话已经被删掉时，
+            退回界面上当前这一个。切换会话不再改变已有事件的归属。
+            """
+            session = self.session_manager.sessions.get(session_id)
+            if session is None:
+                session = self.session_manager.sessions.get(
+                    self.session_manager.current_session_id
+                )
+            if session is not None:
+                return session.family_id
+            return self.session_manager.current_session_id or "unknown"
+
         self.trace = TraceWriter(
             self.event_bus,
-            lambda: self.session_manager.current_session_id,
+            trace_file_id,
             trace_directory,
         )
         self._policy = policy
@@ -1089,6 +1105,12 @@ class VSAgentApp(App[None]):
             return
         self._removed_message = session.messages.pop()
         self._removed_session_id = session.id
+        # 压缩与摘要都按下标记住「前面这些不再发」。撤回之后新消息的下标
+        # 会落在旧切点之前，被当成已经压过的内容——模型看不到它，却照样
+        # 作答。两个位置一起夹回当前条数。
+        limit = len(session.messages)
+        session.compact_upto = min(session.compact_upto, limit)
+        session.summary_upto = min(session.summary_upto, limit)
         # 事件是按下标覆盖消息的，删掉一条之后覆盖范围可能越界。
         # 这里立刻裁一次，别等装配时才发现事件指向了一条不存在的消息。
         session.sanitize_events()
@@ -1326,7 +1348,11 @@ class VSAgentApp(App[None]):
             return False
         for sid in doomed:
             self.host.forget(sid)
-        self.host.drop_family(family)
+        # 家族缓存只在删掉根会话时清。删子 agent 时家族编号仍是根会话那个，
+        # 而根会话的循环层还握着同一份登记表：清掉之后再取会从磁盘建第二份，
+        # 两份各自从同一份快照发号，后保存的把前一份整份盖掉。
+        if session.id == family:
+            self.host.drop_family(family)
         self.save_state()
         if was_current:
             self.refresh_chat()

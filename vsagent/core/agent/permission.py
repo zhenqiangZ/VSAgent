@@ -134,6 +134,15 @@ _ABSOLUTE_PATH = re.compile(
 # 不剔的话每一条命令都会被判成越界。
 _URL = re.compile(r"\b[a-zA-Z][a-zA-Z0-9+.\-]*://\S+")
 
+# 密钥文件的名字。模型读到自己那份 config 时不需要用户点头：`~/.vsagent`
+# 整个目录在放行前缀里，仓根的 `.env` 也在工作目录内。读到之后内容会进
+# 会话记录与状态文件，再随下一次请求发出去，所以这几样单独拦一道。
+_SENSITIVE_NAMES = re.compile(
+    r"(?<![\w.\-])"
+    r"(connection\.toml|state\.toml|\.env|id_rsa|id_ed25519|\.netrc)"
+    r"(?![\w.\-])"
+)
+
 # 判「在工作目录之外」时要放过的前缀。
 #
 # 这些是「本来就不属于用户工程」的位置：临时目录、系统目录、程序自己的
@@ -181,6 +190,32 @@ def _escape_prefixes() -> list[Path]:
         except (OSError, ValueError):
             continue
     return out
+
+
+def _argument_texts(value: object) -> list[str]:
+    """把参数里的字符串摊平，供密钥文件名扫描用。"""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        found: list[str] = []
+        for item in value.values():
+            found.extend(_argument_texts(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        found = []
+        for item in value:
+            found.extend(_argument_texts(item))
+        return found
+    return []
+
+
+def sensitive_name(arguments: dict[str, object]) -> str:
+    """参数里提到的密钥文件名，没有时返回空串。"""
+    for text in _argument_texts(arguments):
+        matched = _SENSITIVE_NAMES.search(text)
+        if matched is not None:
+            return matched.group(1)
+    return ""
 
 
 def paths_outside(command_or_path: str, root: Path) -> list[str]:
@@ -376,6 +411,12 @@ class PermissionPolicy:
             hit = _first(self.user_rules, verdict, name, value)
             if hit is not None:
                 return PermissionDecision(hit.verdict, rule=hit.describe())
+        secret = sensitive_name(arguments)
+        if secret:
+            return PermissionDecision(
+                Verdict.ASK,
+                reason=f"这一步会读写密钥文件：{secret}",
+            )
         if name in self.default_ask:
             return PermissionDecision(Verdict.ASK, reason=f"{name} 会改动文件或运行命令")
         return PermissionDecision(Verdict.ALLOW)

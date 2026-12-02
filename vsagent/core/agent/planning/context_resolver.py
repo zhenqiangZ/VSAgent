@@ -18,6 +18,7 @@ from typing import Any, Iterable
 
 from vsagent.core.agent.planning.task_context import context_line
 from vsagent.core.agent.roles.contracts import TaskSpec
+from vsagent.core.text import one_line as _clip
 from vsagent.core.models import PartType
 
 TASK_LIMIT = 500
@@ -179,13 +180,6 @@ def _recent(session: Any, rows: list[Any]) -> str:
         if len(hits) >= 5:
             break
     return "、".join(item for item in hits if item)
-
-
-def _clip(text: str, limit: int) -> str:
-    body = " ".join(str(text).split())
-    if len(body) <= limit:
-        return body
-    return body[: limit - 1] + "…"
 
 
 def refs_for(entries: Iterable[Any]) -> frozenset[str]:

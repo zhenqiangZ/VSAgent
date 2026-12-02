@@ -29,6 +29,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # (名字, 相对路径)。顺序有意义：先跑覆盖面最大的两条，再跑窄判据。
+#
+# 网页界面那条（`tools/check_web_ui.js`）要 playwright，不在默认列表里：
+# 没装它的机器上，一条装不上依赖的判据会让整条命令停在半路。网页接口这条
+# 是纯 Python，跟内核判据一样随手能跑，放在这里。
 JUDGES: tuple[tuple[str, str], ...] = (
     ("agent", "tests/test_agent.py"),
     ("smoke", "tests/test_smoke.py"),
@@ -37,6 +41,7 @@ JUDGES: tuple[tuple[str, str], ...] = (
     ("descriptions", "tools/check_tool_descriptions.py"),
     ("toolsdoc", "tools/check_tools_doc.py"),
     ("prefix", "tools/check_prefix.py"),
+    ("webapi", "tools/check_web_api.py"),
     ("style", "tools/check_style.py"),
     ("repo", "tools/check_repo.py"),
 )

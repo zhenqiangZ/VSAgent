@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -146,9 +147,14 @@ def _vector(raw: str, *, label: str) -> tuple[float, float, float]:
     if len(items) != 3:
         raise ToolError(f"{label} 需要三个数（x, y, z），收到的是 {raw!r}")
     try:
-        return (float(items[0]), float(items[1]), float(items[2]))
+        values = (float(items[0]), float(items[1]), float(items[2]))
     except ValueError:
         raise ToolError(f"{label} 里的分量不是数字：{raw!r}") from None
+    # `float("nan")` 与 `float("inf")` 都能通过上面的转换，写进盒子之后要到
+    # 对接那一步才报错，用户会以为准备是成功的。
+    if not all(math.isfinite(value) for value in values):
+        raise ToolError(f"{label} 里有 NaN 或无穷大：{raw!r}")
+    return values
 
 
 def _relative(path: Path) -> str:
@@ -968,8 +974,13 @@ def _read_pocket_box(
         size_values = tuple(float(value) for value in size)
     except (TypeError, ValueError):
         raise ValueError(f"{label} 的 box 里有非数字") from None
-    if any(value <= 0 for value in size_values):
-        raise ValueError(f"{label} 的 box.size 有非正数")
+    # NaN 与任何数比较都是假，`<= 0` 挡不住它；写进 box.txt 之后对接才报错。
+    if not all(
+        math.isfinite(value) for value in (*center_values, *size_values)
+    ):
+        raise ValueError(f"{label} 的 box 里有 NaN 或无穷大")
+    if any(value <= 0 or value > 126 for value in size_values):
+        raise ValueError(f"{label} 的 box.size 要在 0 到 126 之间")
     return (
         (center_values[0], center_values[1], center_values[2]),
         (size_values[0], size_values[1], size_values[2]),

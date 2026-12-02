@@ -33,6 +33,18 @@ READ_LIMIT = 2000
 GREP_LIMIT = 200
 GREP_FILE_LIMIT = 40
 
+# 单次读取与单文件扫描的大小上限。
+#
+# 模型给的路径不可信：`read` 原先不管 offset/limit，先把整份文件读进内存；
+# 指向几 GB 的文件或设备节点的符号链接时，程序在给出「太大」之前就先把内存
+# 吃完了。`grep` 一样，一次扫整棵目录时每个文件都全文读。超过上限就跳过，
+# 让模型换一条更窄的路径。
+MAX_READ_BYTES = 16 * 1024 * 1024
+MAX_SCAN_BYTES = 4 * 1024 * 1024
+# 行差异统计的比较格子数上限。超过就按整段替换计数：几千行全变的文件
+# 上做平方级比较会把界面占住好几秒，而那个数字只是一个提示。
+MAX_LCS_CELLS = 400_000
+
 # bash 一次调用返回给模型的字符上限，以及超限时头尾各留多少。
 #
 # `read` 有 offset/limit、`grep` 有条数上限，只有 bash 原样全给。实测一个
@@ -116,6 +128,8 @@ def change_counts(old: str, new: str) -> tuple[int, int]:
         return len(right), 0
     if not right:
         return 0, len(left)
+    if len(left) * len(right) > MAX_LCS_CELLS:
+        return len(right), len(left)
     common = _lcs_length(left, right)
     return len(right) - common, len(left) - common
 
@@ -869,6 +883,21 @@ class ReadTool(Tool):
         if path.is_dir():
             log_read(path, purpose="tool.read", ok=False, detail="是目录")
             return ToolResult(output=f"{path} 是目录，读它需要给出具体的文件名", failed=True)
+        if not path.is_file():
+            # 设备节点与管道会一直读下去，读之前先确认是普通文件。
+            log_read(path, purpose="tool.read", ok=False, detail="不是普通文件")
+            return ToolResult(output=f"{path} 不是普通文件，读不出来", failed=True)
+        size = path.stat().st_size
+        if size > MAX_READ_BYTES:
+            log_read(path, purpose="tool.read", ok=False, size=size, detail="超过读取上限")
+            return ToolResult(
+                output=(
+                    f"{path} 有 {size / 1024 / 1024:.1f} MB，超过 "
+                    f"{MAX_READ_BYTES // 1024 // 1024} MB 上限；"
+                    "先用 grep 定位，或换一个更小的文件"
+                ),
+                failed=True,
+            )
         offset = arguments.get("offset")
         if offset is None:
             offset = 1
@@ -1110,23 +1139,9 @@ class GrepTool(Tool):
         if glob is not None and (not isinstance(glob, str) or not glob.strip()):
             raise ToolError("参数 glob 应当是非空的字符串")
         files = [root] if root.is_file() else self._walk(root, glob)
-        matches: list[str] = []
-        hit_files = 0
-        scanned = 0
-        truncated = False
-        for path in files:
-            if len(matches) >= self.limit:
-                truncated = True
-                break
-            scanned += 1
-            found = self._scan(path, matcher)
-            if not found:
-                continue
-            hit_files += 1
-            if hit_files > self.file_limit:
-                truncated = True
-                break
-            matches.extend(found[: self.limit - len(matches)])
+        matches, hit_files, scanned, truncated = await asyncio.to_thread(
+            self._collect, files, matcher
+        )
         # 一次 grep 会读很多文件，逐个记会把日志淹掉；这里只记一条汇总，
         # 看得到「搜了哪儿、扫了几个、命中几个」就够判断读取有没有发生。
         log_read(
@@ -1156,11 +1171,40 @@ class GrepTool(Tool):
             if path.is_file() and not _skip_path(path, root)
         ]
 
+    def _collect(
+        self, files: list[Path], matcher: re.Pattern[str]
+    ) -> tuple[list[str], int, int, bool]:
+        """扫完这批文件，返回命中行、命中文件数、扫描文件数、是否截断。
+
+        整段放进后台线程：几十上百个文件全文读进内存再匹配，占着界面线程
+        会把它卡住，而按中断要等这段同步代码跑完才送得进来。
+        """
+        matches: list[str] = []
+        hit_files = 0
+        scanned = 0
+        truncated = False
+        for path in files:
+            if len(matches) >= self.limit:
+                truncated = True
+                break
+            scanned += 1
+            found = self._scan(path, matcher)
+            if not found:
+                continue
+            hit_files += 1
+            if hit_files > self.file_limit:
+                truncated = True
+                break
+            matches.extend(found[: self.limit - len(matches)])
+        return matches, hit_files, scanned, truncated
+
     def _scan(self, path: Path, matcher: re.Pattern[str]) -> list[str]:
         """扫一个文件，给出 `路径:行号:内容` 形式的命中行。"""
         try:
+            if path.stat().st_size > MAX_SCAN_BYTES:
+                return []
             text = path.read_text(encoding="utf-8")
-        except (UnicodeDecodeError, OSError):
+        except (OSError, UnicodeDecodeError):
             return []
         found: list[str] = []
         for number, line in enumerate(text.split("\n"), start=1):

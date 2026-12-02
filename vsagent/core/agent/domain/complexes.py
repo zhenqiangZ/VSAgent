@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ..tools import RetryableToolError, ToolError
-from . import http, rsearch
+from . import http, rsearch, structure
 
 __all__ = [
     "ComplexEntry",
@@ -256,6 +256,12 @@ def download_entry(
     entry_id = (pdb_id or "").strip().upper()
     if not entry_id:
         raise ComplexError("没有条目编号，下载不了")
+    # 编号来自模型：先按四位格式校验，它也参与拼缓存路径与下载网址，
+    # `../x` 这样的写法能把缓存的读和写带到目录之外。
+    try:
+        entry_id = structure.normalize_pdb_id(entry_id)
+    except ValueError as error:
+        raise ComplexError(str(error)) from error
 
     path = rcsb_cache_dir() / f"{entry_id}.pdb"
     if not force:
@@ -274,6 +280,11 @@ def download_entry(
         raise
     except Exception as error:
         raise ComplexError(f"下载 {entry_id} 没成：{error}") from error
+
+    # 代理或登录页会用 200 回一段 HTML：不检查就把网页当成坐标永久缓存，
+    # 这个编号之后每次都被当作「有坐标」再静默剔除。
+    if "ATOM" not in text and "HETATM" not in text:
+        raise ComplexError(f"下载 {entry_id} 拿到的不是坐标文件（没有 ATOM/HETATM 记录）")
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)

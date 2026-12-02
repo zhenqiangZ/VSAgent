@@ -23,3 +23,16 @@ def terms(text: str) -> list[str]:
         else:
             found.extend(cjk[index : index + 2] for index in range(len(cjk) - 1))
     return list(dict.fromkeys(found))
+
+
+def one_line(value: object, limit: int) -> str:
+    """把一段文本压成一行，并截到 limit 个字符（含末尾的省略号）。
+
+    提示词、事件摘要与界面提示都用它：原文里的换行会把一条要求分成两行，
+    读起来像两件事，还白占上下文额度。原先五处各写一份，边界写法已经有
+    一处与其余四处不同。
+    """
+    flat = " ".join(str(value or "").split())
+    if len(flat) <= limit:
+        return flat
+    return flat[: max(limit - 1, 0)] + "…"

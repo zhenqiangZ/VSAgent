@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -25,21 +26,20 @@ class TraceWriter:
     """把事件总线上的每一条事件追加成一行 JSON。
 
     订阅通配事件，循环层新加事件时这一处不用跟着改。
-    日志按会话分开，写到当前会话的那一个：事件负载里只有 id，
-    会话要从外面问，所以这里持有一个取值函数。
-
-    判定结果与钩子结果都走同一条通道，这是日志的主要用途：
-    权限为什么不放行、钩子为什么拦下，看这一份就知道。
+    日志按会话分开，落到**事件所属的根会话**那一份：子 agent 的步骤跟着
+    根会话走，切换界面上的当前会话也不会把后来的行写进别人的文件。
+    事件负载里只有 id，根会话编号要从外面问，所以这里持有一个换算函数。
     """
 
     def __init__(
         self,
         bus: EventBus,
-        session_id: Callable[[], str],
+        file_id: Callable[[str], str],
         directory: Path,
     ) -> None:
         self.bus = bus
-        self.session_id = session_id
+        # 参数是事件里的会话编号（可能为空），返回日志文件名用的根会话编号。
+        self.file_id = file_id
         self.directory = directory
         self._handle: TextIO | None = None
         self._handle_path: Path | None = None
@@ -72,7 +72,7 @@ class TraceWriter:
     def current_path(self) -> Path:
         """当前会话的日志文件路径。取路径的人通常马上要读，先刷一次缓冲。"""
         self._flush()
-        return self.directory / f"{self.session_id()}.jsonl"
+        return self.directory / f"{self.file_id('')}.jsonl"
 
     def _write(self, payload: dict[str, Any]) -> None:
         """把一条事件放进缓冲，按时间或大小刷出去。
@@ -95,7 +95,7 @@ class TraceWriter:
             ensure_ascii=False,
         )
         # 会话换了就先把旧缓冲写完再换句柄，避免把上一条会话的行写进新文件。
-        path = self.directory / f"{self.session_id()}.jsonl"
+        path = self.directory / f"{self.file_id(str(payload.get('session_id') or ''))}.jsonl"
         if self._handle_path is not None and self._handle_path != path:
             self._flush()
         self._open()
@@ -122,11 +122,18 @@ class TraceWriter:
         self._last_flush = time.monotonic()
 
     def _open(self) -> TextIO:
-        """取当前会话的文件句柄，会话换了就换一个。"""
+        """取当前会话的文件句柄，会话换了就换一个。
+
+        以 0600 创建：日志里有工具参数、权限判定原因与失败细节，和状态
+        文件一样只该本用户读到。
+        """
         path = self.current_path()
         if self._handle is None or self._handle_path != path:
             self._close()
-            self._handle = path.open("a", encoding="utf-8")
+            descriptor = os.open(
+                path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600
+            )
+            self._handle = os.fdopen(descriptor, "a", encoding="utf-8")
             self._handle_path = path
         return self._handle
 

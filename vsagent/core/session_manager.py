@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,26 @@ from .models import Session, new_session_id, sync_sequences
 from .paths import config_home
 
 STATE_VERSION = 2
+
+SESSIONS_DIRECTORY = "sessions"
+"""每份会话正文的位置，与索引文件同目录。
+
+索引（`state.toml`）只放全局设置与会话编号。正文按会话分文件之后，一次
+保存只重写改动过的那一份：原先每次都要把全部会话序列化一遍，三十多 MB、
+一千多行，在界面线程里同步做要一秒多。
+"""
+
+SESSION_FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+"""会话编号的形状。它要拼文件名，手工改过的编号不能直接拿来用。"""
+
+_FILE_CACHE_LIMIT = 512
+_FILE_CACHE: dict[Path, tuple[tuple[int, int, int, int], dict[str, Any], str]] = {}
+"""已经解析过的会话正文（数据、指纹），按文件签名复用。
+
+缓存里放的是解析出来的字典，不是会话对象：网页服务与应用跑在同一个进程里，
+共用同一个会话对象会让一边读到另一边正在改的列表。构造对象只要几十毫秒，
+比重新解析 TOML 便宜得多。
+"""
 
 # 侧栏宽度的取值区间。下限保证标题还能认出几个字，上限保证中间那一栏不会被挤没。
 RAIL_MIN, RAIL_MAX = 16, 60
@@ -50,6 +73,28 @@ def width_from(state: dict[str, Any], key: str, default: int, low: int, high: in
 
 
 
+def _digest(body: dict[str, Any]) -> str:
+    """一份会话正文的指纹，用来判断这次保存要不要重写它。
+
+    用 JSON 而不是 TOML 算：同一份内容 TOML 要 1.1 秒、JSON 只要 0.12 秒，
+    而这里只需要「变没变」，格式无所谓。TOML 只写给真正变过的那几份。
+    """
+    text = json.dumps(body, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def _remember_file(
+    path: Path,
+    signature: tuple[int, int, int, int],
+    data: dict[str, Any],
+    digest: str,
+) -> None:
+    """记下一份刚解析过的会话正文。超量时丢掉最早记下的那一份。"""
+    if path not in _FILE_CACHE and len(_FILE_CACHE) >= _FILE_CACHE_LIMIT:
+        _FILE_CACHE.pop(next(iter(_FILE_CACHE)))
+    _FILE_CACHE[path] = (signature, data, digest)
+
+
 class SessionManager:
     """管理会话的创建、切换与持久化。"""
 
@@ -64,6 +109,10 @@ class SessionManager:
         # 聊天界面两栏的宽度由用户拖动分栏界线决定，启动时按状态文件里那一份摆回来。
         self.rail_width: int = 30
         self.side_width: int = 30
+        # 上次写出去的正文，按会话编号记。内容一样就跳过：一次保存只动
+        # 改动过的那几份，不再把全部历史重写一遍。
+        self._written: dict[str, str] = {}
+        self._written_base: Path | None = None
 
     @property
     def current(self) -> Session:
@@ -189,8 +238,8 @@ class SessionManager:
         session.touch()
         return True
 
-    def to_state(self) -> dict[str, Any]:
-        """把全部状态整理为可写入 TOML 的字典。"""
+    def _globals(self) -> dict[str, Any]:
+        """索引文件里的全局部分：窗口设置与当前会话，不含会话正文。"""
         return {
             "version": STATE_VERSION,
             "theme": self.theme,
@@ -200,19 +249,49 @@ class SessionManager:
             "show_thinking": self.show_thinking,
             "rail_width": self.rail_width,
             "side_width": self.side_width,
-            "sessions": [session.to_dict() for session in self.list_sessions()],
         }
 
-    def save_to_toml(self, path: str | Path | None = None) -> Path:
-        """把状态写入 TOML 文件，返回写入路径。
+    def _session_path(self, base: Path, session_id: str) -> Path:
+        return base / SESSIONS_DIRECTORY / f"{session_id}.toml"
 
-        先把内容写进同目录下的临时文件，写完再换名到目标位置。读的人按
-        名字打开，要么拿到换名前的旧文件，要么拿到换名后的新文件，中间
-        不会看到写了一半的内容。直接往目标文件里写就做不到这一点：文件
-        先缩到零字节再分段长回来，中间任何时刻去读都是半截内容。
+    def save_to_toml(self, path: str | Path | None = None) -> Path:
+        """把状态写入磁盘，返回索引文件路径。
+
+        索引里只有全局设置与会话编号，每份正文写到 `sessions/<编号>.toml`。
+        只重写内容变过的那几份：原先每次把全部会话序列化一遍，历史越长
+        保存越慢，而这一步是在界面线程里同步做的。
+
+        两份都用原子换名写：读的人要么拿到旧的、要么拿到新的，看不到写
+        了一半的内容。
         """
         target = Path(path) if path else self.state_path
-        atomic.write_text(target, tomli_w.dumps(self.to_state()), newline="")
+        base = target.parent
+        if self._written_base != base:
+            # 换了一个目录写：之前记的「已写过」对这里不成立。
+            self._written.clear()
+            self._written_base = base
+        folder = base / SESSIONS_DIRECTORY
+        entries: list[dict[str, Any]] = []
+        for session in self.list_sessions():
+            body = session.to_dict()
+            if not SESSION_FILE_ID.match(session.id):
+                # 手工改过的编号不能拼文件名：整份放回索引，照旧读得回来。
+                entries.append(body)
+                continue
+            digest = _digest(body)
+            if self._written.get(session.id) != digest:
+                folder.mkdir(parents=True, exist_ok=True)
+                atomic.write_text(
+                    folder / f"{session.id}.toml",
+                    tomli_w.dumps(body),
+                    newline="",
+                    mode=0o600,
+                )
+                self._written[session.id] = digest
+            entries.append({"id": session.id})
+        payload = {**self._globals(), "sessions": entries}
+        # 0600：工具输出里可能带密钥、令牌与绝对路径，这份文件只有本用户该读。
+        atomic.write_text(target, tomli_w.dumps(payload), newline="", mode=0o600)
         return target
 
     def load_from_toml(self, path: str | Path | None = None) -> bool:
@@ -229,19 +308,58 @@ class SessionManager:
             log_read(target, purpose="state.load", ok=False, detail=f"{type(error).__name__}：{error}")
             raise
         log_read(target, purpose="state.load", size=target.stat().st_size)
-        self.load_from_state(state)
+        self.load_from_state(state, base=target.parent)
         return True
 
-    def load_from_state(self, state: dict[str, Any]) -> None:
+    def _session_from(self, raw: Any, base: Path) -> Session | None:
+        """把索引里的一条还原成会话；正文单独存时再读那一份。"""
+        if not isinstance(raw, dict):
+            return None
+        if isinstance(raw.get("messages"), list):
+            # 旧格式：整份会话都在索引里。**不记指纹**：下一次保存必须把它
+            # 写进单独的文件，否则索引里只剩编号、正文又没写出去，会话就
+            # 整份丢了。
+            return Session.from_dict(raw)
+        session_id = str(raw.get("id") or "")
+        if not SESSION_FILE_ID.match(session_id):
+            return None
+        path = self._session_path(base, session_id)
+        try:
+            info = path.stat()
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            # 正文没了：跳过这一条，不编一个空会话出来。
+            return None
+        signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        cached = _FILE_CACHE.get(path)
+        if cached is not None and cached[0] == signature:
+            session = Session.from_dict(cached[1])
+            self._written[session_id] = cached[2]
+            return session
+        data = tomllib.loads(text)
+        session = Session.from_dict(data)
+        digest = _digest(data)
+        _remember_file(path, signature, data, digest)
+        self._written[session_id] = digest
+        return session
+
+    def load_from_state(
+        self, state: dict[str, Any], *, base: Path | None = None
+    ) -> None:
         """按已经解析好的状态字典填充内存。
 
         与 load_from_toml 分开是为了让调用方自己掌握读取那一刻的内容：
         状态文件可能正被写入，调用方读到的字节需要自己校验完整与否，校验
         通过之后直接把这份字典交进来，不必再读一次文件。
         """
+        folder = Path(base) if base is not None else self.state_path.parent
         self.sessions = {}
+        self._written = {}
+        self._written_base = folder
         for raw in state.get("sessions") or []:
-            session = Session.from_dict(raw)
+            session = self._session_from(raw, folder)
+            if session is None:
+                continue
             # 上次退出时还在跑的，进程已经不在了。留着 running 会让右栏显示
             # 一个永远转圈的子 agent，而它其实没有任何任务在跑。
             if session.status == "running":

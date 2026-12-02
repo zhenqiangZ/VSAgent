@@ -966,7 +966,7 @@ def check_trace() -> None:
 
     bus = EventBus()
     current = {"session": "ses_trace_a"}
-    writer = TraceWriter(bus, lambda: current["session"], directory)
+    writer = TraceWriter(bus, lambda _sid: current["session"], directory)
     writer.start()
 
     bus.publish("message.add", {"message_id": "msg_1", "session_id": "ses_trace_a"})
@@ -1010,7 +1010,7 @@ def check_trace() -> None:
     burst_dir = ROOT / ".probe" / "trace_burst"
     shutil.rmtree(burst_dir, ignore_errors=True)
     burst = EventBus()
-    burst_writer = TraceWriter(burst, lambda: "ses_burst", burst_dir)
+    burst_writer = TraceWriter(burst, lambda _sid: "ses_burst", burst_dir)
     burst_writer.start()
     for _ in range(200):
         burst.publish(
@@ -1529,6 +1529,19 @@ def check_permission() -> None:
         judge(plain, "read", {"path": "a.py"}, cancelled=True).verdict is Verdict.DENY,
         "第一级：已中断时一律拒绝",
     )
+    # `~/.vsagent` 在放行前缀里、仓根 `.env` 在工作目录内：这两条都不经越界
+    # 判定，读之前必须单独问一次。
+    secret = judge(
+        plain,
+        "read",
+        {"path": str(Path.home() / ".vsagent" / "connection.toml")},
+    )
+    check(
+        secret.verdict is Verdict.ASK and "密钥" in secret.reason,
+        f"读密钥文件要先问一次：{secret.reason}",
+    )
+    sample = judge(plain, "read", {"path": "config.env.example"})
+    check(sample.verdict is Verdict.ALLOW, "名字相近的示例文件不误伤")
     for name, arguments in (
         ("write", {"path": "a.py", "content": ""}),
         ("patch", {"path": "a.py", "old": "a", "new": "b"}),
@@ -4506,13 +4519,11 @@ async def check_closing_gate(server: FakeModelServer) -> None:
         id="ses_closing_worker", title="收尾", depth=1, agent_role="research"
     )
     allowed = closing_tools(worker)
+    # 名单按角色现算：研究角色自己的交付工具必须在里面，旧的手写名单把它漏了。
     for name in (
         "add_evidence",
         "workspace",
-        "write",
-        "patch",
-        "read",
-        "grep",
+        "submit_dossier",
         "close_topic",
         "task",
     ):
@@ -4526,6 +4537,11 @@ async def check_closing_gate(server: FakeModelServer) -> None:
     ):
         check(name not in allowed, f"子 agent 收尾拦下 {name}")
     check("write_run" not in allowed, "调研不需要运行目录，收尾不装 write_run")
+
+    viewer = closing_tools(
+        Session(id="ses_closing_view", title="看图", depth=1, agent_role="visualization")
+    )
+    check("open_viewer" in viewer, f"可视化角色收尾放行自己的交付工具：{sorted(viewer)}")
 
     runner = closing_tools(
         Session(id="ses_closing_prepare", title="准备", depth=1, agent_role="prepare")
@@ -7847,6 +7863,29 @@ async def check_affinity() -> None:
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
 
+    from vsagent.core.agent.domain import finetune as finetune_module
+
+    merged = finetune_module.dedupe_actives([
+        {"id": "a", "smiles": "CCO", "pchembl": 5.0},
+        {"id": "b", "smiles": "CCO", "pchembl": 7.0},
+        {"id": "c", "smiles": "CCO", "pchembl": 6.0},
+        {"id": "d", "smiles": "c1ccccc1", "pchembl": 4.0},
+    ])
+    check(
+        [(item["id"], item["pchembl"]) for item in merged]
+        == [("a", 6.0), ("d", 4.0)],
+        f"同一 SMILES 合并成一行、pK 取中位数：{merged}",
+    )
+    same_scaffold = [
+        {"id": str(index), "smiles": "CCO", "pchembl": 5.0}
+        for index in range(10)
+    ]
+    train, val, split = finetune_module.scaffold_split(same_scaffold)
+    check(
+        split.scaffolds == 1 and split.degraded and train and val,
+        f"骨架太少时退化并标记：{split}",
+    )
+
     original_dir = affinity_module.scorings_dir
     original_python = affinity_module.dta_python
     original_root = affinity_module.dta_root
@@ -7993,6 +8032,10 @@ async def check_affinity() -> None:
         )
         check("结论：" in result.output, f"首行以「结论：」开头，压缩后仍进证据：{result.output}")
         check("越高越好" in result.output, "输出写清方向（与 dock 相反）")
+        check(
+            "没有记录训练受体" in result.output,
+            f"旧模型缺训练元数据时要明说无法核对：{result.output}",
+        )
 
         handle = result.meta["handle"]
         entry = ledger.get(handle)
@@ -8069,6 +8112,98 @@ async def check_affinity() -> None:
         check(
             pocket_path == str(model_pocket),
             f"--pocket 指向模型自己的口袋：{pocket_path}",
+        )
+
+        # ---- 三之二、模型的适用范围 ----
+        strict_dir = work / "model_strict"
+        strict_dir.mkdir(parents=True, exist_ok=True)
+        strict_config = strict_dir / "config.infer.yaml"
+        strict_pocket = strict_dir / "pocket.pdb"
+        strict_config.write_text("MODEL\n", encoding="utf-8")
+        strict_pocket.write_text("ATOM\n", encoding="utf-8")
+        strict_model = ledger.add(
+            "artifact",
+            path=strict_dir,
+            summary="model with training metadata",
+            fingerprint=fingerprint_path(strict_dir),
+            meta={
+                "kind": "model",
+                "config": str(strict_config),
+                "pocket": str(strict_pocket),
+                "receptor": {"fingerprint": str(receptor.fingerprint)},
+                "aff_unit": "Ki",
+                "training": {
+                    "raw": 130,
+                    "unique": 120,
+                    "scaffolds": 9,
+                    "degraded": False,
+                    "pchembl": [4.0, 9.0],
+                },
+            },
+        )
+        strict = await raw_tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "model": str(strict_model.handle),
+            },
+            context=ledger,
+        )
+        check(not strict.failed, f"训练元数据齐全时能打分：{strict.output}")
+        check(
+            "训练 120 个化合物" in strict.output and "9 个骨架" in strict.output,
+            f"输出写清训练规模：{strict.output}",
+        )
+        strict_entry = ledger.get(strict.meta["handle"])
+        strict_manifest = json.loads(
+            (strict_entry.path / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            strict_manifest["applicability"]["receptor_checked"] is True
+            and strict_manifest["applicability"]["receptor_match"] is True
+            and strict_manifest["model"]["training"]["unique"] == 120,
+            f"适用性核对进 manifest：{strict_manifest.get('applicability')}",
+        )
+
+        other_dir = work / "receptor_other"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        (other_dir / "receptor.pdb").write_text("ATOM  OTHER\n", encoding="utf-8")
+        (other_dir / "box.txt").write_text(
+            "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
+            "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
+            encoding="utf-8",
+        )
+        other = ledger.add(
+            "receptor",
+            path=other_dir,
+            summary="another receptor",
+            fingerprint=fingerprint_path(other_dir),
+            meta={"stage": "prepared", "pdb_file": "receptor.pdb", "box_file": "box.txt"},
+        )
+        mismatch = await raw_tool.execute(
+            {
+                "receptor": str(other.handle),
+                "ligands": str(ligand_set.handle),
+                "model": str(strict_model.handle),
+            },
+            context=ledger,
+        )
+        check(
+            mismatch.failed and "重训" in mismatch.output,
+            f"换受体时拒绝沿用旧模型：{mismatch.output}",
+        )
+        wrong_unit = await raw_tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "model": str(strict_model.handle),
+                "aff_unit": "Kd",
+            },
+            context=ledger,
+        )
+        check(
+            wrong_unit.failed and "Ki" in wrong_unit.output,
+            f"换单位时拒绝沿用旧模型：{wrong_unit.output}",
         )
 
         # ---- 四、limit ----
@@ -9352,21 +9487,21 @@ def check_complexes() -> None:
 
         def fake_get_text(url, **kwargs):
             calls.append(url)
-            if "FAIL" in url:
+            if "4AIL" in url:
                 raise complexes_module.ToolError("模拟 404")
             return "ATOM      1  CA  ALA A   1       1.0   1.0   1.0\n"
 
         complexes_module.http.get_text = fake_get_text
         check(
-            complexes_module.download_entry("OK01").startswith("ATOM"),
+            complexes_module.download_entry("1ABC").startswith("ATOM"),
             "下载成功时拿到坐标文本",
         )
         check(len(calls) == 1, f"第一次下载发了一次请求：{len(calls)}")
-        complexes_module.download_entry("OK01")
+        complexes_module.download_entry("1ABC")
         check(len(calls) == 1, f"第二次走缓存，不再发请求：{len(calls)}")
         bad = None
         try:
-            complexes_module.download_entry("FAIL")
+            complexes_module.download_entry("4AIL")
         except complexes_module.ComplexError as error:
             bad = str(error)
         check(bad is not None and "没成" in bad, f"下载失败报错而不是返回空文本：{bad}")
@@ -9376,15 +9511,15 @@ def check_complexes() -> None:
             def __init__(self, pid): self.pdb_id = pid
 
         outcome = complexes_module.fetch_top(
-            [_Entry("OK01"), _Entry("OK02"), _Entry("FAIL"), _Entry("OK03")], top_n=4
+            [_Entry("1ABC"), _Entry("2ABC"), _Entry("4AIL"), _Entry("3ABC")], top_n=4
         )
         check(outcome.used == 3, f"三个成功入库、一个失败不影响整批：{outcome.used}")
         check(
-            [pid for pid, _ in outcome.failed] == ["FAIL"],
+            [pid for pid, _ in outcome.failed] == ["4AIL"],
             f"失败的那个记进清单：{outcome.failed}",
         )
         outcome_capped = complexes_module.fetch_top(
-            [_Entry(f"OK0{i}") for i in range(1, 6)], top_n=2
+            [_Entry(f"{i}ABC") for i in range(1, 6)], top_n=2
         )
         check(outcome_capped.used == 2, f"一批的个数不超过 N：{outcome_capped.used}")
     finally:
@@ -18793,6 +18928,54 @@ async def check_research_intelligence() -> None:
             f"超过先验口袋的残基上限被拒：{over_result.output[:200]}",
         )
 
+        lean = {
+            "schema_version": 1,
+            "question": "确认 P00533 的身份与功能",
+            "targets": ["P00533"],
+            "pockets": [],
+            "prior_pockets": [],
+            "ligands": [],
+            "conclusions": ["P00533 是 EGFR。"],
+            "evidence_refs": [],
+            "limitations": ["只核对了身份。"],
+            "unresolved_questions": [],
+        }
+        lean_result = await dossier_tool.execute(
+            lean, context=ledger, workspace=workspace
+        )
+        check(not lean_result.failed, f"靶点层级档案可以不写口袋总览：{lean_result.output[:200]}")
+        lean_file = json.loads(
+            (Path(lean_result.meta["file"]) / "dossier.json").read_text(encoding="utf-8")
+        )
+        check(lean_file["pocket_overview"] == "", f"口袋总览留空也照原文存：{lean_file}")
+
+        pocket_no_overview = {
+            "schema_version": 1,
+            "question": "P00533 的 ATP 位点有哪些证据？",
+            "targets": ["P00533"],
+            "scope": "pocket",
+            "pockets": [
+                {
+                    "ref": pocket_obj.id,
+                    "artifact_ref": handle,
+                    "evidence_class": "database",
+                }
+            ],
+            "prior_pockets": [],
+            "ligands": [],
+            "conclusions": ["ATP 位点有数据库证据。"],
+            "evidence_refs": [],
+            "limitations": [],
+            "unresolved_questions": [],
+        }
+        no_overview = await dossier_tool.execute(
+            pocket_no_overview, context=ledger, workspace=workspace
+        )
+        check(
+            no_overview.failed and "pocket_overview 不能为空" in no_overview.output,
+            f"口袋层级档案仍要口袋总览：{no_overview.output[:160]}",
+        )
+
         bad_ref = {**dossier, "evidence_refs": ["artifact#999"]}
         bad_ref_result = await dossier_tool.execute(
             bad_ref, context=ledger, workspace=workspace
@@ -21087,7 +21270,7 @@ async def check_task_state() -> None:
     legacy = Session.from_dict({"id": "ses_9999", "title": "老文件"})
     check(legacy.task_state.is_empty(), "老状态文件里没有这一段也不炸")
 
-    # 写盘：走的是状态文件那条原子写，与摘要在同一份文件里。
+    # 写盘：索引与正文分开写，正文那份里有任务状态。
     root = PROBE / "task_state_fixture"
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)
@@ -21101,7 +21284,13 @@ async def check_task_state() -> None:
     current.task_state.apply(todo=["生成配体库并粗筛"])
     manager.save_to_toml()
     check(path.is_file(), "状态文件写出来了")
-    check("task_state" in path.read_text(encoding="utf-8"), "状态文件里有任务状态这一段")
+    body = root / "sessions" / f"{current.id}.toml"
+    check(body.is_file(), "会话正文写进了单独的文件")
+    check("task_state" in body.read_text(encoding="utf-8"), "正文里有任务状态这一段")
+    check(
+        "messages" not in path.read_text(encoding="utf-8"),
+        "索引里不再放会话正文",
+    )
     reloaded = SessionManager(path)
     check(reloaded.load_from_toml(), "状态文件读得回来")
     back = reloaded.current.task_state
@@ -22535,6 +22724,67 @@ async def check_router() -> None:
         "补完的计划能过派发前的硬闸门",
     )
 
+    # 亲和力训练只要求准备受体，不准备配体；交付物也只交模型。
+    from vsagent.core.agent.roles.templates import outputs_for
+
+    training_task = TaskSpec(
+        task_id="aff-train",
+        objective="训练亲和力模型",
+        roles=("affinity",),
+        subgoals=[
+            {
+                "agent": "affinity",
+                "goal": "训练",
+                "stage": "affinity_training",
+                "inputs": ["prepared_receptor", "ligand_set"],
+            }
+        ],
+    )
+    training_plan = router.route(training_task).plan
+    check(
+        training_task.prepare_scopes() == ("receptor",),
+        f"训练只要受体，不准备配体：{training_task.prepare_scopes()}",
+    )
+    check(
+        training_plan.selected_agents == ("pocket", "prepare", "research", "affinity"),
+        f"训练补受体准备与活性配体来源：{training_plan.selected_agents}",
+    )
+    check(
+        not training_plan.unresolved_inputs,
+        f"训练补齐后没有未决：{training_plan.unresolved_inputs}",
+    )
+    check(
+        outputs_for("affinity", training_task.subgoals) == ("AffinityModel",),
+        "训练只交 AffinityModel",
+    )
+
+    scoring_task = TaskSpec(
+        task_id="aff-score",
+        objective="预测亲和力",
+        roles=("affinity",),
+        subgoals=[
+            {
+                "agent": "affinity",
+                "goal": "预测",
+                "stage": "affinity_scoring",
+                "inputs": ["prepared_receptor", "prepared_ligand_set"],
+            }
+        ],
+        available_inputs={
+            "prepared_receptor": "receptor#1",
+            "prepared_ligand_set": "ligandset#2",
+        },
+    )
+    scoring_plan = router.route(scoring_task).plan
+    check(
+        scoring_plan.selected_agents == ("affinity",),
+        f"准备产物齐了就不再补上游：{scoring_plan.selected_agents}",
+    )
+    check(
+        outputs_for("affinity", scoring_task.subgoals) == ("AffinityPrediction",),
+        "预测只交 AffinityPrediction",
+    )
+
     solo = compiler.compile(
         IntentSpec(
             goal="比较这批结果的可靠性",
@@ -23057,7 +23307,11 @@ async def check_task_compiler() -> None:
                 "goal": "列出 EGFR 的候选口袋",
                 "stage": "pocket_analysis",
             },
-            {"agent": "research", "goal": "盘点适配口袋的已知配体"},
+            {
+                "agent": "research",
+                "goal": "盘点适配口袋的已知配体",
+                "stage": "ligand_analysis",
+            },
         ),
         acceptance_criteria=(
             {"kind": "artifact_exists", "target": "PocketAtlas", "output": "PocketAtlas"},
@@ -23140,6 +23394,36 @@ async def check_task_compiler() -> None:
             for row in survey.task.acceptance_criteria
         ),
         f"Atlas 有默认句柄验收：{survey.task.acceptance_criteria}",
+    )
+
+    identity = compiler.compile(
+        IntentSpec(
+            goal="查清 EGFR 的 UniProt 编号与功能",
+            operations=("research",),
+            subgoals=({"agent": "research", "goal": "确认靶点身份与功能"},),
+        )
+    )
+    check(
+        identity.task.required_outputs == ("ResearchDossier",),
+        f"只查身份的调研不要求配体档案：{identity.task.required_outputs}",
+    )
+
+    ligands = compiler.compile(
+        IntentSpec(
+            goal="找 EGFR 的已知活性配体",
+            operations=("research",),
+            subgoals=(
+                {
+                    "agent": "research",
+                    "goal": "检索 EGFR 的已知活性配体",
+                    "stage": "ligand_analysis",
+                },
+            ),
+        )
+    )
+    check(
+        set(ligands.task.required_outputs) == {"ResearchDossier", "LigandDossier"},
+        f"检索配体时交两份档案：{ligands.task.required_outputs}",
     )
 
     twice = compiler.compile(intent).task.to_dict()
@@ -27569,6 +27853,27 @@ async def check_scheduler() -> None:
         "被卡住的任务根本不派发",
     )
 
+    # --- 任务在 wait 之前就结束：返回值里没有它，也要按会话状态结算 ---
+    class _FinishedHost(_Host):
+        async def wait(self, ids: list[str], timeout: float = 20.0) -> list[str]:
+            self.batches.append(list(ids))
+            for child in self.children:
+                child.status = "done"
+                self._fill(child)
+            return []
+
+    finished_host = _FinishedHost()
+    finished_scheduler = AgentScheduler(
+        AgentDispatcher(finished_host), max_parallel=1, poll=0.01
+    )
+    finished = await asyncio.wait_for(
+        finished_scheduler.run(parent, [task("t_done", "research")]), timeout=2
+    )
+    check(
+        finished.outcomes["t_done"].status == "done",
+        f"等待表没返回也按会话状态结算：{finished.outcomes['t_done']}",
+    )
+
     # --- 角色时限：到点中断，记失败，写清卡在哪（P-83）---
     class _StuckHost(_Host):
         def __init__(self) -> None:
@@ -30647,6 +30952,76 @@ async def check_id_sequences() -> None:
     )
 
 
+def check_state_save() -> None:
+    """保存与读回：空参数、认不出的类型、坏的记忆文件。"""
+    from vsagent.core.memory.store import MemoryStore
+    from vsagent.core.models import Message, Part, PartType
+
+    root = PROBE / "state_save"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "state.toml"
+    manager = SessionManager(path)
+    session = manager.current
+    message = Message(role="assistant", session_id=session.id)
+    message.add_part(
+        Part(type=PartType.TOOL, tool_name="probe", tool_input={"goal": None, "ok": 1})
+    )
+    session.add_message(message)
+    manager.save_to_toml()
+
+    reloaded = SessionManager(path)
+    check(reloaded.load_from_toml(), "含空值的参数写得进去也读得回来")
+    back = reloaded.current.messages[0].parts[0]
+    check(
+        back.tool_input == {"ok": 1},
+        f"空值不在参数里，其余原样读回：{back.tool_input}",
+    )
+
+    # 降级运行或手工改过的文件里可能有本版本不认识的类型：按正文读回，
+    # 不能让一条坏记录把整份状态读不出来。
+    raw = session.to_dict()
+    raw["messages"][0]["parts"][0]["type"] = "bogus"
+    fresh = SessionManager(path)
+    fresh.load_from_state({"version": 2, "sessions": [raw]})
+    check(
+        fresh.sessions[session.id].messages[0].parts[0].type is PartType.TEXT,
+        "认不出的部件类型按正文读回",
+    )
+
+    # 旧格式把整份会话放在索引里：第一次保存必须把正文写到单独的文件，
+    # 只留编号会让下一次读取找不到正文，整份会话丢掉。
+    from tomli_w import dumps as dump_toml
+
+    legacy_dir = root / "legacy"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    legacy_path = legacy_dir / "state.toml"
+    legacy_path.write_text(
+        dump_toml({"version": 2, "sessions": [session.to_dict()]}), encoding="utf-8"
+    )
+    legacy = SessionManager(legacy_path)
+    check(legacy.load_from_toml(), "旧格式读得回来")
+    legacy.save_to_toml()
+    body_path = legacy_dir / "sessions" / f"{session.id}.toml"
+    check(body_path.is_file(), "旧格式第一次保存把正文写进了单独的文件")
+    moved = SessionManager(legacy_path)
+    moved.load_from_toml()
+    check(
+        len(moved.sessions[session.id].messages) == 1,
+        "迁走之后再读，正文还在",
+    )
+
+    # 记忆文件读坏时改名备份：下一次写入不能拿空表盖掉原来的内容。
+    memory = MemoryStore(root / "memory")
+    memory.root.mkdir(parents=True, exist_ok=True)
+    memory.entries_path.write_text("{坏", encoding="utf-8")
+    check(not memory.load(), "坏的记忆文件读成空")
+    check(
+        (memory.root / "entries.json.corrupt").is_file(),
+        "坏文件改名备份，原内容还在",
+    )
+
+
 def check_state_cache() -> None:
     """同一版状态只解析一次，换了一版必须重新读。
 
@@ -30736,6 +31111,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("config-migrate", check_config_migrate),
     ("id-sequence", check_id_sequences),
     ("state-cache", check_state_cache),
+    ("state-save", check_state_save),
     ("paths", check_paths),
     ("ledger", check_ledger),
     ("ledger-digest", check_ledger_digest),

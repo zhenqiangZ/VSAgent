@@ -26,7 +26,7 @@ This file provides guidance to the AI agent when working with code in this repos
 
 Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，测试是直接跑的脚本。
 
-- 全量判据：`python tools/check_all.py`，按 agent → smoke → agents → toolset → descriptions → toolsdoc → prefix → style → repo 的固定顺序跑，遇错即停。`--list` 列判据，`--only <子串>` 过滤。
+- 全量判据：`python tools/check_all.py`，按 agent → smoke → agents → toolset → descriptions → toolsdoc → prefix → webapi → style → repo 的固定顺序跑，遇错即停。`--list` 列判据，`--only <子串>` 过滤。网页界面那条（`check_web_ui.js`）要 playwright，仍单独跑。
 - 内核判据：`python tests/test_agent.py`；`--list` 看组名，`--only permission`、`--only hooks-in-loop` 只跑匹配组。`python tests/test_smoke.py` 是界面加内核的超集，改内核后跑它一个就够。
 - 测试依赖要装两份：`requirements.txt` 与 `requirements-chem.txt`。部分断言需要 gemmi，缺依赖会当场抛错；用「缺依赖就跳过」掩盖过去等于让出覆盖。
 - 测试全程离线：`test_agent.py` 默认设 `VSA_ROUTE=off`、`VSA_VALIDATE=off`、`VSA_SAR=off`，模型走 `FakeModelServer`；只有 `python debug_tools.py` 打真实网络。

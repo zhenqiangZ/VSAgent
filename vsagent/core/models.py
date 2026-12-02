@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Iterable, Literal
 
+from .text import one_line
+
 # 一条 Part 的结构化读数最多占这么多字节。超了整份丢掉：
 # 它是提示不是账本，没必要为它把状态文件撑大。
 TOOL_META_LIMIT = 4096
@@ -50,6 +52,22 @@ def _clean_meta(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_clean_meta(item) for item in value if item is not None]
     return str(value)
+
+
+def _clean_input(value: Any) -> dict[str, Any]:
+    """把工具参数收成 TOML 写得进去的形状。
+
+    模型可以给某个参数发 null（`{"goal": null}`），解析之后就是 None。
+    TOML 没有 null，这一条留在参数里会让整份状态从这一次起再也写不进
+    磁盘，所以写进文件时去掉它；卡片上少一个键，比丢掉之后的全部记录好。
+    """
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(key): _clean_meta(item)
+        for key, item in value.items()
+        if item is not None
+    }
 
 
 def new_part_id() -> str:
@@ -137,6 +155,14 @@ class ToolStatus(Enum):
     FAILED = "failed"
 
 
+# 存档里的字符串在这里查回枚举。查不到时按正文 / 没有状态处理：一个认不出
+# 的类型值不该让整份状态读不出来，那种情形只能靠手工删文件恢复，代价是
+# 全部会话。写进去的一侧永远是本版本认识的取值，这里只服务降级运行与
+# 手工改过的文件。
+PART_TYPES_BY_VALUE = {item.value: item for item in PartType}
+TOOL_STATUSES_BY_VALUE = {item.value: item for item in ToolStatus}
+
+
 # 推理强度，输入框状态行与 /effort 命令都按这个顺序轮换。
 EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 
@@ -183,7 +209,7 @@ class Part:
             "text": self.text,
             "tool_name": self.tool_name,
             "tool_status": self.tool_status.value if self.tool_status else "",
-            "tool_input": self.tool_input,
+            "tool_input": _clean_input(self.tool_input),
             "tool_output": self.tool_output,
             "tool_failure": self.tool_failure,
             "tool_meta": self.meta_for_state(),
@@ -227,10 +253,10 @@ class Part:
         return cls(
             id=data.get("id") or new_part_id(),
             message_id=data.get("message_id", ""),
-            type=PartType(raw_type),
+            type=PART_TYPES_BY_VALUE.get(raw_type, PartType.TEXT),
             text=data.get("text", ""),
             tool_name=data.get("tool_name", ""),
-            tool_status=ToolStatus(status) if status else None,
+            tool_status=TOOL_STATUSES_BY_VALUE.get(status) if status else None,
             tool_input=dict(data.get("tool_input") or {}),
             tool_output=data.get("tool_output", ""),
             tool_failure=str(data.get("tool_failure") or ""),
@@ -361,12 +387,6 @@ HYPOTHESIS_MODES: tuple[str, ...] = ("expand", "narrow")
 HYPOTHESIS_STATUSES: tuple[str, ...] = ("open", "supported", "refuted", "inconclusive")
 
 
-def _clip(text: str, limit: int) -> str:
-    """压成一行并截断。渲染用，不改原值。"""
-    line = " ".join(str(text or "").split())
-    return line if len(line) <= limit else line[: limit - 1] + "…"
-
-
 @dataclass
 class Hypothesis:
     """一条**可以被证伪**的判断。六要素缺一不可，缺了就不是假设而是印象。
@@ -412,11 +432,11 @@ class Hypothesis:
 
     def render(self) -> str:
         """压成一行。进 TASK 层的那一份，所以要短。"""
-        parts = [f"{self.id} [{self.label()}] {_clip(self.claim, 70)}"]
+        parts = [f"{self.id} [{self.label()}] {one_line(self.claim, 70)}"]
         if self.test:
-            parts.append(f"检验：{_clip(self.test, 40)}")
+            parts.append(f"检验：{one_line(self.test, 40)}")
         if self.expected:
-            parts.append(f"预期：{_clip(self.expected, 30)}")
+            parts.append(f"预期：{one_line(self.expected, 30)}")
         if self.rivals:
             parts.append("竞争：" + "、".join(self.rivals))
         if not self.is_open():

@@ -124,12 +124,16 @@ ROOT_CLOSING = frozenset(
 RUN_CLOSING = frozenset({"write_run"})
 RUN_CLOSING_ROLES = frozenset({"prepare", "docking", "visualization"})
 
+# 收尾阶段多挡的两样：`bash` 能跑任意命令，`dispatch_campaign` 会开出新的
+# 执行者。其余「会产出新东西」的工具复用任务前置校验器那份名单，不再另写一份。
+CLOSING_EXTRA_DENY = frozenset({"bash", "dispatch_campaign"})
+
 # 收尾被拒时给模型的话。旧文案让所有角色都去调 `write_run`，而它只对
 # 产出运行目录的角色有意义；这里按层级说清「现在还能做哪几类事」。
 CLOSING_HINT_WORKER = (
     "本轮步数快用完了，不再取新数据、不再开新计算。"
     "把已经做出来的登记好（add_evidence、workspace），"
-    "把交付文件写完或核对一遍（write、patch、read、grep），"
+    "用你这个角色自己的交付工具把结论交出去，"
     "{runner}"
     "然后按任务书给出结论；有产物与来源就写清楚，没做到的部分如实说明。"
     "还要记下一步就用 task；主题在轮末自动封存，不必为了交付先收主题。"
@@ -145,13 +149,30 @@ CLOSING_HINT_ROOT = (
 
 
 def closing_tools(session: Session) -> frozenset[str]:
-    """这一步只放行哪些工具。子会话按角色算，根会话按编排算。"""
-    if int(getattr(session, "depth", 0) or 0) > 0:
-        role = str(getattr(session, "agent_role", "") or "").strip()
-        if role in RUN_CLOSING_ROLES:
-            return WORKER_CLOSING | RUN_CLOSING
-        return WORKER_CLOSING
-    return ROOT_CLOSING
+    """这一步只放行哪些工具：该角色自己的名单，减去会开新工作的那些。
+
+    名单按角色现算，不再手写一张全量表：手写表漏掉了研究与可视化角色自己的
+    交付工具（`submit_dossier`、`open_viewer`），最后三步反而交不出东西。
+    full 档没有角色名单（调试用），退回手写的那两张表。
+    """
+    from vsagent.core.agent.roles.agents import allowed_tools
+    from vsagent.core.agent.validators.task_precondition import _EXECUTE_TOOLS
+
+    names = allowed_tools(session)
+    if names is None:
+        if int(getattr(session, "depth", 0) or 0) > 0:
+            role = str(getattr(session, "agent_role", "") or "").strip()
+            if role in RUN_CLOSING_ROLES:
+                return WORKER_CLOSING | RUN_CLOSING
+            return WORKER_CLOSING
+        return ROOT_CLOSING
+    role = str(getattr(session, "agent_role", "") or "").strip()
+    closing = (
+        frozenset(names) - _EXECUTE_TOOLS - CLOSING_EXTRA_DENY
+    ) | {"close_topic", "task"}
+    if role in RUN_CLOSING_ROLES:
+        closing |= RUN_CLOSING
+    return closing
 
 
 def closing_hint(session: Session) -> str:

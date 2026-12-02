@@ -64,16 +64,42 @@ class MemoryStore(MemoryRetriever, MemoryLifecycle):
             return False
         try:
             raw = target.read_text(encoding="utf-8")
-            data = json.loads(raw)
-        except (OSError, ValueError) as error:
-            # 读不出来与「没有记忆」在行为上一样，日志里要分开。
+        except OSError as error:
+            # 读不出来与「没有记忆」在行为上一样，日志里要分开。这一种不
+            # 备份：文件可能是好的，只是此刻打不开。
             log_read(target, purpose="memory.load", ok=False, detail=f"{type(error).__name__}：{error}")
+            return False
+        try:
+            data = json.loads(raw)
+        except ValueError as error:
+            # 内容坏了先改名备份。留一个空库照常开门，但下一次写入不会用
+            # 空表盖掉原来的几百条记忆。
+            backup = self._quarantine(target)
+            log_read(
+                target,
+                purpose="memory.load",
+                ok=False,
+                detail=f"内容损坏，已备份为 {backup.name}：{error}",
+            )
             return False
         log_read(target, purpose="memory.load", size=len(raw.encode("utf-8")))
         if not isinstance(data, dict):
+            backup = self._quarantine(target)
+            log_read(
+                target,
+                purpose="memory.load",
+                ok=False,
+                detail=f"顶层不是对象，已备份为 {backup.name}",
+            )
             return False
         self.load_snapshot(data)
         return True
+
+    def _quarantine(self, target: Path) -> Path:
+        """把读不懂的文件改名备份，返回备份路径。"""
+        backup = target.with_name(f"{target.name}.corrupt")
+        target.replace(backup)
+        return backup
 
     def load_snapshot(self, snapshot: dict[str, Any]) -> int:
         """从快照恢复，返回读进来几条。

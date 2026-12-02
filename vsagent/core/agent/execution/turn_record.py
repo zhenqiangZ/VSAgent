@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from vsagent.core.text import one_line as _clip
+
 
 # 事实清单要进提示词，条数与单条长度都要有预算；超出的部分写明还有多少。
 FACTS_TOOL_LIMIT = 8
@@ -22,14 +24,6 @@ FAILURE_LABELS = {
     "internal": "内部",
     "tool": "工具",
 }
-
-
-def _clip(value: Any, limit: int) -> str:
-    """压成一行并截到预算内，提示词里留换行会把事实清单拆散。"""
-    text = " ".join(str(value or "").split())
-    if len(text) <= limit:
-        return text
-    return text[: max(limit - 1, 0)] + "…"
 
 
 @dataclass(frozen=True)

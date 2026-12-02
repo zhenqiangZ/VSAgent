@@ -626,7 +626,10 @@ graph TD
 
 ### 状态与持久化
 
-真相在 `~/.vsagent/state.toml`（`session_manager.py:default_state_path()`），TOML + `STATE_VERSION=2`。
+真相在 `~/.vsagent/state.toml`：全局设置与会话编号是索引，每份会话正文在
+`sessions/<编号>.toml`（`session_manager.py:default_state_path()`），TOML + `STATE_VERSION=2`。
+保存只重写内容变过的那一份（JSON 指纹比较），两份都按 0600 写；旧版本把全部会话放在
+索引里，读得回来，下一次保存自动分开。
 同目录还有 `connection.toml`（模型接口，权限 0600）、`ledgers/`（按会话 id 隔离），traces 在 `logs/`，运行产物在仓库根的 `runs/`。
 
 全部原子写入只有一份实现：`core/atomic.py` 的 `write_text` / `write_bytes`，同目录临时文件 → flush → `os.fsync` → `replace_with_retry`（40 次 × 5ms 重试 `PermissionError`）。新增写入点直接调用它，不要另抄一遍。

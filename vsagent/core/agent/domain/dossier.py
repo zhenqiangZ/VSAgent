@@ -445,7 +445,8 @@ class SubmitDossierTool(Tool):
         name="submit_dossier",
         description=(
             "调研做完了，把结论、靶点、口袋、配体与证据整理成一份结构化档案？\n"
-            "输入：question、pocket_overview、targets 必填；pockets 的 ref 必须是工作区里的"
+            "输入：question、targets 必填；pocket_overview 在涉及口袋时填写；"
+            "pockets 的 ref 必须是工作区里的"
             "证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集。\n"
             "输出：内容寻址的 research_dossier artifact，并挂到靶点、口袋与报告对象上。\n"
             "边界：handle 不存在、证据类别不认识或字段缺失时直接失败，不写半份文件；"
@@ -462,7 +463,7 @@ class SubmitDossierTool(Tool):
                 },
                 "pocket_overview": {
                     "type": "string",
-                    "description": "口袋层面的总体结论，必填",
+                    "description": "口袋层面的总体结论；涉及口袋时填写，纯靶点身份可以留空",
                 },
                 "scope": {
                     "type": "string",
@@ -567,7 +568,7 @@ class SubmitDossierTool(Tool):
                     "description": "还没解决的问题",
                 },
             },
-            "required": sorted(TOP_FIELDS - {"scope"}),
+            "required": sorted(TOP_FIELDS - {"scope", "pocket_overview"}),
             "additionalProperties": False,
         },
     )
@@ -600,12 +601,18 @@ class SubmitDossierTool(Tool):
         question, problem = _text(arguments.get("question"), "question")
         if problem:
             problems.append(problem)
-        overview, problem = _text(arguments.get("pocket_overview"), "pocket_overview")
+        overview, problem = _text(
+            arguments.get("pocket_overview") or "",
+            "pocket_overview",
+            allow_empty=True,
+        )
         if problem:
             problems.append(problem)
         scope = str(arguments.get("scope") or "target").strip().lower()
         if scope not in SCOPE_LEVELS:
             problems.append("scope 只认 target / pocket。")
+        if scope == "pocket" and not overview:
+            problems.append("scope=pocket 时 pocket_overview 不能为空。")
 
         targets, pending_targets, section = _normalize_targets(
             arguments.get("targets"), workspace

@@ -829,7 +829,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 **输出：** kind=model 的 artifact，之后交给 score_affinity 推理。
 
-**边界：** 至少要 40 个带实测活性的化合物；只对训练时的口袋有效，换口袋要重训；40–100 个活性时排序力有限，结论要报样本量。
+**边界：** 至少要 40 个去重后的化合物，重复测定先取中位数合并；只对训练时的受体与口袋有效，训练单位固定 Ki，换受体、换口袋或换单位都要重训；40–100 个活性时排序力有限，结论要报样本量。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -851,7 +851,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 **输出：** 预测表（pK），分数越高越好（pK 越大结合越强），登记成 artifact。
 
-**边界：** 与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量；需要 DTA 的独立 Python 环境（torch 与 dgl）。
+**边界：** 受体与 aff_unit 必须与训练一致，不一致直接拒绝；与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量与训练范围；需要 DTA 的独立 Python 环境（torch 与 dgl）。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -1113,7 +1113,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 调研做完了，把结论、靶点、口袋、配体与证据整理成一份结构化档案？
 
-**输入：** question、pocket_overview、targets 必填；pockets 的 ref 必须是工作区里的证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集。
+**输入：** question、targets 必填；pocket_overview 在涉及口袋时填写；pockets 的 ref 必须是工作区里的证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集。
 
 **输出：** 内容寻址的 research_dossier artifact，并挂到靶点、口袋与报告对象上。
 
@@ -1123,7 +1123,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|---|
 | `schema_version` | integer | 是 | 可选值：`1`。 |
 | `question` | string | 是 | 这次调研要回答的问题 |
-| `pocket_overview` | string | 是 | 口袋层面的总体结论，必填 |
+| `pocket_overview` | string | 否 | 口袋层面的总体结论；涉及口袋时填写，纯靶点身份可以留空 |
 | `scope` | string | 否 | 可选值：`target` / `pocket`。档案覆盖靶点层级还是口袋层级，默认 target |
 | `targets` | array[['string', 'object']] | 是 | 至少一条。可以给 UniProt 字符串，或 {ref/uniprot, name, role, evidence_class, note}；ref 必须是已有 target 对象 |
 | `pockets` | array[object] | 是 | 只收已登记的 pocket 对象，没有就传空数组；research 不登记正式口袋。每条 {ref, artifact_ref, evidence_class, note}，evidence_class 不能是 inference |

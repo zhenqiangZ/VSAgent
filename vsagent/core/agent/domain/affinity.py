@@ -523,6 +523,22 @@ def _render_scored(*, handle: str, reused: bool, target: Path, manifest: dict[st
     lines.append(
         f"口袋：中心 {tuple(pocket.get('center') or ())}，半径 {pocket.get('radius')} Å，"
         f"{pocket.get('residues', 0)} 个残基。")
+    model = manifest.get("model") or {}
+    training = model.get("training") or {}
+    if training:
+        span = training.get("pchembl") or []
+        span_text = (
+            f"，pK {span[0]:.2f}–{span[1]:.2f}" if len(span) == 2 else ""
+        )
+        lines.append(
+            f"模型：{model.get('handle')}，训练 {training.get('unique', 0)} 个化合物、"
+            f"{training.get('scaffolds', 0)} 个骨架{span_text}，"
+            f"单位 {params.get('aff_unit')}。"
+        )
+    else:
+        lines.append(f"模型：{model.get('handle')}，未记录训练规模。")
+    for warning in (manifest.get("applicability") or {}).get("warnings") or []:
+        lines.append(f"适用性：{warning}")
     lines.append(
         f"计数：输入 {counts.get('input', 0)}、成功 {counts.get('scored', 0)}、"
         f"失败 {counts.get('failed', 0)}。")
@@ -559,6 +575,8 @@ def _affinity_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "engine": manifest.get("engine") or {},
         "receptor": (manifest.get("receptor") or {}).get("handle") or "",
         "ligands": (manifest.get("ligands") or {}).get("handle") or "",
+        "model": (manifest.get("model") or {}).get("handle") or "",
+        "training": (manifest.get("model") or {}).get("training") or {},
         "counts": manifest.get("counts") or {},
         "manifest": MANIFEST_FILE,
         "scores": SCORES_FILE,
@@ -602,6 +620,7 @@ def _meta_result(manifest, handle, fingerprint, ledger_reused) -> dict[str, Any]
         "best_pk": results[0]["pk"] if results else None,
         "best_id": results[0]["id"] if results else "",
         "aff_unit": (manifest.get("params") or {}).get("aff_unit"),
+        "training": (manifest.get("model") or {}).get("training") or {},
         "kind": "affinity",
     }
 
@@ -618,7 +637,7 @@ class ScoreAffinityTool(Tool):
             "这批配体的结合亲和力大概是多少？\n"
             "输入：receptor 与 ligands 填准备产物；model 填 fit_affinity 的产物；aff_unit 默认 Ki。\n"
             "输出：预测表（pK），分数越高越好（pK 越大结合越强），登记成 artifact。\n"
-            "边界：与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量；需要 DTA 的独立 Python 环境（torch 与 dgl）。"
+            "边界：受体与 aff_unit 必须与训练一致，不一致直接拒绝；与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量与训练范围；需要 DTA 的独立 Python 环境（torch 与 dgl）。"
         ),
         parameters={
             "type": "object",
@@ -726,6 +745,44 @@ class ScoreAffinityTool(Tool):
             return error.as_result()
         except Exception as error:          # LedgerError / OSError
             return ToolResult(output=str(error), failed=True)
+
+        model_meta = dict(model_entry.meta or {})
+        train_receptor = str(
+            (model_meta.get("receptor") or {}).get("fingerprint") or ""
+        )
+        given_receptor = str(receptor_entry.fingerprint or "")
+        if train_receptor and given_receptor and train_receptor != given_receptor:
+            return ToolResult(
+                output=(
+                    f"模型的训练受体是 {train_receptor[:8]}…，这次给的是 "
+                    f"{given_receptor[:8]}…。权重与训练时的口袋只对训练受体成立；"
+                    "换受体请先 fit_affinity 重训。"
+                ),
+                failed=True,
+            )
+        train_unit = str(model_meta.get("aff_unit") or "")
+        if train_unit and params.aff_unit != train_unit:
+            return ToolResult(
+                output=(
+                    f"模型训练时的单位是 {train_unit}，这次 aff_unit={params.aff_unit}。"
+                    f"换单位等于换条件，先按 {train_unit} 打分。"
+                ),
+                failed=True,
+            )
+        training = dict(model_meta.get("training") or {})
+        applicability_warnings: list[str] = []
+        if not train_receptor:
+            applicability_warnings.append(
+                "模型没有记录训练受体，无法核对受体与口袋是否与训练一致。"
+            )
+        if not train_unit:
+            applicability_warnings.append(
+                "模型没有记录训练单位，无法核对预测单位是否与训练一致。"
+            )
+        if not training:
+            applicability_warnings.append(
+                "模型没有记录训练规模，无法判断预测值的适用范围。"
+            )
 
         if not records:
             return ToolResult(
@@ -881,9 +938,21 @@ class ScoreAffinityTool(Tool):
             "params_fingerprint": fingerprint_parts(cache_params, length=16),
             "model": (
                 {"handle": str(model_entry.handle),
-                 "fingerprint": str(model_entry.fingerprint or "")}
+                 "fingerprint": str(model_entry.fingerprint or ""),
+                 "aff_unit": train_unit,
+                 "training": training,
+                 "receptor_fingerprint": train_receptor}
                 if model_entry is not None else None
             ),
+            "applicability": {
+                "receptor_checked": bool(train_receptor and given_receptor),
+                "receptor_match": (
+                    train_receptor == given_receptor
+                    if train_receptor and given_receptor
+                    else None
+                ),
+                "warnings": applicability_warnings,
+            },
             "counts": counts,
             "results": results,
             "failures": failures,

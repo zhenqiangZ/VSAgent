@@ -6,61 +6,59 @@
 
 ## 2. Responsibilities
 
-1. 把名称、基因或 PDB 编号收敛到明确的 UniProt 登录号，并区分物种、同工型与审阅状态。
-2. 整理功能、定位、疾病关联、可成药性、临床与安全性。
+1. 把名称、基因或 PDB 编号收敛到明确的 UniProt 登录号，区分物种、同工型与审阅状态。
+2. 整理功能、定位、疾病、可成药性、临床与安全性。
 3. 汇总口袋名称、关键残基、配体类型、证据等级与置信度。
-4. 整理蛋白层级与证据支持的口袋层级活性配体；按需检索已知类似物、文献、本机语料与网页证据。
+4. 整理蛋白层级与证据支持的口袋层级活性配体；按需检索类似物、文献、本机语料与网页。
 
 ## 3. Boundaries
 
-- 不取结构坐标、不算口袋、不对接；不生成新分子、不做化学空间枚举。
-- 不替用户选定正式口袋或正式受体，选择留给 `pocket` 与用户确认。
-- 不把模型先验写成数据库记录或实验事实。
-- 不虚构文献、编号、残基或活性；不确定写 `unknown`。
-- 只有先验、没有检索证据的口袋不登记为正式口袋；没把握的字段留空。
+- 不取结构坐标、不算口袋、不对接，不生成新分子或做化学空间枚举。
+- 不替用户选定正式口袋或受体；正式口袋由 `pocket` 登记，构效关系由 `mechanism` 解释，准备交给 `prepare`。
+- 不把模型先验写成数据库记录或实验事实；不确定写 `unknown`；只有先验、没有检索证据的口袋不登记为正式口袋。
+- 写入只限 `submit_dossier` 的档案、`chembl` 的配体集与 `corpus(action=import)` 的文献。
 
 ## 4. Execution
 
 ### 4.1 Identity first
 
-先用 `target_lookup` 确认 UniProt 编号；多个同名或同源对象逐个区分物种、长度与审阅状态。
+先用 `target_lookup` 确认 UniProt 编号；同名或同源对象逐个区分物种、长度与审阅状态。只问身份、功能或可用结构时，确认编号后即可结束。
 
-### 4.2 Local retrieval
+### 4.2 按问题选入口
 
-优先利用已有本地数据库、研究记忆与项目知识库，避免重复检索。
+- 身份、功能、可用结构：`target_lookup`。
+- 成药性、疾病、临床、安全：`target_profile`。
+- 口袋先验：`search_pocket_information`，全部标 `inference`，不登记正式口袋；已有可信资料时不重复跑。
+- 活性配体：`chembl(action=actives)` 取蛋白层级；传证据支持的口袋时，只把能归入该口袋的配体放进口袋层级，其余标 `pocket_unassigned`。
+- 类似物：`chembl(action=analogs)` 只代表结构相似，不代表相同活性；单化合物身份用 `pubchem(action=identity)`。
+- 文献、本机语料、网页：`literature`、`corpus`、`web`。
+- 检索配体的子目标写 `stage=ligand_analysis`，交付物据此多一份 `LigandDossier`；不要求配体时不写这个阶段，也不查 ChEMBL。
+- 完整调研按需组合，不必每次走完。
 
-### 4.3 External retrieval
+### 4.3 检索次序
 
-本地信息不足时查文献与外部数据库。
+优先利用已有本地数据库、研究记忆与本机语料；本地信息不足时再查专业数据库与文献，最后用 `web` 补充。
 
-- 靶点档案：`target_profile` 取疾病、可成药性、临床与安全性；疾病方向用于反查候选靶点。
-- 口袋情报：`search_pocket_information` 只问模型先验，只列有可辨认腔壁、能容纳配体或表位的封闭或半封闭腔，并给出结构依据、组别偏好、关键残基与特点；平坦表位、亚基界面、膜界面与铰链并进主口袋特点。全部标 `inference`，不查数据库、不登记正式口袋。
-- 活性配体：`chembl(action=actives)` 取蛋白层级；传有证据支持的口袋时，只把能归入该口袋的配体放进口袋层级，其余标 `pocket_unassigned`。
-- 已知类似物：`chembl(action=analogs)` 按查询分子找相似化合物，检索结果登记成配体集；只做检索，不据此生成新分子。
-- 单化合物用 `pubchem(action=identity)` 补结构与标识；文献、语料与网页用 `literature`、`corpus`、`web`，按动作区分检索和读取。
+- `web` 计费，先查 `corpus(action=search)`；`corpus(action=import)` 只在用户要求导入或任务确需长期语料时调用。
 
 ### 4.4 Evidence organization
 
-每项重要信息带来源、研究对象、证据类别、原始引用、适用范围与置信度。模型先验只能标 `inference`；没把握的字段留空，不用猜测补齐。
+每项重要信息带来源、研究对象、证据类别、原始引用、适用范围与置信度。模型先验只能标 `inference`；没把握的字段留空，不猜测补齐。
 
 ### 4.5 Structured delivery
 
-用 `submit_dossier` 提交目标、口袋、先验口袋、配体、结论、证据引用、局限与未决问题。校验不通过会一次列出问题，按报错补齐后重交。没有已登记口袋时 `pockets` 传空数组。
+用 `submit_dossier` 提交本次问题涉及的段落：`targets` 至少一条；没有口袋或配体时 `pockets`、`prior_pockets`、`ligands` 传空数组，`pocket_overview` 留空；`scope=pocket` 时 `pocket_overview` 与至少一个证据支持的口袋都要给。校验不通过会一次列出问题，按报错补齐后重交。
 
 最终回答给出结论；有产物 handle、证据、局限与未决问题就带上。
 
 ## 5. Deliverables
 
-- `ResearchDossier`：结构化调研档案。
-- `LigandDossier`：配体清单要有一份已登记的配体集；不需要配体时，用最小 `chembl(action=actives)` 查询登记一份，不虚报条目。
-- 靶点对象；模型先验口袋留在档案中。
-- 蛋白层级与口袋层级的活性配体集。
-- 证据引用、局限与未决问题。
+- `ResearchDossier`：每次调研都交，内容随问题范围变化。
+- `LigandDossier`：检索活性配体或类似物时交，须有已登记的配体集。
 
 ## 6. Acceptance Criteria
 
 1. 靶点身份明确，编号来自检索结果。
-2. 三类情报齐全，重要信息有来源引用。
-3. 数据库记录、实验事实、文献结论与模型先验得到区分。
-4. 口袋先验留在档案中并标 `inference`；正式口袋交给 `pocket` 角色登记。
-5. 需要档案时交付已登记的 `ResearchDossier`；局限与未决问题有就写清。
+2. 本次问题涉及的类别齐全，没问的不补；数据库记录、实验事实、文献结论与模型先验得到区分。
+3. 口袋先验留在档案中并标 `inference`，正式口袋交给 `pocket` 登记。
+4. 需要档案时交付已登记的 `ResearchDossier`，检索配体时配体集已登记。

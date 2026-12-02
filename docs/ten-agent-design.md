@@ -73,13 +73,13 @@ Research 的两条检索线、Pocket 的发现与画像，都在同一个会话�
 
 ### 2.1 一个角色做两件事
 
-`research` 先回答「这是什么蛋白、值不值得做、别人做到哪一步」：`target_lookup` 负责检索与取详情，`check_druggability`、`disease_targets` 负责成药性与疾病关联。
+`research` 先回答「这是什么蛋白、值不值得做、别人做到哪一步」：`target_lookup` 负责身份与可用结构，`target_profile` 负责成药性、疾病关联、临床与安全性。
 
-同一个会话接着回答「文献与本地语料里写过什么」：`search_literature`（`source` 取 `europepmc` 或 `pubmed`）、`read_fulltext`、`search_corpus`、`read_source`、`search_web`、`fetch_webpage`。
+同一个会话按问题接上「口袋先验、已知配体或文献写过什么」：`search_pocket_information`、`chembl`、`pubchem`、`literature`、`corpus`、`web`。
 
-这个角色只读，报告必须带 `evidence_refs`。
+按用户的问题选入口，不固定走完整流程：只问身份时 `target_lookup` 一步即可，检索活性配体才用 ChEMBL，文献与本地语料按需。`submit_dossier` 把本次涉及的段落整理成档案。
 
-Research 的改造方案见 `research-intelligence-plan.md`：工具合并为 12 件，口袋情报增加模型先验总览，正式交付改为结构化 dossier。该方案尚未实施。
+写入只限档案、配体集与语料导入，报告必须带 `evidence_refs`。工具合并的来路见 `research-intelligence-plan.md`；本文按现行行为写。
 
 ### 2.2 检索次序
 
@@ -94,7 +94,7 @@ flowchart TD
   S --> R[写成 Research Dossier 并回传]
 ```
 
-本地优先这一条已经有实现：`search_corpus` 查本机语料，`read_source` 取回原文片段，`import_documents` 负责入库。
+本地优先这一条已经有实现：`corpus` 查本机语料、取回原文片段与入库，`literature` 查文献，`web` 作最后补充。
 
 ### 2.3 入库与结论分开
 
@@ -118,7 +118,7 @@ flowchart TD
 
 ### 2.4 Research Dossier
 
-一份 `report` 对象，身份键是靶点登录号。必须包含：靶点身份与功能、疾病关联与成药性判断、可用实验结构清单及质量评价、推荐结构及理由、已知活性配体与活性条件、相关文献与构效关系证据、现有研究的空白、建议的下一步。
+一份 `report` 对象，身份键是靶点登录号。每次调研都交，内容随问题范围变化：靶点身份与功能、结论与证据引用是基本段落；做了口袋或配体检索时再写口袋先验与配体集。`scope=pocket` 的档案要求 `pocket_overview` 与至少一个证据支持的口袋，靶点层级可以留空。
 
 ## 3 Pocket：口袋识别与画像
 
@@ -251,21 +251,24 @@ flowchart TD
 
 `fit_affinity` 用靶点自己的实测活性微调模型，`score_affinity` 用训练好的模型给出 pK 预测。前者要 `execute`，后者只读，所以这个角色同时具备 `execute`、`read`、`analyze` 三种权限。这也是把它从 `analysis` 里分出来的第二个理由：分析角色不该有执行权。
 
+训练与预测是两件事，子目标用阶段区分：`affinity_training` 只交 `AffinityModel`，`affinity_scoring` 只交 `AffinityPrediction`，两件都做就写两条子目标。旧的 `evaluation` 阶段保留，仍按两件都交处理。
+
 ### 7.2 已知的边界
 
-- 训练需要至少 40 个带 pChEMBL 的配体，配体必须来自 `search_actives`；`search_analogs` 与 `import_ligandset` 的产物没有实测值，训不了。
-- 模型只对训练时的那个口袋有效。换受体或换口袋要重训。
+- 40 是执行下限，不是可信下限。少于 40 个去重后的化合物直接拒绝；100 个附近 ρ 也只有 0.04，够跑通流程，不够支撑结论。
+- 配体必须带实测 pChEMBL；`search_analogs` 与 `import_ligandset` 的产物没有实测值，训不了。同一 SMILES 的重复测定先取中位数合并，再按 Murcko 骨架切分；骨架太少退化成按分子切时，报告要写明。
+- 模型只对训练时的受体与口袋有效，训练单位是 Ki。换受体、换口袋或换单位都要重训；`score_affinity` 在模型记了训练受体指纹与单位时会拒绝不一致的调用。
 - 排序能力随数据量变化：100 个活性约 ρ 0.04，300 个约 0.18，726 个约 0.39。
 - 与「ECFP4 + LightGBM」打平，没有超出。所以这个角色的第一件事是判断「这次值不值得训」，第二件事才是训。
 - 输出的 pK 是模型预测，证据类别是 `prediction`。与实测活性放在同一张表里时必须分列。
 
 ### 7.3 适用性
 
-报告要写：训练集规模与骨架划分方式、测试集指标、预测分布与训练分布的差异、适用口袋、本次预测里处于训练化学空间之外的比例。
+训练预演与报告要写：原始条数、去重后的化合物数与骨架数、切分是否退化、训练与验证条数、验证集 RMSE 与 Spearman。预测报告要写：模型 handle、训练规模与训练 pK 范围、本次单位；模型没记录这些时如实说明无法核对。
 
-### 7.4 AffinityResult
+### 7.4 交付物
 
-`report` 对象：预测表、模型版本与训练记录、输入结构来源、适用性、失败与不确定说明。
+训练交 `AffinityModel`（artifact，kind=model），预测交 `AffinityPrediction`（artifact，kind=affinity）。训练任务还可以在后文引用模型，但不再要求预测表；预测任务不重新训练，也不要求模型 artifact 由本任务产出。
 
 ## 8 Analysis：结果整合与候选评价
 
@@ -395,7 +398,7 @@ flowchart TD
 
 ### 11.3 九份交付档案
 
-Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResult、CandidateAssessment、MechanismReport 七份是 `report` 科研对象；`PreparedReceptor` 与 `PreparedLigandSet` 直接就是 `receptor` 与 `ligandset` 条目。Pocket Atlas 只在全面口袋调查（子目标带 `stage=pocket_analysis`）时要求交付，其余 Pocket 任务不生成这份档案。
+Research Dossier、Pocket Atlas、Ligand Dossier、DockingResult、AffinityResult、CandidateAssessment、MechanismReport 七份是 `report` 科研对象；`PreparedReceptor` 与 `PreparedLigandSet` 直接就是 `receptor` 与 `ligandset` 条目。Pocket Atlas 只在全面口袋调查（子目标带 `stage=pocket_analysis`）时要求交付，其余 Pocket 任务不生成这份档案。ResearchDossier 每次调研都交，LigandDossier 只在检索活性配体或类似物（子目标带 `stage=ligand_analysis`）时要求。
 
 新增一类研究对象时才动 `KINDS`。档案之间靠 `refs` 指过去，不靠复制内容。
 
@@ -481,7 +484,7 @@ flowchart LR
 
 1. 准备依赖口袋与配体；
 2. 对接依赖准备；
-3. 亲和力依赖准备；
+3. 亲和力按子目标输入决定是否依赖准备：训练要受体与活性配体集，预测要准备后的配体集；只做训练时不强行准备配体；
 4. 候选评价依赖对接与亲和力；
 5. 机制没有固定前置，按子目标声明的输入补上游：位姿要对接结果，构效关系要配体集；
 6. 展示排在同计划其他角色之后；

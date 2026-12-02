@@ -58,16 +58,30 @@ AUTO_PREREQUISITES: dict[str, tuple[str, ...]] = {
     "docking": ("prepare",),
     "affinity": ("prepare",),
 }
-"""缺了就必须现做的前置角色：补成计划里的节点，不留成告警。"""
+"""硬前置角色：下游确实缺它产出的输入时，补成计划里的节点，不留成告警。"""
 
 
-def _prerequisites_for(role: str, required_inputs: Iterable[str] | None = None) -> tuple[str, ...]:
-    """角色的硬前置；Prepare 的口袋只在这次范围要口袋时算数。"""
+def _prerequisites_for(
+    role: str,
+    required_inputs: Iterable[str] | None = None,
+    supplied_inputs: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """角色的硬前置，只保留这次真正缺的那几个。
+
+    前置之所以是前置，是因为它产出下游要的输入键；输入已经由用户给出，或者这次
+    任务根本不要那些键时，硬前置就没有补的理由。只做亲和力训练的任务不需要准备
+    配体，就是这个判断的结果。
+    """
     needs = PREREQUISITES.get(role, ())
-    if role != "prepare" or required_inputs is None:
+    if required_inputs is None:
         return needs
-    wanted = set(required_inputs)
-    return tuple(item for item in needs if item in wanted)
+    supplied = {str(key) for key in supplied_inputs}
+    missing = {str(key) for key in required_inputs if str(key) not in supplied}
+    return tuple(
+        item
+        for item in needs
+        if any(item in catalog.INPUT_PRODUCERS.get(key, ()) for key in missing)
+    )
 
 
 class RouterError(RuntimeError):
@@ -106,8 +120,12 @@ def missing_prerequisites(
         if role not in chosen:
             continue
         keys = task.required_inputs_for(role) if task is not None else ()
-        needed = list(_prerequisites_for(role, keys))
         given = set(task.available_inputs) if task is not None else set()
+        needed = (
+            list(_prerequisites_for(role, keys, given))
+            if task is not None
+            else list(PREREQUISITES.get(role, ()))
+        )
         for key in keys:
             if key in given:
                 continue
@@ -339,21 +357,28 @@ class AgentRouter:
         def visit(role: str) -> None:
             if role in out:
                 return
+            keys = (
+                required_inputs.get(role, ())
+                if required_inputs is not None
+                else catalog.ROLE_REQUIRED_INPUTS.get(role, ())
+            )
+            missing = [key for key in keys if key not in inputs]
             for needed in AUTO_PREREQUISITES.get(role, ()):
                 if needed in ready:
                     note = f"{needed} 的产物已给出，不再补 {needed}"
                     if note not in skipped:
                         skipped.append(note)
                     continue
+                # 硬前置也是输入的生产者；这次不要它产的那个键，就不补。
+                if not any(
+                    needed in catalog.INPUT_PRODUCERS.get(key, ())
+                    for key in missing
+                ):
+                    continue
                 fresh = needed not in roles and needed not in added
                 visit(needed)
                 if fresh:
                     added.append(needed)
-            keys = (
-                required_inputs.get(role, ())
-                if required_inputs is not None
-                else catalog.ROLE_REQUIRED_INPUTS.get(role, ())
-            )
             for key in keys:
                 if key in inputs:
                     if key in catalog.AGENTS and key not in roles and key not in added:
@@ -435,7 +460,7 @@ class AgentRouter:
                 if required_inputs is not None
                 else catalog.ROLE_REQUIRED_INPUTS.get(role, ())
             )
-            needed_roles = _prerequisites_for(role, keys)
+            needed_roles = _prerequisites_for(role, keys, inputs)
             lacking = [
                 needed
                 for needed in needed_roles

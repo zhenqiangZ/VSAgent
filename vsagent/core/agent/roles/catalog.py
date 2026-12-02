@@ -38,15 +38,23 @@ STAGES: tuple[str, ...] = (
     "ligand_analysis",
     "screening",
     "evaluation",
+    "affinity_training",
+    "affinity_scoring",
 )
-"""五个科研阶段。子目标可以带一个阶段名，供阶段规则使用。"""
+"""科研阶段。前五个描述计算流程；亲和力的训练与预测各自再单列一个。
+
+同属评价阶段，但训练与预测的交付物、开工输入与完成条件都不同：合成一个阶段，
+模板就只能按「两件都交」写，训练完再预测的任务也分不清当前该按哪份规则做。
+"""
 
 ROLE_STAGES: dict[str, tuple[str, ...]] = {
+    # research 的 ligand_analysis 同时是「这次要检索配体」的标记，交付物据此追加 LigandDossier。
     "research": ("ligand_analysis",),
     "pocket": ("structure_discovery", "pocket_analysis"),
     "prepare": ("screening",),
     "docking": ("screening",),
-    "affinity": ("evaluation",),
+    # `evaluation` 保留给旧规格：只写评价阶段的任务仍按两件交付物处理。
+    "affinity": ("evaluation", "affinity_training", "affinity_scoring"),
     "analysis": ("evaluation",),
     "mechanism": ("evaluation",),
     "visualization": (),
@@ -67,11 +75,11 @@ TITLES: dict[str, str] = {
 
 NOTES: dict[str, str] = {
     "principal": "只做拆解、派发与汇总，不亲自执行领域动作。",
-    "research": "只做检索、证据分级与档案撰写；不选定正式口袋或受体，不生成新分子，不把模型先验写成实验事实。",
+    "research": "只做检索、证据分级与档案撰写；不选定正式口袋或受体，不生成新分子，不把模型先验写成实验事实。交付随问题类型变化，不要求配体的调研不查配体。",
     "pocket": "结构、口袋与画像；只描述结构与口袋，不解释对接位姿或配体机制；改共享状态的动作由父会话确认后执行。",
     "prepare": "把原始结构准备成可对接的产物；每个动作先预演再确认。",
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
-    "affinity": "微调模型并预测亲和力；样本不足时直说做不了。",
+    "affinity": "训练模型与预测亲和力是两件事，按子目标只做要的那件；样本不足时直说做不了。",
     "analysis": "把多路结果合成候选表并做效率体检；不重新对接。",
     "mechanism": "解释结合模式与构效关系，按需写假设；区分证据与推断。",
     "visualization": "只出视图页；取数与计算交给前面的角色。",
@@ -84,7 +92,7 @@ DUTIES: dict[str, tuple[str, ...]] = {
         "疾病关联、临床与安全性",
         "口袋情报与模型先验",
         "已知活性配体与来源",
-        "已知配体、类似物与化学空间检索",
+        "已知配体与类似物检索",
         "文献、本机语料与网页证据",
     ),
     "pocket": (
@@ -203,7 +211,11 @@ ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
 """角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。
 
 `prepare` 这一行是默认范围 `both` 的写法；具体任务按子目标的 `scope` 取
-`PREPARE_SCOPE_INPUTS`，见 `TaskSpec.required_inputs_for()`。"""
+`PREPARE_SCOPE_INPUTS`，见 `TaskSpec.required_inputs_for()`。
+
+`affinity` 的训练与预测要的键不同（训练用 `ligand_set`，预测用
+`prepared_ligand_set`），子目标应显式写 `inputs`；这里的两项是没有声明时的
+保守默认。"""
 
 ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
     "pocket": ("pocket",),

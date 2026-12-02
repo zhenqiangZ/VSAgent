@@ -33,9 +33,11 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hashlib
 import json
 import shutil
-import subprocess
+import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -47,7 +49,16 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
-from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
+from ..tools import (
+    FailureKind,
+    Tool,
+    ToolError,
+    ToolResult,
+    ToolSpec,
+    decode_output,
+    release_pipes,
+    terminate_tree,
+)
 from . import affinity, ligand, pdbtext, products
 from .docking import read_box
 
@@ -168,6 +179,16 @@ def _safe_name(text: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in text)
 
 
+def _smiles_id(smiles: str) -> str:
+    """没有 ChEMBL 编号时给分子起一个安全又能区分的名字。
+
+    原先直接拿 SMILES 当编号：里面的 `/` 会让训练数据的路径多切一层，
+    互为镜像的两种写法（`C/C=C/C` 与 `C\\C=C\\C`）清洗之后还是同一个名字，
+    标签与三维坐标错配，而训练全程不报错。指纹按 SMILES 算，两者都能避免。
+    """
+    return f"lig-{hashlib.sha1(smiles.encode('utf-8')).hexdigest()[:10]}"
+
+
 def read_actives(path: Path) -> list[dict[str, Any]]:
     """从配体集里取 (id, SMILES, pChEMBL)。
 
@@ -196,17 +217,69 @@ def read_actives(path: Path) -> list[dict[str, Any]]:
                 continue
             identifier = str(row.get("parent_molecule_chembl_id")
                              or row.get("molecule_chembl_id") or "").strip()
-            rows.append({"id": identifier or smiles, "smiles": smiles, "pchembl": pk})
+            # 没有 ChEMBL 号时给一个按结构算出的安全编号，不把 SMILES 当
+            # 文件名用：斜杠会切出多层路径，镜像写法会撞同一个名字。
+            rows.append({
+                "id": identifier or _smiles_id(smiles),
+                "smiles": smiles,
+                "pchembl": pk,
+            })
     return rows
+
+
+def dedupe_actives(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """同一个 SMILES 只留一行，重复测定的 pK 取中位数。
+
+    ChEMBL 里一个化合物常有多条测定记录；按行训练等于给重复测定的化合物加权重，
+    骨架切分也会把它们分到两侧。中位数对离群值不敏感，适合先合并再切分。
+    """
+    groups: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for record in records:
+        smiles = str(record.get("smiles") or "").strip()
+        if not smiles:
+            continue
+        item = groups.get(smiles)
+        if item is None:
+            groups[smiles] = {
+                "id": str(record.get("id") or smiles),
+                "smiles": smiles,
+                "values": [float(record["pchembl"])],
+            }
+            order.append(smiles)
+        else:
+            item["values"].append(float(record["pchembl"]))
+            if item["id"] == smiles:
+                item["id"] = str(record.get("id") or smiles)
+    out: list[dict[str, Any]] = []
+    for smiles in order:
+        item = groups[smiles]
+        values = sorted(item["values"])
+        middle = len(values) // 2
+        pk = (
+            values[middle]
+            if len(values) % 2
+            else (values[middle - 1] + values[middle]) / 2
+        )
+        out.append({"id": item["id"], "smiles": smiles, "pchembl": pk})
+    return out
+
+
+@dataclass(frozen=True)
+class SplitInfo:
+    scaffolds: int
+    degraded: bool
 
 
 def scaffold_split(
     records: Sequence[dict[str, Any]], *, fraction: float = VAL_FRACTION, seed: int = 42
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], SplitInfo]:
     """按 Murcko 骨架整组切开，取一份做验证集。
 
     **不能随机切。** 随机切会让同一骨架同时出现在两侧，验证指标虚高 0.11–0.51
     （实验 §5.5）。这里按骨架分组、整组进同一侧，验证数字才对得上「新骨架」。
+    骨架太少、一侧为空时退回按分子切；`degraded` 把这个退化告诉调用方，
+    免得报告仍写着「骨架互斥」。
     """
     from rdkit import Chem
     from rdkit.Chem.Scaffolds import MurckoScaffold
@@ -231,11 +304,16 @@ def scaffold_split(
             val.extend(items)
         else:
             train.extend(items)
+    info = SplitInfo(scaffolds=len(groups), degraded=False)
     if not train or not val:  # 骨架太少时退化成按分子切，并让调用方知道
         ordered_records = sorted(records, key=lambda item: item["id"])
         cut = max(1, int(len(ordered_records) * (1 - fraction)))
-        return ordered_records[:cut], ordered_records[cut:]
-    return train, val
+        return (
+            ordered_records[:cut],
+            ordered_records[cut:],
+            SplitInfo(scaffolds=info.scaffolds, degraded=True),
+        )
+    return train, val, info
 
 
 def write_index(path: Path, records: Sequence[dict[str, Any]]) -> None:
@@ -262,7 +340,7 @@ class FitAffinityTool(Tool):
             "这个靶点的实测活性够不够微调一个亲和力模型？\n"
             "输入：receptor 填已准备的受体，ligands 填带 pchembl 的活性配体集；confirm=true 才真训。\n"
             "输出：kind=model 的 artifact，之后交给 score_affinity 推理。\n"
-            "边界：至少要 40 个带实测活性的化合物；只对训练时的口袋有效，换口袋要重训；40–100 个活性时排序力有限，结论要报样本量。"
+            "边界：至少要 40 个去重后的化合物，重复测定先取中位数合并；只对训练时的受体与口袋有效，训练单位固定 Ki，换受体、换口袋或换单位都要重训；40–100 个活性时排序力有限，结论要报样本量。"
         ),
         parameters={
             "type": "object",
@@ -347,10 +425,11 @@ class FitAffinityTool(Tool):
             ligands = ledger.get(raw_ligands)
             expect_handle(ligands, LigandSetHandle, "ligandset")
             receptor_pdb, _center, ligand_coords = _receptor_inputs(receptor)
-            actives = read_actives(Path(ligands.path))
+            raw_actives = read_actives(Path(ligands.path))
         except Exception as error:  # LedgerError / ToolError / OSError
             return ToolResult(output=str(error), failed=True)
 
+        actives = dedupe_actives(raw_actives)
         if not actives:
             return ToolResult(
                 output=(
@@ -364,27 +443,44 @@ class FitAffinityTool(Tool):
         if len(actives) < MIN_COMPOUNDS:
             return ToolResult(
                 output=(
-                    f"{ligands.handle} 只有 {len(actives)} 个带活性的化合物，"
-                    f"少于 {MIN_COMPOUNDS} 个不做微调。"
+                    f"{ligands.handle} 去重后只有 {len(actives)} 个带活性的化合物"
+                    f"（原始 {len(raw_actives)} 条），少于 {MIN_COMPOUNDS} 个不做微调。"
                     "实验里 100 个训练点才到 ρ≈0.04，更少的量只会过拟合。"
                 ),
                 failed=True,
             )
 
+        try:
+            train, val, split = scaffold_split(actives, seed=seed)
+        except ImportError as error:
+            return ToolResult(
+                output=f"切分骨架需要化学库（{error}）。pip install -r requirements-chem.txt",
+                failed=True,
+                failure_kind=FailureKind.DEPENDENCY,
+            )
+
         if not confirm:
             values = [item["pchembl"] for item in actives]
-            return ToolResult(
-                output=(
-                    f"预演：{ligands.handle} 有 {len(actives)} 个带实测活性的化合物"
-                    f"（pK {min(values):.2f}–{max(values):.2f}，中位 "
-                    f"{sorted(values)[len(values) // 2]:.2f}），受体 {receptor.handle}。\n"
-                    f"将按 Murcko 骨架切开：约 {int(len(actives) * (1 - VAL_FRACTION))} 训练、"
-                    f"{int(len(actives) * VAL_FRACTION)} 验证（验证集与训练集骨架互斥）。\n"
-                    f"模式 {mode}、{epochs} 轮、lr {lr:g}、种子 {seed}；"
-                    "CPU 上预计 5–10 分钟。\n"
-                    "确认无误后用同一个调用加 confirm=true 真跑。"
+            notes = [
+                f"预演：{ligands.handle} 原始 {len(raw_actives)} 条，去重后 "
+                f"{len(actives)} 个化合物"
+                f"（pK {min(values):.2f}–{max(values):.2f}，中位 "
+                f"{sorted(values)[len(values) // 2]:.2f}），"
+                f"{split.scaffolds} 个 Murcko 骨架，受体 {receptor.handle}。",
+                f"按骨架切开：{len(train)} 训练 / {len(val)} 验证"
+                "（构象生成后可能再少几条）。",
+            ]
+            if split.degraded:
+                notes.append(
+                    "注意：骨架太少，切分退化成按分子切，训练与验证的骨架不再互斥，"
+                    "验证指标会虚高。"
                 )
+            notes.append(
+                f"模式 {mode}、{epochs} 轮、lr {lr:g}、种子 {seed}；"
+                "CPU 上预计 5–10 分钟。"
             )
+            notes.append("确认无误后用同一个调用加 confirm=true 真跑。")
+            return ToolResult(output="\n".join(notes))
 
         return await self._fit(
             ledger,
@@ -393,6 +489,7 @@ class FitAffinityTool(Tool):
             receptor_pdb=receptor_pdb,
             ligand_coords=ligand_coords,
             actives=actives,
+            raw_count=len(raw_actives),
             mode=mode,
             epochs=epochs,
             lr=lr,
@@ -408,6 +505,7 @@ class FitAffinityTool(Tool):
         receptor_pdb: Path,
         ligand_coords: Sequence[tuple[float, float, float]],
         actives: Sequence[dict[str, Any]],
+        raw_count: int,
         mode: str,
         epochs: int,
         lr: float,
@@ -467,7 +565,7 @@ class FitAffinityTool(Tool):
         pocket_path.write_text(pocket_text, encoding="utf-8")
 
         # 2) 切分与构象
-        train, val = scaffold_split(actives, seed=seed)
+        train, val, split = scaffold_split(actives, seed=seed)
         try:
             paths, failed = embed_conformers(train + val, work / "conformers", seed=CONFORMER_SEED)
         except ImportError as error:
@@ -523,29 +621,50 @@ class FitAffinityTool(Tool):
             )
 
         # 3) 训练（子进程，DTA 环境）
+        #
+        # 用可取消的子进程接口，不用线程里跑 `subprocess.run`：取消只结束等待，
+        # 线程里的进程收不到信号，界面显示已中断而训练还在占 CPU、还在写同一
+        # 份输出目录；超时上限是 90 分钟，这段时间足够把后面的重跑搅乱。
         script = Path(__file__).with_name("fit_train.py")
+        extra: dict[str, Any] = (
+            {} if sys.platform == "win32" else {"start_new_session": True}
+        )
         try:
-            completed = await asyncio.to_thread(
-                subprocess.run,
-                [python, str(script), str(spec_path)],
-                capture_output=True,
-                text=True,
-                timeout=TRAIN_TIMEOUT,
+            process = await asyncio.create_subprocess_exec(
+                python,
+                str(script),
+                str(spec_path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                **extra,
             )
-        except subprocess.TimeoutExpired:
+        except OSError as error:
+            return ToolResult(output=f"起训练进程失败：{error}", failed=True)
+        collect = asyncio.ensure_future(process.communicate())
+        try:
+            raw, _ = await asyncio.wait_for(asyncio.shield(collect), TRAIN_TIMEOUT)
+        except asyncio.TimeoutError:
+            terminate_tree(process)
+            await collect
             return ToolResult(
                 output=f"训练超过 {TRAIN_TIMEOUT:g} 秒仍未结束，已放弃。产物在 {work}。",
                 failed=True,
             )
-        except OSError as error:
-            return ToolResult(output=f"起训练进程失败：{error}", failed=True)
+        except asyncio.CancelledError:
+            terminate_tree(process)
+            await collect
+            raise
+        finally:
+            release_pipes(process)
 
-        result = _parse_fit_result(completed.stdout or "")
-        if completed.returncode != 0 or result is None or not result.get("checkpoint"):
-            tail = "\n".join((completed.stderr or "").strip().splitlines()[-8:])
+        output = decode_output(raw or b"")
+        returncode = int(process.returncode if process.returncode is not None else -1)
+        result = _parse_fit_result(output)
+        if returncode != 0 or result is None or not result.get("checkpoint"):
+            tail = "\n".join(output.strip().splitlines()[-8:])
             return ToolResult(
                 output=(
-                    f"训练失败（退出码 {completed.returncode}）。日志尾部：\n{tail}\n"
+                    f"训练失败（退出码 {returncode}）。日志尾部：\n{tail}\n"
                     f"完整产物在 {work}"
                 ),
                 failed=True,
@@ -554,8 +673,10 @@ class FitAffinityTool(Tool):
         config = Path(result["config"]).parent / "config.infer.yaml"
         # 排序力才是这条通道的产出；RMSE 只说明绝对尺度。取不到就只报 RMSE。
         spearman = result.get("best_val_spearman")
+        pks = [float(item["pchembl"]) for item in actives]
         summary = (
-            f"微调完成：{len(train_ids)} 训练 / {len(val_ids)} 验证，"
+            f"微调完成：{len(train_ids)} 训练 / {len(val_ids)} 验证"
+            f"（去重后 {len(actives)} 个化合物、{split.scaffolds} 个骨架），"
             f"验证 RMSE {result['best_val_rmse']}"
             + (f"、Spearman ρ {spearman}" if spearman is not None else "")
             + f"，模式 {mode}，{epochs} 轮。"
@@ -578,6 +699,19 @@ class FitAffinityTool(Tool):
                 "checkpoint": str(result["checkpoint"]),
                 "config": str(config),
                 "pocket": str(pocket_path),
+                "receptor": {
+                    "handle": str(receptor.handle),
+                    "fingerprint": str(receptor.fingerprint or ""),
+                },
+                # 训练标签是 pChEMBL 换算出的 Ki；预测时换单位等于换了条件。
+                "aff_unit": "Ki",
+                "training": {
+                    "raw": raw_count,
+                    "unique": len(actives),
+                    "scaffolds": split.scaffolds,
+                    "degraded": split.degraded,
+                    "pchembl": [min(pks), max(pks)],
+                },
                 "counts": {"train": len(train_ids), "val": len(val_ids),
                            "skipped": len(failed)},
                 "metrics": metrics,
@@ -585,14 +719,23 @@ class FitAffinityTool(Tool):
                 "pocket_residues": residues,
             },
         )
+        split_note = (
+            "注意：骨架太少，切分退化成按分子切，验证集与训练集不再互斥，"
+            "指标会虚高。\n"
+            if split.degraded
+            else f"验证集是骨架互斥切出来的，但只有 {len(val_ids)} 个点，"
+                 "RMSE 的波动不小——别拿它当精确指标；"
+        )
         return ToolResult(
             output=(
                 f"结论：{summary}登记为 {entry.handle}。\n"
+                f"训练规模：去重后 {len(actives)} 个化合物"
+                f"（原始 {raw_count} 条，pK {min(pks):.2f}–{max(pks):.2f}），"
+                f"{split.scaffolds} 个骨架。\n"
                 f"用法：score_affinity(receptor=…, ligands=…, model={entry.handle})。\n"
-                "提醒：这个模型只对本次的口袋有效；换受体或换靶点要重训。"
-                "另外，验证集是骨架互斥切出来的，但只有 "
-                f"{len(val_ids)} 个点，RMSE 的波动不小——别拿它当精确指标；"
-                "排序好坏看 Spearman，不看 RMSE。"
+                "提醒：这个模型只对本次的受体与口袋有效；换受体或换靶点要重训。"
+                + split_note
+                + "排序好坏看 Spearman，不看 RMSE。"
             ),
             meta={
                 "handle": str(entry.handle),
@@ -601,6 +744,11 @@ class FitAffinityTool(Tool):
                 "train": len(train_ids),
                 "val": len(val_ids),
                 "mode": mode,
+                "training": {
+                    "unique": len(actives),
+                    "scaffolds": split.scaffolds,
+                    "degraded": split.degraded,
+                },
             },
         )
 

@@ -5,7 +5,8 @@
 
 子目标与验收条件由意图模型写，模板只保留不随用户改口变化的资产清单：
 交付物、确认点与固定限制。`required_outputs` 是认领交付物的默认依据；
-Pocket 的 Atlas 由 `outputs_for()` 按子目标阶段收窄，不在这里写死。
+Pocket 的 Atlas 与 Research 的 LigandDossier 由 `outputs_for()` 按子目标阶段
+收窄，不在这里写死。
 """
 
 from __future__ import annotations
@@ -82,6 +83,17 @@ GENERIC_TEMPLATE = RoleTemplate(required_outputs=("TaskReport",))
 POCKET_ATLAS_STAGE = "pocket_analysis"
 """Pocket 只在这一阶段交 PocketAtlas；其余任务按需返回工具产物与报告。"""
 
+AFFINITY_TRAINING_STAGE = "affinity_training"
+AFFINITY_SCORING_STAGE = "affinity_scoring"
+AFFINITY_STAGE_OUTPUTS: dict[str, str] = {
+    AFFINITY_TRAINING_STAGE: "AffinityModel",
+    AFFINITY_SCORING_STAGE: "AffinityPrediction",
+}
+"""训练只交模型、预测只交预测表；两段都做时两条子目标各写一个阶段。"""
+
+RESEARCH_LIGAND_STAGE = "ligand_analysis"
+"""Research 检索活性配体或类似物时挂这个阶段；交付物据此追加 LigandDossier。"""
+
 
 def template_for(role: str) -> RoleTemplate:
     """认得的角色给它的模板，认不得的给通用模板。模板的唯一读取入口。"""
@@ -95,11 +107,45 @@ def outputs_for(
 ) -> tuple[str, ...]:
     """这次任务实际要交的交付物。
 
-    模板保留 PocketAtlas 作为旧规格的认领依据；新编译的任务只有子目标写了
-    `pocket_analysis`，或旧规格显式声明了它，才要求。
+    模板保留 PocketAtlas、两份亲和力产物与两份调研档案作为旧规格的认领依据；
+    新编译的任务按子目标阶段收窄：训练只交模型，预测只交预测表，调研只有检索
+    配体时才多交 LigandDossier。
     """
+    template = template_for(role)
+    if role == "affinity":
+        stages = {
+            str(row.get("stage") or "")
+            for row in subgoals
+            if str(row.get("agent") or "") == role
+        }
+        wanted = [
+            output
+            for stage, output in AFFINITY_STAGE_OUTPUTS.items()
+            if stage in stages
+        ]
+        if wanted:
+            return tuple(
+                name for name in template.required_outputs if name in wanted
+            )
+        kept = [
+            name
+            for name in template.required_outputs
+            if name in set(declared)
+        ]
+        return tuple(kept) if kept else template.required_outputs
+    if role == "research":
+        if "LigandDossier" in set(declared):
+            return template.required_outputs
+        stages = {
+            str(row.get("stage") or "")
+            for row in subgoals
+            if str(row.get("agent") or "") == role
+        }
+        if RESEARCH_LIGAND_STAGE in stages:
+            return template.required_outputs
+        return ("ResearchDossier",)
     if role != "pocket":
-        return template_for(role).required_outputs
+        return template.required_outputs
     if "PocketAtlas" in set(declared):
         return ("PocketAtlas",)
     for row in subgoals:

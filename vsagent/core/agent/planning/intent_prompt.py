@@ -12,7 +12,7 @@ from vsagent.core.agent.roles.templates import POCKET_ATLAS_STAGE, template_for
 
 HEAD = """你是科研意图解析器。读用户这一句，输出结构化意图，供本轮分工使用。
 
-能确定就写，不能确定就留空；不要为了填满字段编造编号、突变体、物种或筛选库。
+能确定就写，不能确定就留空；不要编造编号、突变体、物种或筛选库。
 
 字段：
 - goal：一句话说清用户最终想解决什么问题。
@@ -25,9 +25,13 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
 - subgoals：可选。每项写 agent、goal，可选 stage、inputs；prepare 再写 scope。
   · agent 只能取 operations 里的角色名。
   · goal 是一句可执行的子目标；stage 只能取角色目录里该角色列出的阶段。
-  · inputs 写这一步需要的输入键，决定补哪些上游。机制解释位姿写 docking_result，
-    做构效关系写 ligand_set；只做假设或文献解释时不必写。docking 写了就按声明的来：
-    重对接验证写 prepared_receptor 与 docking_result；普通对接不必写。
+  · inputs 写这一步需要的输入键。机制解释位姿写 docking_result，构效关系写 ligand_set，
+    只做假设或文献解释不必写；重对接验证写 prepared_receptor 与 docking_result，
+    普通对接不必写。
+  · 亲和力训练写 stage=affinity_training，inputs 是 prepared_receptor 与 ligand_set；
+    预测写 stage=affinity_scoring，inputs 是 prepared_receptor 与 prepared_ligand_set；
+    两件都做写两条子目标，先训练后预测。
+  · 调研检索配体时写 stage=ligand_analysis。
   · scope 只用于 prepare：receptor 只准备受体，ligands 只准备配体，both 两件都做。
     只做其中一段时务必写对应 scope，否则按 both 同时准备两件；两段分开写时各带各的 scope。
 - acceptance_criteria：可选。每条写 kind、target、output。
@@ -75,17 +79,20 @@ TAIL = """四条硬规则：
    能靠检索或计算自己得到的缺口，写进 missing_information。
 
 怎么选角色：
-- 看角色目录的「什么时候选」与「边界」，按用户这一句要解决的问题选；
-  没有固定组合，也不要为了凑齐流水线把下游角色一起选上。
-- 即使用户说「继续」「再加一步」，也要按新要求重新选角色与子目标；
-  `continue` 只表示目标没变，已经做过的角色可以再被选中去补新工作。
+- 按角色目录的「什么时候选」与「边界」选；没有固定组合，也不要为凑齐流水线
+  把下游角色一起选上。
+- 即使用户说「继续」「再加一步」，也按新要求重新选角色与子目标；`continue`
+  只表示目标没变，做过的角色可以再被选中。
 - 用户给出准备好的受体与配体时，`inputs` 写 prepared_receptor、prepared_ligand_set，
   不必再选 prepare。
 - 用户给出对接结果时，`inputs` 写 docking_result；给出亲和力结果时写 affinity_scores。
-- 用户已有口袋 handle 只表示不必再自动补 pocket；还要叠合、比较或重新识别口袋时，
+- 用户已有口袋 handle 只表示不必再补 pocket；还要叠合、比较或重新识别口袋时
   照常选 pocket 并写子目标。
-- 只查结构、只定义单个口袋，不写 `stage=pocket_analysis`；要清点并比较全部候选口袋、
+- 只查结构或定义单个口袋不写 `stage=pocket_analysis`；清点比较全部候选口袋、
   交 PocketAtlas 时才写。
+- 调研只问靶点身份就用 `target_lookup`；不要求配体时不查 ChEMBL，检索活性配体或
+  类似物时写 `stage=ligand_analysis`。
+- 亲和力训练与预测分开写阶段，不要只写 `stage=evaluation`；训练交模型、预测交预测表。
 
 关于“缺什么”与“问什么”的区别（最容易错的一处）：
 - missing_information 是**信息状态**：现在还缺哪些输入。可以写“结构与口袋尚未指定”。
@@ -110,6 +117,14 @@ def role_catalog() -> str:
                 f"PocketAtlas（仅子目标写 stage={POCKET_ATLAS_STAGE} 时；"
                 "其余任务交工具产物与简短报告）"
             )
+        elif role == "affinity":
+            outputs = (
+                "AffinityModel（stage=affinity_training 时）、"
+                "AffinityPrediction（stage=affinity_scoring 时）；"
+                "两件都做写两条子目标"
+            )
+        elif role == "research":
+            outputs = "ResearchDossier（每次）、LigandDossier（检索配体时）"
         else:
             outputs = "、".join(template_for(role).required_outputs) or "无"
         stages = "、".join(ROLE_STAGES.get(role, ())) or "无"

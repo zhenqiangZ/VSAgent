@@ -295,9 +295,10 @@ class AgentScheduler:
                 workspace=getattr(host, "workspace_root", None),
                 session=session,
             )
-            # 验收条件没有下发到任务书，只能作为主控的核对建议；拿它改状态，
-            # 子 agent 会因为没看见的要求被判 partial。
-            advisories.extend(checked.problems())
+            # 模板补的验收条件属于合同，不满足要拦住这一段；任务书里父 agent
+            # 另写的条件仍只作建议——子 agent 没看见的要求不该改它的状态。
+            problems.extend(checked.blocking_problems())
+            advisories.extend(checked.advisory_problems())
 
         status = str(session.status or "")
         if status == "cancelled":

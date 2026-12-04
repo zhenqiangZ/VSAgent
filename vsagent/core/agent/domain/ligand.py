@@ -14,7 +14,11 @@ import csv
 import hashlib
 import io
 import json
+import os
 import shutil
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -26,7 +30,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
-from ..tools import Tool, ToolError, ToolResult, ToolSpec
+from ..tools import DependencyError, Tool, ToolError, ToolResult, ToolSpec
 from ...file_log import record as log_read
 from . import products
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
@@ -71,6 +75,17 @@ MAX_OFFSET = MAX_IMPORT_LIMIT
 DEFAULT_SEED = 42
 MAX_SEED = 2_147_483_647
 
+OBABEL_ENV = "VSA_OBABEL_BIN"
+OBABEL_INSTALL_HINT = (
+    "本机没有找到 Open Babel。装一个 3.x 的 obabel 可执行文件并放进 PATH，"
+    f"或用 {OBABEL_ENV} 指向它的绝对路径。PDB 转 PDBQT 要用它补键级。"
+)
+PDB_SUFFIX = ".pdb"
+DEFAULT_INGEST_LIMIT = 500
+MAX_INGEST_LIMIT = 5_000
+INGEST_WORKERS = min(8, os.cpu_count() or 1)
+CONVERT_TIMEOUT = 60.0
+
 
 class LigandError(ValueError):
     """配体解析/清洗中的可预期失败；文本会进 `manifest.skipped`，不是给用户看的堆栈。"""
@@ -82,6 +97,54 @@ class EmbedError(LigandError):
 
 class MeekoError(LigandError):
     """Meeko 参数化失败（没有 setup、或 PDBQT 没写出来）。"""
+
+
+# 批量熔断：连续这么多条都是工具或环境错误时暂停整批。76 个分子逐个撞同一个
+# 坏环境，既拖时间又把错误分散在 76 条记录里；暂停后其余记「未尝试」，修好环境
+# 再按剩余区间重跑。
+INGEST_BREAKER_THRESHOLD = 5
+BREAKER_KINDS = frozenset({"tool_error", "environment_error"})
+
+# 清单里的质量状态。口径只有这一份：清单、registry 明细与计数都从这里取值，
+# 三处各自拼字符串迟早会对不上。
+QUALITY_OK = "ok"
+QUALITY_DEGRADED = "degraded"
+QUALITY_FAILED = "failed"
+QUALITY_SKIPPED = "skipped"
+QUALITY_UNVERIFIED = "unverified"
+QUALITY_STATUSES: tuple[str, ...] = (
+    QUALITY_OK,
+    QUALITY_DEGRADED,
+    QUALITY_FAILED,
+    QUALITY_SKIPPED,
+    QUALITY_UNVERIFIED,
+)
+
+ERROR_MOLECULE = "molecule_error"
+ERROR_FORMAT = "format_error"
+ERROR_TOOL = "tool_error"
+ERROR_ENVIRONMENT = "environment_error"
+ERROR_RESOURCE = "resource_error"
+
+
+class PdbConversionError(LigandError):
+    """带故障类别的转换失败；类别写进清单，供熔断与故障统计使用。"""
+
+    def __init__(self, message: str, *, kind: str = ERROR_MOLECULE) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+def _obabel_failure_kind(done: subprocess.CompletedProcess[str]) -> str:
+    """obabel 非正常退出归环境问题，其余归分子本身。
+
+    134/139 是 SIGABRT/SIGSEGV 经 shell 折算后的返回码，126/127 是「不能执行」，
+    负数是被信号直接终止。这些都不是某个分子的化学问题，继续逐条尝试没有意义。
+    """
+    code = done.returncode
+    if code < 0 or code in (126, 127, 134, 139):
+        return ERROR_ENVIRONMENT
+    return ERROR_MOLECULE
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +189,22 @@ class PreparedMolecule:
     heavy_atoms: int
     forcefield: str
     setups: int
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PdbConversion:
+    """一个 PDB 文件转换出来的结果。
+
+    `route` 记的是实际走通的那条路：主路线经 mol2 与 Meeko，回退路线由 obabel
+    直转。回退产物的电荷与残基名沿用原文件，`quality` 标成 degraded，交付时
+    要和正常产物分开报数。
+    """
+
+    pdbqt: str
+    route: str
+    quality: str
+    heavy_atoms: int
     warnings: tuple[str, ...] = ()
 
 
@@ -742,6 +821,7 @@ def _csv_text(records: Sequence[dict[str, Any]]) -> str:
 
 def _manifest(loaded: LoadedLigands, params: dict[str, Any]) -> dict[str, Any]:
     return {
+        "schema_version": 1,
         "kind": "ligandset",
         "stage": "raw",
         "tool": "import_ligandset",
@@ -839,31 +919,47 @@ def _preview_text(
 
 def _prepared_manifest(
     *,
-    source_handle: str,
-    source_fingerprint: str,
-    source_path: str,
+    tool: str,
+    source: dict[str, Any],
+    engine: dict[str, Any],
     counts: dict[str, int],
     params: dict[str, Any],
     records: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     return {
+        "schema_version": 1,
         "kind": "ligandset",
         "stage": "prepared",
-        "tool": "prepare_ligands",
-        "source": {
-            "handle": source_handle,
-            "fingerprint": source_fingerprint,
-            "path": source_path,
-            "count": counts["input"],
-        },
-        "engine": {
-            "rdkit": _rdkit_version(),
-            "meeko": _meeko_version(),
-        },
+        "tool": tool,
+        "source": source,
+        "engine": engine,
         "params": params,
         "params_fingerprint": fingerprint_parts(params, length=16),
         "counts": counts,
         "records": list(records),
+    }
+
+
+def _quality_counts(
+    records: Sequence[dict[str, Any]], *, selected: int
+) -> dict[str, Any]:
+    """按质量状态汇总。`pdbqt_usable_rate` 以本次选中的条数为分母：
+    降级产物仍能对接，所以算可用；「失败」与「未尝试」都不算。"""
+    statuses = [str(row.get("quality_status") or "") for row in records]
+    degraded_ids = [
+        str(row.get("id") or "")
+        for row in records
+        if row.get("quality_status") == QUALITY_DEGRADED
+    ]
+    ok = statuses.count(QUALITY_OK)
+    usable = ok + len(degraded_ids)
+    return {
+        "ok": ok,
+        "degraded": len(degraded_ids),
+        "degraded_ids": degraded_ids,
+        "skipped": statuses.count(QUALITY_SKIPPED),
+        "unverified": statuses.count(QUALITY_UNVERIFIED),
+        "pdbqt_usable_rate": round(usable / selected, 4) if selected else 0.0,
     }
 
 
@@ -991,6 +1087,55 @@ def _render_no_prepared(
     return "\n".join(lines)
 
 
+def _render_ingested(
+    *,
+    handle: str,
+    reused: bool,
+    target: Path,
+    source: Path,
+    counts: dict[str, int],
+    records: Sequence[dict[str, Any]],
+) -> str:
+    if reused:
+        lines = [f"登记表里已有同一份：{handle}（未重复转换）。"]
+    else:
+        lines = [f"已转换 {counts['prepared']} 个配体，登记为 {handle}。"]
+    lines.append(
+        f"来源：{source}（{counts['input']} 个 PDB；本次取第 "
+        f"{counts.get('offset', 0) + 1} 到 {counts.get('offset', 0) + counts['selected']} 个）。"
+    )
+    lines.append(
+        f"主路线 {counts['via_meeko']}、直转 {counts['via_obabel']}（质量降级）、"
+        f"失败 {counts['failed']}。"
+    )
+    degraded_ids = list(counts.get("degraded_ids") or [])
+    if degraded_ids:
+        sample = "、".join(degraded_ids[:8])
+        rest = len(degraded_ids) - 8
+        lines.append(
+            f"降级产物能对接但质量与主路线不同：{sample}"
+            + (f" 等 {len(degraded_ids)} 个" if rest > 0 else "")
+            + "；需要逐条核对用 registry(detail=members, status=degraded)。"
+        )
+    if counts.get("skipped"):
+        lines.append(
+            f"另有 {counts['skipped']} 个因连续环境或工具错误没有尝试；"
+            "修好环境后按 remaining 区间重跑这一批。"
+        )
+    if counts["remaining"]:
+        lines.append(
+            f"另有 {counts['remaining']} 个没有处理；接着处理用 "
+            f"offset={counts['next_offset']}，或调大 limit。"
+            "换 offset / limit 都会生成另一组参数的新目录，不覆盖本次结果。"
+        )
+    digest = _failure_digest(records)
+    if digest:
+        lines.append(digest)
+    lines.append(f"产物目录：{target}")
+    lines.append(f"下一步：dock(receptor=..., ligands={handle})。")
+    return "\n".join(lines)
+
+
 def _pdbqt_files(source: Path) -> list[Path]:
     """一份已准备配体的来源：单个 .pdbqt 文件，或目录里全部 .pdbqt。"""
     if source.is_file():
@@ -1056,6 +1201,211 @@ def _rdkit_version() -> str:
     from rdkit import rdBase
 
     return str(rdBase.rdkitVersion)
+
+
+# ---------------------------------------------------------------------------
+# PDB 目录接入
+# ---------------------------------------------------------------------------
+def _resolve_obabel() -> str:
+    """`VSA_OBABEL_BIN` 优先，否则 PATH 里的 `obabel`。
+
+    显式设了却不可用就直接失败，不静默回退到 PATH：否则排查会指向错误的那个程序。
+    """
+    raw = os.environ.get(OBABEL_ENV, "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            raise DependencyError(f"{OBABEL_ENV} 指向的文件不存在：{path}。{OBABEL_INSTALL_HINT}")
+        if os.name != "nt" and not os.access(path, os.X_OK):
+            raise DependencyError(f"{OBABEL_ENV} 指向的文件不可执行：{path}。{OBABEL_INSTALL_HINT}")
+        return str(path)
+
+    found = shutil.which("obabel")
+    if not found:
+        raise DependencyError(OBABEL_INSTALL_HINT)
+    return found
+
+
+def _obabel_version(binary: str) -> str:
+    try:
+        done = subprocess.run(
+            [binary, "-V"], capture_output=True, text=True, timeout=10.0, check=False
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = (done.stdout or done.stderr or "").strip().splitlines()
+    return lines[0].strip() if lines else "unknown"
+
+
+def _last_line(text: str) -> str:
+    lines = [line.strip() for line in str(text or "").splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def _prepare_from_mol2(mol2: Path) -> PreparedMolecule:
+    """mol2（已有三维坐标与键级）→ Meeko PDBQT。
+
+    与 `prepare_molecule` 的差别只在构象来源：这里不做嵌入与力场优化，坐标与
+    键级都来自文件。RDKit 读不出或 Meeko 参数化失败都按可预期失败抛出，
+    由调用方决定是否走直转回退。
+    """
+    from meeko import MoleculePreparation, PDBQTWriterLegacy
+    from rdkit import Chem, rdBase
+
+    with rdBase.BlockLogs():
+        mol = Chem.MolFromMol2File(str(mol2), removeHs=False, sanitize=True)
+        if mol is None:
+            raise LigandError("RDKit 读不出这份 mol2（键级或芳香性推断失败）")
+        try:
+            setups = MoleculePreparation().prepare(mol)
+        except Exception as error:
+            raise MeekoError(f"Meeko 准备失败（{type(error).__name__}：{error}）") from error
+        if not setups:
+            raise MeekoError("Meeko 没有生成任何 setup")
+        try:
+            pdbqt, ok, error = PDBQTWriterLegacy.write_string(setups[0])
+        except Exception as raised:
+            raise MeekoError(
+                f"Meeko 写 PDBQT 失败（{type(raised).__name__}：{raised}）"
+            ) from raised
+        if not ok or not pdbqt.strip():
+            raise MeekoError(error or "Meeko 没有写出 PDBQT 内容")
+        return PreparedMolecule(
+            pdbqt=pdbqt,
+            heavy_atoms=int(mol.GetNumHeavyAtoms()),
+            forcefield="meeko",
+            setups=len(setups),
+        )
+
+
+def _run_obabel(obabel: str, source: Path, target: Path) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            [obabel, str(source), "-O", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=CONVERT_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise PdbConversionError(
+            f"obabel 转换超过 {CONVERT_TIMEOUT:g} 秒没有结束", kind=ERROR_RESOURCE
+        ) from error
+    except OSError as error:
+        raise PdbConversionError(
+            f"obabel 调用失败（{type(error).__name__}：{error}）",
+            kind=ERROR_ENVIRONMENT,
+        ) from error
+
+
+def _convert_pdb(path: Path, *, obabel: str, workdir: Path) -> PdbConversion:
+    """一个配体 PDB → PDBQT。主路线失败时用 obabel 直转，并把质量降级记下来。"""
+    mol2 = workdir / f"{path.stem}.mol2"
+    reasons: list[str] = []
+    done = _run_obabel(obabel, path, mol2)
+    if mol2.is_file() and mol2.stat().st_size > 0:
+        try:
+            prepared = _prepare_from_mol2(mol2)
+        except LigandError as error:
+            reasons.append(f"mol2 路线失败：{error}")
+        else:
+            return PdbConversion(
+                pdbqt=prepared.pdbqt,
+                route="meeko",
+                quality="normal",
+                heavy_atoms=prepared.heavy_atoms,
+            )
+    else:
+        tail = _last_line(done.stderr) or _last_line(done.stdout)
+        reasons.append(
+            f"obabel 没有写出 mol2（返回码 {done.returncode}）：{tail or '无输出'}"
+        )
+
+    pdbqt_path = workdir / f"{path.stem}.pdbqt"
+    done = _run_obabel(obabel, path, pdbqt_path)
+    if not pdbqt_path.is_file() or pdbqt_path.stat().st_size == 0:
+        tail = _last_line(done.stderr) or _last_line(done.stdout)
+        reasons.append(
+            f"obabel 直转没有写出 PDBQT（返回码 {done.returncode}）：{tail or '无输出'}"
+        )
+        raise PdbConversionError("；".join(reasons), kind=_obabel_failure_kind(done))
+    try:
+        text = pdbqt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        reasons.append(f"读直转产物失败（{type(error).__name__}：{error}）")
+        raise PdbConversionError("；".join(reasons), kind=ERROR_ENVIRONMENT) from error
+    heavy = _pdbqt_atoms(pdbqt_path)
+    if heavy <= 0:
+        reasons.append("直转产物里读不出原子记录")
+        raise PdbConversionError("；".join(reasons), kind=ERROR_FORMAT)
+    return PdbConversion(
+        pdbqt=text,
+        route="obabel",
+        quality="degraded",
+        heavy_atoms=heavy,
+        warnings=("主路线失败后直转：电荷与残基名沿用原文件，质量降级。",),
+    )
+
+
+def _pdb_sources(source: Path) -> tuple[list[Path], int]:
+    """目录里的 .pdb，按文件名排序。
+
+    跳过符号链接：目录里的一条链接可能指向目录之外，按参数判定越界时看不到它。
+    排序固定，`offset` 才能跨批次对齐。
+    """
+    paths: list[Path] = []
+    skipped = 0
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if entry.is_symlink():
+                skipped += 1
+                continue
+            if not entry.is_file():
+                continue
+            if Path(entry.name).suffix.lower() != PDB_SUFFIX:
+                continue
+            paths.append(source / entry.name)
+    paths.sort(key=lambda item: item.name.lower())
+    return paths, skipped
+
+
+def _listing_sha256(paths: Sequence[Path], root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(_source_key(path, root).encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _selected_sha256(paths: Sequence[Path], root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(_source_key(path, root).encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def _ingest_limit(value: Any) -> int:
+    if value is None:
+        return DEFAULT_INGEST_LIMIT
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LigandError("参数 limit 应当是整数")
+    if not 1 <= value <= MAX_INGEST_LIMIT:
+        raise LigandError(f"limit 要在 1 到 {MAX_INGEST_LIMIT} 之间（现在是 {value}）")
+    return value
+
+
+def _ingest_offset(value: Any, total: int) -> int:
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise LigandError("参数 offset 应当是整数")
+    if value < 0:
+        raise LigandError("参数 offset 不能是负数")
+    if value >= total:
+        raise LigandError(f"offset 超出范围：目录里只有 {total} 个 PDB（现在 offset={value}）")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -1394,6 +1744,424 @@ class ImportLigandsetTool(Tool):
         )
 
 
+class IngestLigandDirectoryTool(Tool):
+    """把一个装着配体 PDB 的目录转换并登记成已准备配体集。"""
+
+    spec = ToolSpec(
+        name="ingest_ligand_directory",
+        description=(
+            "这个装着 PDB 的目录能不能直接变成可对接的配体集？\n"
+            "输入：source 填装着 .pdb 的目录；limit 与 offset 分批；confirm=true 才转换并写盘。\n"
+            "输出：状态 prepared 的配体集（PDBQT），登记成 ligandset；每条记录转换路线与质量。\n"
+            "边界：单条失败不中断，整批全失败不登记；主路线失败后直转的分子标 degraded；不指派质子化态。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": (
+                        "装着配体 PDB 的目录，建议给绝对路径；只收 .pdb，"
+                        "跳过子目录与符号链接"
+                    ),
+                },
+                "name": {"type": "string", "description": "配体集显示名；留空用目录名"},
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        f"本批最多转换多少个，默认 {DEFAULT_INGEST_LIMIT}，"
+                        f"上限 {MAX_INGEST_LIMIT}"
+                    ),
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "从第几个文件开始，用于分批；默认 0，两批不重叠",
+                },
+                "confirm": {
+                    "type": "boolean",
+                    "description": "true 才转换并写盘；缺省或 false 只扫描预演",
+                },
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "source"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output=(
+                    "内核装配问题：ingest_ligand_directory 需要一个会话登记表，"
+                    "但这次调用没有拿到。"
+                ),
+                failed=True,
+            )
+
+        raw_source = str(arguments.get("source") or "").strip()
+        if not raw_source:
+            return ToolResult(
+                output="缺少参数 source。给一个装着 .pdb 的目录。", failed=True
+            )
+        source = Path(raw_source).expanduser()
+        if not source.exists():
+            return ToolResult(
+                output=f"找不到这个目录：{source}。给绝对路径更稳。", failed=True
+            )
+        if not source.is_dir():
+            return ToolResult(
+                output=(
+                    f"ingest_ligand_directory 要一个目录：{source}。"
+                    "单个配体文件用 import_ligandset；单个 PDB 也先放进目录。"
+                ),
+                failed=True,
+            )
+
+        confirm = arguments.get("confirm", False)
+        if not isinstance(confirm, bool):
+            return ToolResult(output="参数 confirm 只能是 true 或 false", failed=True)
+
+        try:
+            paths, skipped = _pdb_sources(source)
+        except OSError as error:
+            return ToolResult(
+                output=f"读目录失败（{type(error).__name__}：{error}）", failed=True
+            )
+        if not paths:
+            return ToolResult(
+                output=(
+                    f"目录里没有 .pdb 文件：{source}。"
+                    "配体库若是 .pdbqt，用 import_ligandset 直接登记。"
+                ),
+                failed=True,
+            )
+
+        try:
+            limit = _ingest_limit(arguments.get("limit"))
+            offset = _ingest_offset(arguments.get("offset"), len(paths))
+        except LigandError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        selected = paths[offset : offset + limit]
+        remaining = max(len(paths) - offset - len(selected), 0)
+        name = str(arguments.get("name") or "").strip() or source.name
+
+        if not confirm:
+            sample = "、".join(path.stem for path in selected[:5])
+            lines = [
+                f"目录里 {len(paths)} 个 PDB；本次取第 {offset + 1} 到 "
+                f"{offset + len(selected)} 个，剩余 {remaining} 个。",
+                f"示例：{sample}" + ("……" if len(selected) > 5 else ""),
+                "这只是预演，未转换、未写盘；确认后带 confirm=true 再跑。",
+            ]
+            if skipped:
+                lines.append(f"跳过了 {skipped} 个符号链接或非普通文件。")
+            return ToolResult(
+                output="\n".join(lines),
+                meta={
+                    "count": len(selected),
+                    "remaining": remaining,
+                    "next_offset": offset + len(selected),
+                },
+            )
+
+        try:
+            listing_hash = _listing_sha256(paths, source)
+            source_hash = _selected_sha256(selected, source)
+        except OSError as error:
+            return ToolResult(
+                output=f"读配体文件失败（{type(error).__name__}：{error}）", failed=True
+            )
+
+        try:
+            obabel = _resolve_obabel()
+        except DependencyError as error:
+            return error.as_result()
+        try:
+            require_chem()
+        except ToolError as error:
+            return error.as_result()
+
+        obabel_version = _obabel_version(obabel)
+        params: dict[str, Any] = {
+            "source_format": "pdb-dir",
+            "listing_sha256": listing_hash,
+            "source_sha256": source_hash,
+            "offset": offset,
+            "limit": limit,
+            "conversion": "obabel-mol2-meeko+fallback",
+            "obabel": obabel_version,
+            "rdkit": _rdkit_version(),
+            "meeko": _meeko_version(),
+        }
+        target, content_reused = products.content_dir(
+            prepared_ligandset_dir(),
+            name,
+            params,
+            (MANIFEST_FILE, PARAMS_FILE),
+        )
+        if content_reused:
+            manifest_path = target / MANIFEST_FILE
+            has_pdbqt = (target / PDBQT_DIR).is_dir() and any(
+                (target / PDBQT_DIR).glob("*.pdbqt")
+            )
+            if not has_pdbqt or not manifest_path.is_file():
+                return ToolResult(
+                    output=(
+                        f"同参数的产物目录不完整，不能当成品复用：{target}。"
+                        "换一个 name 再跑，或先清理这一份。"
+                    ),
+                    failed=True,
+                )
+            try:
+                manifest = products.read_json(manifest_path)
+            except (OSError, json.JSONDecodeError) as error:
+                return ToolResult(
+                    output=f"读产物清单失败（{type(error).__name__}：{error}）",
+                    failed=True,
+                )
+            fingerprint = fingerprint_path(target)
+            handle, _ = _register_prepared(
+                ledger,
+                target=target,
+                fingerprint=fingerprint,
+                summary=f"已准备配体集 · {name} · {len(selected)} 个（PDB 目录）",
+                manifest=manifest,
+            )
+            counts = {
+                "input": len(paths),
+                "selected": len(selected),
+                "offset": offset,
+                "prepared": 0,
+                "via_meeko": 0,
+                "via_obabel": 0,
+                "failed": 0,
+                "remaining": remaining,
+                "next_offset": offset + len(selected),
+            }
+            counts.update(manifest.get("counts") or {})
+            records = manifest.get("records") or []
+            return ToolResult(
+                output=_render_ingested(
+                    handle=handle,
+                    reused=True,
+                    target=target,
+                    source=source,
+                    counts=counts,
+                    records=records,
+                ),
+                meta={
+                    "handle": handle,
+                    "fingerprint": fingerprint,
+                    "count": counts["prepared"],
+                    "failed": counts["failed"],
+                    "degraded": counts.get("degraded", counts.get("via_obabel", 0)),
+                    "skipped": counts.get("skipped", 0),
+                    "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
+                    "degraded_ids": counts.get("degraded_ids", []),
+                    "remaining": remaining,
+                    "next_offset": offset + len(selected),
+                    "reused": True,
+                },
+            )
+
+        def job(path: Path) -> tuple[Path, PdbConversion | None, str, str]:
+            try:
+                return path, _convert_pdb(path, obabel=obabel, workdir=workdir), "", ""
+            except LigandError as error:
+                return path, None, str(error), getattr(error, "kind", ERROR_MOLECULE)
+            except OSError as error:
+                return (
+                    path,
+                    None,
+                    f"读文件失败（{type(error).__name__}：{error}）",
+                    ERROR_ENVIRONMENT,
+                )
+
+        with tempfile.TemporaryDirectory(prefix="vsagent-ingest-") as work:
+            workdir = Path(work)
+            with ThreadPoolExecutor(max_workers=INGEST_WORKERS) as pool:
+                outcomes = list(pool.map(job, selected))
+
+        records: list[dict[str, Any]] = []
+        prepared_files: list[tuple[str, str]] = []
+        via_meeko = 0
+        via_obabel = 0
+        failed = 0
+        consecutive = 0
+        paused = False
+        for path, conversion, error, error_kind in outcomes:
+            if paused:
+                records.append(
+                    {
+                        "id": path.stem,
+                        "name": path.stem,
+                        "source": path.name,
+                        "status": "skipped",
+                        "route": "",
+                        "quality": "",
+                        "conversion_status": "not_attempted",
+                        "pdbqt_usable": False,
+                        "pose_pdb_exportable": "unknown",
+                        "quality_status": QUALITY_SKIPPED,
+                        "error_kind": "",
+                        "heavy_atoms": 0,
+                        "pdbqt": "",
+                        "error": "批次因连续环境或工具错误暂停，本分子没有尝试",
+                        "warnings": [],
+                    }
+                )
+                continue
+            if conversion is None:
+                failed += 1
+                consecutive = consecutive + 1 if error_kind in BREAKER_KINDS else 0
+                records.append(
+                    {
+                        "id": path.stem,
+                        "name": path.stem,
+                        "source": path.name,
+                        "status": "failed",
+                        "route": "",
+                        "quality": "",
+                        "conversion_status": "failed",
+                        "pdbqt_usable": False,
+                        "pose_pdb_exportable": "unknown",
+                        "quality_status": QUALITY_FAILED,
+                        "error_kind": error_kind,
+                        "heavy_atoms": 0,
+                        "pdbqt": "",
+                        "error": error,
+                        "warnings": [],
+                    }
+                )
+                paused = consecutive >= INGEST_BREAKER_THRESHOLD
+                continue
+            consecutive = 0
+            if conversion.route == "meeko":
+                via_meeko += 1
+            else:
+                via_obabel += 1
+            filename = f"{path.stem}.pdbqt"
+            prepared_files.append((filename, conversion.pdbqt))
+            records.append(
+                {
+                    "id": path.stem,
+                    "name": path.stem,
+                    "source": path.name,
+                    "status": "ok",
+                    "route": conversion.route,
+                    "quality": conversion.quality,
+                    "conversion_status": "success",
+                    "pdbqt_usable": True,
+                    "pose_pdb_exportable": "unknown",
+                    "quality_status": (
+                        QUALITY_DEGRADED
+                        if conversion.route == "obabel"
+                        else QUALITY_OK
+                    ),
+                    "error_kind": "",
+                    "heavy_atoms": conversion.heavy_atoms,
+                    "pdbqt": f"{PDBQT_DIR}/{filename}",
+                    "error": "",
+                    "warnings": list(conversion.warnings),
+                }
+            )
+
+        counts = {
+            "input": len(paths),
+            "selected": len(selected),
+            "offset": offset,
+            "prepared": len(prepared_files),
+            "via_meeko": via_meeko,
+            "via_obabel": via_obabel,
+            "failed": failed,
+            "remaining": remaining,
+            "next_offset": offset + len(selected),
+            **_quality_counts(records, selected=len(selected)),
+        }
+        if paused:
+            counts["paused"] = True
+        if not prepared_files:
+            lines = [
+                f"没有转换出任何 PDBQT：{len(selected)} 个 PDB 都失败。",
+            ]
+            digest = _failure_digest(records)
+            if digest:
+                lines.append(digest)
+            lines.append("整批失败，没有登记产物。")
+            return ToolResult(
+                output="\n".join(lines),
+                failed=True,
+                meta={"failed": failed, "remaining": remaining},
+            )
+
+        manifest = _prepared_manifest(
+            tool="ingest_ligand_directory",
+            source={
+                "path": str(source),
+                "format": "pdb-dir",
+                "listing_sha256": listing_hash,
+                "source_sha256": source_hash,
+                "count": len(paths),
+            },
+            engine={
+                "obabel": obabel_version,
+                "rdkit": _rdkit_version(),
+                "meeko": _meeko_version(),
+                "conversion": "obabel-mol2-meeko+fallback",
+            },
+            counts=counts,
+            params=params,
+            records=records,
+        )
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / PDBQT_DIR).mkdir(parents=True, exist_ok=True)
+            for filename, text in prepared_files:
+                products.write_text_atomic(target / PDBQT_DIR / filename, text)
+            products.write_json_atomic(target / MANIFEST_FILE, manifest)
+            # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
+            products.write_json_atomic(target / PARAMS_FILE, params)
+        except OSError as error:
+            return ToolResult(
+                output=f"写配体集失败（{type(error).__name__}：{error}）", failed=True
+            )
+
+        fingerprint = fingerprint_path(target)
+        handle, ledger_reused = _register_prepared(
+            ledger,
+            target=target,
+            fingerprint=fingerprint,
+            summary=f"已准备配体集 · {name} · {len(prepared_files)} 个（PDB 目录）",
+            manifest=manifest,
+        )
+        return ToolResult(
+            output=_render_ingested(
+                handle=handle,
+                reused=ledger_reused,
+                target=target,
+                source=source,
+                counts=counts,
+                records=records,
+            ),
+            meta={
+                "handle": handle,
+                "fingerprint": fingerprint,
+                "count": len(prepared_files),
+                "failed": failed,
+                "degraded": counts.get("degraded", via_obabel),
+                "skipped": counts.get("skipped", 0),
+                "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
+                "degraded_ids": counts.get("degraded_ids", []),
+                "remaining": remaining,
+                "next_offset": offset + len(selected),
+                "reused": ledger_reused,
+            },
+        )
+
+
 class PrepareLigandsTool(Tool):
     """把原始配体集准备成可对接的 PDBQT。"""
 
@@ -1616,6 +2384,8 @@ class PrepareLigandsTool(Tool):
                         + counts.get("meeko_failed", 0)
                         + counts.get("invalid", 0)
                     ),
+                    "degraded": counts.get("degraded", 0),
+                    "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
                     "remaining": counts.get("remaining", 0),
                     "reused": True,
                 },
@@ -1629,7 +2399,9 @@ class PrepareLigandsTool(Tool):
         meeko_failed = 0
         invalid = 0
 
-        def failed_record(item: PrepItem, status: str, error: str) -> dict[str, Any]:
+        def failed_record(
+            item: PrepItem, status: str, error: str, kind: str = ERROR_MOLECULE
+        ) -> dict[str, Any]:
             return {
                 "id": item.id,
                 "name": item.name,
@@ -1637,6 +2409,12 @@ class PrepareLigandsTool(Tool):
                 "heavy_atoms": item.cleaned.heavy_atoms,
                 "source_index": item.source_index,
                 "status": status,
+                "route": "",
+                "conversion_status": "failed",
+                "pdbqt_usable": False,
+                "pose_pdb_exportable": "unknown",
+                "quality_status": QUALITY_FAILED,
+                "error_kind": kind,
                 "pdbqt": "",
                 "forcefield": "",
                 "setups": 0,
@@ -1649,15 +2427,21 @@ class PrepareLigandsTool(Tool):
                 prepared = prepare_molecule(item.cleaned, seed=seed)
             except EmbedError as error:
                 embed_failed += 1
-                records.append(failed_record(item, "embed_failed", str(error)))
+                records.append(
+                    failed_record(item, "embed_failed", str(error), ERROR_MOLECULE)
+                )
                 continue
             except MeekoError as error:
                 meeko_failed += 1
-                records.append(failed_record(item, "meeko_failed", str(error)))
+                records.append(
+                    failed_record(item, "meeko_failed", str(error), ERROR_TOOL)
+                )
                 continue
             except LigandError as error:
                 invalid += 1
-                records.append(failed_record(item, "invalid", str(error)))
+                records.append(
+                    failed_record(item, "invalid", str(error), ERROR_FORMAT)
+                )
                 continue
 
             filename = f"{_unique_filename(item, used_names)}.pdbqt"
@@ -1679,6 +2463,12 @@ class PrepareLigandsTool(Tool):
                     "heavy_atoms": item.cleaned.heavy_atoms,
                     "source_index": item.source_index,
                     "status": "ok",
+                    "route": "meeko",
+                    "conversion_status": "success",
+                    "pdbqt_usable": True,
+                    "pose_pdb_exportable": "unknown",
+                    "quality_status": QUALITY_OK,
+                    "error_kind": "",
                     "pdbqt": f"{PDBQT_DIR}/{filename}",
                     "forcefield": prepared.forcefield,
                     "setups": prepared.setups,
@@ -1693,6 +2483,7 @@ class PrepareLigandsTool(Tool):
                 "invalid": invalid,
                 "embed_failed": embed_failed,
                 "meeko_failed": meeko_failed,
+                **_quality_counts(records, selected=len(kept)),
             }
         )
         if prepared_count == 0:
@@ -1704,9 +2495,14 @@ class PrepareLigandsTool(Tool):
             )
 
         manifest = _prepared_manifest(
-            source_handle=str(entry.handle),
-            source_fingerprint=str(entry.fingerprint or ""),
-            source_path=str(source_path or ""),
+            tool="prepare_ligands",
+            source={
+                "handle": str(entry.handle),
+                "fingerprint": str(entry.fingerprint or ""),
+                "path": str(source_path or ""),
+                "count": counts["input"],
+            },
+            engine={"rdkit": _rdkit_version(), "meeko": _meeko_version()},
             counts=counts,
             params=params,
             records=records,
@@ -1741,6 +2537,8 @@ class PrepareLigandsTool(Tool):
                 "fingerprint": fingerprint,
                 "count": prepared_count,
                 "failed": embed_failed + meeko_failed + invalid,
+                "degraded": counts.get("degraded", 0),
+                "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
                 "remaining": counts["remaining"],
                 "reused": ledger_reused,
             },
@@ -2878,6 +3676,7 @@ def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
     return [
         ImportLigandsetTool(),
+        IngestLigandDirectoryTool(),
         PrepareLigandsTool(),
         CurateLigandsTool(),
         BuildReferenceSetTool(),

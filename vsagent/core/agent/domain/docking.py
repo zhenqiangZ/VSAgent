@@ -18,6 +18,8 @@ import os
 import re
 import shutil
 import sys
+import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -162,6 +164,9 @@ class DockParams:
     limit: int = DEFAULT_LIMIT
     offset: int = 0
     timeout: float = DEFAULT_TIMEOUT
+    only_ids: tuple[str, ...] = ()
+    exclude_ids: tuple[str, ...] = ()
+    force: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -666,7 +671,12 @@ def _receptor_inputs(entry: Any) -> tuple[Path, Box]:
     return pdbqt, read_box(directory, meta)
 
 
-def _ligand_records(entry: Any) -> list[dict[str, Any]]:
+def _ligand_records(entry: Any) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """可对接的记录，外加「清单里有哪些 id」与「哪些 id 没有可用 PDBQT」。
+
+    后两份名单是给 `only_ids` 用的：未知编号与「在库里但没准备好」是两种错误，
+    不能混成一句「跳过」，否则模型会以为分子被跑过了。
+    """
     meta = dict(entry.meta or {})
     if str(meta.get("stage") or "") != "prepared":
         raise ToolError(
@@ -688,26 +698,33 @@ def _ligand_records(entry: Any) -> list[dict[str, Any]]:
 
     root = directory.resolve()
     records: list[dict[str, Any]] = []
-    for record in manifest.get("records") or []:
+    known: list[str] = []
+    unusable: list[str] = []
+    for index, record in enumerate(manifest.get("records") or [], start=1):
+        identifier = str(record.get("id") or f"LIG-{index:04d}")
+        known.append(identifier)
         if str(record.get("status") or "") != "ok":
+            unusable.append(identifier)
             continue
         relative = str(record.get("pdbqt") or "")
         if not relative:
+            unusable.append(identifier)
             continue
         source = (root / relative).resolve()
         if not source.is_relative_to(root) or not source.is_file():
+            unusable.append(identifier)
             continue
-        identifier = str(record.get("id") or f"LIG-{len(records) + 1:04d}")
         records.append(
             {
                 "id": identifier,
                 "name": str(record.get("name") or identifier),
                 "smiles": str(record.get("smiles") or ""),
                 "heavy_atoms": _as_int(record.get("heavy_atoms")),
+                "quality_status": str(record.get("quality_status") or ""),
                 "source": source,
             }
         )
-    return records
+    return records, {"known": known, "unusable": unusable}
 
 
 def _as_int(value: Any) -> int:
@@ -818,8 +835,23 @@ def _render_docked(
     )
     lines.append(
         f"可打分 {counts.get('docked', 0)}、转出 PDB {counts.get('pdb', 0)}、"
-        f"失败 {counts.get('failed', 0)}、未处理 {counts.get('remaining', 0)}。"
+        f"失败 {counts.get('failed', 0)}、未处理 {counts.get('remaining', 0)}；"
+        f"本次选中 {counts.get('selected', counts.get('input', 0))} / "
+        f"可用 {counts.get('input', 0)}。"
     )
+    if counts.get("pose_pdb_exportable_rate") is not None:
+        lines.append(
+            f"位姿可导出 PDB 的比例 {counts['pose_pdb_exportable_rate']}；"
+            "没有 PDB 的条目仍有分数，但按原子坐标复核时要先补导出。"
+        )
+    unusable_ids = manifest.get("unusable_ids") or []
+    if unusable_ids:
+        sample = "、".join(str(item) for item in unusable_ids[:8])
+        lines.append(
+            f"以下 {len(unusable_ids)} 个编号没有可用 PDBQT，本次没有跑：{sample}"
+            + ("……" if len(unusable_ids) > 8 else "")
+            + "；先用 prepare 修复，再用 only_ids 重跑。"
+        )
     offset = int((manifest.get("params") or {}).get("offset") or 0)
     if offset:
         lines.append(f"本批从第 {offset + 1} 个配体开始（offset={offset}）。")
@@ -857,6 +889,10 @@ def _docking_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "kind": "docking",
         "stage": "docking",
         "tool": "dock",
+        "schema_version": manifest.get("schema_version", 1),
+        "input_key": manifest.get("input_key") or "",
+        "execution_index": manifest.get("execution_index", 1),
+        "selected_ids": list(manifest.get("selected_ids") or []),
         "engine": manifest.get("engine") or {},
         "receptor": (manifest.get("receptor") or {}).get("handle") or "",
         "ligands": (manifest.get("ligands") or {}).get("handle") or "",
@@ -954,7 +990,30 @@ def _scoring_argument(arguments: dict[str, Any]) -> str:
     return text
 
 
+def _id_argument(arguments: dict[str, Any], name: str) -> tuple[str, ...]:
+    raw = arguments.get(name)
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str) or not isinstance(raw, (list, tuple)):
+        raise ToolError(f"参数 {name} 要写成编号清单（数组），例如 [\"LIG-001\"]")
+    values: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if not text:
+            continue
+        if text not in values:
+            values.append(text)
+    return tuple(values)
+
+
 def _dock_params(arguments: dict[str, Any]) -> DockParams:
+    only_ids = _id_argument(arguments, "only_ids")
+    exclude_ids = _id_argument(arguments, "exclude_ids")
+    if only_ids and exclude_ids:
+        raise ToolError(
+            "only_ids 与 exclude_ids 只能给一个：前者只跑这些，后者跳过这些。"
+            "两者同时给会让「跑哪些」自相矛盾。"
+        )
     return DockParams(
         scoring=_scoring_argument(arguments),
         exhaustiveness=_int_argument(
@@ -971,7 +1030,135 @@ def _dock_params(arguments: dict[str, Any]) -> DockParams:
         timeout=_float_argument(
             arguments, "timeout", DEFAULT_TIMEOUT, MIN_TIMEOUT, MAX_TIMEOUT
         ),
+        only_ids=only_ids,
+        exclude_ids=exclude_ids,
+        force=bool(arguments.get("force")),
     )
+
+
+def _unknown_ids(unknown: Sequence[str], known: Sequence[str]) -> str:
+    sample = "、".join(str(item) for item in sorted(known)[:5])
+    return (
+        f"这些编号不在配体集里：{'、'.join(unknown)}。"
+        f"可用示例：{sample or '（配体集是空的）'}；"
+        "完整名单用 registry(handles=[配体集], detail=members)。"
+    )
+
+
+def _next_execution_index(root: Path, input_key: str) -> int:
+    """同一输入已有几份完成产物，下一份就是第几版。只看清单里的 input_key，
+    不看目录名：改名不影响「这是同一组输入」的判定。"""
+    if not root.is_dir():
+        return 1
+    count = 0
+    for directory in root.iterdir():
+        if not directory.is_dir() or directory.name == ".locks":
+            continue
+        manifest = directory / MANIFEST_FILE
+        if not manifest.is_file():
+            continue
+        try:
+            data = products.read_json(manifest)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(data.get("input_key") or "") == input_key:
+            count += 1
+    return count + 1
+
+
+def _reuse_existing_docking(
+    root: Path, input_key: str, required: Sequence[str]
+) -> Path | None:
+    """已有同输入完成产物时直接返回它（取最新的一版）。
+
+    目录名带参数指纹，`force` 的执行版本会多一个 `run_index`；只按目录名找不到
+    非 force 的那一份。按清单里的 `input_key` 找，换过执行版本也还是同一组输入。
+    """
+    if not root.is_dir():
+        return None
+    candidates: list[Path] = []
+    for directory in root.iterdir():
+        if not directory.is_dir() or directory.name == ".locks":
+            continue
+        if not products.has_product(directory, required):
+            continue
+        manifest = directory / MANIFEST_FILE
+        try:
+            data = products.read_json(manifest)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(data.get("input_key") or "") == input_key:
+            candidates.append(directory)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: (path / MANIFEST_FILE).stat().st_mtime)
+
+
+def _lock_key(arguments: dict[str, Any]) -> str | None:
+    """同一组输入落到同一把锁上；参数本身写错时不加锁，交给 run 报错。
+
+    键里带的是规范化后的参数而不是模型给的原始字典：省略默认值与显式写出默认值
+    是同一次计算，不该排在两把锁后面。
+    """
+    try:
+        params = _dock_params(arguments)
+    except ToolError:
+        return None
+    payload = {
+        "receptor": str(arguments.get("receptor") or "").strip(),
+        "ligands": str(arguments.get("ligands") or "").strip(),
+        "params": params.as_dict(),
+        "only_ids": list(params.only_ids),
+        "exclude_ids": list(params.exclude_ids),
+        "force": params.force,
+    }
+    return fingerprint_parts(payload, length=24)
+
+
+def _lock_path(key: str) -> Path:
+    return dockings_dir() / ".locks" / f"{key}.lock"
+
+
+@asynccontextmanager
+async def _input_lock(key: str, *, timeout: float = 1800.0):
+    """同一输入同时只让一个调用算，其余等着它写完再复用。
+
+    锁是占位文件（`O_CREAT|O_EXCL`），进程崩溃留下的陈旧锁按修改时间清掉；
+    等待用 `asyncio.sleep`，不占住事件循环。
+    """
+    path = _lock_path(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age > timeout * 2:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(key)
+            await asyncio.sleep(0.1)
+            continue
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        finally:
+            os.close(fd)
+        break
+    try:
+        yield path
+    finally:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -984,7 +1171,7 @@ class DockTool(Tool):
         name="dock",
         description=(
             "已准备的受体和一组配体，对出来哪个位姿最可信？\n"
-            "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批。\n"
+            "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，only_ids 或 exclude_ids 收窄到指定编号。\n"
             "输出：对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact。\n"
             "边界：三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改。"
         ),
@@ -1035,6 +1222,26 @@ class DockTool(Tool):
                     "type": "integer",
                     "description": "从第几个配体开始对接（按配体集顺序），默认 0；大库分批用",
                 },
+                "only_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "只对接这些编号，与 exclude_ids 二选一。先按编号收窄，"
+                        "再应用 offset 与 limit；未知编号报错"
+                    ),
+                },
+                "exclude_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "跳过这些编号，与 only_ids 二选一；未知编号报错",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": (
+                        "true 时忽略已有同输入产物，新建一个执行版本；"
+                        "默认 false 复用已有结果"
+                    ),
+                },
                 "timeout": {
                     "type": "number",
                     "description": (
@@ -1051,6 +1258,23 @@ class DockTool(Tool):
     # 换一份配体库重跑是两次不同的调用：只按受体命名会让后一条覆盖前一条。
     evidence_key = ("ligands",)
     context_argument = "ledger"
+
+    async def execute(self, arguments: dict[str, Any], **kwargs: Any) -> ToolResult:
+        """同一输入的并发调用只算一次：先拿锁，算完的后来者直接复用产物。"""
+        key = _lock_key(arguments)
+        if key is None:
+            return await super().execute(arguments, **kwargs)
+        try:
+            async with _input_lock(key):
+                return await super().execute(arguments, **kwargs)
+        except TimeoutError:
+            return ToolResult(
+                output=(
+                    "同一输入正在对接，等待其完成超时。过一会儿再调用会直接复用其结果；"
+                    "确认要另起一次执行时带 force=true。"
+                ),
+                failed=True,
+            )
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -1098,7 +1322,7 @@ class DockTool(Tool):
 
         try:
             receptor_pdbqt, box = _receptor_inputs(receptor_entry)
-            records = _ligand_records(ligand_entry)
+            records, inventory = _ligand_records(ligand_entry)
         except ToolError as error:
             return error.as_result()
         except OSError as error:
@@ -1114,10 +1338,43 @@ class DockTool(Tool):
                 failed=True,
             )
 
-        requested = len(records)
-        selected = records[params.offset : params.offset + params.limit]
+        known = set(inventory["known"])
+        unusable = inventory["unusable"]
+        available = len(records)
+        narrowed = records
+        not_usable: list[str] = []
+        if params.only_ids:
+            unknown = [item for item in params.only_ids if item not in known]
+            if unknown:
+                return ToolResult(
+                    output=_unknown_ids(unknown, inventory["known"]), failed=True
+                )
+            wanted = set(params.only_ids)
+            narrowed = [record for record in records if record["id"] in wanted]
+            not_usable = [item for item in params.only_ids if item in set(unusable)]
+        elif params.exclude_ids:
+            unknown = [item for item in params.exclude_ids if item not in known]
+            if unknown:
+                return ToolResult(
+                    output=_unknown_ids(unknown, inventory["known"]), failed=True
+                )
+            dropped = set(params.exclude_ids)
+            narrowed = [record for record in records if record["id"] not in dropped]
+
+        requested = len(narrowed)
+        selected = narrowed[params.offset : params.offset + params.limit]
         remaining = max(requested - params.offset - len(selected), 0)
         if not selected:
+            if not narrowed:
+                return ToolResult(
+                    output=(
+                        "指定的编号里没有可用 PDBQT："
+                        + "、".join(not_usable or params.only_ids)
+                        + "。先用 registry(detail=members, status=failed) 看原因，"
+                        "再由 prepare 修复后重跑。"
+                    ),
+                    failed=True,
+                )
             return ToolResult(
                 output=(
                     f"offset={params.offset} 已经越过末尾：可对接的配体一共 {requested} 个，"
@@ -1189,19 +1446,35 @@ class DockTool(Tool):
                 "size": [round(item, 3) for item in box.size],
             },
             "engine": {"name": "vina", "version": version, "scoring": params.scoring},
+            "selected_ids": [record["id"] for record in selected],
             **params.as_dict(),
         }
+        input_key = "sha256:" + fingerprint_parts(cache_params, length=64)
         stem = products.safe_stem(
             f"{Path(receptor_entry.path).name}-{Path(ligand_entry.path).name}-docking"
         )
-        try:
-            target, content_reused = products.content_dir(
-                dockings_dir(), stem, cache_params, (MANIFEST_FILE, PARAMS_FILE)
-            )
-        except OSError as error:
-            return ToolResult(
-                output=f"对接产物目录失败（{type(error).__name__}：{error}）", failed=True
-            )
+        execution_index = 1
+        if params.force:
+            execution_index = _next_execution_index(dockings_dir(), input_key)
+            cache_params = {**cache_params, "run_index": execution_index}
+        required = (MANIFEST_FILE, PARAMS_FILE)
+        existing: Path | None = None
+        if not params.force:
+            try:
+                existing = _reuse_existing_docking(dockings_dir(), input_key, required)
+            except OSError:
+                existing = None
+        if existing is not None:
+            target, content_reused = existing, True
+        else:
+            try:
+                target, content_reused = products.content_dir(
+                    dockings_dir(), stem, cache_params, required
+                )
+            except OSError as error:
+                return ToolResult(
+                    output=f"对接产物目录失败（{type(error).__name__}：{error}）", failed=True
+                )
 
         if content_reused:
             try:
@@ -1367,14 +1640,24 @@ class DockTool(Tool):
             item["rank"] = index
         best_score = results[0]["score"] if results else None
         pdb_count = sum(1 for item in results if item["status"] == "ok")
+        degraded = sum(
+            1 for record in selected if record.get("quality_status") == "degraded"
+        )
         counts: dict[str, Any] = {
-            "input": len(selected),
+            "input": available,
+            "selected": len(selected),
             "docked": len(results),
             "pdb": pdb_count,
             "failed": len(failures),
+            "degraded": degraded,
             "remaining": remaining,
             "best_score": best_score,
+            "pose_pdb_exportable_rate": (
+                round(pdb_count / len(results), 4) if results else 0.0
+            ),
         }
+        if not_usable:
+            counts["unusable"] = len(not_usable)
 
         if not results:
             return ToolResult(
@@ -1385,9 +1668,14 @@ class DockTool(Tool):
             )
 
         manifest = {
+            "schema_version": 1,
             "kind": "docking",
             "stage": "docking",
             "tool": "dock",
+            "input_key": input_key,
+            "execution_index": execution_index,
+            "selected_ids": [record["id"] for record in selected],
+            "unusable_ids": list(not_usable),
             "engine": {
                 "name": "vina",
                 "binary": binary.path,
@@ -1411,7 +1699,7 @@ class DockTool(Tool):
             "ligands": {
                 "handle": str(ligand_entry.handle),
                 "fingerprint": str(ligand_entry.fingerprint or ""),
-                "requested": requested,
+                "requested": available,
                 "used": len(selected),
             },
             "params": params.as_dict(),
@@ -1469,10 +1757,13 @@ def _docking_meta_result(
     return {
         "handle": handle,
         "fingerprint": fingerprint,
+        "input_key": manifest.get("input_key") or "",
+        "execution_index": manifest.get("execution_index", 1),
         "scoring": str(engine.get("scoring") or "vina"),
         "docked": counts.get("docked", 0),
         "pdb": counts.get("pdb", 0),
         "failed": counts.get("failed", 0),
+        "degraded": counts.get("degraded", 0),
         "best_score": counts.get("best_score"),
         "remaining": counts.get("remaining", 0),
         "reused": reused,

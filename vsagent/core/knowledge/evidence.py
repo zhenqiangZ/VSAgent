@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from vsagent.core.agent.roles.prompt import is_key_line
+from vsagent.core.text import one_line
 from ..models import Part, PartType, ToolStatus
 
 # 限额按**条数**而不是 token 定：证据的价值在「索引还在」，索引是短的一行行，
@@ -40,18 +41,6 @@ REF_VALUE_CHARS = 20
 META_COUNT_KEYS: tuple[str, ...] = (
     "count", "total", "docked", "pdb", "failed", "remaining", "pages", "chars",
 )
-
-
-def one_line(text: str, limit: int) -> str:
-    """把一段多行文字压成一行并截断。
-
-    摘要与引用名都要求是一行：它们要和别的行并排放在证据块里，
-    夹进来一个换行会把那条记录切成两半，读的人分不清下半截属于谁。
-    """
-    flat = " ".join(text.split())
-    if len(flat) <= limit:
-        return flat
-    return flat[: max(1, limit - 1)] + "…"
 
 
 @dataclass(frozen=True)

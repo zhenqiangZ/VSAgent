@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_text
+from vsagent.core.text import one_line as _clip
 from ..tools import Tool, ToolResult, ToolSpec
 from . import http
 
@@ -409,12 +410,6 @@ def _entry_audit(record: dict[str, Any]) -> tuple[int | None, str]:
 # ---------------------------------------------------------------------------
 # 渲染
 # ---------------------------------------------------------------------------
-def _clip(text: str, limit: int) -> str:
-    """压平空白再截断。条目里的注释是长句，换行会打散成很难读的多行。"""
-    flat = " ".join(str(text).split())
-    return flat if len(flat) <= limit else f"{flat[:limit].rstrip()}…"
-
-
 def _relative(path: Path) -> str:
     """相对家目录展示，一律 POSIX 分隔符——反斜杠容易被原样抄进别处去拼接。"""
     try:

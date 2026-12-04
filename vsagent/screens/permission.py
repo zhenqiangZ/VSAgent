@@ -42,10 +42,16 @@ def argument_label_for(tool_name: str) -> str:
 
 @dataclass(frozen=True)
 class PermissionAnswer:
-    """用户在弹窗上给出的答复。"""
+    """用户在弹窗上给出的答复。
+
+    `family` 表示放行范围是同一任务家族（带工具名单、预算与有效期），
+    `hold` 表示这次先扣住、等用户回来再决定。
+    """
 
     verdict: Verdict
     remember: bool
+    family: bool = False
+    hold: bool = False
 
 
 class PermissionDialog(ClickDismissModal[PermissionAnswer]):
@@ -69,7 +75,9 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
     BINDINGS = [
         Binding("enter", "allow", "允许一次", priority=True),
         Binding("y", "allow", "允许一次", priority=True),
+        Binding("f", "allow_family", "同任务家族允许", priority=True),
         Binding("a", "allow_always", "本会话全部允许", priority=True),
+        Binding("h", "hold", "先扣住", priority=True),
         Binding("n", "deny", "拒绝", priority=True),
         Binding("escape", "deny", "拒绝", priority=True),
     ]
@@ -114,7 +122,9 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
             yield Static("─" * 200, id="permission-divider", markup=False)
             with Horizontal(id="permission-actions"):
                 yield Static("拒绝  N", id="permission-deny", markup=False)
+                yield Static("先扣住  H", id="permission-hold", markup=False)
                 yield Static("全部允许  A", id="permission-all", markup=False)
+                yield Static("家族允许  F", id="permission-family", markup=False)
                 yield Static("允许一次  Y", id="permission-allow", markup=False)
             yield Static(self.hint_text(), id="permission-hint")
 
@@ -124,8 +134,12 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
         return f"允许 {self._tool_name} {action}？"
 
     def hint_text(self) -> str:
-        """底部一行小字，写清 a 的授权范围与恢复方式。"""
-        return "回车允许一次　·　A 之后本会话不再询问（含越界与计费），切换会话恢复。　·　点空白处拒绝"
+        """底部一行小字，写清三种放行范围与恢复方式。"""
+        return (
+            "回车允许一次　·　F 同一任务同类调用放行（有工具名单、预算与有效期）　·　"
+            "A 之后本会话不再询问（含越界与计费），切换会话恢复。　·　"
+            "H 先扣住，回来再说　·　点空白处拒绝"
+        )
 
     def argument_text(self) -> str:
         """参数预览正文，过长时截断并写明去哪里看全文。"""
@@ -141,9 +155,17 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
         """允许这一次。"""
         self.dismiss(PermissionAnswer(Verdict.ALLOW, False))
 
+    def action_allow_family(self) -> None:
+        """允许这一类调用，范围限定在同一任务家族与授权的预算之内。"""
+        self.dismiss(PermissionAnswer(Verdict.ALLOW, False, family=True))
+
     def action_allow_always(self) -> None:
         """允许这一次，并把本会话的所有工具调用一次性放行。"""
         self.dismiss(PermissionAnswer(Verdict.ALLOW, True))
+
+    def action_hold(self) -> None:
+        """先扣住这一步：这一轮停下，等用户回来批准后再执行。"""
+        self.dismiss(PermissionAnswer(Verdict.DENY, False, hold=True))
 
     def action_deny(self) -> None:
         """拒绝这一次。"""

@@ -849,20 +849,13 @@ class SessionLedger:
         except ValueError:
             # 内容坏了先改名备份：之后无论谁 `add()` 一次，都不会拿一份空
             # 快照把原来的条目与序号盖掉。
-            self._quarantine(target)
+            atomic.quarantine(target)
             return False
         if not isinstance(data, dict):
-            self._quarantine(target)
+            atomic.quarantine(target)
             return False
         self.load_snapshot(data)
         return True
-
-    @staticmethod
-    def _quarantine(target: Path) -> Path:
-        """把读不懂的快照改名备份，返回备份路径。"""
-        backup = target.with_name(f"{target.name}.corrupt")
-        target.replace(backup)
-        return backup
 
     def _restore_counters(
         self, raw: Any, entries: dict[str, Entry]

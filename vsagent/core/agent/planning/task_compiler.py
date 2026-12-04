@@ -205,6 +205,7 @@ class TaskCompiler:
         constraints = list(intent.constraints)
         exclusions = list(intent.exclusions)
         available_inputs = dict(intent.inputs)
+        acceptance_scope_row = dict(intent.acceptance_scope)
         scope = {self._object_key(item): item.ref or item.label for item in intent.objects}
         revision = 0
         status = "ready"
@@ -219,6 +220,7 @@ class TaskCompiler:
             constraints = list(current.constraints) + constraints
             exclusions = list(current.exclusions) + exclusions
             available_inputs = {**current.available_inputs, **available_inputs}
+            acceptance_scope_row = {**current.acceptance_scope, **acceptance_scope_row}
             scope = {**current.research_scope, **scope}
 
         task = TaskSpec(
@@ -233,6 +235,7 @@ class TaskCompiler:
             available_inputs=available_inputs,
             required_outputs=outputs,
             evidence_requirements=(EVIDENCE_REQUIREMENT,),
+            acceptance_scope=acceptance_scope_row,
             acceptance_criteria=checks,
             approval_points=approvals,
             status=status,
@@ -458,7 +461,16 @@ class TaskCompiler:
             if key in seen:
                 return
             seen.add(key)
-            out.append({"kind": kind, "target": target, "output": output})
+            entry = {"kind": kind, "target": target, "output": output}
+            for key in ("metric", "expected", "min_rate"):
+                if key in row:
+                    entry[key] = row[key]
+            if row.get("source"):
+                entry["source"] = str(row["source"])
+            elif kind in ("batch_coverage", "batch_quality"):
+                # 用户在意图里写下的规模与阈值就是合同；不写来源时按合同算。
+                entry["source"] = "contract"
+            out.append(entry)
 
         if merge:
             for row in current.acceptance_criteria:
@@ -468,5 +480,6 @@ class TaskCompiler:
         covered = {str(row.get("output") or "") for row in out}
         for name in outputs:
             if name not in covered:
-                out.append(default_criterion(name))
+                # 模板补的这一条是合同要求，验收不通过时调度器要拦下这一段。
+                out.append({**default_criterion(name), "source": "contract"})
         return out, notes

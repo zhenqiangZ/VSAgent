@@ -26,6 +26,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1207,6 +1208,30 @@ def run_library_checks(base):
         "同名不覆盖，另存一份",
         (inbox / "note.md").read_bytes() == b"# hello\n\nbody\n" and (inbox / "note-1.md").is_file(),
         f"inbox 里的文件 {sorted(item.name for item in inbox.iterdir())}",
+    )
+
+    # 两个同名上传同时到达：取名字与写文件必须在同一把锁里，否则两边拿到
+    # 同一个可用名字，后一笔把前一笔盖掉，两边还都回成功。
+    outcomes: list[tuple[int, dict]] = []
+    barrier = threading.Barrier(2)
+
+    def race(serial: int) -> None:
+        barrier.wait()
+        outcomes.append(
+            post_multipart(upload_url, "race.md", f"# r{serial}\n".encode(), WRITE_HEADER)
+        )
+
+    racers = [threading.Thread(target=race, args=(serial,)) for serial in range(2)]
+    for thread in racers:
+        thread.start()
+    for thread in racers:
+        thread.join()
+    check(
+        len(outcomes) == 2
+        and all(status == 200 for status, _ in outcomes)
+        and sorted(item.name for item in inbox.glob("race*.md"))
+        == ["race-1.md", "race.md"],
+        f"并发同名上传各自存成一份：{sorted(item.name for item in inbox.glob('race*.md'))}",
     )
 
     # ---- 跨站：本地服务不做鉴权，这两道门必须挡住 ----

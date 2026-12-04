@@ -111,6 +111,24 @@ _CRITERION = {
             ),
         },
         "output": {"type": "string", "description": "这条检查对应的交付物，必须是该角色的交付物"},
+        "metric": {
+            "type": "string",
+            "description": (
+                "batch_coverage 比哪一项：ingest、prepare、docking、qualified；"
+                "batch_quality 只写 pdbqt_usable_rate"
+            ),
+        },
+        "expected": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "batch_coverage 要求的数量，按完整源清单计",
+        },
+        "min_rate": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "batch_quality 要求的最低可用率",
+        },
     },
     "required": ["kind", "target", "output"],
 }
@@ -141,6 +159,37 @@ PARAMETERS: dict[str, Any] = {
             "type": "array",
             "items": _CRITERION,
             "description": "每个交付物的验收条件",
+        },
+        "acceptance_scope": {
+            "type": "object",
+            "additionalProperties": False,
+            "description": "规模与覆盖口径；用户给出总量或要求全库时写",
+            "properties": {
+                "source_total": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "完整源清单的分子数",
+                },
+                "expected_docked": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "要求完成对接的数量；全库时等于源清单减排除",
+                },
+                "coverage_mode": {
+                    "type": "string",
+                    "enum": ["pilot", "full_library"],
+                    "description": "试跑或全库；全库只在用户明确要求时写",
+                },
+                "allow_exclusions": {
+                    "type": "boolean",
+                    "description": "是否允许显式排除；有排除项时必须为 true",
+                },
+                "exclusions": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "逐条排除的分子 id",
+                },
+            },
         },
         "constraints": {
             "type": "array",

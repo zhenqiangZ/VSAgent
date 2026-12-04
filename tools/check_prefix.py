@@ -84,6 +84,7 @@ PLAN_ACTIONS: dict[str, str] = {
     "bash": "bash",
     "prepare_receptor": "准备受体与配体",
     "prepare_ligands": "准备受体与配体",
+    "ingest_ligand_directory": "准备受体与配体",
     "detect_pockets": "检测与定义口袋",
     "define_pocket": "检测与定义口袋",
     "search_pocket_information": "查口袋情报",

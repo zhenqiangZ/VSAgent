@@ -123,7 +123,7 @@ CORPUS_WRITE_LOCK = threading.Lock()
 
 网页服务是多线程的：两个请求同时「读到旧内容、改一处、整份写回」时，后写
 的那一份会把先写的那一份盖掉；同名上传还会两边都拿到同一个可用名字，后一个
-覆盖前一个，两边都回成功。上传只在落文件那一段持锁，读请求体不占锁。
+覆盖前一个，两边都回成功。上传只在写文件那一段持锁，读请求体不占锁。
 """
 
 LEDGER_DIRECTORY = "ledgers"
@@ -1139,6 +1139,9 @@ def _trash_target(trash: Path, kind: str, source_id: str) -> Path:
 def _library_labels(request: "WebHandler", rest: str) -> dict:
     """`<kind>:<id>/labels`：写标签、收藏、文件夹。
 
+    **只写 `labels.json`**。这三样都是组织数据，与索引无关：写完之后版本号不变，
+    也不需要重新切块。`display_title` 原样保留，改名与标签共用一份文件。
+
     持锁跑完整段读改写：两个请求各读到旧内容再各写回，后写的那一份会把
     先写的那一份改掉的那一项抹掉。
     """
@@ -1147,11 +1150,7 @@ def _library_labels(request: "WebHandler", rest: str) -> dict:
 
 
 def _library_labels_locked(request: "WebHandler", rest: str) -> dict:
-    """`<kind>:<id>/labels`：写标签、收藏、文件夹。
-
-    **只写 `labels.json`**。这三样都是组织数据，与索引无关：写完之后版本号不变，
-    也不需要重新切块。`display_title` 原样保留，改名与标签共用一份文件。
-    """
+    """已经持有写锁，正文在这里。"""
     _guard_write(request)
     kind, source_id = _item_identity(rest, "labels")
     directory = _source_directory(request.server.corpus_root, kind, source_id)
@@ -1259,6 +1258,9 @@ def _library_folders(request: "WebHandler", _rest: str) -> dict:
 def _library_folder_create(request: "WebHandler", _rest: str) -> dict:
     """`POST /api/library/folders`：新建一个文件夹。
 
+    编号可以由调用方给（`research` 这种），不给就按顺序生成 `folder-1`。
+    重名与重号都回 409：文件夹只有一个名字，重名之后筛选栏里会出现两条一样的。
+
     持锁跑完整段读改写：两个请求同时建文件夹时，各自读到的旧清单都一样，
     会算出同一个 `folder-N`，最后只剩一个。
     """
@@ -1267,11 +1269,7 @@ def _library_folder_create(request: "WebHandler", _rest: str) -> dict:
 
 
 def _library_folder_create_locked(request: "WebHandler", _rest: str) -> dict:
-    """`POST /api/library/folders`：新建一个文件夹。
-
-    编号可以由调用方给（`research` 这种），不给就按顺序生成 `folder-1`。
-    重名与重号都回 409：文件夹只有一个名字，重名之后筛选栏里会出现两条一样的。
-    """
+    """已经持有写锁，正文在这里。"""
     _guard_write(request)
     payload = _json_body(request)
     name = " ".join(str(payload.get("name") or "").split())

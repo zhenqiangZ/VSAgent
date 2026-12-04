@@ -221,6 +221,7 @@ def read_actives(path: Path) -> list[dict[str, Any]]:
             # 文件名用：斜杠会切出多层路径，镜像写法会撞同一个名字。
             rows.append({
                 "id": identifier or _smiles_id(smiles),
+                "chembl_id": identifier,
                 "smiles": smiles,
                 "pchembl": pk,
             })
@@ -232,6 +233,9 @@ def dedupe_actives(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 
     ChEMBL 里一个化合物常有多条测定记录；按行训练等于给重复测定的化合物加权重，
     骨架切分也会把它们分到两侧。中位数对离群值不敏感，适合先合并再切分。
+
+    没有 ChEMBL 编号的行只有一个按结构算出的占位编号。同一个结构后面出现真
+    编号时，用它替换占位的那一个：名称决定训练数据目录与报告里的追查入口。
     """
     groups: dict[str, dict[str, Any]] = {}
     order: list[str] = []
@@ -239,18 +243,21 @@ def dedupe_actives(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         smiles = str(record.get("smiles") or "").strip()
         if not smiles:
             continue
+        chembl_id = str(record.get("chembl_id") or "")
         item = groups.get(smiles)
         if item is None:
             groups[smiles] = {
-                "id": str(record.get("id") or smiles),
+                "id": chembl_id or str(record.get("id") or "") or _smiles_id(smiles),
+                "named": bool(chembl_id),
                 "smiles": smiles,
                 "values": [float(record["pchembl"])],
             }
             order.append(smiles)
         else:
             item["values"].append(float(record["pchembl"]))
-            if item["id"] == smiles:
-                item["id"] = str(record.get("id") or smiles)
+            if chembl_id and not item["named"]:
+                item["id"] = chembl_id
+                item["named"] = True
     out: list[dict[str, Any]] = []
     for smiles in order:
         item = groups[smiles]
@@ -269,6 +276,13 @@ def dedupe_actives(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 class SplitInfo:
     scaffolds: int
     degraded: bool
+
+
+DEGRADED_NOTE = (
+    "注意：骨架太少，切分退化成按分子切，训练与验证的骨架不再互斥，"
+    "验证指标会虚高。"
+)
+"""退化切分的提醒。预演与结果各说一次，用同一句话，免得两处慢慢走散。"""
 
 
 def scaffold_split(
@@ -471,10 +485,7 @@ class FitAffinityTool(Tool):
                 "（构象生成后可能再少几条）。",
             ]
             if split.degraded:
-                notes.append(
-                    "注意：骨架太少，切分退化成按分子切，训练与验证的骨架不再互斥，"
-                    "验证指标会虚高。"
-                )
+                notes.append(DEGRADED_NOTE)
             notes.append(
                 f"模式 {mode}、{epochs} 轮、lr {lr:g}、种子 {seed}；"
                 "CPU 上预计 5–10 分钟。"
@@ -489,6 +500,9 @@ class FitAffinityTool(Tool):
             receptor_pdb=receptor_pdb,
             ligand_coords=ligand_coords,
             actives=actives,
+            train=train,
+            val=val,
+            split=split,
             raw_count=len(raw_actives),
             mode=mode,
             epochs=epochs,
@@ -505,6 +519,9 @@ class FitAffinityTool(Tool):
         receptor_pdb: Path,
         ligand_coords: Sequence[tuple[float, float, float]],
         actives: Sequence[dict[str, Any]],
+        train: Sequence[dict[str, Any]],
+        val: Sequence[dict[str, Any]],
+        split: SplitInfo,
         raw_count: int,
         mode: str,
         epochs: int,
@@ -564,8 +581,7 @@ class FitAffinityTool(Tool):
             return ToolResult(output="截出来的口袋是空的——先跑 prepare_receptor。", failed=True)
         pocket_path.write_text(pocket_text, encoding="utf-8")
 
-        # 2) 切分与构象
-        train, val, split = scaffold_split(actives, seed=seed)
+        # 2) 构象（切分在预演那一步已经算过，train/val 传进来）
         try:
             paths, failed = embed_conformers(train + val, work / "conformers", seed=CONFORMER_SEED)
         except ImportError as error:
@@ -720,8 +736,7 @@ class FitAffinityTool(Tool):
             },
         )
         split_note = (
-            "注意：骨架太少，切分退化成按分子切，验证集与训练集不再互斥，"
-            "指标会虚高。\n"
+            f"{DEGRADED_NOTE}\n"
             if split.degraded
             else f"验证集是骨架互斥切出来的，但只有 {len(val_ids)} 个点，"
                  "RMSE 的波动不小——别拿它当精确指标；"

@@ -22,6 +22,7 @@ from .chat import ChatScreen
 ALLOWED_COMMANDS = frozenset(
     {
         "agents",
+        "approve",
         "back",
         "compact",
         "connect",

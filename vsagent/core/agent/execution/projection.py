@@ -187,13 +187,10 @@ def _criteria_for(
         if not key[0] or not key[1] or key in seen:
             return
         seen.add(key)
-        out.append(
-            {
-                "kind": key[0],
-                "target": key[1],
-                "output": output,
-            }
-        )
+        entry = {"kind": key[0], "target": key[1], "output": output}
+        if row.get("source"):
+            entry["source"] = str(row["source"])
+        out.append(entry)
 
     if spec is not None:
         for row in spec.acceptance_criteria:
@@ -206,7 +203,9 @@ def _criteria_for(
     covered = {str(row.get("output") or "") for row in out}
     for output in outputs:
         if output not in covered:
-            add(default_criterion(output))
+            # 模板补的这一条没有人写过，判定不通过要拦下这一段；`source` 是
+            # 调度器区分「合同要求」与「父 agent 建议」的唯一依据。
+            add({**default_criterion(output), "source": "contract"})
     return tuple(out), notes
 
 

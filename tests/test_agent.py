@@ -77,6 +77,7 @@ from vsagent.core.agent.permission import (  # noqa: E402
     project_config_directory,
     save_disabled,
 )
+from vsagent.core.agent import authorization  # noqa: E402
 from vsagent.core.agent.state.memory import (  # noqa: E402
     MAX_ENTRIES,
     MAX_PREFERENCES,
@@ -1033,6 +1034,24 @@ def check_trace() -> None:
     )
     burst_writer.stop()
 
+    # 事件带着会话编号时按它归档：用户切到别的会话，子 agent 的行仍写回根会话。
+    family_dir = ROOT / ".probe" / "trace_family"
+    shutil.rmtree(family_dir, ignore_errors=True)
+    family_bus = EventBus()
+    family_writer = TraceWriter(
+        family_bus,
+        lambda sid: "ses_root" if sid == "ses_child" else "ses_other",
+        family_dir,
+    )
+    family_writer.start()
+    family_bus.publish("part.add", {"message_id": "msg_f", "session_id": "ses_child"})
+    check(
+        (family_dir / "ses_root.jsonl").is_file()
+        and not (family_dir / "ses_other.jsonl").exists(),
+        "带编号的事件按编号归档，不跟界面上当前会话走",
+    )
+    family_writer.stop()
+
 
 def check_rules() -> None:
     """项目规则文件的读取与每轮重读。"""
@@ -1114,7 +1133,13 @@ def check_prefix() -> None:
         rules_path.unlink(missing_ok=True)
 
     # 平台那句必须是真的，日期与状态目录留在易变头里。
-    check(platform_note() in bare, "平台那句在稳定前缀里")
+    # 主控档没有 bash，就不再讲命令语法与平台；要核对那两句，换一个有 bash 的子会话。
+    check(platform_note() not in bare, "主控没有 bash 时不讲平台命令")
+    shell = Session(id="ses_prefix_shell", depth=1)
+    shell_prefix = stable_prefix(
+        Workspace(shell.id, root=WORKSPACE_FIXTURE), shell
+    )
+    check(platform_note() in shell_prefix, "有 bash 的子会话里写平台那句")
     check("今天 " not in bare, "日期不进前缀（每天变一次会击穿缓存）")
     check("状态目录" not in bare, "状态目录不进前缀")
 
@@ -1542,6 +1567,17 @@ def check_permission() -> None:
     )
     sample = judge(plain, "read", {"path": "config.env.example"})
     check(sample.verdict is Verdict.ALLOW, "名字相近的示例文件不误伤")
+    # 正文里提到名字不算：要读写的文件写在 path 里。
+    from vsagent.core.agent.permission import sensitive_name
+
+    check(
+        sensitive_name("write", {"path": "notes.md", "content": "把 key 放进 .env"}) == "",
+        "写正文时提到 .env 不触发询问",
+    )
+    check(
+        sensitive_name("read", {"path": "/home/me/.env"}) == ".env",
+        "路径参数里的密钥文件名照样认得出",
+    )
     for name, arguments in (
         ("write", {"path": "a.py", "content": ""}),
         ("patch", {"path": "a.py", "old": "a", "new": "b"}),
@@ -2272,6 +2308,61 @@ async def check_hook_runner() -> None:
     check(bool(stop.for_event(STOP, "")), "Stop 事件忽略 matcher")
 
 
+def check_authorization() -> None:
+    """任务家族预授权：范围、版本、有效期与撤销。"""
+    root = Session(id="auth-root")
+    root.task_spec = {
+        "task_id": "task_auth",
+        "revision": 1,
+        "roles": ["docking", "prepare"],
+    }
+    record = authorization.create(root, "dock", {"only_ids": ["a#1", "a#2"]})
+    authorization.grant(root, record)
+    check(record["root_id"] == "auth-root", "记录挂在根会话上")
+    check(
+        record["scope"]["max_molecules"] == 2,
+        f"预算取这次声明的分子数：{record['scope']['max_molecules']}",
+    )
+    check(
+        "dock" in record["allowed_tools"]
+        and "prepare_receptor" in record["allowed_tools"]
+        and "bash" not in record["allowed_tools"],
+        f"工具名单只收本任务角色里要问的那几个：{record['allowed_tools']}",
+    )
+    check(len(authorization.active(root)) == 1, "有效记录读得回来")
+
+    def allowed(**options: object) -> tuple[bool, str]:
+        arguments = options.pop("arguments", {"only_ids": ["a#1"]})
+        return authorization.allows(
+            record,
+            root_id=str(options.pop("root_id", "auth-root")),
+            task_id="task_auth",
+            revision=int(options.pop("revision", 1)),  # type: ignore[arg-type]
+            tool=str(options.pop("tool", "dock")),
+            arguments=arguments,  # type: ignore[arg-type]
+            **options,
+        )
+
+    ok, basis = allowed()
+    check(ok and "auth#1" in basis, f"范围内的调用放行：{basis}")
+    ok, reason = allowed(arguments={"only_ids": ["a#1", "a#2", "a#3"]})
+    check(not ok and "超过" in reason, f"超过预算不放行：{reason}")
+    ok, reason = allowed(revision=2)
+    check(not ok and "版本" in reason, f"任务规格换代之后不放行：{reason}")
+    ok, reason = allowed(tool="bash")
+    check(not ok and "不在授权范围" in reason, f"别的工具不在名单里：{reason}")
+    ok, reason = allowed(root_id="other-root")
+    check(not ok, "别的根会话读不到这份授权")
+
+    check(authorization.revoke(root, "auth#1"), "撤销返回真")
+    check(authorization.active(root) == [], "撤销之后不再有效")
+    revoked = root.authorizations[0]
+    check(not authorization.allows(
+        revoked, root_id="auth-root", task_id="task_auth", revision=1,
+        tool="dock", arguments={"only_ids": ["a#1"]},
+    )[0], "撤销之后同一份记录直接作废")
+
+
 def check_hook_config() -> None:
     """钩子配置的读取与写错时的报错。"""
     HOOK_FIXTURE.mkdir(parents=True, exist_ok=True)
@@ -2803,23 +2894,32 @@ def check_prompt() -> None:
     )
     # 现场来的三条：模型写 pwd、写 cp、把上一条命令的 cd 当基准。它只能从系统提示里知道
     # 「每次调用是一个新解释器」「这里是哪个平台」，否则只能靠一次次失败去猜。
-    check(
-        "每一次" in system_prompt or "每调用一次" in system_prompt,
-        "系统提示里写着每次 bash 调用都是全新的解释器",
+    # 主控档没有 bash；这两句只在有 bash 的会话里出现。
+    shell_session = Session(id="ses_prompt_shell", depth=1)
+    shell_prompt = stable_prefix(
+        Workspace(shell_session.id, root=WORKSPACE_FIXTURE), shell_session
     )
     check(
-        "cd" in system_prompt and "&&" in system_prompt,
+        "每一次" in shell_prompt or "每调用一次" in shell_prompt,
+        "有 bash 的会话里写着每次调用都是全新的解释器",
+    )
+    check(
+        "cd" in shell_prompt and "&&" in shell_prompt,
         "换目录要写在同一条命令里，提示里给了写法（cd ... && ...）",
     )
     # 这一条原来是「提示里点明这是 Windows」。那句话写死在 Linux 上跑的时候，
     # 是在**教模型写错命令**（实测 `dir /s /b`、`netstat -ano | findstr`，F2）。
     check(
-        platform_note() in system_prompt,
+        platform_note() in shell_prompt,
         "提示里点明实际平台（按 sys.platform 现取，不写死）",
     )
     check(
-        ("这套环境是 Windows" in system_prompt) == sys.platform.lower().startswith("win"),
+        ("这套环境是 Windows" in shell_prompt) == sys.platform.lower().startswith("win"),
         f"平台那句与真实平台一致（sys.platform={sys.platform}）",
+    )
+    check(
+        "每调用一次都是新的解释器" not in system_prompt,
+        "主控没有 bash，前缀里不讲 bash 用法",
     )
     check(
         "Principal 是 VSAgent 的主控 Agent" in system_prompt,
@@ -3105,6 +3205,14 @@ async def check_bash_tool() -> None:
     result = await tool.run({"command": "echo hi"})
     check(result.output == "hi" and not result.failed, f"普通命令的输出作为结果返回：{result.output!r}")
     check(result.failed is False, "退出码为零时不算失败")
+    if os.name != "nt":
+        syntax = await tool.run(
+            {"command": "if [[ 2 -gt 1 ]]; then echo bash-only; fi"}
+        )
+        check(
+            syntax.output.strip() == "bash-only" and not syntax.failed,
+            f"POSIX 上按 bash 解释，[[ ]] 不再被当成 sh 语法错误：{syntax.output!r}",
+        )
 
     empty = await tool.run({"command": "definitely-not-a-command-xyz"})
     check(empty.failed, "非零退出码置为失败")
@@ -4513,7 +4621,7 @@ async def check_step_limit(server: FakeModelServer) -> None:
 
 async def check_closing_gate(server: FakeModelServer) -> None:
     """最后三步按层级与角色放行：能登记、能核对，不再开新计算。"""
-    from vsagent.core.agent.validators.task_precondition import _EXECUTE_TOOLS
+    from vsagent.core.agent.validators.task_precondition import EXECUTE_TOOLS
 
     worker = Session(
         id="ses_closing_worker", title="收尾", depth=1, agent_role="research"
@@ -4556,9 +4664,9 @@ async def check_closing_gate(server: FakeModelServer) -> None:
 
     # 与「会产出新东西的工具」不重叠：以后有人往名单里塞新计算，这条会红。
     check(
-        WORKER_CLOSING & _EXECUTE_TOOLS == frozenset()
-        and ROOT_CLOSING & _EXECUTE_TOOLS == frozenset()
-        and RUN_CLOSING & _EXECUTE_TOOLS == frozenset({"write_run"}),
+        WORKER_CLOSING & EXECUTE_TOOLS == frozenset()
+        and ROOT_CLOSING & EXECUTE_TOOLS == frozenset()
+        and RUN_CLOSING & EXECUTE_TOOLS == frozenset({"write_run"}),
         "收尾名单只留交付动作（write_run 只给运行目录角色）",
     )
     check(
@@ -5116,6 +5224,139 @@ async def check_permission_in_loop(server: FakeModelServer) -> None:
         "被拒之后这一轮照常走完",
     )
     check(not silent_loop._pending_permissions, "待答复的表清空了")
+
+
+async def check_authorization_in_loop(server: FakeModelServer) -> None:
+    """家族授权与挂起接在工具执行上：放行范围、版本与恢复各走一遍。"""
+    bus = EventBus()
+    recorder = Recorder(bus)
+    registry = build_permission_registry()
+    loop = build_loop(
+        server,
+        bus,
+        registry,
+        policy=PermissionPolicy(workspace_root=WORKSPACE_FIXTURE),
+    )
+
+    def script_write(name: str) -> None:
+        # 上一次跑留下的同名文件会让家族授权判成「不允许覆盖」，这里先清掉。
+        (WORKSPACE_FIXTURE / name).unlink(missing_ok=True)
+        server.script(
+            Reply(
+                chunks=[
+                    delta_chunk(
+                        tool_calls=[
+                            tool_call_delta(
+                                0,
+                                call_id=f"c-{name}",
+                                name="write",
+                                arguments=json.dumps(
+                                    {"path": str(WORKSPACE_FIXTURE / name), "content": "x"}
+                                ),
+                            )
+                        ]
+                    ),
+                    usage_chunk(2, 2),
+                ]
+            ),
+            Reply(chunks=[*text_chunks("写完了", size=2), usage_chunk(1, 1)]),
+        )
+
+    async def wait_asking(session: Session) -> list[Part]:
+        waiting: list[Part] = []
+        for _ in range(50):
+            await asyncio.sleep(0.05)
+            waiting = [
+                part
+                for part in session.messages[-1].parts
+                if part.type is PartType.TOOL and part.tool_status is ToolStatus.AWAITING
+            ]
+            if waiting:
+                break
+        return waiting
+
+    # 家族放行：第一次问，选了家族之后同一个工具在同一个任务版本里不再问。
+    server.clear()
+    recorder.clear()
+    root = Session(id="ses_family", title="家族放行")
+    root.task_spec = {"task_id": "task_family", "revision": 1, "roles": ["prepare"]}
+    recorder.session = root
+    ask(root, "写第一个文件")
+    script_write("fam_one.txt")
+    running = asyncio.create_task(loop.stream_reply(root, ""))
+    waiting = await wait_asking(root)
+    check(bool(waiting), "第一次写文件要问一次")
+    check(
+        loop.resolve_permission(waiting[0].id, Verdict.ALLOW, family=True),
+        "把家族放行交回给等着的判定",
+    )
+    await running
+    tools = [part for part in root.messages[-1].parts if part.type is PartType.TOOL]
+    check(tools[0].tool_status is ToolStatus.COMPLETED, "家族放行之后这次调用了")
+    check(len(root.authorizations) == 1, "根会话上留了一条授权记录")
+    record = root.authorizations[0]
+    check("write" in record["allowed_tools"], f"授权名单含 write：{record['allowed_tools']}")
+    check(
+        bool(recorder.names("authorization.granted")),
+        "放行之后发出 authorization.granted",
+    )
+
+    server.clear()
+    recorder.clear()
+    ask(root, "写第二个文件")
+    script_write("fam_two.txt")
+    await loop.stream_reply(root, "")
+    tools = [part for part in root.messages[-1].parts if part.type is PartType.TOOL]
+    check(tools[0].tool_status is ToolStatus.COMPLETED, "同一版本里第二次直接执行")
+    check(not recorder.names("permission.ask"), "家族授权之内不再发 permission.ask")
+    check(bool(recorder.names("authorization.used")), "用了一次授权会记一条事件")
+
+    # 版本涨了：上一版的授权不覆盖新版本，重新问一次。
+    server.clear()
+    recorder.clear()
+    root.task_spec = {"task_id": "task_family", "revision": 2, "roles": ["prepare"]}
+    ask(root, "写第三个文件")
+    script_write("fam_three.txt")
+    running = asyncio.create_task(loop.stream_reply(root, ""))
+    waiting = await wait_asking(root)
+    check(bool(waiting), "任务规格换代之后重新问一次")
+    loop.resolve_permission(waiting[0].id, Verdict.DENY)
+    await running
+
+    # 挂起：选择「先扣住」时这一轮以 awaiting_approval 收尾，恢复后按原参数执行。
+    server.clear()
+    recorder.clear()
+    loop.policy.clear_session()
+    hold_session = Session(id="ses_hold", title="先扣住")
+    recorder.session = hold_session
+    ask(hold_session, "写一个先扣住的文件")
+    script_write("held.txt")
+    running = asyncio.create_task(loop.stream_reply(hold_session, ""))
+    waiting = await wait_asking(hold_session)
+    check(bool(waiting), "扣住之前先停下来问")
+    check(
+        loop.resolve_permission(waiting[0].id, Verdict.DENY, hold=True),
+        "把「先扣住」交回给等着的判定",
+    )
+    await asyncio.wait_for(running, timeout=10)
+    check(loop.last_exit_reason == "awaiting_approval", "这一轮停在等批准上")
+    check(not recorder.names("turn.done"), "等批准的轮次不发 turn.done")
+    part = hold_session.messages[-1].parts[-1]
+    check(part.tool_status is ToolStatus.AWAITING, "扣住的调用保持等待状态")
+    check(bool(hold_session.pending_approval), "扣住的调用写进了会话")
+    check(
+        not (WORKSPACE_FIXTURE / "held.txt").exists(),
+        "扣住期间没有执行",
+    )
+
+    server.clear()
+    recorder.clear()
+    server.script(Reply(chunks=[*text_chunks("接着写", size=2), usage_chunk(1, 1)]))
+    check(await loop.resume_pending(hold_session), "恢复返回真")
+    check((WORKSPACE_FIXTURE / "held.txt").exists(), "恢复之后按原参数执行")
+    check(not hold_session.pending_approval, "恢复之后清掉挂起记录")
+    check(not recorder.names("permission.ask"), "恢复不再问一遍")
+    (WORKSPACE_FIXTURE / "held.txt").unlink(missing_ok=True)
 
 
 async def check_turn_record(server: FakeModelServer) -> None:
@@ -6804,10 +7045,15 @@ async def check_ligand_import() -> None:
             ),
             "PDBQT 文件复制进产物目录",
         )
-        dockable = docking_module._ligand_records(prepared_entry)
+        dockable, inventory = docking_module._ligand_records(prepared_entry)
         check(
             len(dockable) == 2 and dockable[0]["heavy_atoms"] > 0,
             f"dock 能读出这批复用记录：{dockable}",
+        )
+        check(
+            inventory["known"] == ["empty", "ligand_a", "ligand_b"]
+            and inventory["unusable"] == ["empty"],
+            f"清单 id 与不可用 id 分开列出：{inventory}",
         )
         again_prepared = await tool.execute({"path": str(pdbqt_dir)}, context=ledger)
         check(
@@ -6863,6 +7109,272 @@ async def check_ligand_import() -> None:
         ligand_module.ligands_dir = original_dir
         ligand_module.canonicalize_smiles = original_canon
         ligand_module._read_sdf = original_sdf
+        chemistry_module._probe_deps = original_probe
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def check_ingest_directory() -> None:
+    """PDB 目录接入：预演不写盘、分批不重叠、逐条失败、复用与登记。
+
+    转换函数整体替换：这里要核对的是扫描、分批、失败隔离、产物与登记，
+    不是 obabel 与 Meeko 的化学实现。产物目录、写盘与登记全部是真的。
+    """
+    work = PROBE / "ingest_directory"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    original_dir = ligand_module.prepared_ligandset_dir
+    original_resolve = ligand_module._resolve_obabel
+    original_convert = ligand_module._convert_pdb
+    original_version = ligand_module._obabel_version
+    original_rdkit = ligand_module._rdkit_version
+    original_meeko = ligand_module._meeko_version
+    original_probe = chemistry_module._probe_deps
+    calls: list[str] = []
+
+    def fake_convert(path, *, obabel, workdir):
+        calls.append(path.stem)
+        if path.stem == "ccc_bad":
+            raise ligand_module.LigandError("两条路线都没有写出 PDBQT")
+        route = "obabel" if path.stem == "ddd_degraded" else "meeko"
+        return ligand_module.PdbConversion(
+            pdbqt=(
+                "ATOM      1  C1  UNL     1       0.000   0.000   0.000"
+                "  1.00  0.00           C\nEND\n"
+            ),
+            route=route,
+            quality="degraded" if route == "obabel" else "normal",
+            heavy_atoms=1,
+            warnings=("直转",) if route == "obabel" else (),
+        )
+
+    source = work / "pdbs"
+    source.mkdir(parents=True)
+    for name in ("aaa", "bbb", "ccc_bad", "ddd_degraded"):
+        (source / f"{name}.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
+    (source / "notes.txt").write_text("不是配体\n", encoding="utf-8")
+
+    try:
+        ligand_module.prepared_ligandset_dir = lambda: work / "ligands" / "prepared"
+        ligand_module._resolve_obabel = lambda: "obabel"
+        ligand_module._convert_pdb = fake_convert
+        ligand_module._obabel_version = lambda binary: "test-obabel"
+        ligand_module._rdkit_version = lambda: "test-rdkit"
+        ligand_module._meeko_version = lambda: "test-meeko"
+        chemistry_module._probe_deps = lambda: ()
+
+        tool = ligand_module.IngestLigandDirectoryTool()
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+        preview = await tool.execute(
+            {"source": str(source), "limit": 2}, context=ledger
+        )
+        check(not preview.failed, f"预演成功：{preview.output}")
+        check(
+            preview.meta["count"] == 2
+            and preview.meta["remaining"] == 2
+            and preview.meta["next_offset"] == 2,
+            f"预演只报扫描与剩余：{preview.meta}",
+        )
+        check("notes.txt" not in preview.output, "只数 .pdb，不把其他文件算进来")
+        check(not (work / "ligands" / "prepared").exists(), "预演不建产物目录")
+        check(not ledger.entries(), "预演不登记")
+        check(not calls, "预演不调用转换")
+
+        first = await tool.execute(
+            {"source": str(source), "limit": 2, "confirm": True}, context=ledger
+        )
+        check(not first.failed, f"第一批转换成功：{first.output}")
+        check(
+            first.meta["count"] == 2
+            and first.meta["failed"] == 0
+            and first.meta["remaining"] == 2
+            and first.meta["next_offset"] == 2,
+            f"第一批两个、还剩两个：{first.meta}",
+        )
+        first_handle = first.meta["handle"]
+        entry = ledger.get(first_handle)
+        check(entry.meta.get("stage") == "prepared", "登记成已准备配体集")
+        check(entry.parents == (), "配体库不挂当前受体")
+        check(
+            (Path(entry.path) / "ligands" / "aaa.pdbqt").is_file()
+            and (Path(entry.path) / "ligands" / "bbb.pdbqt").is_file(),
+            "两批文件各自的 PDBQT 都在",
+        )
+        manifest = json.loads(
+            (Path(entry.path) / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            manifest["tool"] == "ingest_ligand_directory"
+            and manifest["source"]["format"] == "pdb-dir"
+            and manifest["counts"]["via_meeko"] == 2,
+            f"清单记下工具、来源格式与路线：{manifest['counts']}",
+        )
+        check(
+            [row["route"] for row in manifest["records"]] == ["meeko", "meeko"],
+            "记录里写明转换路线",
+        )
+
+        second = await tool.execute(
+            {"source": str(source), "limit": 2, "offset": 2, "confirm": True},
+            context=ledger,
+        )
+        check(not second.failed, f"第二批有一个可用：{second.output}")
+        check(
+            second.meta["count"] == 1
+            and second.meta["failed"] == 1
+            and second.meta["degraded"] == 1
+            and second.meta["next_offset"] == 4,
+            f"第二批一条可用、一条直转、一条失败：{second.meta}",
+        )
+        check("ccc_bad" in second.output, "失败条目出现在正文里")
+        check(
+            calls == ["aaa", "bbb", "ccc_bad", "ddd_degraded"],
+            f"两批不重叠：{calls}",
+        )
+
+        reused = await tool.execute(
+            {"source": str(source), "limit": 2, "confirm": True}, context=ledger
+        )
+        check(
+            not reused.failed
+            and reused.meta["reused"]
+            and reused.meta["handle"] == first_handle,
+            f"同参数复用同一份：{reused.meta}",
+        )
+        check(calls == ["aaa", "bbb", "ccc_bad", "ddd_degraded"], "复用不再跑转换")
+
+        only_bad = work / "only_bad"
+        only_bad.mkdir()
+        (only_bad / "ccc_bad.pdb").write_text(
+            "HETATM    1  C1  UNL     1\n", encoding="utf-8"
+        )
+        failed = await tool.execute(
+            {"source": str(only_bad), "confirm": True}, context=ledger
+        )
+        check(failed.failed and "没有转换出任何 PDBQT" in failed.output, "整批失败不登记")
+        check(
+            len([row for row in ledger.entries() if row.meta.get("stage") == "prepared"])
+            == 2,
+            "失败的一批没有新增登记",
+        )
+
+        out_of_range = await tool.execute(
+            {"source": str(source), "offset": 99, "confirm": True}, context=ledger
+        )
+        check(
+            out_of_range.failed and "offset 超出范围" in out_of_range.output,
+            f"offset 越界时说清：{out_of_range.output}",
+        )
+    finally:
+        ligand_module.prepared_ligandset_dir = original_dir
+        ligand_module._resolve_obabel = original_resolve
+        ligand_module._convert_pdb = original_convert
+        ligand_module._obabel_version = original_version
+        ligand_module._rdkit_version = original_rdkit
+        ligand_module._meeko_version = original_meeko
+        chemistry_module._probe_deps = original_probe
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def check_ingest_status() -> None:
+    """PDB 目录：降级产物与正常产物分开计数，连续环境错误后暂停整批。"""
+    work = PROBE / "ingest_status"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    original_dir = ligand_module.prepared_ligandset_dir
+    original_resolve = ligand_module._resolve_obabel
+    original_convert = ligand_module._convert_pdb
+    original_version = ligand_module._obabel_version
+    original_rdkit = ligand_module._rdkit_version
+    original_meeko = ligand_module._meeko_version
+    original_probe = chemistry_module._probe_deps
+
+    def fake_convert(path, *, obabel, workdir):
+        if path.stem == "ab_deg":
+            return ligand_module.PdbConversion(
+                pdbqt="ATOM      1  C1  UNL     1\nEND\n",
+                route="obabel",
+                quality="degraded",
+                heavy_atoms=1,
+                warnings=("直转",),
+            )
+        if path.stem.startswith("env_"):
+            raise ligand_module.PdbConversionError(
+                "obabel 调用失败（返回码 134）", kind=ligand_module.ERROR_ENVIRONMENT
+            )
+        if path.stem == "zz_tail":
+            raise ligand_module.PdbConversionError(
+                "obabel 直转没有写出 PDBQT", kind=ligand_module.ERROR_MOLECULE
+            )
+        return ligand_module.PdbConversion(
+            pdbqt="ATOM      1  C1  UNL     1\nEND\n",
+            route="meeko",
+            quality="normal",
+            heavy_atoms=1,
+        )
+
+    source = work / "pdbs"
+    source.mkdir(parents=True)
+    names = ["aa_ok", "ab_deg"] + [f"env_{index}" for index in range(5)] + ["zz_tail"]
+    for name in names:
+        (source / f"{name}.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
+
+    try:
+        ligand_module.prepared_ligandset_dir = lambda: work / "prepared"
+        ligand_module._resolve_obabel = lambda: "obabel"
+        ligand_module._convert_pdb = fake_convert
+        ligand_module._obabel_version = lambda binary: "test-obabel"
+        ligand_module._rdkit_version = lambda: "test-rdkit"
+        ligand_module._meeko_version = lambda: "test-meeko"
+        chemistry_module._probe_deps = lambda: ()
+
+        tool = ligand_module.IngestLigandDirectoryTool()
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        result = await tool.execute(
+            {"source": str(source), "limit": 8, "confirm": True}, context=ledger
+        )
+        check(not result.failed, f"有可用产物时整批仍算成功：{result.output}")
+        check(
+            result.meta["degraded"] == 1
+            and result.meta["skipped"] == 1
+            and result.meta["pdbqt_usable_rate"] == round(2 / 8, 4),
+            f"降级与未尝试分开统计：{result.meta}",
+        )
+        entry = ledger.get(result.meta["handle"])
+        manifest = products_module.read_json(Path(entry.path) / "manifest.json")
+        check(manifest["schema_version"] == 1, "清单带 schema_version")
+        counts = manifest["counts"]
+        check(
+            counts["ok"] == 1
+            and counts["degraded"] == 1
+            and counts["failed"] == 5
+            and counts["skipped"] == 1
+            and counts["paused"] is True,
+            f"连续环境错误后暂停，剩下记未尝试：{counts}",
+        )
+        check(counts["degraded_ids"] == ["ab_deg"], f"降级编号单独列出：{counts['degraded_ids']}")
+        rows = {row["id"]: row for row in manifest["records"]}
+        check(rows["ab_deg"]["quality_status"] == "degraded", "直转产物标降级")
+        check(rows["ab_deg"]["pdbqt_usable"] is True, "降级产物仍可对接")
+        check(
+            rows["env_0"]["quality_status"] == "failed"
+            and rows["env_0"]["error_kind"] == "environment_error",
+            f"环境错误带类别：{rows['env_0']}",
+        )
+        check(
+            rows["zz_tail"]["quality_status"] == "skipped"
+            and rows["zz_tail"]["conversion_status"] == "not_attempted",
+            f"熔断之后的分子没有尝试：{rows['zz_tail']}",
+        )
+    finally:
+        ligand_module.prepared_ligandset_dir = original_dir
+        ligand_module._resolve_obabel = original_resolve
+        ligand_module._convert_pdb = original_convert
+        ligand_module._obabel_version = original_version
+        ligand_module._rdkit_version = original_rdkit
+        ligand_module._meeko_version = original_meeko
         chemistry_module._probe_deps = original_probe
         shutil.rmtree(work, ignore_errors=True)
 
@@ -7306,11 +7818,14 @@ async def check_docking() -> None:
             counts
             == {
                 "input": 5,
+                "selected": 5,
                 "docked": 2,
                 "pdb": 1,
                 "failed": 4,
+                "degraded": 0,
                 "remaining": 0,
                 "best_score": -8.0,
+                "pose_pdb_exportable_rate": 0.5,
             },
             f"计数口径：{counts}",
         )
@@ -7875,6 +8390,19 @@ async def check_affinity() -> None:
         [(item["id"], item["pchembl"]) for item in merged]
         == [("a", 6.0), ("d", 4.0)],
         f"同一 SMILES 合并成一行、pK 取中位数：{merged}",
+    )
+    upgraded = finetune_module.dedupe_actives([
+        {"id": "lig-placeholder", "smiles": "CCN", "pchembl": 5.0},
+        {
+            "id": "CHEMBL9",
+            "chembl_id": "CHEMBL9",
+            "smiles": "CCN",
+            "pchembl": 7.0,
+        },
+    ])
+    check(
+        upgraded[0]["id"] == "CHEMBL9",
+        f"后到的 ChEMBL 编号替换占位编号：{upgraded}",
     )
     same_scaffold = [
         {"id": str(index), "smiles": "CCO", "pchembl": 5.0}
@@ -12629,6 +13157,334 @@ async def check_batch_offset() -> None:
         docking_module.best_pose_to_pdb = original_convert
         ligand_module.prepared_ligandset_dir = original_prepared
         chemistry_module._probe_deps = original_probe
+
+
+async def check_registry_detail() -> None:
+    """registry 明细：members/rows 分页、状态过滤、翻页不重不漏。"""
+    work = PROBE / "registry_detail"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    try:
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+        ligand_dir = work / "ligands"
+        ligand_dir.mkdir()
+        records = [
+            {"id": "a1", "status": "ok", "route": "meeko", "quality_status": "ok",
+             "pdbqt_usable": True},
+            {"id": "a2", "status": "ok", "route": "obabel", "quality_status": "degraded",
+             "pdbqt_usable": True},
+            {"id": "a3", "status": "failed", "quality_status": "failed",
+             "error_kind": "environment_error", "error": "obabel 返回码 134"},
+            {"id": "a4", "status": "skipped", "quality_status": "skipped",
+             "error": "批次暂停"},
+        ]
+        products_module.write_json_atomic(
+            ligand_dir / "manifest.json",
+            {
+                "schema_version": 1,
+                "kind": "ligandset",
+                "stage": "prepared",
+                "counts": {"ok": 1, "degraded": 1, "failed": 1, "skipped": 1},
+                "records": records,
+            },
+        )
+        ligand = ledger.add(
+            "ligandset", path=ligand_dir, summary="四个分子", fingerprint="fp-lig",
+            meta={"stage": "prepared"}, link_current_receptor=False,
+        )
+        tool = listing_module.RegistryTool()
+
+        page = await tool.execute(
+            {"handles": [str(ligand.handle)], "detail": "members", "limit": 2},
+            context=ledger,
+        )
+        check(not page.failed, f"members 分页成功：{page.output}")
+        check(
+            page.meta["total"] == 4 and page.meta["returned"] == 2
+            and page.meta["next_cursor"] == "a2",
+            f"第一页两条并给游标：{page.meta}",
+        )
+        check("a1" in page.output and "a2" in page.output and "a3" not in page.output,
+            "第一页不越过 limit")
+        second = await tool.execute(
+            {"handles": [str(ligand.handle)], "detail": "members",
+             "limit": 2, "cursor": page.meta["next_cursor"]},
+            context=ledger,
+        )
+        check(
+            second.meta["next_cursor"] == "" and "a3" in second.output and "a4" in second.output,
+            f"第二页接上且到底：{second.meta}",
+        )
+        check(
+            not {"a1", "a2"} & {line.split(" ")[1] for line in second.output.splitlines()
+                               if line.startswith("- ")},
+            "翻页不重复",
+        )
+
+        filtered = await tool.execute(
+            {"handles": [str(ligand.handle)], "detail": "members", "status": "degraded"},
+            context=ledger,
+        )
+        check(
+            filtered.meta["total"] == 1 and "a2" in filtered.output
+            and "a1" not in filtered.output,
+            f"按状态过滤只给降级条目：{filtered.output}",
+        )
+
+        summary = await tool.execute(
+            {"handles": [str(ligand.handle)], "detail": "summary"}, context=ledger
+        )
+        check(
+            not summary.failed and "degraded=1" in summary.output
+            and "records" not in summary.meta,
+            f"summary 给计数与状态分布：{summary.output}",
+        )
+
+        wrong = await tool.execute(
+            {"handles": [str(ligand.handle)], "detail": "rows"}, context=ledger
+        )
+        check(wrong.failed and "只用于对接" in wrong.output, f"配体集不能看 rows：{wrong.output}")
+
+        dock_dir = work / "docking"
+        dock_dir.mkdir()
+        products_module.write_json_atomic(
+            dock_dir / "manifest.json",
+            {
+                "schema_version": 1,
+                "kind": "docking",
+                "stage": "docking",
+                "execution_index": 2,
+                "results": [
+                    {"id": "m2", "score": -8.0, "status": "ok", "rank": 1},
+                    {"id": "m1", "score": -7.0, "status": "no_pdb", "rank": 2},
+                ],
+                "failures": [
+                    {"id": "m3", "reason": "no_pdb", "detail": "转不成 PDB"},
+                ],
+            },
+        )
+        run = ledger.add(
+            "artifact", path=dock_dir, summary="对接", fingerprint="fp-dock",
+            meta={"kind": "docking"}, link_current_receptor=False,
+        )
+        rows = await tool.execute(
+            {"handles": [str(run.handle)], "detail": "rows"}, context=ledger
+        )
+        check(
+            not rows.failed and rows.meta["total"] == 3
+            and "批内秩=1" in rows.output and "批次=2" in rows.output,
+            f"rows 给分数、批内秩与批次：{rows.output}",
+        )
+        failed_rows = await tool.execute(
+            {"handles": [str(run.handle)], "detail": "rows", "status": "failed"},
+            context=ledger,
+        )
+        check(
+            failed_rows.meta["total"] == 1 and "m3" in failed_rows.output,
+            f"rows 按状态过滤到失败：{failed_rows.output}",
+        )
+        too_many = await tool.execute(
+            {"handles": [str(ligand.handle), str(run.handle)], "detail": "summary"},
+            context=ledger,
+        )
+        check(
+            not too_many.failed and "一次只看一个" in too_many.output,
+            f"多个 handle 时明说只看第一个：{too_many.output}",
+        )
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+async def check_dock_subset() -> None:
+    """dock：only_ids/exclude_ids 的优先级、未知编号、force 版本与并发单飞。"""
+    work = PROBE / "dock_subset"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    original_dir = docking_module.dockings_dir
+    original_resolve = docking_module.resolve_vina
+    original_run = docking_module.run_vina
+    original_convert = docking_module.best_pose_to_pdb
+    original_probe = chemistry_module._probe_deps
+    seen: list[str] = []
+
+    async def fake_run_vina(argv, *, cwd, timeout, log_path) -> Any:
+        ligand_path = Path(argv[argv.index("--ligand") + 1])
+        out_path = Path(argv[argv.index("--out") + 1])
+        seen.append(ligand_path.stem)
+        await asyncio.sleep(0.02)
+        out_path.write_text(
+            "MODEL 1\nREMARK VINA RESULT: -7.0 0.0 0.0\nATOM\nENDMDL\n", encoding="utf-8"
+        )
+        log_path.write_text("ok\n", encoding="utf-8")
+        return docking_module.VinaRun(tuple(argv), 0, "ok", False, log_path)
+
+    def fake_convert(pose_pdbqt: Path, dest: Path) -> bool:
+        dest.write_text("ATOM      1  C   LIG A   1       0.000   0.000   0.000\n",
+                        encoding="utf-8")
+        return True
+
+    try:
+        docking_module.dockings_dir = lambda: work / "docking"
+        docking_module.resolve_vina = lambda: docking_module.VinaBinary("/fake/vina", "1.2.5")
+        docking_module.run_vina = fake_run_vina
+        docking_module.best_pose_to_pdb = fake_convert
+        chemistry_module._probe_deps = lambda: ()
+
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        receptor_dir = work / "receptor"
+        receptor_dir.mkdir()
+        (receptor_dir / "receptor.pdbqt").write_text("REMARK receptor\n", encoding="utf-8")
+        (receptor_dir / "box.txt").write_text(
+            "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
+            "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
+            encoding="utf-8",
+        )
+        receptor = ledger.add(
+            "receptor", path=receptor_dir, summary="受体",
+            fingerprint=fingerprint_path(receptor_dir),
+            meta={"stage": "prepared", "pdbqt_file": "receptor.pdbqt", "box_file": "box.txt"},
+        )
+
+        def ligandset(name: str, ids: list[str], *, with_failure: bool = False) -> Any:
+            directory = work / name
+            (directory / "ligands").mkdir(parents=True)
+            records = []
+            for identifier in ids:
+                (directory / "ligands" / f"{identifier}.pdbqt").write_text(
+                    "ATOM\n", encoding="utf-8"
+                )
+                records.append(
+                    {"id": identifier, "name": identifier, "smiles": "C", "status": "ok",
+                     "quality_status": "degraded" if identifier == "C" else "ok",
+                     "pdbqt": f"ligands/{identifier}.pdbqt", "heavy_atoms": 1}
+                )
+            if with_failure:
+                records.append(
+                    {"id": "X", "name": "X", "smiles": "C", "status": "failed",
+                     "quality_status": "failed", "pdbqt": "", "heavy_atoms": 0}
+                )
+            products_module.write_json_atomic(
+                directory / "manifest.json",
+                {"schema_version": 1, "kind": "ligandset", "stage": "prepared",
+                 "records": records, "counts": {}},
+            )
+            return ledger.add(
+                "ligandset", path=directory, summary=name,
+                fingerprint=fingerprint_path(directory),
+                meta={"stage": "prepared"}, link_current_receptor=False,
+            )
+
+        entry = ligandset("ligands", list("ABCDEF"), with_failure=True)
+        tool = docking_module.DockTool()
+
+        async def dock(**options: Any) -> Any:
+            payload = {"receptor": str(receptor.handle), "ligands": str(entry.handle)}
+            payload.update(options)
+            return await tool.execute(payload, context=ledger)
+
+        only = await dock(only_ids=["A", "C"])
+        check(not only.failed, f"only_ids 只跑指定分子：{only.output}")
+        manifest = products_module.read_json(
+            Path(ledger.get(only.meta["handle"]).path) / "manifest.json"
+        )
+        check(
+            manifest["selected_ids"] == ["A", "C"]
+            and manifest["counts"]["input"] == 6
+            and manifest["counts"]["selected"] == 2
+            and manifest["counts"]["degraded"] == 1,
+            f"清单记下实际选中与输入分母：{manifest['counts']}",
+        )
+
+        conflict = await dock(only_ids=["A"], exclude_ids=["B"])
+        check(
+            conflict.failed and "只能给一个" in conflict.output,
+            f"两个清单同时给要报错：{conflict.output}",
+        )
+
+        unknown = await dock(only_ids=["Z"])
+        check(
+            unknown.failed and "不在配体集里" in unknown.output and "A" in unknown.output,
+            f"未知编号报错并列可用示例：{unknown.output}",
+        )
+
+        unusable = await dock(only_ids=["X"])
+        check(
+            unusable.failed and "没有可用 PDBQT" in unusable.output,
+            f"在库里但没准备好的编号单独说明：{unusable.output}",
+        )
+
+        excluded = await dock(exclude_ids=["A"], limit=2)
+        excluded_manifest = products_module.read_json(
+            Path(ledger.get(excluded.meta["handle"]).path) / "manifest.json"
+        )
+        check(
+            excluded_manifest["selected_ids"] == ["B", "C"],
+            f"exclude_ids 先收窄再应用 limit：{excluded_manifest['selected_ids']}",
+        )
+
+        narrowed = await dock(only_ids=["A", "B", "C"], offset=1, limit=1)
+        narrowed_manifest = products_module.read_json(
+            Path(ledger.get(narrowed.meta["handle"]).path) / "manifest.json"
+        )
+        check(
+            narrowed_manifest["selected_ids"] == ["B"]
+            and narrowed_manifest["counts"]["selected"] == 1,
+            f"先按编号收窄，再应用 offset/limit：{narrowed_manifest['selected_ids']}",
+        )
+
+        first = await dock(only_ids=["D"], force=True)
+        second = await dock(only_ids=["D"], force=True)
+        first_manifest = products_module.read_json(
+            Path(ledger.get(first.meta["handle"]).path) / "manifest.json"
+        )
+        second_manifest = products_module.read_json(
+            Path(ledger.get(second.meta["handle"]).path) / "manifest.json"
+        )
+        check(
+            first_manifest["execution_index"] == 1
+            and second_manifest["execution_index"] == 2
+            and first_manifest["input_key"] == second_manifest["input_key"]
+            and ledger.get(first.meta["handle"]).path != ledger.get(second.meta["handle"]).path,
+            "force 生成新执行版本，输入指纹不变",
+        )
+        repeat = await dock(only_ids=["D"])
+        reuse = await dock(only_ids=["D"])
+        check(
+            repeat.meta.get("reused") and reuse.meta.get("reused")
+            and repeat.meta["handle"] == reuse.meta["handle"],
+            "非 force 的重复调用复用已有产物",
+        )
+
+        # ---- 并发：同一输入同时提交只跑一次 ----
+        concurrent = ligandset("concurrent", ["G", "H"])
+        before = len(seen)
+        first_task = docking_module.DockTool().execute(
+            {"receptor": str(receptor.handle), "ligands": str(concurrent.handle)},
+            context=ledger,
+        )
+        second_task = docking_module.DockTool().execute(
+            {"receptor": str(receptor.handle), "ligands": str(concurrent.handle)},
+            context=ledger,
+        )
+        outcomes = await asyncio.gather(first_task, second_task)
+        check(all(not item.failed for item in outcomes), "并发两次都拿到结果")
+        check(
+            seen[before:] == ["G", "H"] or seen[before:] == ["H", "G"],
+            f"并发只执行一遍：{seen[before:]}",
+        )
+        check(
+            sum(1 for item in outcomes if item.meta.get("reused")) == 1,
+            "后到的那个复用先算完的产物",
+        )
+    finally:
+        docking_module.dockings_dir = original_dir
+        docking_module.resolve_vina = original_resolve
+        docking_module.run_vina = original_run
+        docking_module.best_pose_to_pdb = original_convert
+        chemistry_module._probe_deps = original_probe
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def check_mmcif() -> None:
@@ -19274,9 +20130,9 @@ def check_chemistry_gate() -> None:
     ligand_tools = ligand_module.domain_tools()
     check(
         [item.spec.name for item in ligand_tools]
-        == ["import_ligandset", "prepare_ligands", "curate_ligands", "build_reference_set",
-            "align_ligands"],
-        f"配体模块导出五个工具：{[item.spec.name for item in ligand_tools]}",
+        == ["import_ligandset", "ingest_ligand_directory", "prepare_ligands",
+            "curate_ligands", "build_reference_set", "align_ligands"],
+        f"配体模块导出六个工具：{[item.spec.name for item in ligand_tools]}",
     )
     for item in ligand_tools:
         check(
@@ -19287,10 +20143,28 @@ def check_chemistry_gate() -> None:
             "ledger" not in (item.spec.parameters.get("properties") or {}),
             f"{item.spec.name} 的参数模式里不列 ledger",
         )
-    import_tool, prepare_tool, curate_tool, reference_tool, align_tool = ligand_tools
+    (
+        import_tool,
+        ingest_tool,
+        prepare_tool,
+        curate_tool,
+        reference_tool,
+        align_tool,
+    ) = ligand_tools
     check(
         "path" in (import_tool.spec.parameters.get("required") or []),
         "配体导入的 path 是必填",
+    )
+    check(
+        "source" in (ingest_tool.spec.parameters.get("required") or []),
+        "PDB 目录接入的 source 是必填",
+    )
+    check(
+        ingest_tool.spec.parameters.get("properties", {})
+        .get("confirm", {})
+        .get("type")
+        == "boolean",
+        "PDB 目录接入的 confirm 是布尔（两阶段开关）",
     )
     check(
         "ligands" in (prepare_tool.spec.parameters.get("required") or []),
@@ -22458,8 +23332,9 @@ async def check_contracts() -> None:
         set(ACCEPTANCE_KINDS) == {
             "artifact_exists", "handle_registered", "evidence_ref",
             "approval_recorded", "review_required",
+            "batch_coverage", "batch_quality",
         },
-        "验收条件的五种 kind 没有被悄悄改动",
+        "验收条件的七种 kind 没有被悄悄改动",
     )
     bumped = task.with_updates(status="ready", revision=1)
     check(bumped.status == "ready" and bumped.revision == 1, "改副本不影响原件")
@@ -24416,9 +25291,17 @@ async def check_delivery() -> None:
     )
 
     class _Entry:
-        def __init__(self, kind: str, meta: dict | None = None) -> None:
+        def __init__(
+            self,
+            kind: str,
+            meta: dict | None = None,
+            path: Any = None,
+            handle: str = "",
+        ) -> None:
             self.kind = kind
             self.meta = meta or {}
+            self.path = path
+            self.handle = handle
 
     class _Ledger:
         def __init__(self, entries: list[Any]) -> None:
@@ -24470,9 +25353,81 @@ async def check_delivery() -> None:
 
     with tempfile.TemporaryDirectory() as raw:
         workspace = Path(raw)
-        check(verify("ScoringReport", workspace=workspace) is not None, "没有运行目录时验不过")
-        (workspace / "runs").mkdir()
-        check(verify("ScoringReport", workspace=workspace) is None, "有运行目录时验过")
+
+        def table_dir(payload: dict[str, Any]) -> Path:
+            directory = workspace / f"table_{len(list(workspace.iterdir()))}"
+            directory.mkdir()
+            (directory / "candidates.json").write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+            return directory
+
+        good_payload = {
+            "rows": [{"id": "A", "scores": {"dock": -8.0}}],
+            "summary": {"total": 1, "analyzed": 1, "excluded": 0},
+            "counts": {"high": 1},
+            "quantiles": {
+                "dock": {"q25": -8.0, "q50": -8.0, "q75": -8.0, "n": 1}
+            },
+            "sources": ["artifact#1"],
+        }
+        good_dir = table_dir(good_payload)
+        good_entry = _Entry("artifact", {"kind": "candidates"}, path=good_dir, handle="artifact#1")
+        check(
+            verify("ScoringReport", ledger=_Ledger([])) is not None,
+            "没有候选表时验不过",
+        )
+        check(
+            verify("ScoringReport", ledger=_Ledger([good_entry])) is None,
+            "字段、语义与来源都对时验过",
+        )
+        bad_counts = table_dir({**good_payload, "counts": {"high": 2}})
+        check(
+            verify(
+                "ScoringReport",
+                ledger=_Ledger(
+                    [_Entry("artifact", {"kind": "candidates"}, path=bad_counts, handle="artifact#1")]
+                ),
+            ).code
+            == "table_counts",
+            "分档计数与行数对不上时报出",
+        )
+        bad_quantiles = table_dir(
+            {
+                **good_payload,
+                "quantiles": {
+                    "dock": {"q25": -6.0, "q50": -8.0, "q75": -7.0, "n": 1}
+                },
+            }
+        )
+        check(
+            verify(
+                "ScoringReport",
+                ledger=_Ledger(
+                    [
+                        _Entry(
+                            "artifact",
+                            {"kind": "candidates"},
+                            path=bad_quantiles,
+                            handle="artifact#1",
+                        )
+                    ]
+                ),
+            ).code
+            == "table_quantiles",
+            "分位数倒序时报出",
+        )
+        bad_source = table_dir({**good_payload, "sources": ["artifact#9"]})
+        check(
+            verify(
+                "ScoringReport",
+                ledger=_Ledger(
+                    [_Entry("artifact", {"kind": "candidates"}, path=bad_source, handle="artifact#1")]
+                ),
+            ).code
+            == "table_provenance",
+            "来源不在登记表里时报出",
+        )
 
         task = TaskCompiler().compile(
             IntentSpec(
@@ -24504,6 +25459,65 @@ async def check_delivery() -> None:
         )
         check(not clean, f"交付物齐全时没有发现：{clean}")
 
+        # 交付闸门：完成记录要按任务版本对上子目标，旧版本的记录不算数。
+        from vsagent.core.agent.validators import gate as gate_check
+
+        first = TaskCompiler().compile(
+            IntentSpec(
+                goal="对接候选",
+                operations=("docking",),
+                **_plan_kwargs(("docking",)),
+            )
+        ).task
+        second = TaskCompiler().compile(
+            IntentSpec(
+                goal="对接候选",
+                task_relation="continue",
+                conversation_action="execute",
+                operations=("docking",),
+                **_plan_kwargs(("docking",)),
+            ),
+            current=first,
+        ).task
+        check(second.revision == first.revision + 1, "续做的任务版本涨一版")
+        gate_session = Session(id="ses_gate")
+        gate_session.campaign_state = "integration"
+        docking_ledger = _Ledger([_Entry("artifact", {"kind": "docking"})])
+
+        def record(revision: int) -> dict[str, Any]:
+            return {
+                "role": "docking",
+                "goal_id": "g1",
+                "goals": ["docking 这一段"],
+                "task_id": second.task_id,
+                "revision": revision,
+                "status": "done",
+                "at": 1.0,
+            }
+
+        gate_session.task_state.completed = [record(first.revision)]
+        stale = gate_check.check(
+            gate_session, second, ledger=docking_ledger, workspace=workspace
+        )
+        check(
+            not stale.passed and "docking" in "".join(stale.missing_subgoals),
+            f"上一版的完成记录不覆盖这一版：{stale.missing_subgoals}",
+        )
+        gate_session.task_state.completed = [record(second.revision)]
+        fresh = gate_check.check(
+            gate_session, second, ledger=docking_ledger, workspace=workspace
+        )
+        check(fresh.passed, f"同一版的完成记录覆盖子目标：{fresh.problems}")
+        gate_session.campaign_state = "critical_review"
+        gate_session.task_state.completed = [record(first.revision)]
+        stalled = gate_check.check(
+            gate_session, second, ledger=docking_ledger, workspace=workspace
+        )
+        check(
+            stalled.target == "critical_review",
+            f"复核时没过仍停在复核：{stalled.target}",
+        )
+
     check(contract_for("没登记的名字").kind == "manual", "没有合同的名字按无法验证处理")
 
     # 轮末事件：shadow 下也要写一条，说明验了什么、什么没验。
@@ -24532,6 +25546,217 @@ async def check_delivery() -> None:
     check("MechanismReport" in seen[0]["manual"], "事件里说明哪个交付物没有机械验证")
 
 
+async def check_coverage() -> None:
+    """覆盖与质量：分母取完整源清单，合同条件才拦交付。"""
+    from vsagent.core.agent.validators import coverage
+    from vsagent.core.agent.validators import gate as gate_check
+
+    pilot = TaskSpec(
+        task_id="task_pilot",
+        objective="试跑 400 个",
+        acceptance_scope={
+            "source_total": 168610,
+            "expected_docked": 400,
+            "coverage_mode": "pilot",
+        },
+    )
+    check(pilot.acceptance_scope["expected_docked"] == 400, "试跑按写明的数量判")
+    check(pilot.to_dict()["acceptance_scope"]["source_total"] == 168610, "规模随规格往返")
+
+    full = TaskSpec(
+        task_id="task_full",
+        objective="全库对接",
+        acceptance_scope={
+            "source_total": 500,
+            "coverage_mode": "full_library",
+            "allow_exclusions": True,
+            "exclusions": ["L3", "L7"],
+        },
+    )
+    check(
+        full.acceptance_scope["expected_docked"] == 498,
+        f"全库的数量由源清单减排除算出：{full.acceptance_scope}",
+    )
+    try:
+        TaskSpec(
+            task_id="task_bad",
+            objective="口径冲突",
+            acceptance_scope={
+                "source_total": 500,
+                "expected_docked": 400,
+                "coverage_mode": "full_library",
+            },
+        )
+    except ContractError as error:
+        check("与全库口径不一致" in str(error), f"全库数量对不上当场报错：{error}")
+    else:
+        raise AssertionError("全库数量对不上应当报错")
+    try:
+        TaskSpec(
+            task_id="task_bad",
+            objective="没有授权的排除",
+            acceptance_scope={"source_total": 10, "exclusions": ["L1"]},
+        )
+    except ContractError as error:
+        check("allow_exclusions=true" in str(error), f"排除需要显式授权：{error}")
+    else:
+        raise AssertionError("没有授权的排除应当报错")
+
+    class _Entry:
+        def __init__(self, kind: str, meta: dict[str, Any]) -> None:
+            self.kind = kind
+            self.meta = meta
+            self.handle = ""
+
+    class _Ledger:
+        def __init__(self, entries: list[Any]) -> None:
+            self._entries = entries
+
+        def entries(self) -> list[Any]:
+            return self._entries
+
+    entries = [
+        _Entry(
+            "ligandset",
+            {
+                "stage": "prepared",
+                "counts": {
+                    "input": 168610,
+                    "selected": 400,
+                    "ok": 324,
+                    "degraded": 76,
+                    "pdbqt_usable_rate": 1.0,
+                },
+            },
+        ),
+        _Entry(
+            "artifact",
+            {
+                "kind": "docking",
+                "counts": {"input": 400, "selected": 400, "docked": 400},
+            },
+        ),
+    ]
+    ledger = _Ledger(entries)
+    metrics = coverage.measure(ledger, pilot.acceptance_scope)
+    check(
+        metrics["registered"] == 168610
+        and metrics["prepared"] == 400
+        and metrics["docked"] == 400,
+        f"三个分母从两份清单读出：{metrics}",
+    )
+    check(
+        metrics["rates"]["qualified"] == 1.0
+        and metrics["rates"]["docking"] < 0.01,
+        f"合格集完成率与全库对接率分开算：{metrics['rates']}",
+    )
+
+    session = Session(id="ses_coverage")
+    session.campaign_state = "integration"
+    short = TaskSpec(
+        task_id="task_short",
+        objective="要求 500 个",
+        acceptance_scope={
+            "source_total": 168610,
+            "expected_docked": 500,
+            "coverage_mode": "pilot",
+        },
+    )
+    verdict = gate_check.check(session, short, ledger=ledger)
+    check(
+        not verdict.passed
+        and verdict.target == "critical_review"
+        and any(item.code == "coverage_short" for item in verdict.findings),
+        f"没到要求数量时停在复核：{verdict.problems}",
+    )
+    check(verdict.coverage["docked"] == 400, "判定结论带上覆盖快照")
+    passed = gate_check.check(session, pilot, ledger=ledger)
+    check(
+        passed.passed and passed.target == "delivery",
+        f"数量达标时推进到交付：{passed.problems}",
+    )
+
+    covered = [
+        {
+            "kind": "batch_coverage",
+            "target": "对接覆盖",
+            "output": "DockingRun",
+            "metric": "docking",
+            "expected": 400,
+            "source": "contract",
+        }
+    ]
+    check(not coverage.evaluate(covered, metrics), "合同数量达标时不报")
+    more = [{**covered[0], "expected": 401}]
+    finding = coverage.evaluate(more, metrics)
+    check(
+        finding and finding[0].code == "coverage_short" and finding[0].severity == "deny",
+        f"合同数量不足算阻断：{finding}",
+    )
+    advisory = coverage.evaluate([{**more[0], "source": "derived"}], metrics)
+    check(advisory and advisory[0].severity == "warn", "派生条件只作提示")
+
+    quality = [
+        {
+            "kind": "batch_quality",
+            "target": "准备质量",
+            "output": "PreparedLigandSet",
+            "metric": "pdbqt_usable_rate",
+            "min_rate": 0.95,
+            "source": "contract",
+        }
+    ]
+    check(not coverage.evaluate(quality, metrics), "可用率达标时不报")
+    weak = dict(metrics)
+    weak["quality"] = {"pdbqt_usable_rate": 0.9}
+    finding = coverage.evaluate(quality, weak)
+    check(
+        finding and finding[0].code == "quality_low",
+        f"可用率低于要求时报出：{finding}",
+    )
+
+    compiled = TaskCompiler().compile(
+        IntentSpec(
+            goal="筛 400 个",
+            operations=("docking",),
+            subgoals=({"agent": "docking", "goal": "对接 400 个"},),
+            acceptance_scope={
+                "source_total": 168610,
+                "expected_docked": 400,
+                "coverage_mode": "pilot",
+            },
+            acceptance_criteria=(
+                {
+                    "kind": "batch_coverage",
+                    "target": "对接覆盖",
+                    "output": "DockingRun",
+                    "metric": "docking",
+                    "expected": 400,
+                },
+                {
+                    "kind": "batch_quality",
+                    "target": "准备质量",
+                    "output": "DockingRun",
+                    "metric": "pdbqt_usable_rate",
+                    "min_rate": 0.9,
+                },
+            ),
+        )
+    ).task
+    check(
+        compiled.acceptance_scope["expected_docked"] == 400,
+        "规模随任务编译带下去",
+    )
+    batch = [row for row in compiled.acceptance_criteria if row["kind"].startswith("batch_")]
+    check(
+        len(batch) == 2
+        and all(row.get("source") == "contract" for row in batch)
+        and batch[0]["expected"] == 400
+        and batch[1]["min_rate"] == 0.9,
+        f"批量验收条件保留指标与阈值：{batch}",
+    )
+
+
 def check_acceptance() -> None:
     """子任务合同验收：五种条件各有真实判据，缺东西时点名缺哪一件。"""
     from vsagent.core.agent.roles.contracts import AgentReport, AgentTask
@@ -24548,8 +25773,8 @@ def check_acceptance() -> None:
         "口袋图谱按句柄验收",
     )
     check(
-        default_criterion("ScoringReport")["target"] == "path:runs",
-        "评分报告按路径验收",
+        default_criterion("ScoringReport")["target"] == "artifact:candidates",
+        "评分报告按候选表验收",
     )
     check(
         default_criterion("MechanismReport")["kind"] == "review_required",
@@ -24671,6 +25896,58 @@ def check_acceptance() -> None:
             "没有报告时指出报告缺失",
         )
         check("验收未通过" in " ".join(failed.problems()), "退回时写成一句可读的话")
+
+        contract_task = AgentTask(
+            task_id="task_contract",
+            role="research",
+            objective="交一份配体集",
+            acceptance_criteria=[
+                {
+                    "kind": "handle_registered",
+                    "target": "handle:ligandset",
+                    "output": "PreparedLigandSet",
+                    "source": "contract",
+                }
+            ],
+        )
+        contract_missing = acceptance.check(
+            contract_task,
+            ledger=_Ledger([]),
+            workspace=workspace,
+            session=Session(id="ses_accept_contract", agent_role="research"),
+        )
+        check(
+            [item.code for item in contract_missing.blocking] == ["missing_handle"],
+            f"合同条件不满足算阻断：{contract_missing.findings}",
+        )
+        check(not contract_missing.advisory, "阻断项不混进建议")
+        check(
+            "验收未通过" in " ".join(contract_missing.blocking_problems()),
+            "阻断项也写成一句可读的话",
+        )
+
+        suggestion = acceptance.check(
+            AgentTask(
+                task_id="task_suggest",
+                role="research",
+                objective="交一份配体集",
+                acceptance_criteria=[
+                    {
+                        "kind": "handle_registered",
+                        "target": "handle:ligandset",
+                        "output": "PreparedLigandSet",
+                    }
+                ],
+            ),
+            ledger=_Ledger([]),
+            workspace=workspace,
+            session=Session(id="ses_accept_suggest", agent_role="research"),
+        )
+        check(not suggestion.blocking, "没有来源标记的条件只作建议")
+        check(
+            [item.code for item in suggestion.advisory] == ["missing_handle"],
+            f"建议项留在 advisory：{suggestion.findings}",
+        )
 
         (workspace / "reports").rmdir()
         missing_path = acceptance.check(
@@ -24974,8 +26251,8 @@ async def check_route() -> None:
     properties = set(tool.spec.parameters["properties"])
     allowed = {
         "goal", "objects", "operations", "constraints", "exclusions",
-        "expected_outputs", "subgoals", "acceptance_criteria", "inputs",
-        "missing_information", "clarification_required", "confidence",
+        "expected_outputs", "subgoals", "acceptance_scope", "acceptance_criteria",
+        "inputs", "missing_information", "clarification_required", "confidence",
         "uncertainties", "task_relation", "conversation_action",
     }
     check(properties == allowed, f"工具字段与意图字段一一对应：{properties ^ allowed}")
@@ -25460,7 +26737,10 @@ async def check_route_intent(server: FakeModelServer) -> None:
 
 async def check_worker_guard() -> None:
     """准备类动作按角色开放：不再对子 agent 一刀切，改成「问一次」。"""
-    from vsagent.core.agent.domain.ligand import PrepareLigandsTool
+    from vsagent.core.agent.domain.ligand import (
+        IngestLigandDirectoryTool,
+        PrepareLigandsTool,
+    )
     from vsagent.core.agent.domain.listing import SwitchReceptorTool
     from vsagent.core.agent.domain.receptor import PrepareReceptorTool
     from vsagent.core.agent.permission import DEFAULT_ASK
@@ -25472,6 +26752,7 @@ async def check_worker_guard() -> None:
     for name, tool in (
         ("prepare_receptor", PrepareReceptorTool()),
         ("prepare_ligands", PrepareLigandsTool()),
+        ("ingest_ligand_directory", IngestLigandDirectoryTool()),
     ):
         worker = policy.check(tool, {}, "Build", worker=True)
         check(
@@ -25514,6 +26795,36 @@ async def check_rules_split() -> None:
     check(
         bool(project_rules(rules_directory(ROOT))),
         "规则文件仍在磁盘上，供 /init 与人工查阅",
+    )
+
+
+async def check_orchestrator_tools() -> None:
+    """主控收回 bash：清单里没有它，读产物走登记表与文件工具。"""
+    from vsagent.core.agent.research.workspace import Workspace
+    from vsagent.core.agent.roles.prompt import stable_prefix
+
+    orchestrator = set(agents.core_tools("orchestrator", ROOT))
+    check("bash" not in orchestrator, "主控档不再给 bash")
+    check(
+        {"registry", "read", "grep", "write", "patch"} <= orchestrator,
+        f"主控仍能查登记表、读写文件：{sorted(orchestrator)}",
+    )
+    worker = set(agents.core_tools("worker", ROOT))
+    check("bash" in worker, "子会话仍保留 bash")
+
+    root_session = Session(id="ses_orch_tools")
+    root_prefix = stable_prefix(
+        Workspace(root_session.id, root=WORKSPACE_FIXTURE), root_session
+    )
+    check(
+        "bash 每调用一次都是新的解释器" not in root_prefix,
+        "主控前缀不再讲 bash 用法",
+    )
+    child = Session(id="ses_orch_child", title="子", depth=1)
+    child_prefix = stable_prefix(Workspace(child.id, root=WORKSPACE_FIXTURE), child)
+    check(
+        "bash 每调用一次都是新的解释器" in child_prefix,
+        "有 bash 的子会话仍带用法说明",
     )
 
 
@@ -27992,6 +29303,45 @@ async def check_scheduler() -> None:
         f"建议项不混进问题清单：{rejected.outcomes['t_accept'].problems}",
     )
 
+    # --- 合同验收：模板补的那条不满足，这一段算 partial ---
+    contract_task = AgentTask(
+        task_id="t_contract",
+        role="research",
+        objective="交一份配体集",
+        acceptance_criteria=[
+            {
+                "kind": "handle_registered",
+                "target": "handle:ligandset",
+                "output": "LigandDossier",
+                "source": "contract",
+            }
+        ],
+    )
+    host = _Host()
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
+    blocked = await scheduler.run(parent, [contract_task])
+    check(
+        blocked.outcomes["t_contract"].status == "partial",
+        f"合同条件不满足算 partial：{blocked.outcomes['t_contract']}",
+    )
+    check(
+        any("验收未通过" in item for item in blocked.outcomes["t_contract"].problems),
+        f"合同验收进问题清单：{blocked.outcomes['t_contract'].problems}",
+    )
+    check(
+        not blocked.outcomes["t_contract"].advisories,
+        f"阻断项不混进建议：{blocked.outcomes['t_contract'].advisories}",
+    )
+
+    host = _Host()
+    host.ledger_entries = [_AcceptEntry()]
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
+    contract_done = await scheduler.run(parent, [contract_task])
+    check(
+        contract_done.outcomes["t_contract"].status == "done",
+        f"合同条件满足时照常完成：{contract_done.outcomes['t_contract']}",
+    )
+
     # --- 图不成立时一个都不派 ---
     host = _Host()
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=2, poll=0.01)
@@ -30175,6 +31525,20 @@ async def check_subagent() -> None:
         "复位时写明原因",
     )
 
+    # --- 删子 agent：状态收成取消，家族的共享登记表不能清 ---
+    spare = app.host.spawn(
+        root_session, title="第二个子任务", task="任务", start=0, end=0, prompt=False
+    )
+    app.host._set_status(spare, "running")
+    ledger_before = app.host.ledger_for(root_session)
+    check(app.delete_session(spare.id), "单独删一个子 agent 成功")
+    check(spare.status == "cancelled", f"删除时把状态收成取消：{spare.status}")
+    check(family in app.host._ledgers, "删子 agent 不动家族的共享登记表")
+    check(
+        app.host.ledger_for(root_session) is ledger_before,
+        "根会话仍然用同一份登记表",
+    )
+
     # --- 删会话要连运行时一起清 ---
     check(sub.id in app.host._loops, "删除之前子 agent 的循环层是缓存着的")
     check(app.delete_session(root_session.id), "父会话删除成功")
@@ -30579,6 +31943,20 @@ async def check_subagent_ui() -> None:
         )
         picker.action_dismiss()
         await pilot.pause()
+
+        # 撤回：压缩与摘要的切点要跟着夹回新的条数，否则下一条消息会被当成压过的。
+        before_undo = len(session.messages)
+        session.compact_upto = before_undo
+        session.summary_upto = before_undo
+        app._command_undo()
+        await pilot.pause()
+        check(
+            len(session.messages) == before_undo - 1
+            and session.compact_upto <= len(session.messages)
+            and session.summary_upto <= len(session.messages),
+            f"撤回后切点跟着收缩：{session.compact_upto}/{session.summary_upto}，"
+            f"共 {len(session.messages)} 条",
+        )
 
         # --- 仅创建：任务书先存着，不自动跑；开始条与 ctrl+r 是入口 ---
         idle = app.host.spawn(
@@ -31104,6 +32482,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("docs", check_docs),
     ("prefix", check_prefix),
     ("permission", check_permission),
+    ("authorization", check_authorization),
     ("hooks-config", check_hook_config),
     ("hooks-runner", check_hook_runner),
     ("workspace", check_workspace),
@@ -31172,8 +32551,12 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("chemistry-gate", check_chemistry_gate),
     ("receptor", check_receptor_tool),
     ("ligand-import", check_ligand_import),
+    ("ingest-directory", check_ingest_directory),
+    ("ingest-status", check_ingest_status),
     ("ligand-prep", check_ligand_prepare),
     ("docking", check_docking),
+    ("dock-subset", check_dock_subset),
+    ("registry-detail", check_registry_detail),
     ("affinity", check_affinity),
     ("listing", check_listing_tools),
     ("plan-deny", check_plan_deny),
@@ -31214,6 +32597,8 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("hypothesis-review", check_hypothesis_review),
     ("research-tools", check_research_tools),
     ("delivery", check_delivery),
+    ("structured-acceptance", check_delivery),
+    ("coverage", check_coverage),
     ("acceptance", check_acceptance),
     ("router", check_router),
     ("prepare-scope", check_prepare_scope),
@@ -31226,6 +32611,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("intent-validator", check_intent_validator),
     ("worker-guard", check_worker_guard),
     ("rules-split", check_rules_split),
+    ("orchestrator-tools", check_orchestrator_tools),
     ("core-tools-profile", check_core_tools_profile),
     ("debug-tools", check_debug_tools),
     ("tool-retry", check_tool_retry),
@@ -31246,6 +32632,7 @@ SERVER_GROUPS: tuple[tuple[str, Callable[[Any], Any]], ...] = (
     ("loop", check_loop),
     ("failure-kinds", check_failure_kinds),
     ("permission-in-loop", check_permission_in_loop),
+    ("authorization-in-loop", check_authorization_in_loop),
     ("turn-record", check_turn_record),
     ("hooks-in-loop", check_hooks_in_loop),
     ("context-metrics", check_context_metrics),

@@ -140,6 +140,13 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 导入一份本机配体文件（第二个收路径的动作）：.smi 每行 `SMILES 名字`。
     # 里面的盐会被去掉、无效 SMILES 会被跳过并逐条报出来。
     ("import_ligandset", {"path": "tests/fixtures/ligands.smi"}),
+    # PDB 目录接入（第三个收路径的动作）：两个小配体，走 obabel 与 Meeko 的
+    # 两段路线；本机没有 obabel 时这一步会照实失败，不静默跳过。
+    ("ingest_ligand_directory", {
+        "source": "tests/fixtures/pdb_ligands",
+        "confirm": True,
+        "limit": 10,
+    }),
     # 过第一道闸：PAINS / Brenk / 去重 / 性质窗口。夹具 6 条（5 条可用），能筛掉几条。
     ("curate_ligands", {"ligands": "{ligandset:raw}", "max_mw": 500}),
     # 把它准备成 PDBQT：真跑 ETKDGv3 + Meeko，5 个分子通常几秒

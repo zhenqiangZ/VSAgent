@@ -61,13 +61,8 @@ def _clean_input(value: Any) -> dict[str, Any]:
     TOML 没有 null，这一条留在参数里会让整份状态从这一次起再也写不进
     磁盘，所以写进文件时去掉它；卡片上少一个键，比丢掉之后的全部记录好。
     """
-    if not isinstance(value, dict):
-        return {}
-    return {
-        str(key): _clean_meta(item)
-        for key, item in value.items()
-        if item is not None
-    }
+    cleaned = _clean_meta(value)
+    return cleaned if isinstance(cleaned, dict) else {}
 
 
 def new_part_id() -> str:
@@ -167,7 +162,14 @@ TOOL_STATUSES_BY_VALUE = {item.value: item for item in ToolStatus}
 EFFORTS: tuple[str, ...] = ("low", "medium", "high")
 
 # 子 agent 的运行状态。只用于展示与重启恢复，不参与模型上下文。
-AGENT_STATUSES: tuple[str, ...] = ("idle", "running", "done", "failed", "cancelled")
+AGENT_STATUSES: tuple[str, ...] = (
+    "idle",
+    "running",
+    "awaiting_approval",
+    "done",
+    "failed",
+    "cancelled",
+)
 
 
 @dataclass
@@ -527,6 +529,11 @@ def _completion_rows(raw: Any) -> list[dict[str, Any]]:
                 "role": role,
                 "goal_id": goal_id,
                 "goals": strings("goals"),
+                "objective": str(item.get("objective") or "").strip(),
+                "task_id": str(item.get("task_id") or "").strip(),
+                "revision": int(item.get("revision") or 0),
+                "outcome": str(item.get("outcome") or "").strip(),
+                "artifact_refs": strings("artifact_refs"),
                 "inputs": table("inputs"),
                 "outputs": strings("outputs"),
                 "fingerprints": table("fingerprints"),
@@ -1221,6 +1228,16 @@ class Session:
     status: str = "idle"
     status_note: str = ""
     spawned_at: float = 0.0
+    # 派发预览的暂存：`preview_id` → 规范化后的 patch 与失效时间。
+    # 只在内存里：预览是同一进程里的来回，重启后重新预览比读回一份可能过时的
+    # 计划更安全。确认时只清除本次用掉的那一条。
+    preview_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 任务家族预授权。挂在根会话上，子会话按 `root_id` 读取；记录里带工具名单、
+    # 预算、版本与有效期。与 `status` 一样跟随会话写盘。
+    authorizations: list[dict[str, Any]] = field(default_factory=list)
+    # 等待用户批准的调用。`hold` 之后这一轮以 awaiting_approval 收尾，
+    # 调用参数与位置留在这里，重启后仍能恢复。
+    pending_approval: dict[str, Any] = field(default_factory=dict)
 
     @property
     def family_id(self) -> str:
@@ -1376,6 +1393,8 @@ class Session:
             "status_note": self.status_note,
             "last_exit_reason": self.last_exit_reason,
             "spawned_at": self.spawned_at,
+            "authorizations": [dict(item) for item in self.authorizations],
+            "pending_approval": dict(self.pending_approval) if self.pending_approval else {},
         }
 
     @classmethod
@@ -1422,6 +1441,16 @@ class Session:
             status_note=str(data.get("status_note") or ""),
             last_exit_reason=str(data.get("last_exit_reason") or ""),
             spawned_at=float(data.get("spawned_at") or 0.0),
+            authorizations=[
+                dict(item)
+                for item in (data.get("authorizations") or [])
+                if isinstance(item, dict)
+            ],
+            pending_approval=(
+                dict(data.get("pending_approval"))
+                if isinstance(data.get("pending_approval"), dict) and data.get("pending_approval")
+                else {}
+            ),
         )
         # 标题来源只在新记录里写着。旧记录一律按「有没有被起过名」推断：
         # 默认标题说明它从没被改过，可以自动起；别的标题当成人写的，不覆盖。

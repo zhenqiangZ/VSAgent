@@ -24,7 +24,14 @@ from vsagent.core import live
 from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.planning.context import ContextAssembler
 from vsagent.core.agent.state.ledger import SessionLedger
-from vsagent.core.agent.execution.loop import EXIT_CANCELLED, EXIT_ERROR, EXIT_LABELS, EXIT_TOOL_FAILED, AgentLoop
+from vsagent.core.agent.execution.loop import (
+    EXIT_AWAITING_APPROVAL,
+    EXIT_CANCELLED,
+    EXIT_ERROR,
+    EXIT_LABELS,
+    EXIT_TOOL_FAILED,
+    AgentLoop,
+)
 from vsagent.core.agent.research.research_workspace import ResearchWorkspace
 from vsagent.core.agent.execution.spawn import SEED_RATIO, fork_messages, task_preamble
 
@@ -421,6 +428,20 @@ class AgentHost:
         self._start(session, self.loop_for(session.id).run_bash(session, command))
         return True
 
+    def resume_pending(self, session_id: str) -> bool:
+        """批准扣住的那一步，并把这一轮接着跑下去。
+
+        与 `prompt` 一样在后台跑：恢复之后要再问几次模型，用户不必守着。
+        没有扣住的调用、或者这个会话已经在跑时返回 False。
+        """
+        session = self.manager.get_session(session_id)
+        if session is None or self.is_running(session_id):
+            return False
+        if not session.pending_approval:
+            return False
+        self._start(session, self.loop_for(session.id).resume_pending(session))
+        return True
+
     def _start(self, session: Session, coroutine: Any) -> None:
         """起一条后台任务，并把它记在会话名下。"""
         self._set_status(session, "running")
@@ -462,6 +483,11 @@ class AgentHost:
             loop = self._loops.get(session.id)
             if loop is not None and loop.cancelled:
                 status = "cancelled"
+            elif loop is not None and loop.last_exit_reason == EXIT_AWAITING_APPROVAL:
+                # 这一轮没有结束，只是停在等用户答复上。写清状态，别让右栏
+                # 显示成「跑完了」——那样用户永远不会回来处理扣住的那一步。
+                status = "awaiting_approval"
+                note = EXIT_LABELS[EXIT_AWAITING_APPROVAL]
             elif loop is not None and loop.last_exit_reason in (
                 EXIT_CANCELLED,
                 EXIT_ERROR,

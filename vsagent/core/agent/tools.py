@@ -796,13 +796,26 @@ class BashTool(Tool):
         # POSIX 上让子进程自成会话，`terminate_tree` 才能按进程组把孙子进程一起收掉。
         # Windows 不支持这个开关，那边靠 taskkill /T。
         extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
-        process = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            cwd=str(self.cwd) if self.cwd else None,
-            **extra,
-        )
+        if sys.platform == "win32":
+            process = await asyncio.create_subprocess_shell(
+                command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(self.cwd) if self.cwd else None,
+                **extra,
+            )
+        else:
+            # 工具名叫 bash，就用 bash 解释：`/bin/sh` 不认 `[[ ]]`、数组与 `pipefail`，
+            # 模型按 bash 写出来的命令会在无关处失败。
+            process = await asyncio.create_subprocess_exec(
+                "/bin/bash",
+                "-c",
+                command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=str(self.cwd) if self.cwd else None,
+                **extra,
+            )
         stdout = await self._collect(process)
         # 封顶放在这里而不是交给装配器：工具结果是「这一步看见了什么」的原文，
         # 之后每一步都要重发，进来多少就留多少。

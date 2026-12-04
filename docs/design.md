@@ -877,7 +877,8 @@ inbox 里已有的文件名。
 整份正文不随分析发出去。这一份统计与 `tools/report_session.py` 共用
 `core/agent/execution/report.py`，命令行与网页不会得出两套数。
 
-`/live` 不读状态文件：页面两秒拉一次，而 `state.toml` 有几 MB。快照是 `core/live.py` 写的
+`/live` 不读状态文件：它只报当前主题的进度，而读一次状态要顺着索引把会话正文解析出来，
+两秒一次的轮询不必走这条路。快照是 `core/live.py` 写的
 `live/<sid>.json`，只装当前主题的序号与标题、已完成的步、当前工具与状态、首行结果、是否在等
 确认。`AgentHost` 在启动时写 `running=true`，按 500 ms 节流更新，`finally` 里先存状态文件、
 再写 `running=false`。超过 15 秒没更新由读取侧标 `stale`。

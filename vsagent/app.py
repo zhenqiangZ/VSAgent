@@ -169,7 +169,7 @@ class VSAgentApp(App[None]):
         trace_directory = log_directory or log_directory_for(self.session_manager.state_path)
 
         def trace_file_id(session_id: str) -> str:
-            """日志落到事件所属的根会话。
+            """日志写进事件所属的根会话。
 
             子 agent 的步骤跟着根会话走；事件没带编号，或者会话已经被删掉时，
             退回界面上当前这一个。切换会话不再改变已有事件的归属。
@@ -1152,6 +1152,18 @@ class VSAgentApp(App[None]):
         else:
             self.show_toast("已压缩，原文全部让位给主题摘要", "success")
 
+    def _command_approve(self) -> None:
+        """批准弹窗上选择「先扣住」的那一步，接着把这一轮跑完。"""
+        session = self.active_session
+        if not session.pending_approval:
+            self.show_toast("没有扣住的工具调用", "info")
+            return
+        tool = str(session.pending_approval.get("tool") or "这一步")
+        if not self.host.resume_pending(session.id):
+            self.show_toast("这个会话正在跑，等它停下再批准", "warning")
+            return
+        self.show_toast(f"已批准 {tool}，接着执行", "success")
+
     def _command_connect(self) -> None:
         """显示当前连的是哪一家，以及配置存在哪里。"""
         config = self.agent.config
@@ -1240,11 +1252,23 @@ class VSAgentApp(App[None]):
         if answer is None:
             loop.resolve_permission(part_id, Verdict.DENY)
         else:
-            loop.resolve_permission(part_id, answer.verdict, answer.remember)
+            loop.resolve_permission(
+                part_id,
+                answer.verdict,
+                answer.remember,
+                family=answer.family,
+                hold=answer.hold,
+            )
             # 弹窗关掉之后界面上什么都不剩，用户没法确认刚才那次按的是「全部允许」。
             # 一条提示把授权范围与恢复方式说出来，免得下一轮静默跑完一批命令。
             if answer.remember and answer.verdict is Verdict.ALLOW:
                 self.show_toast("本会话已开启自动授权，后续工具调用不再询问；切换会话恢复", "info")
+            elif answer.family and answer.verdict is Verdict.ALLOW:
+                self.show_toast(
+                    "已给这个任务放行同类调用（带工具名单、预算与有效期，可撤销）", "info"
+                )
+            elif answer.hold:
+                self.show_toast("这一步已扣住；用 /approve 批准后继续", "warning")
         self._permission_active = False
         # 等这一帧的卸屏动作走完再挂下一个，否则两个模态会在同一帧里交接。
         self.call_after_refresh(self._show_next_permission)
@@ -1342,12 +1366,19 @@ class VSAgentApp(App[None]):
             return False
         doomed = [session_id]
         doomed.extend(child.id for child in self.session_manager.children_of(session_id))
+        # 先把状态收成取消：调度器等这些会话时会按状态补一次结算。只把任务
+        # 从等待表里删掉的话，状态还停在 running，父会话那一轮就再也走不出去。
+        doomed_sessions = [
+            self.session_manager.get_session(sid) for sid in doomed
+        ]
         family = session.family_id
         was_current = self.session_manager.current_session_id in doomed
         if not self.session_manager.delete_session(session_id):
             return False
-        for sid in doomed:
-            self.host.forget(sid)
+        for item in doomed_sessions:
+            if item is not None:
+                item.status = "cancelled"
+                self.host.forget(item.id)
         # 家族缓存只在删掉根会话时清。删子 agent 时家族编号仍是根会话那个，
         # 而根会话的循环层还握着同一份登记表：清掉之后再取会从磁盘建第二份，
         # 两份各自从同一份快照发号，后保存的把前一份整份盖掉。

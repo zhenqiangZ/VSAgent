@@ -556,7 +556,7 @@ PRESENT_DISCIPLINE = ()
 # 工具清单在会话建立时定稿，由角色配置决定，运行当中不变。
 WORK_DISCIPLINE = (
     "工具清单由当前角色配置决定，会话建立后保持固定；不得假定自己拥有未提供的工具。\n"
-    "需要其他角色的工作时，将需求交回 Principal，不得通过 bash、脚本或其他旁路绕过角色权限。\n"
+    "需要其他角色的工作时，将需求交回 Principal，不得通过命令行、脚本或其他旁路绕过角色权限。\n"
     "优先使用专用工具完成其声明的工作；工具已返回并登记结果时，不要无目的重复执行。"
     "核对结果应针对具体疑点，避免重复读取、重复计算或无意义的文件检查。"
 )
@@ -658,15 +658,10 @@ def stable_prefix(workspace: Workspace, session: Session) -> str:
     else:
         blocks.append(PRINCIPAL_CAMPAIGN)
 
-    blocks.extend(
-        [
-            HYPOTHESIS_CONTRACT,
-            WORK_DISCIPLINE,
-            f"{SHELL_DISCIPLINE}\n{platform_note()}",
-            LEDGER_DISCIPLINE,
-            MEMORY_DISCIPLINE,
-        ]
-    )
+    blocks.extend([HYPOTHESIS_CONTRACT, WORK_DISCIPLINE])
+    if _shell_visible(workspace, session, role):
+        blocks.append(f"{SHELL_DISCIPLINE}\n{platform_note()}")
+    blocks.extend([LEDGER_DISCIPLINE, MEMORY_DISCIPLINE])
     # 子会话没有事件工具，写一段封存纪律只会让它去调不存在的工具。
     if session.depth <= 0:
         blocks.append(EVENT_DISCIPLINE)
@@ -690,6 +685,20 @@ def stable_prefix(workspace: Workspace, session: Session) -> str:
     # 项目规则不再进前缀：主控行为以 `principal.md` 为准，`AGENTS.md` 只留给
     # `/init` 与人工查阅。`project_rules` 仍然保留，给判据核对文件本身。
     return "\n\n".join(block for block in blocks if block)
+
+
+def _shell_visible(workspace: Workspace, session: Session, role: str) -> bool:
+    """这个会话有没有 bash。没有就不讲命令语法，免得它去找不存在的工具。"""
+    from vsagent.core.agent.roles import agents
+
+    if session.depth <= 0:
+        names = agents.core_tools("orchestrator", workspace.root)
+    elif role:
+        names = agents.role_tools(role, workspace.root)
+    else:
+        # 子会话还没写角色时按父子关系取 worker 档，与 `allowed_tools` 一致。
+        names = agents.core_tools("worker", workspace.root)
+    return "*" in names or "bash" in names
 
 
 def _session_role(session: Session) -> str:

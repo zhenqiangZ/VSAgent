@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,8 @@ from vsagent.core.agent.planning.intent_summary import render_intent
 from vsagent.core.agent.roles.contracts import TaskSpec
 from vsagent.core.agent.planning.route_adapter import describe as describe_route
 from vsagent.core.agent.validators import check_tool
+from vsagent.core.agent.roles.agents import allowed_tools
+from vsagent.core.agent.validators.task_precondition import EXECUTE_TOOLS
 from vsagent.core.agent.execution.hooks import POST_TOOL_USE, PRE_TOOL_USE, STOP, HookReport, HookRunner
 from vsagent.core.agent.execution.turn_record import (
     ArtifactRecord,
@@ -31,6 +34,7 @@ from vsagent.core.agent.execution.turn_record import (
     TurnRecord,
 )
 from vsagent.core.agent.permission import PermissionDecision, PermissionPolicy, Verdict
+from vsagent.core.agent import authorization
 from vsagent.core.agent.roles.prompt import (
     KEEP_MESSAGES,
     environment_block,
@@ -155,9 +159,6 @@ def closing_tools(session: Session) -> frozenset[str]:
     交付工具（`submit_dossier`、`open_viewer`），最后三步反而交不出东西。
     full 档没有角色名单（调试用），退回手写的那两张表。
     """
-    from vsagent.core.agent.roles.agents import allowed_tools
-    from vsagent.core.agent.validators.task_precondition import _EXECUTE_TOOLS
-
     names = allowed_tools(session)
     if names is None:
         if int(getattr(session, "depth", 0) or 0) > 0:
@@ -168,7 +169,7 @@ def closing_tools(session: Session) -> frozenset[str]:
         return ROOT_CLOSING
     role = str(getattr(session, "agent_role", "") or "").strip()
     closing = (
-        frozenset(names) - _EXECUTE_TOOLS - CLOSING_EXTRA_DENY
+        frozenset(names) - EXECUTE_TOOLS - CLOSING_EXTRA_DENY
     ) | {"close_topic", "task"}
     if role in RUN_CLOSING_ROLES:
         closing |= RUN_CLOSING
@@ -337,6 +338,7 @@ EXIT_ERROR = "error"
 EXIT_TOOL_FAILED = "tool_failed"
 EXIT_TOPIC_FULL = "topic_full"
 EXIT_IDLE = "idle"
+EXIT_AWAITING_APPROVAL = "awaiting_approval"
 
 # 每种停法在前缀里怎么称呼。收尾总结的开头一行用它，用户一眼知道为什么停。
 EXIT_LABELS: dict[str, str] = {
@@ -346,6 +348,7 @@ EXIT_LABELS: dict[str, str] = {
     EXIT_TOOL_FAILED: "工具没能完成",
     EXIT_TOPIC_FULL: "这个主题已经足够长，先收一段",
     EXIT_IDLE: "原地打转，先收一段",
+    EXIT_AWAITING_APPROVAL: "有一步等用户批准",
 }
 
 
@@ -379,8 +382,6 @@ def missing_tool_reason(
             "把这件事告诉用户，由用户决定是否打开它。"
         )
     if session is not None:
-        from vsagent.core.agent.roles.agents import allowed_tools
-
         allowed = allowed_tools(session)
         if allowed is not None and name in registry.names() and name not in set(allowed):
             return (
@@ -556,6 +557,9 @@ class AgentLoop:
         # 它与 `session.task_state` 分工：那里是模型写的进度，这里是内核核对过的记录。
         self.turn_record: TurnRecord | None = None
         self._pending_permissions: dict[str, _PendingPermission] = {}
+        # 这一轮因为用户选择「先扣住」而停下：调用留在会话里，下一轮开始前按
+        # `resume_pending` 接着执行。每轮开头清掉。
+        self._awaiting = False
 
     def cancel(self) -> None:
         """请求中断当前生成，并把等在那里的判定一并拒掉。
@@ -568,12 +572,23 @@ class AgentLoop:
             if not pending.future.done():
                 pending.future.set_result(PermissionDecision(Verdict.DENY, reason="已经中断"))
 
-    def resolve_permission(self, part_id: str, verdict: Verdict, remember: bool = False) -> bool:
+    def resolve_permission(
+        self,
+        part_id: str,
+        verdict: Verdict,
+        remember: bool = False,
+        family: bool = False,
+        hold: bool = False,
+    ) -> bool:
         """界面把用户的选择交回来，返回是否交到了等着的那个判定上。
 
         `remember` 为真且判定为允许时，把**本会话的所有工具调用**一次性放行
         （弹窗上的 a 就是这一条）。放行之后 Plan 限制、工作目录之外的访问与
         联网计费配额都不再拦，只有用户中断排在它前面；切换会话时清掉。
+
+        `family` 表示放行的范围是同一任务家族：允许之后由循环层写一条带工具
+        名单、预算与有效期的记录，子会话读到同一份。`hold` 表示这次先扣住，
+        调用留在会话里等 `resume_pending`，这一轮以 awaiting_approval 收尾。
         """
         pending = self._pending_permissions.get(part_id)
         if pending is None or pending.future.done():
@@ -583,9 +598,15 @@ class AgentLoop:
                 self.policy.allow_all()
                 decision = PermissionDecision(Verdict.ALLOW)
             else:
-                decision = PermissionDecision(Verdict.ALLOW, reason="用户允许")
+                decision = PermissionDecision(
+                    Verdict.ALLOW, reason="用户允许", family=family
+                )
         else:
-            decision = PermissionDecision(Verdict.DENY, reason="用户拒绝")
+            decision = PermissionDecision(
+                Verdict.DENY,
+                reason="用户选择先扣住这一步" if hold else "用户拒绝",
+                hold=hold,
+            )
         self._note_confirmation(
             ConfirmationRecord(
                 kind="permission",
@@ -593,13 +614,88 @@ class AgentLoop:
                 source="user",
                 subject=pending.tool.spec.name,
                 detail=decision.note()
-                or ("本会话所有工具放行" if remember else ""),
+                or (
+                    "本会话所有工具放行"
+                    if remember
+                    else ("任务家族放行" if family else "")
+                ),
                 message_id=pending.message_id,
                 part_id=part_id,
             )
         )
         pending.future.set_result(decision)
         return True
+
+    def _root_session(self, session: Session) -> Session:
+        """这份任务家族里的根会话。根会话自己就是它。"""
+        if not session.parent_id and not session.depth:
+            return session
+        manager = getattr(self.spawner, "manager", None)
+        if manager is None:
+            return session
+        return manager.get_session(session.family_id) or session
+
+    def _family_decision(
+        self,
+        session: Session,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> PermissionDecision | None:
+        """这次调用是否落在一条有效的家族授权内。
+
+        只回答「不用再问」，不替判定层放行别的东西：Plan 限制、钩子与参数校验
+        仍在它之前跑过。命中的记录原样写进事件，事后能查到这次用的是哪一条。
+        """
+        root = self._root_session(session)
+        # 任务号与版本取根会话的那一份：记录是按它写的，子会话自己的规格
+        # 可能还没冻结，拿它去比会得出「版本落后」的假结论。
+        task_id, revision = _task_identity(root)
+        for record in authorization.active(root):
+            allowed, basis = authorization.allows(
+                record,
+                root_id=session.family_id,
+                task_id=task_id,
+                revision=revision,
+                tool=tool_name,
+                arguments=arguments,
+            )
+            if not allowed:
+                continue
+            self.bus.publish(
+                "authorization.used",
+                {
+                    "session_id": session.id,
+                    "root_id": session.family_id,
+                    "authorization_id": record.get("authorization_id"),
+                    "tool": tool_name,
+                    "basis": basis,
+                },
+            )
+            return PermissionDecision(Verdict.ALLOW, rule=basis)
+        return None
+
+    def _grant_family(
+        self,
+        session: Session,
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        """用户在弹窗上选了「同一任务家族都放行」：写一条带边界的记录。"""
+        root = self._root_session(session)
+        record = authorization.create(root, tool_name, arguments)
+        authorization.grant(root, record)
+        root.touch()
+        self.bus.publish(
+            "authorization.granted",
+            {
+                "session_id": root.id,
+                "authorization_id": record.get("authorization_id"),
+                "allowed_tools": list(record.get("allowed_tools") or ()),
+                "scope": dict(record.get("scope") or {}),
+                "expires_at": record.get("expires_at"),
+            },
+        )
+        return record
 
     def _note_confirmation(self, record: ConfirmationRecord) -> None:
         """用户答复只记到它对应的那一轮，跨轮不混账。"""
@@ -704,6 +800,7 @@ class AgentLoop:
         self.cancelled = False
         self.last_exit_reason = None
         self._closing = False
+        self._awaiting = False
         # 答案状态按轮清空：上一轮的说法与证据不进入这一轮。
         self.answer_state = None
         self._sar_active = False
@@ -766,11 +863,14 @@ class AgentLoop:
             # 无论这一轮是跑完还是中途停下，都留下总结。用户的要求是
             # 「任何情况下都要给出总结」——停下时尤其需要，因为那正是
             # 用户最不知道发生了什么的时候。
-            if exit_reason:
+            if exit_reason and exit_reason != EXIT_AWAITING_APPROVAL:
                 await self._wrap_up(session, message, exit_reason)
             # 整合与核对排在收尾总结之后、整轮收尾之前：核对要看的是最终
             # 交给用户的那一段正文；异常结束的轮次不整合，只把状态记成失败。
-            await self._finalize_answer(session, message, exit_reason)
+            # 等用户批准的轮次既不总结也不整合：事情还没完，下一轮从扣住的
+            # 那一步接着走，这时写一份「停下来」的总结只会误导。
+            if exit_reason != EXIT_AWAITING_APPROVAL:
+                await self._finalize_answer(session, message, exit_reason)
             # 整轮的停因记在会话上，供下一轮的复述使用。事件上那一份记的是
             # 「这一段是在什么结局下结束的」，两者回答的问题不同，都保留。
             session.last_exit_reason = exit_reason or ""
@@ -803,10 +903,14 @@ class AgentLoop:
         # 中断那一条不收尾：`_finish` 会发 turn.done，而这一轮是用户按停的，
         # 界面已经在中断那一步回到可用状态了，再发一次收尾事件会把状态机推错。
         # 总结已经在上面留下了，所以「中断也有交代」不靠这一条。
-        if self.cancelled:
+        # 等批准的轮次同理：这一轮没有结束，只是停在等用户答复上，
+        # 发 turn.done 会让状态机以为事情收尾了。
+        if self.cancelled or self._awaiting:
             return message
+        # 闸门必须在发布结束事件之前跑：状态与事件说的是同一件事。
+        verdict = self._delivery_gate(session)
         self._finish(session, message, step, elapsed_ms)
-        self._note_delivery(session)
+        self._note_delivery(session, verdict)
         return message
 
     async def run_bash(self, session: Session, command: str) -> Message:
@@ -818,6 +922,7 @@ class AgentLoop:
         """
         self.cancelled = False
         self.last_exit_reason = None
+        self._awaiting = False
         # 与 stream_reply 一样，把这一轮算作新的起点：这一条命令的产物不该
         # 混进下一轮发问的证据里。
         self.evidence.clear()
@@ -854,9 +959,10 @@ class AgentLoop:
             Part(type=PartType.STEP_FINISH, text=f"1 · {message.total_tokens()} tok · {self.last_latency_ms} ms"),
         )
         message.cost = self._cost(message.tokens)
-        self._check_delivery(session)
+        verdict = self._delivery_gate(session)
         self.bus.publish("turn.done", {"message_id": message.id, "session_id": session.id})
         self.bus.publish("status.update", {"session_id": session.id})
+        self._note_delivery(session, verdict)
         return message
 
     def _trace_context(self, session: Session, context: ContextBundle) -> None:
@@ -1944,21 +2050,97 @@ class AgentLoop:
             owner.parts = [item for item in owner.parts if item is not part]
         self._publish(message, Part(type=PartType.TEXT, text=text))
 
-    def _note_delivery(self, session: Session) -> None:
+    def _note_delivery(self, session: Session, verdict: Any = None) -> None:
         """这一轮回答已经发出去了：收齐的结果就此交付。
 
-        只在「汇总结果」那一格之后推进，普通追问不动状态机。复核与交付连着走：
-        回答发出之前已经没有别的动作可做，两格记的是同一件事的两面。
+        只在「汇总结果」与「复核」两格之后推进，普通追问不动状态机。复核与交付
+        连着走：回答发出之前已经没有别的动作可做，两格记的是同一件事的两面。
         复核本身不是这段代码在做——它是主 Agent 在正文里做的判断，这里只记账。
+
+        带闸门结论时，没通过的轮次停在复核，不写成已交付。`verdict` 为空是旧调用
+        路径（测试与手工记账），保持原来的行为。
         """
         from vsagent.core.agent.execution import campaign_state
 
-        state = session.campaign_state
-        if state != campaign_state.INTEGRATION:
+        if (
+            verdict is not None
+            and not verdict.passed
+            and self.validator_mode == "enforce"
+        ):
             return
-        for target in (campaign_state.CRITICAL_REVIEW, campaign_state.DELIVERY):
-            next_state, _reason = campaign_state.soft_advance(session.campaign_state, target)
-            session.campaign_state = next_state
+        state = session.campaign_state
+        if state not in (campaign_state.INTEGRATION, campaign_state.CRITICAL_REVIEW):
+            return
+        # 上一轮闸门没过时状态停在复核；这一轮通过了就从复核走到交付，
+        # 不必先退回汇总再走一遍。两段依次推进，状态机自己判断跳不跳得过去。
+        if state == campaign_state.INTEGRATION:
+            state, _reason = campaign_state.soft_advance(state, campaign_state.CRITICAL_REVIEW)
+        if state == campaign_state.CRITICAL_REVIEW:
+            state, _reason = campaign_state.soft_advance(state, campaign_state.DELIVERY)
+        session.campaign_state = state
+
+    def _delivery_gate(self, session: Session) -> Any:
+        """收尾前的交付判定；不改状态时返回 None。
+
+        只在根会话的汇总与复核两格运行。`shadow` 照常算、照常发事件，但不拦；
+        `enforce` 才把状态停在复核并把这些发现写进阻塞项。
+        """
+        if self.validator_mode == "off" or session.depth > 0:
+            return None
+        from vsagent.core.agent.execution import campaign_state
+
+        if session.campaign_state not in (
+            campaign_state.INTEGRATION,
+            campaign_state.CRITICAL_REVIEW,
+        ):
+            return None
+        task = self._turn_task
+        if task is None and session.task_spec:
+            try:
+                task = TaskSpec.from_dict(session.task_spec)
+            except Exception:
+                task = None
+        if task is None:
+            return None
+        from vsagent.core.agent.validators import gate
+        from vsagent.core.agent.validators.output_contract import unverifiable
+
+        verdict = gate.check(
+            session, task, ledger=self.ledger, workspace=self.workspace_root
+        )
+        names = list(task.required_outputs)
+        self.bus.publish(
+            "validator.delivery",
+            {
+                "session_id": session.id,
+                "mode": self.validator_mode,
+                "task_id": task.task_id,
+                "outputs": names,
+                "manual": unverifiable(names),
+                "findings": [item.as_dict() for item in verdict.findings],
+                "gate": {
+                    "passed": verdict.passed,
+                    "target": verdict.target,
+                    "missing_subgoals": list(verdict.missing_subgoals),
+                    "coverage": verdict.coverage,
+                },
+            },
+        )
+        if not verdict.passed and self.validator_mode == "enforce":
+            session.campaign_state = campaign_state.advance(
+                session.campaign_state, verdict.target
+            )
+            if verdict.findings:
+                current = list(session.task_state.blockers)
+                fresh = [
+                    f"验收：{item.message}"
+                    for item in verdict.findings
+                    if f"验收：{item.message}" not in current
+                ]
+                if fresh:
+                    session.task_state.apply(blockers=current + fresh)
+            session.touch()
+        return verdict
 
     def _check_delivery(self, session: Session) -> None:
         """轮末的交付验收：只记录，不阻断。
@@ -1997,8 +2179,6 @@ class AgentLoop:
                 task = TaskSpec.from_dict(session.task_spec)
             except Exception:
                 task = None
-        from vsagent.core.agent.roles.agents import allowed_tools
-
         allowed = allowed_tools(session, self.workspace_root)
         # 意图工具不进角色名单：它是内核在第一步单独放出来的准备动作，
         # 校验器在等意图这一步临时承认它，其余时候按名单拦。
@@ -2086,8 +2266,8 @@ class AgentLoop:
     def _env_text(self) -> str:
         """易变区的运行环境：日期、工作目录、状态目录。
 
-        日期每天变一次，所以只能放这一头；平台是常量，放在 `PREFIX` 里
-        （见 `prompt.platform_note`）。
+        日期每天变一次，所以只能放这一头；平台是常量，有 bash 的会话才在
+        `PREFIX` 里讲（见 `prompt.platform_note`）。
         """
         return environment_block(self.workspace_root, self.state_dir)
 
@@ -2107,8 +2287,6 @@ class AgentLoop:
         不变。名单外的工具连名字都不出现，模型不会去调它不存在的东西；真去调时
         执行处还会按同一份名单拒绝（`tool_guard`）。
         """
-        from vsagent.core.agent.roles.agents import allowed_tools
-
         # 意图工具只在第一步单独出现，不进常规清单：留在里面会诱使模型在工作
         # 中途重解析意图，把已经编译好的任务改掉。
         allowed = allowed_tools(session, self.workspace_root)
@@ -2325,7 +2503,7 @@ class AgentLoop:
             if not route_only:
                 tool_steps += 1
             if not await self._run_tools(session, message, calls):
-                exit_reason = EXIT_CANCELLED
+                exit_reason = EXIT_AWAITING_APPROVAL if self._awaiting else EXIT_CANCELLED
                 break
             # 查询结果在写回 Part 之后立刻整理成证据。只处理适配层认得的查询
             # 工具，其余工具照原样；SAR 没生效时这一步立即返回。
@@ -2890,16 +3068,17 @@ class AgentLoop:
         不并发：打分类工具会争同一块 GPU 与同一份输入文件，并发还会让结果写回历史时
         的顺序与模型给出的顺序不一致。
 
-        返回 False **只表示被取消**。工具执行失败（拒绝、参数错、命令报错）
+        返回 False 表示这一轮不该再往下走：被取消，或者用户选择了先扣住
+        某一步（`self._awaiting`）。工具执行失败（拒绝、参数错、命令报错）
         不算：那些是模型下一步要读的输入，循环本来就该继续。
         失败由模型自己决定重试还是改法，不是判定「这一轮该停」的依据。
         「工具全失败」那一种停下是另一回事——由 `_ask_model` 那边判。
         """
         for part in calls:
-            if self.cancelled:
+            if self.cancelled or self._awaiting:
                 return False
             await self._execute_tool(session, message, part)
-            if self.cancelled:
+            if self.cancelled or self._awaiting:
                 return False
         return True
 
@@ -3176,7 +3355,22 @@ class AgentLoop:
             worker=session.depth > 0,
         )
         if decision.verdict is Verdict.ASK:
-            decision = await self._ask_permission(session, message, part, tool, decision)
+            # 家族授权先于弹窗：同一件事的后续几步不再逐次打断用户。
+            # 它只覆盖判定层已经判成 ASK 的那一类，Plan 与钩子仍拦在前面。
+            asked = decision
+            granted = self._family_decision(
+                session, tool.spec.name, part.tool_input
+            )
+            decision = (
+                granted
+                if granted is not None
+                else await self._ask_permission(session, message, part, tool, asked)
+            )
+            if decision.verdict is Verdict.ALLOW and decision.family:
+                self._grant_family(session, tool.spec.name, part.tool_input)
+            if decision.hold:
+                self._hold(session, message, part, tool)
+                return
         if decision.verdict is not Verdict.ALLOW:
             self._fail_tool(message, part, decision.note(), FailureKind.PERMISSION)
             return
@@ -3283,6 +3477,101 @@ class AgentLoop:
         # 提炼放在状态定稿之后：钩子可能把这一条改成失败，那时它更该进证据层。
         self.evidence.add_from_part(part, tool)
         self.bus.publish("part.update", {"session_id": session.id, "message_id": message.id, "part_id": part.id})
+
+    def _hold(
+        self,
+        session: Session,
+        message: Message,
+        part: Part,
+        tool: Tool,
+    ) -> None:
+        """用户选择先把这一步扣住：调用不执行，参数写进会话等恢复。
+
+        记的是**参数本身**，不是内存里的 Part 引用：进程重启之后会话还能找回
+        这一条，按同一份参数重新执行。Part 保持等待状态，界面上那张卡片不会
+        被标成失败——用户没有拒绝它，只是还没答复。
+        """
+        task_id, revision = _task_identity(session)
+        session.pending_approval = {
+            "session_id": session.id,
+            "message_id": message.id,
+            "part_id": part.id,
+            "tool": tool.spec.name,
+            "agent": session.agent_name,
+            "task_id": task_id,
+            "revision": revision,
+            "at": time.time(),
+            "arguments": json.dumps(
+                dict(part.tool_input or {}),
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ),
+        }
+        session.touch()
+        part.tool_status = ToolStatus.AWAITING
+        part.permission = "用户选择先扣住这一步"
+        part.tool_output = "这一步已扣住，等你批准后继续；这次没有执行。"
+        self._awaiting = True
+        self.bus.publish(
+            "permission.held",
+            {
+                "session_id": session.id,
+                "message_id": message.id,
+                "part_id": part.id,
+                "tool": tool.spec.name,
+            },
+        )
+        self.bus.publish(
+            "part.update",
+            {
+                "session_id": session.id,
+                "message_id": message.id,
+                "part_id": part.id,
+            },
+        )
+
+    async def resume_pending(self, session: Session) -> bool:
+        """把扣住的那一步按原参数执行，然后接着这一轮往下问模型。
+
+        重新执行走 `explicit=True`：用户按下恢复就是对那一次调用的批准，
+        再弹一遍询问等于让他确认自己刚做的决定。同一条消息里排在它后面、
+        还没执行的调用不跟着放行——那些用户没有看过，交给模型重新提出。
+        """
+        row = session.pending_approval or {}
+        message_id = str(row.get("message_id") or "")
+        part_id = str(row.get("part_id") or "")
+        message = next(
+            (item for item in session.messages if item.id == message_id), None
+        )
+        part = message.part_by_id(part_id) if message is not None else None
+        session.pending_approval = {}
+        session.touch()
+        if message is None or part is None or part.tool_status is not ToolStatus.AWAITING:
+            self.bus.publish(
+                "permission.resumed",
+                {"session_id": session.id, "resumed": False, "reason": "扣住的调用已经不在了"},
+            )
+            return False
+        self._awaiting = False
+        part.permission = "用户批准了扣住的调用"
+        await self._execute_tool(session, message, part, explicit=True)
+        for other in message.parts:
+            if other is part or other.type is not PartType.TOOL:
+                continue
+            if other.tool_status is ToolStatus.PENDING:
+                self._fail_tool(
+                    message,
+                    other,
+                    "这一轮在等你批准时暂停，这条调用没有执行；需要时请重新调用。",
+                    FailureKind.PERMISSION,
+                )
+        self.bus.publish(
+            "permission.resumed",
+            {"session_id": session.id, "resumed": True, "part_id": part_id},
+        )
+        await self.stream_reply(session, "")
+        return True
 
     async def _ask_permission(
         self,

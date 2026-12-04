@@ -880,13 +880,18 @@ class ChatScreen(ForwardGuard, Screen):
             self._busy = status == "running"
             if not self._busy:
                 self.status.update_phase("")
-        elif status in ("done", "failed", "cancelled"):
+        elif status in ("done", "failed", "cancelled", "awaiting_approval"):
             # 子 agent 在后台跑完时给一句提示：右栏的状态点会变，但用户
             # 正盯着消息区，不看右栏的话不会注意到。
             child = self.app.session_manager.get_session(session_id)
             anchor = self.session.parent_id or self.session.id
             if child is not None and child.parent_id == anchor:
-                label = {"done": "完成", "failed": "失败", "cancelled": "已中断"}[status]
+                label = {
+                    "done": "完成",
+                    "failed": "失败",
+                    "cancelled": "已中断",
+                    "awaiting_approval": "等你批准",
+                }[status]
                 kind = "success" if status == "done" else "warning"
                 self.app.show_toast(f"子 agent「{child.title}」{label}", kind)
         self.refresh_status()

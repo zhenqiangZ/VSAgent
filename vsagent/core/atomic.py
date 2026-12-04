@@ -100,3 +100,15 @@ def write_bytes(
         staged.unlink(missing_ok=True)
         raise
     return target
+
+
+def quarantine(path: str | Path) -> Path:
+    """把读不懂的文件改名备份，返回备份路径。
+
+    读坏之后照常开门，但下一次写入看到的是「没有文件」，不会用一份空表
+    把磁盘上那一份盖掉。
+    """
+    target = Path(path)
+    backup = target.with_name(f"{target.name}.corrupt")
+    target.replace(backup)
+    return backup

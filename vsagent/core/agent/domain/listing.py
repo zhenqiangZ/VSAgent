@@ -49,6 +49,12 @@ EMPTY_PATH_NOTE = "（纯内存对象，还没有写盘）"
 # 免得一张大登记表把上下文吃光；剩下的编号仍逐条点名，改用单个编号再查。
 MAX_LOOKUP_ENTRIES = 20
 
+# 清单明细的分页默认值与上限。默认值要够看一屏状态分布，又不能一屏吃光上下文。
+REGISTRY_PAGE = 20
+REGISTRY_PAGE_MAX = 200
+MANIFEST_FILE = "manifest.json"
+DETAIL_MODES = ("summary", "members", "rows", "detail")
+
 
 # ---------------------------------------------------------------------------
 # 两个中间层
@@ -93,6 +99,142 @@ def path_display(path: Path | None, *, empty: str = EMPTY_PATH_NOTE) -> str:
         # 路径问不出类型（超长、非法字符）：原样给出，反正对账那一步会把它标出来
         return path.as_posix()
     return path.as_posix()
+
+
+def _read_manifest(entry: Any) -> tuple[Path, dict[str, Any]] | None:
+    """条目目录里的清单；读不到返回 None（缺清单、半成品、坏 JSON 都算）。"""
+    path = getattr(entry, "path", None)
+    if path is None:
+        return None
+    directory = Path(path)
+    manifest_path = directory / MANIFEST_FILE
+    if not directory.is_dir() or not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return directory, data
+
+
+def _member_rows(directory: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """配体集逐条：id、转换路线、质量状态、PDBQT 可用、错误类别。
+
+    旧清单没有 `quality_status` 时按 `status` 推：成功即 ok，其余 failed。
+    原始配体集没有逐条 records，退回读 `ligands.csv`，标为 unverified。
+    """
+    rows: list[dict[str, Any]] = []
+    records = manifest.get("records")
+    if isinstance(records, list) and records:
+        for index, record in enumerate(records, start=1):
+            if not isinstance(record, dict):
+                continue
+            identifier = str(record.get("id") or record.get("name") or f"#{index}")
+            ok = str(record.get("status") or "") == "ok"
+            quality = str(record.get("quality_status") or "")
+            if not quality:
+                quality = "ok" if ok else "failed"
+            rows.append(
+                {
+                    "id": identifier,
+                    "status": quality,
+                    "route": str(record.get("route") or ""),
+                    "usable": bool(record.get("pdbqt_usable", ok)),
+                    "error_kind": str(record.get("error_kind") or ""),
+                    "error": str(record.get("error") or ""),
+                }
+            )
+        return rows
+    csv_path = directory / "ligands.csv"
+    if csv_path.is_file():
+        import csv as _csv
+
+        with csv_path.open(encoding="utf-8", newline="") as handle:
+            for record in _csv.DictReader(handle):
+                identifier = str(record.get("id") or record.get("name") or "").strip()
+                if not identifier:
+                    continue
+                rows.append(
+                    {
+                        "id": identifier,
+                        "status": "unverified",
+                        "route": "",
+                        "usable": False,
+                        "error_kind": "",
+                        "error": "",
+                    }
+                )
+    return rows
+
+
+def _result_rows(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """对接逐条：结果与失败合成一张表，状态过滤对两类都生效。"""
+    batch = manifest.get("execution_index") or 1
+    rows: list[dict[str, Any]] = []
+    for record in manifest.get("results") or []:
+        if not isinstance(record, dict):
+            continue
+        rows.append(
+            {
+                "id": str(record.get("id") or ""),
+                "status": str(record.get("status") or "ok"),
+                "score": record.get("score"),
+                "rank": record.get("rank"),
+                "batch": batch,
+                "error_kind": "",
+                "error": "",
+            }
+        )
+    for record in manifest.get("failures") or []:
+        if not isinstance(record, dict):
+            continue
+        rows.append(
+            {
+                "id": str(record.get("id") or ""),
+                "status": "failed",
+                "score": None,
+                "rank": None,
+                "batch": batch,
+                "error_kind": str(record.get("kind") or ""),
+                "error": str(record.get("reason") or record.get("detail") or ""),
+            }
+        )
+    return rows
+
+
+def _distribution(rows: Sequence[dict[str, Any]]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for row in rows:
+        key = str(row.get("status") or "")
+        out[key] = out.get(key, 0) + 1
+    return out
+
+
+def _format_member(row: dict[str, Any]) -> str:
+    route = row.get("route") or "—"
+    usable = "是" if row.get("usable") else "否"
+    line = f"- {row['id']} · route={route} · quality={row['status']} · pdbqt_usable={usable}"
+    kind = row.get("error_kind") or ""
+    error = row.get("error") or ""
+    if kind or error:
+        line += f" · {kind}{'：' if kind and error else ''}{error}"
+    return line
+
+
+def _format_result(row: dict[str, Any]) -> str:
+    score = row.get("score")
+    text = f"{score:.2f}" if isinstance(score, (int, float)) else "—"
+    rank = row.get("rank")
+    rank_text = str(rank) if rank is not None else "—"
+    line = (
+        f"- {row['id']} · status={row['status']} · 分数={text} · "
+        f"批内秩={rank_text} · 批次={row.get('batch', 1)}"
+    )
+    if row.get("error"):
+        line += f" · {row['error']}"
+    return line
 
 
 def _file_state_note(state: str) -> str:
@@ -146,11 +288,10 @@ class RegistryTool(Tool):
         name="registry",
         description=(
             "登记表里有哪些产物，某个编号指的是哪一份？\n"
-            "输入：handles 填编号清单，逐个展开；不填则列清单，可用 kind 与 include_archived 过滤。\n"
-            "输出：清单模式报当前受体与全部条目，每行开头就是可直接使用的 handle；"
-            "展开模式给出路径、摘要、指纹、血缘、文件状态与附带字段。\n"
-            "边界：路径只供核对，传参一律用 handle；文件状态是现核对磁盘的结果，"
-            "标出异常的那几条不要直接拿去算。"
+            "输入：handles 填编号清单，留空则列清单；kind 与 include_archived 过滤。"
+            "detail=summary/members/rows 读清单明细，status 过滤。\n"
+            "输出：每行开头是可用 handle；members/rows 分页给 total、next_cursor。\n"
+            "边界：传参用 handle；明细一次一个。"
         ),
         parameters={
             "type": "object",
@@ -158,29 +299,42 @@ class RegistryTool(Tool):
                 "handles": {
                     "type": "array",
                     "items": {"type": "string"},
+                    "description": "要展开的编号，如 [\"receptor#1\"]；留空列清单",
+                },
+                "detail": {
+                    "type": "string",
+                    "enum": list(DETAIL_MODES),
                     "description": (
-                        "要展开的编号，例如 [\"receptor#1\", \"artifact#3\"]；"
-                        "留空或不给则列出清单"
+                        "detail 逐个（默认）、summary 计数、"
+                        "members 配体逐条、rows 对接逐条"
                     ),
+                },
+                "status": {
+                    "type": "string",
+                    "description": (
+                        "过滤 ok/degraded/failed/skipped/unverified/no_pdb，留空不过滤"
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"members/rows 每页条数，默认 {REGISTRY_PAGE}，上限 {REGISTRY_PAGE_MAX}",
+                },
+                "cursor": {
+                    "type": "string",
+                    "description": "上一页的 next_cursor，留空从头",
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["receptor", "ligandset", "artifact"],
-                    "description": "清单模式下只看某一类；留空则全看",
+                    "description": "只看某一类；留空全看",
                 },
                 "include_archived": {
                     "type": "boolean",
-                    "description": (
-                        "清单模式下连被搁置的条目一起列出。切换受体后旧受体的产物"
-                        "会被移出默认视图，只有这一项为 true 才看得到它们"
-                    ),
+                    "description": "连搁置的旧条目一起列出",
                 },
                 "include_lineage": {
                     "type": "boolean",
-                    "description": (
-                        "展开模式下是否回溯完整血缘（这个产物由哪些东西一步步算出来的），"
-                        "默认 true"
-                    ),
+                    "description": "展开是否回溯完整血缘，默认 true",
                 },
             },
         },
@@ -199,6 +353,14 @@ class RegistryTool(Tool):
             return ToolResult(output="参数 handles 要写成编号清单（数组）。", failed=True)
         wanted = [str(item).strip() for item in (raw or []) if str(item).strip()]
         if wanted:
+            detail = str(arguments.get("detail") or "detail").strip().lower()
+            if detail in ("summary", "members", "rows"):
+                return self._manifest_view(ledger, wanted, arguments, detail)
+            if detail != "detail":
+                return ToolResult(
+                    output=f"参数 detail 只认 {' / '.join(DETAIL_MODES)}，收到 {detail!r}。",
+                    failed=True,
+                )
             return self._detail(ledger, wanted, arguments)
         return self._list(ledger, arguments)
 
@@ -248,6 +410,128 @@ class RegistryTool(Tool):
         return ToolResult(
             output="\n".join(lines),
             meta={"requested": len(wanted), "found": resolved, "missing": len(missing)},
+        )
+
+    def _manifest_view(
+        self,
+        ledger: SessionLedger,
+        wanted: list[str],
+        arguments: dict[str, Any],
+        detail: str,
+    ) -> ToolResult:
+        note = ""
+        if len(wanted) > 1:
+            note = (
+                f"明细一次只看一个 handle，这里只展开 {wanted[0]}；"
+                f"其余 {len(wanted) - 1} 个请分别再查。\n"
+            )
+        handle = wanted[0]
+        try:
+            entry = ledger.get(handle)
+        except Exception as error:  # LedgerError：编号没查到
+            return ToolResult(output=f"{note}{handle}：{error}", failed=True)
+        found = _read_manifest(entry)
+        if found is None:
+            return ToolResult(
+                output=(
+                    f"{note}{handle} 的产物目录里读不到 {MANIFEST_FILE}；"
+                    "可能还没写完或已被移走。用 registry 重新确认条目，再产出一份。"
+                ),
+                failed=True,
+            )
+        directory, manifest = found
+        kind = str(manifest.get("kind") or getattr(entry, "kind", ""))
+        try:
+            schema = int(manifest.get("schema_version") or 1)
+        except (TypeError, ValueError):
+            schema = 1
+
+        if detail == "members" and kind != "ligandset":
+            return ToolResult(
+                output=f"{note}{handle} 是 {kind or '未知类型'}，members 只用于配体集。",
+                failed=True,
+            )
+        if detail == "rows" and kind != "docking":
+            return ToolResult(
+                output=f"{note}{handle} 是 {kind or '未知类型'}，rows 只用于对接产物。",
+                failed=True,
+            )
+
+        rows = (
+            _member_rows(directory, manifest)
+            if kind == "ligandset"
+            else _result_rows(manifest)
+        )
+        distribution = _distribution(rows)
+        head = [
+            f"{handle} · {kind or '未知'} · 清单 schema v{schema}",
+            f"共 {len(rows)} 条；状态分布："
+            + ("、".join(f"{key}={value}" for key, value in sorted(distribution.items())) or "（空）"),
+        ]
+
+        if detail == "summary":
+            counts = manifest.get("counts") or {}
+            if counts:
+                head.append(
+                    "计数：" + "、".join(f"{key}={value}" for key, value in counts.items())
+                )
+            output = note + "\n".join(head)
+            output += (
+                "\n看逐条用 detail=members（配体集）或 detail=rows（对接）。"
+            )
+            return ToolResult(
+                output=output,
+                meta={
+                    "handle": handle,
+                    "kind": kind,
+                    "total": len(rows),
+                    "distribution": distribution,
+                },
+            )
+
+        status = str(arguments.get("status") or "").strip()
+        if status:
+            rows = [row for row in rows if row.get("status") == status]
+        total = len(rows)
+        rows.sort(key=lambda row: row["id"])
+        cursor = str(arguments.get("cursor") or "").strip()
+        if cursor:
+            rows = [row for row in rows if row["id"] > cursor]
+
+        limit = arguments.get("limit")
+        if limit is None:
+            page_size = REGISTRY_PAGE
+        elif isinstance(limit, bool) or not isinstance(limit, int):
+            return ToolResult(output="参数 limit 应当是整数。", failed=True)
+        else:
+            page_size = max(1, min(limit, REGISTRY_PAGE_MAX))
+        page = rows[:page_size]
+        next_cursor = page[-1]["id"] if len(rows) > len(page) else ""
+
+        lines = list(head)
+        if status:
+            lines.append(f"按 status={status} 过滤后 {total} 条。")
+        if not page:
+            lines.append("这一页没有条目。留空 cursor 从第一页开始，或换一个 status。")
+        else:
+            formatter = _format_member if kind == "ligandset" else _format_result
+            lines.extend(formatter(row) for row in page)
+        if next_cursor:
+            lines.append(
+                f"还有 {len(rows) - len(page)} 条；下一批用 cursor=\"{next_cursor}\"。"
+            )
+        else:
+            lines.append("已到最后一页。")
+        return ToolResult(
+            output=note + "\n".join(lines),
+            meta={
+                "handle": handle,
+                "kind": kind,
+                "total": total,
+                "returned": len(page),
+                "next_cursor": next_cursor,
+                "distribution": distribution,
+            },
         )
 
     def _list(self, ledger: SessionLedger, arguments: dict[str, Any]) -> ToolResult:

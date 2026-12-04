@@ -16,8 +16,8 @@ from .base import Finding
 
 NAME = "task_precondition"
 
-# 会产出新东西的工具。任务还是草稿时不让它们跑。
-_EXECUTE_TOOLS = frozenset({
+# 会产出新东西的工具。任务还是草稿时不让它们跑；收尾闸门也拿它挡执行类动作。
+EXECUTE_TOOLS = frozenset({
     "prepare_receptor", "prepare_ligands", "curate_ligands", "import_ligandset",
     "build_reference_set", "dock", "validate_docking", "fit_affinity",
     "score_affinity", "screen", "build_pharmacophore",
@@ -54,7 +54,7 @@ def check(tool_name: str, task: TaskSpec | None) -> list[Finding]:
                 severity="warn",
             )
         )
-    if tool_name in _EXECUTE_TOOLS and task.status == "draft":
+    if tool_name in EXECUTE_TOOLS and task.status == "draft":
         findings.append(
             Finding(
                 validator=NAME,

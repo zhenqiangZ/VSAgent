@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 # 这么分是因为成熟的做法就是这样——快捷键只留最常按的那几个，其余全靠 /命令 记。
 COMMANDS: dict[str, dict[str, object]] = {
     "agents": {"desc": "打开子 agent 列表", "aliases": []},
+    "approve": {"desc": "批准扣住的工具调用", "aliases": []},
     "back": {"desc": "从子 agent 返回", "aliases": []},
     "compact": {"desc": "压缩当前会话", "aliases": ["summarize"]},
     "connect": {"desc": "添加提供商", "aliases": []},

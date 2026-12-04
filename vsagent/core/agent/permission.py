@@ -38,6 +38,7 @@ DEFAULT_ASK = frozenset(
         "fit_affinity",
         "prepare_receptor",
         "prepare_ligands",
+        "ingest_ligand_directory",
         # 切换当前受体改的是整个会话家族共享的状态，2026-11-12 的事故就是它。
         # 交给 `pocket` 执行不等于不用问：选哪套结构它说了算，
         # 但「把当前受体换掉」要用户点头（P-83）。
@@ -54,7 +55,8 @@ DEFAULT_ASK = frozenset(
 # 都是读或取；取结构固然会写盘，但那是**把远端的东西拿回来**（下载缓存），
 # 与「改动用户的工程」不是一回事；把它们一并挡掉会让 Plan 方式连查资料都做不到。
 PLAN_DENY = frozenset(
-    {"write", "patch", "bash", "prepare_receptor", "prepare_ligands", "dock",
+    {"write", "patch", "bash", "prepare_receptor", "prepare_ligands",
+     "ingest_ligand_directory", "dock",
      "score_affinity", "fit_affinity", "write_run", "detect_pockets", "define_pocket",
      "rank_candidates", "curate_ligands", "screen",
      "validate_docking", "build_reference_set", "predict_admet", "sar",
@@ -93,6 +95,7 @@ PATH_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "grep": ("path", "pattern"),
     "load_structure": ("path",),
     "import_ligandset": ("path",),
+    "ingest_ligand_directory": ("source",),
     "corpus": ("path",),
 }
 
@@ -192,27 +195,18 @@ def _escape_prefixes() -> list[Path]:
     return out
 
 
-def _argument_texts(value: object) -> list[str]:
-    """把参数里的字符串摊平，供密钥文件名扫描用。"""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, dict):
-        found: list[str] = []
-        for item in value.values():
-            found.extend(_argument_texts(item))
-        return found
-    if isinstance(value, (list, tuple)):
-        found = []
-        for item in value:
-            found.extend(_argument_texts(item))
-        return found
-    return []
+def sensitive_name(tool_name: str, arguments: dict[str, object]) -> str:
+    """路径参数里提到的密钥文件名，没有时返回空串。
 
-
-def sensitive_name(arguments: dict[str, object]) -> str:
-    """参数里提到的密钥文件名，没有时返回空串。"""
-    for text in _argument_texts(arguments):
-        matched = _SENSITIVE_NAMES.search(text)
+    只看 `PATH_ARGUMENTS` 列出的路径键与 bash 的命令。`write` 的正文里写
+    一句「放进 `.env`」不该被问一次：要读写的文件写在 `path` 里。
+    """
+    keys = ("command",) if tool_name == "bash" else PATH_ARGUMENTS.get(tool_name, ())
+    for key in keys:
+        value = arguments.get(key)
+        if not isinstance(value, str):
+            continue
+        matched = _SENSITIVE_NAMES.search(value)
         if matched is not None:
             return matched.group(1)
     return ""
@@ -289,11 +283,18 @@ class PermissionRule:
 
 @dataclass(frozen=True)
 class PermissionDecision:
-    """一次判定的结论，以及得出它的依据。"""
+    """一次判定的结论，以及得出它的依据。
+
+    `family` 与 `hold` 是用户在询问弹窗上给出的两种答复范围：前者表示
+    「同一任务家族里这一类调用都放行」，后者表示「这次先扣住，等用户回来
+    再决定」。判定层只把它们带出来，记录与挂起由循环层处理。
+    """
 
     verdict: Verdict
     rule: str = ""
     reason: str = ""
+    family: bool = False
+    hold: bool = False
 
     def note(self) -> str:
         """记进 Part 的那一句话。"""
@@ -411,7 +412,7 @@ class PermissionPolicy:
             hit = _first(self.user_rules, verdict, name, value)
             if hit is not None:
                 return PermissionDecision(hit.verdict, rule=hit.describe())
-        secret = sensitive_name(arguments)
+        secret = sensitive_name(name, arguments)
         if secret:
             return PermissionDecision(
                 Verdict.ASK,

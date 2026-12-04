@@ -6,7 +6,7 @@
 子目标与验收条件由意图模型写，模板只保留不随用户改口变化的资产清单：
 交付物、确认点与固定限制。`required_outputs` 是认领交付物的默认依据；
 Pocket 的 Atlas 与 Research 的 LigandDossier 由 `outputs_for()` 按子目标阶段
-收窄，不在这里写死。
+收窄，不在这里固定。
 """
 
 from __future__ import annotations

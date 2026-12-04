@@ -4,10 +4,11 @@
 （`ligandset#1`、`artifact#2`），磁盘上是运行目录。两者之间没有天然对应关系——
 这一层就是把对应关系写下来，免得交付校验变成猜名字。
 
-三种验法，对应三种真实情况：
+四种验法，对应四种真实情况：
 
 - `handle`：登记表里有没有这一类条目（配体集、受体、产物）；
 - `path`：工作区里有没有这个目录或文件；
+- `table`：候选表在不在，字段、计数与分位数是否自洽，来源句柄能否追溯；
 - `manual`：**无法机械验证**——报告类交付物就是这一类。把它标成 manual 而不是
   编一个"回答非空"的假判据，是因为假判据会让交付校验永远通过，等于没有。
 
@@ -17,6 +18,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,7 +113,12 @@ CONTRACTS: dict[str, Contract] = {
         "亲和力预测表是 artifact（kind=affinity）",
         meta_kind="affinity",
     ),
-    "ScoringReport": Contract("ScoringReport", "path", "runs", note="评分报告写在运行目录下"),
+    "ScoringReport": Contract(
+        "ScoringReport",
+        "table",
+        "candidates",
+        note="候选表要带摘要、分位数与逐分子分数，来源句柄可追溯",
+    ),
     "MechanismReport": Contract("MechanismReport", MANUAL, note="机制解释由评审判断"),
     "EvidenceReport": Contract("EvidenceReport", MANUAL, note="证据整理由评审判断"),
     "HypothesisReview": Contract("HypothesisReview", MANUAL, note="假设评审必须由人做"),
@@ -156,6 +163,9 @@ def default_criterion(output: str) -> dict[str, str]:
     elif contract.kind == "path":
         kind = "artifact_exists"
         target = f"path:{contract.target}"
+    elif contract.kind == "table":
+        kind = "artifact_exists"
+        target = f"artifact:{contract.target}"
     else:
         kind = "review_required"
         target = contract.note or f"由评审判断 {output}"
@@ -257,6 +267,153 @@ def verify_path(
     )
 
 
+def _candidates_entry(entries: list[Any]) -> Any:
+    picked: Any = None
+    picked_at = -1
+    for entry in entries:
+        meta = getattr(entry, "meta", None) or {}
+        if str(meta.get("kind") or "") != "candidates":
+            continue
+        seq = int(getattr(getattr(entry, "handle", None), "seq", 0) or 0)
+        if picked is None or seq >= picked_at:
+            picked = entry
+            picked_at = seq
+    return picked
+
+
+def _table_error(code: str, message: str) -> Finding:
+    return Finding(validator=NAME, code=code, message=message, severity="warn")
+
+
+def verify_table(output: str, *, ledger: Any = None) -> Finding | None:
+    """三层检查候选表的可复核性：字段、语义、来源。
+
+    字段只证明表结构在；分位数顺序、计数与行数一致说明数值没被拼错；
+    来源句柄要在登记表里找得到，否则这份表可能是另一批分子的结果。
+    """
+    if ledger is None:
+        return Finding(
+            validator=NAME,
+            code="no_ledger",
+            message=f"{output} 要验候选表，但这次没有登记表可用",
+            severity="warn",
+        )
+    try:
+        entries = list(ledger.entries())
+    except Exception as error:
+        return Finding(
+            validator=NAME,
+            code="ledger_unreadable",
+            message=f"{output} 读登记表失败：{error}",
+            severity="warn",
+        )
+    entry = _candidates_entry(entries)
+    if entry is None:
+        return _table_error("missing_handle", f"{output} 要求登记表里有候选表，实际一条也没有")
+    directory = getattr(entry, "path", None)
+    if directory is None:
+        return _table_error("table_missing", f"{output} 的候选表没有产物目录")
+    manifest = Path(directory) / "candidates.json"
+    if not manifest.is_file():
+        return _table_error("table_missing", f"{output} 的候选表缺少 candidates.json：{directory}")
+    try:
+        payload = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return _table_error(
+            "table_schema", f"{output} 的候选表读不出来（{type(error).__name__}：{error}）"
+        )
+    if not isinstance(payload, dict):
+        return _table_error("table_schema", f"{output} 的候选表不是对象")
+    rows = payload.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return _table_error("table_schema", f"{output} 的候选表没有逐分子结果")
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or not str(row.get("id") or "").strip():
+            return _table_error("table_schema", f"{output} 的第 {index + 1} 行缺 id")
+        scores = row.get("scores")
+        if not isinstance(scores, dict) or not any(
+            isinstance(value, (int, float)) for value in scores.values()
+        ):
+            return _table_error("table_schema", f"{output} 的第 {index + 1} 行没有分数")
+
+    summary = payload.get("summary")
+    if not isinstance(summary, dict):
+        return _table_error("table_counts", f"{output} 缺总体计数")
+    try:
+        total = int(summary.get("total"))
+        analyzed = int(summary.get("analyzed"))
+        excluded = int(summary.get("excluded"))
+    except (TypeError, ValueError):
+        return _table_error("table_counts", f"{output} 的总体计数不是整数")
+    if total != len(rows) or analyzed > len(rows) or excluded > len(rows):
+        return _table_error(
+            "table_counts",
+            f"{output} 的计数与逐分子结果对不上：总 {total}、已分析 {analyzed}、"
+            f"已排除 {excluded}，实际 {len(rows)} 行",
+        )
+    counts = payload.get("counts")
+    if isinstance(counts, dict):
+        try:
+            tier_total = sum(int(value) for value in counts.values())
+        except (TypeError, ValueError):
+            return _table_error("table_counts", f"{output} 的分档计数不是整数")
+        if tier_total != len(rows):
+            return _table_error(
+                "table_counts",
+                f"{output} 的分档计数之和 {tier_total} 与行数 {len(rows)} 不一致",
+            )
+
+    quantiles = payload.get("quantiles")
+    if not isinstance(quantiles, dict) or not quantiles:
+        return _table_error("table_quantiles", f"{output} 缺分数分位数")
+    for label, stats in quantiles.items():
+        if not isinstance(stats, dict):
+            return _table_error("table_quantiles", f"{output} 的 {label} 分位数格式不对")
+        actual = sum(1 for row in rows if label in (row.get("scores") or {}))
+        try:
+            sampled = int(stats.get("n"))
+        except (TypeError, ValueError):
+            return _table_error("table_quantiles", f"{output} 的 {label} 样本数不是整数")
+        if sampled != actual:
+            return _table_error(
+                "table_quantiles",
+                f"{output} 的 {label} 样本数 {sampled} 与表里 {actual} 行不一致",
+            )
+        q25, q50, q75 = (
+            stats.get("q25"),
+            stats.get("q50"),
+            stats.get("q75"),
+        )
+        if any(value is None for value in (q25, q50, q75)):
+            continue
+        try:
+            ordered = float(q25) <= float(q50) <= float(q75)
+        except (TypeError, ValueError):
+            return _table_error("table_quantiles", f"{output} 的 {label} 分位数不是数")
+        if not ordered:
+            return _table_error(
+                "table_quantiles",
+                f"{output} 的 {label} 分位数顺序不对：{q25}、{q50}、{q75}",
+            )
+
+    sources = payload.get("sources")
+    if not isinstance(sources, list):
+        return _table_error("table_provenance", f"{output} 没有写来源句柄")
+    known = {
+        str(getattr(entry, "handle", "") or "")
+        for entry in entries
+        if getattr(entry, "handle", None) is not None
+    }
+    if known:
+        missing = [str(item) for item in sources if str(item) and str(item) not in known]
+        if missing:
+            return _table_error(
+                "table_provenance",
+                f"{output} 的来源不在登记表里：{'、'.join(missing)}",
+            )
+    return None
+
+
 def verify(output: str, *, ledger: Any = None, workspace: Path | None = None) -> Finding | None:
     """验一个交付物。返回发现或 None；`manual` 一律返回 None（不算失败）。"""
     contract = contract_for(output)
@@ -271,6 +428,8 @@ def verify(output: str, *, ledger: Any = None, workspace: Path | None = None) ->
         )
     if contract.kind == "path":
         return verify_path(output, workspace=workspace, path=contract.target)
+    if contract.kind == "table":
+        return verify_table(output, ledger=ledger)
     return Finding(
         validator=NAME,
         code="bad_contract",

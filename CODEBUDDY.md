@@ -665,7 +665,8 @@ token 与费用取助手消息自带的数，缓存命中、逐步耗时与分�
 `context.metrics`，工具失败与主题未决项汇总成异常清单。trace 在状态文件旁边的 `logs/`，
 没有它时照常给轮与主题的统计，`hasTrace` 为 false。原话与正文各截到 600 字。
 
-**`/live` 不读状态文件**：页面两秒拉一次，而 `state.toml` 有几 MB。快照是
+**`/live` 不读状态文件**：它只报当前主题的进度，而读一次状态要顺着索引把会话正文解析出来，
+两秒一次的轮询不必走这条路。快照是
 `core/live.py` 写的 `live/<sid>.json`（与状态文件同目录），只装当前主题的序号与标题、
 已完成的步、当前工具与状态、首行结果、是否在等确认。`AgentHost` 在 `_start` 时写
 `running=true`，订阅 `part.add` / `part.update` 按 500 ms 节流更新，`_run` 的 `finally`

@@ -26,7 +26,7 @@ class TraceWriter:
     """把事件总线上的每一条事件追加成一行 JSON。
 
     订阅通配事件，循环层新加事件时这一处不用跟着改。
-    日志按会话分开，落到**事件所属的根会话**那一份：子 agent 的步骤跟着
+    日志按会话分开，写进**事件所属的根会话**那一份：子 agent 的步骤跟着
     根会话走，切换界面上的当前会话也不会把后来的行写进别人的文件。
     事件负载里只有 id，根会话编号要从外面问，所以这里持有一个换算函数。
     """
@@ -98,7 +98,7 @@ class TraceWriter:
         path = self.directory / f"{self.file_id(str(payload.get('session_id') or ''))}.jsonl"
         if self._handle_path is not None and self._handle_path != path:
             self._flush()
-        self._open()
+        self._open(path)
         self._buffer.append(f"{line}\n")
         self._buffer_chars += len(line) + 1
         if (
@@ -121,13 +121,15 @@ class TraceWriter:
         self._buffer_chars = 0
         self._last_flush = time.monotonic()
 
-    def _open(self) -> TextIO:
-        """取当前会话的文件句柄，会话换了就换一个。
+    def _open(self, path: Path) -> TextIO:
+        """取这个会话的文件句柄，路径变了就换一个。
+
+        路径由调用方按事件自己的会话算出，这里不再问「当前是哪个会话」：
+        用户切换界面时，已经发生的子 agent 事件仍要写进它自己的根会话。
 
         以 0600 创建：日志里有工具参数、权限判定原因与失败细节，和状态
         文件一样只该本用户读到。
         """
-        path = self.current_path()
         if self._handle is None or self._handle_path != path:
             self._close()
             descriptor = os.open(

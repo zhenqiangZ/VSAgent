@@ -33,6 +33,7 @@ from vsagent.core.models import (EVENT_KINDS, STEP_INTENT_MAX, STEP_RESULT_MAX, 
                       PartType, Session, Step, ToolStatus)
 from vsagent.core.agent.roles.prompt import estimate_tokens
 from vsagent.core.agent.tools import Tool, ToolResult, ToolSpec
+from vsagent.core.text import one_line as _short
 
 # 标题、结论、交接的长度上限。**代码里截**，不只写在提示词里：
 # 模型不会每次都照做，而这几段进的是每步都要发的索引。
@@ -156,14 +157,6 @@ def _fit_title(text: str, suffix: str = "") -> str:
     if len(text) > room:
         text = text[: max(1, room - 1)] + "…"
     return text + suffix
-
-
-def _short(text: Any, limit: int) -> str:
-    """压成一行并截到 `limit`。流水里每一段都要求是一行。"""
-    flat = " ".join(str(text or "").split())
-    if len(flat) <= limit:
-        return flat
-    return flat[: max(1, limit - 1)] + "…"
 
 
 # 工具返回的读数里，这三个键装的是产物引用。步的流水与工具卡上的产物行

@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -28,12 +29,15 @@ from vsagent.core.agent.roles.templates import outputs_for
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
 
+# 预览有效期：过了这段时间，计划按当时规格编的假设可能已经不成立，
+# 确认时要求重新预览，不静默套用一份旧计划。
+PREVIEW_TTL = 30 * 60
+
 # 复制时跳过的 Part：它们是「上一轮怎么跑的」过程标记，不是对话内容。
 # 留着会让子 agent 的历史里出现一堆别人的 step 编号，既占额度又误导。
 # AGENT 是父会话里的派发标记（点一下进另一个子 agent），更不该跟着复制：
 # 复制过去之后，子 agent 的界面里会多出一条指向兄弟会话的紫色行。
-SKIPPED_PARTS = frozenset(
-    {
+SKIPPED_PARTS = frozenset(    {
         PartType.STEP_START,
         PartType.STEP_FINISH,
         PartType.RETRY,
@@ -265,8 +269,8 @@ class DispatchCampaignTool(Tool):
                 "confirm": {
                     "type": "boolean",
                     "description": (
-                        "false=只预览计划（推荐第一次这样调用）；true=真正启动并等全部结束。"
-                        "必填，没有默认值。示例：{\"confirm\": false}"
+                        "false=只预览计划（推荐）；true=真正启动并等全部结束。"
+                        "必填，无默认值。示例：{\"confirm\": false}"
                     ),
                 },
                 "roles": {
@@ -274,14 +278,13 @@ class DispatchCampaignTool(Tool):
                     "items": {"type": "string"},
                     "description": (
                         "只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。"
-                        "只能从当前计划里选，计划外的角色会被拒绝。"
-                        "加计划外角色用 task_patch 补子目标。"
+                        "计划外的角色会被拒绝，加角色用 task_patch 补子目标。"
                         "不给则整份计划都派"
                     ),
                 },
                 "task_patch": {
                     "type": "object",
-                    "description": "补进任务规格的增量，只增不减；换目标仍走 modify。",
+                    "description": "补进任务规格的增量，只增不减；换目标走 modify。",
                     "properties": {
                         "add_subgoals": {
                             "type": "array",
@@ -330,12 +333,18 @@ class DispatchCampaignTool(Tool):
                     },
                     "additionalProperties": False,
                 },
+                "preview_id": {
+                    "type": "string",
+                    "description": (
+                        "预览返回的编号。确认时带上它就按那次预览排计划；"
+                        "没带 task_patch 时从这里取"
+                    ),
+                },
                 "constraints": {
                     "type": "object",
                     "description": (
                         "每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），"
-                        "值是字符串数组。写它这一段该遵守什么；"
-                        "不写就没有额外限制。confirm=true 时必填，没有就传 {}"
+                        "值是字符串数组。confirm=true 时必填，没有就传 {}"
                     ),
                     "additionalProperties": {
                         "type": "array",
@@ -384,6 +393,21 @@ class DispatchCampaignTool(Tool):
                                         "output": {
                                             "type": "string",
                                             "description": "这条检查对应的交付物，必须是该角色的交付物",
+                                        },
+                                        "metric": {
+                                            "type": "string",
+                                            "description": "batch_coverage/batch_quality 比的指标",
+                                        },
+                                        "expected": {
+                                            "type": "integer",
+                                            "minimum": 1,
+                                            "description": "batch_coverage 要求的数量",
+                                        },
+                                        "min_rate": {
+                                            "type": "number",
+                                            "minimum": 0,
+                                            "maximum": 1,
+                                            "description": "batch_quality 要求的最低比率",
                                         },
                                     },
                                     "required": ["kind", "target"],
@@ -455,7 +479,14 @@ class DispatchCampaignTool(Tool):
         except Exception as error:  # noqa: BLE001 - 坏状态当成"读不出来"，不往外抛协议错误
             raise ToolError(f"当前任务规格读不出来：{error}") from error
 
+        base_spec = spec
+        preview_id_arg = str(arguments.get("preview_id") or "").strip()
         raw_patch = arguments.get("task_patch")
+        used_preview = ""
+        if raw_patch is None and arguments.get("confirm"):
+            used_preview, entry = _resolve_preview(session, base_spec, preview_id_arg)
+            if entry is not None:
+                raw_patch = entry.get("patch")
         affected: tuple[str, ...] = ()
         if raw_patch is not None:
             # 修订只算在这一次调用里；预览与确认都按修订后的规格排，写盘留到确认之后。
@@ -575,7 +606,25 @@ class DispatchCampaignTool(Tool):
                 + "。任务规格没写子目标的角色（包括路由补出来的上游）都要在 `plans` 里写 goals，"
                 "再调用一次。"
             )
-        preview = _campaign_preview(routing.plan, tasks, warnings, reused=reused)
+        requested_agents = (
+            set(roles)
+            if roles
+            else {str(row.get("agent") or "") for row in spec.subgoals}
+        )
+        auto_roles = [
+            role
+            for role in routing.plan.selected_agents
+            if role not in requested_agents
+        ]
+        preview = _campaign_preview(
+            routing.plan,
+            tasks,
+            warnings,
+            reused=reused,
+            spec=spec,
+            patch=raw_patch if isinstance(raw_patch, dict) else None,
+            auto_roles=auto_roles,
+        )
         if raw_patch is not None:
             preview += (
                 f"\n这次带了任务修订：确认后写进任务规格（第 {spec.revision} 版），"
@@ -614,9 +663,22 @@ class DispatchCampaignTool(Tool):
         # 计划编出来了：这一步就是「排计划」。预演也算——它确实排了一遍。
         _advance_state(session, campaign_state.PLANNING)
         if not arguments.get("confirm"):
+            preview_id = ""
+            if raw_patch is not None:
+                preview_id = _store_preview(
+                    session, base_spec, raw_patch, affected=affected, tasks=tasks
+                )
+                preview += (
+                    f"\n预览编号：{preview_id}。确认时带上 preview_id，"
+                    "也可以直接 confirm=true 复用最近一次预览。"
+                )
             return ToolResult(
                 output=preview + "\n\n这只是预览。确认之后用 confirm=true 启动。",
-                meta={"confirm": False, "agents": len(tasks)},
+                meta={
+                    "confirm": False,
+                    "agents": len(tasks),
+                    "preview_id": preview_id,
+                },
             )
         if host.campaign_running(session.id):
             stale = campaign_state.PlanStamp(
@@ -662,10 +724,14 @@ class DispatchCampaignTool(Tool):
                 role_plans=plans,
                 on_dispatch=lambda task, child: dispatched.append(child.id),
             ),
-            on_done=lambda campaign: _record_campaign(session, campaign, ledger),
+            on_done=lambda campaign: _record_campaign(
+                session, campaign, ledger, spec=spec
+            ),
         )
         if not started:
             raise ToolError("启动失败：这个会话已经有一场多角色执行在跑。")
+        if used_preview:
+            session.preview_cache.pop(used_preview, None)
         # 记下这份计划是按哪一版规格编的。之后用户改口，拿它比一次就知道该不该作废。
         session.campaign_task_id = routing.plan.task_id
         session.campaign_revision = spec.revision
@@ -978,7 +1044,7 @@ def _role_plans(
                 raise ToolError(
                     f"plans 里 {role}.acceptance_criteria[{index}] 要写成对象"
                 )
-            extra = set(row) - {"kind", "target", "output"}
+            extra = set(row) - {"kind", "target", "output", "metric", "expected", "min_rate"}
             if extra:
                 raise ToolError(
                     f"plans 里 {role}.acceptance_criteria[{index}] 有不认识的字段："
@@ -1023,7 +1089,11 @@ def _role_plans(
                     f"这个角色有多个交付物：{'、'.join(outputs)}"
                 )
             criteria.append(
-                {"kind": kind, "target": target, "output": output}
+                {
+                    key: row[key]
+                    for key in ("kind", "target", "output", "metric", "expected", "min_rate")
+                    if key in row
+                }
             )
         if not goals and not criteria:
             raise ToolError(
@@ -1095,12 +1165,97 @@ def _advance_state(session: Session, target: str) -> str:
     return reason
 
 
+def _prune_previews(session: Session) -> None:
+    now = time.time()
+    for key in list(session.preview_cache):
+        if float(session.preview_cache[key].get("expires_at") or 0) <= now:
+            session.preview_cache.pop(key, None)
+
+
+def _store_preview(
+    session: Session,
+    base: Any,
+    patch: Any,
+    *,
+    affected: Iterable[str],
+    tasks: list[Any],
+) -> str:
+    """把这次预览补的 patch 暂存下来，返回预览编号。
+
+    只存补丁，不存整份计划：确认时按当前规格重算，规格变了就拒绝旧预览。
+    """
+    _prune_previews(session)
+    preview_id = f"pv_{uuid.uuid4().hex[:8]}"
+    now = time.time()
+    session.preview_cache[preview_id] = {
+        "task_id": str(getattr(base, "task_id", "") or ""),
+        "revision": int(getattr(base, "revision", 0) or 0),
+        "patch": dict(patch) if isinstance(patch, dict) else None,
+        "affected": list(affected),
+        "agents": len(tasks),
+        "created_at": now,
+        "expires_at": now + PREVIEW_TTL,
+    }
+    return preview_id
+
+
+def _resolve_preview(
+    session: Session,
+    spec: Any,
+    preview_id: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """确认时取回预览补丁。没有可用预览时返回空串与 None。
+
+    显式给了编号却找不到、或规格已经变了，直接报错；没给编号而同时有多份
+    不同的待确认补丁时，也报错要求指定，不替用户猜。
+    """
+    _prune_previews(session)
+    cache = session.preview_cache
+    wanted = str(preview_id or "").strip()
+    if wanted:
+        entry = cache.get(wanted)
+        if entry is None:
+            raise ToolError(
+                f"预览 {wanted} 找不到或已经过期：重新用 confirm=false 预览一次。"
+            )
+        if (
+            str(entry.get("task_id") or "") != spec.task_id
+            or int(entry.get("revision") or 0) != spec.revision
+        ):
+            cache.pop(wanted, None)
+            raise ToolError(
+                "这份预览是按另一版任务规格排的：重新预览，再确认。"
+            )
+        return wanted, entry
+    matching = [
+        key
+        for key, entry in cache.items()
+        if str(entry.get("task_id") or "") == spec.task_id
+        and int(entry.get("revision") or 0) == spec.revision
+    ]
+    if not matching:
+        return "", None
+    signatures = {
+        json.dumps(cache[key].get("patch"), ensure_ascii=False, sort_keys=True)
+        for key in matching
+    }
+    if len(signatures) > 1:
+        raise ToolError(
+            "有多个待确认的预览，补丁不一样：确认时带上 preview_id 指定用哪一份。"
+        )
+    key = max(matching, key=lambda item: float(cache[item].get("created_at") or 0))
+    return key, cache[key]
+
+
 def _campaign_preview(
     plan: Any,
     tasks: list[Any],
     warnings: Iterable[Any],
     *,
     reused: Iterable[str] = (),
+    spec: Any = None,
+    patch: Any = None,
+    auto_roles: Iterable[str] = (),
 ) -> str:
     """派发前的预演：派谁、谁等谁。不查状态，只说计划本身。
 
@@ -1127,6 +1282,32 @@ def _campaign_preview(
         )
         tail = f"；等 {waits}" if waits else ""
         lines.append(f"- {role_label(task.role)}（{task.role}）：{goal}{tail}")
+    stage_lines = []
+    for task in tasks:
+        stages = catalog.ROLE_STAGES.get(task.role, ())
+        if stages:
+            stage_lines.append(
+                f"- {role_label(task.role)}（{task.role}）：{'、'.join(stages)}"
+            )
+    if stage_lines:
+        lines.append("可选阶段：")
+        lines.extend(stage_lines)
+    if spec is not None and spec.subgoals:
+        lines.append(
+            "已有子目标："
+            + "；".join(
+                f"{row.get('agent')}：{row.get('goal')}" for row in spec.subgoals
+            )
+        )
+    fresh = list((patch or {}).get("add_subgoals") or ())
+    if fresh:
+        lines.append(
+            "本次修订追加："
+            + "；".join(f"{row.get('agent')}：{row.get('goal')}" for row in fresh)
+        )
+    auto = [role_label(role) + f"（{role}）" for role in auto_roles]
+    if auto:
+        lines.append("自动补的上游：" + "、".join(auto))
     if warnings:
         lines.extend(f"注意：{item}" for item in warnings)
     dispatched = {task.role for task in tasks}
@@ -1146,6 +1327,8 @@ def _record_campaign(
     session: Session,
     campaign: Any,
     ledger: SessionLedger | None = None,
+    *,
+    spec: Any = None,
 ) -> None:
     """把这次执行的结果写进任务状态。只追加，不清掉模型自己记的进度。
 
@@ -1186,7 +1369,7 @@ def _record_campaign(
             if task is None or report is None:
                 continue
             record = _completion_record(
-                task, report, fingerprints, schedule.reports
+                task, report, fingerprints, schedule.reports, spec=spec
             )
             if record is not None:
                 state.record_completion(record)
@@ -1198,6 +1381,8 @@ def _completion_record(
     report: Any,
     fingerprints: dict[str, str],
     reports: dict[str, Any],
+    *,
+    spec: Any = None,
 ) -> dict[str, Any] | None:
     """把一份跑完的任务收成可复用的完成记录。
 
@@ -1237,10 +1422,16 @@ def _completion_record(
     goal_id = hashlib.sha1(
         f"{role}\n{objective}".encode("utf-8")
     ).hexdigest()[:10]
+    goals = [part.strip() for part in objective.split("；") if part.strip()]
     return {
         "role": role,
         "goal_id": goal_id,
-        "goals": [objective],
+        "goals": goals or [objective],
+        "objective": objective,
+        "task_id": str(getattr(spec, "task_id", "") or ""),
+        "revision": int(getattr(spec, "revision", 0) or 0),
+        "outcome": "done",
+        "artifact_refs": list(outputs),
         "inputs": inputs,
         "outputs": outputs,
         "fingerprints": known,

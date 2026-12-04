@@ -7,8 +7,9 @@
 - **TaskState 是进度**：做到哪一步、还剩什么、卡在哪。执行过程中一直在变。
 
 验收条件必须**能机器检查**，否则 Phase 8 的交付校验只能再写一段提示词。
-所以每一项都带 `kind`，取值只有五种（见 `ACCEPTANCE_KINDS`）；需要专业判断的
-写 `review_required`，明确交给评审，不伪装成布尔条件。
+所以每一项都带 `kind`（见 `ACCEPTANCE_KINDS`）；需要专业判断的写
+`review_required`，明确交给评审，不伪装成布尔条件。批量覆盖与质量另带
+`metric` 与阈值，读清单计数判定。
 """
 
 from __future__ import annotations
@@ -56,8 +57,72 @@ ACCEPTANCE_KINDS: tuple[str, ...] = (
     "evidence_ref",         # 结论带了证据引用
     "approval_recorded",    # 某个确认点已被用户确认
     "review_required",      # 需要评审 Agent 或人工判断，不做布尔判定
+    "batch_coverage",       # 某一阶段的完成量达到要求（读清单计数）
+    "batch_quality",        # 某一阶段的可用率达到要求（读清单计数）
 )
-"""机器可查的只有前四种。第五种是显式的人工入口，不许拿它冒充"已验收"。"""
+"""前五种是原来那套判定；后两种读清单 `counts`，只比数量与比率。
+
+`review_required` 是显式的人工入口，不许拿它冒充「已验收」。
+"""
+
+COVERAGE_MODES: tuple[str, ...] = ("pilot", "full_library")
+"""试跑按 `expected_docked` 判，全库按源清单减去显式排除判。"""
+
+BATCH_METRICS: tuple[str, ...] = ("ingest", "prepare", "docking", "qualified")
+"""`batch_coverage` 能比的计数；`qualified` 比的是可对接集合内的完成率。"""
+
+
+def acceptance_scope(value: Any, field: str = "acceptance_scope") -> dict[str, Any]:
+    """验收规模：以完整源清单为分母，系统不能自行缩小。
+
+    `full_library` 时 `expected_docked` 由 `source_total` 减去显式排除算出；
+    写了不一致的数当场报错，避免两个分母各说各话。
+    """
+    if value is None:
+        return {}
+    row = mapping(value, field)
+    reject_unknown(
+        row,
+        {
+            "source_total",
+            "expected_docked",
+            "coverage_mode",
+            "allow_exclusions",
+            "exclusions",
+        },
+        name=field,
+    )
+    out: dict[str, Any] = {}
+    for key in ("source_total", "expected_docked"):
+        if key in row:
+            out[key] = int(number(row[key], f"{field}.{key}", low=0))
+    mode = str(row.get("coverage_mode") or "").strip()
+    if mode:
+        out["coverage_mode"] = choice(mode, COVERAGE_MODES, f"{field}.coverage_mode")
+    allow = row.get("allow_exclusions", False)
+    if not isinstance(allow, bool):
+        raise ContractError(f"{field}.allow_exclusions 应当是 true 或 false")
+    out["allow_exclusions"] = allow
+    excluded = list(texts(row.get("exclusions") or (), f"{field}.exclusions"))
+    if excluded and not allow:
+        raise ContractError(
+            f"{field}.exclusions 非空时必须同时写 allow_exclusions=true；"
+            "否则排除项没有用户授权"
+        )
+    out["exclusions"] = excluded
+    if out.get("coverage_mode") == "full_library":
+        total = out.get("source_total", 0)
+        if total <= 0:
+            raise ContractError(f"{field}.coverage_mode=full_library 需要 source_total")
+        expected = max(total - len(excluded), 0)
+        written = out.get("expected_docked")
+        if written is not None and written != expected:
+            raise ContractError(
+                f"{field}.expected_docked={written} 与全库口径不一致："
+                f"source_total {total} 减排除 {len(excluded)} 应为 {expected}"
+            )
+        out["expected_docked"] = expected
+    return out
 
 
 def _named_rows(rows: Any, field_name: str, keys: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -135,6 +200,7 @@ class TaskSpec:
     available_inputs: dict[str, Any] = field(default_factory=dict)
     required_outputs: tuple[str, ...] = ()
     evidence_requirements: tuple[str, ...] = ()
+    acceptance_scope: dict[str, Any] = field(default_factory=dict)
     acceptance_criteria: list[dict[str, Any]] = field(default_factory=list)
     approval_points: tuple[str, ...] = ()
     status: str = "draft"
@@ -216,6 +282,9 @@ class TaskSpec:
         )
         self.evidence_requirements = _unique_texts(
             self.evidence_requirements, "TaskSpec.evidence_requirements"
+        )
+        self.acceptance_scope = acceptance_scope(
+            self.acceptance_scope, "TaskSpec.acceptance_scope"
         )
         self.approval_points = _unique_texts(
             self.approval_points, "TaskSpec.approval_points"
@@ -346,6 +415,7 @@ class TaskSpec:
             "available_inputs": dict(self.available_inputs),
             "required_outputs": list(self.required_outputs),
             "evidence_requirements": list(self.evidence_requirements),
+            "acceptance_scope": dict(self.acceptance_scope),
             "acceptance_criteria": [dict(row) for row in self.acceptance_criteria],
             "approval_points": list(self.approval_points),
             "status": self.status,
@@ -370,6 +440,7 @@ class TaskSpec:
                 "available_inputs",
                 "required_outputs",
                 "evidence_requirements",
+                "acceptance_scope",
                 "acceptance_criteria",
                 "approval_points",
                 "status",
@@ -390,6 +461,7 @@ class TaskSpec:
             available_inputs=data.get("available_inputs") or {},
             required_outputs=tuple(data.get("required_outputs") or ()),
             evidence_requirements=tuple(data.get("evidence_requirements") or ()),
+            acceptance_scope=data.get("acceptance_scope") or {},
             acceptance_criteria=data.get("acceptance_criteria") or [],
             approval_points=tuple(data.get("approval_points") or ()),
             status=data.get("status", "draft"),

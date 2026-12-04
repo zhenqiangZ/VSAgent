@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **58 个**：常驻 18 个，领域 40 个（25 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **59 个**：常驻 18 个，领域 41 个（25 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -279,17 +279,18 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `confirm` | boolean | 是 | false=只预览计划（推荐第一次这样调用）；true=真正启动并等全部结束。必填，没有默认值。示例：{"confirm": false} |
-| `roles` | array[string] | 否 | 只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。只能从当前计划里选，计划外的角色会被拒绝。加计划外角色用 task_patch 补子目标。不给则整份计划都派 |
-| `task_patch` | object | 否 | 补进任务规格的增量，只增不减；换目标仍走 modify。 |
-| `constraints` | object | 否 | 每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），值是字符串数组。写它这一段该遵守什么；不写就没有额外限制。confirm=true 时必填，没有就传 {} |
+| `confirm` | boolean | 是 | false=只预览计划（推荐）；true=真正启动并等全部结束。必填，无默认值。示例：{"confirm": false} |
+| `roles` | array[string] | 否 | 只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。计划外的角色会被拒绝，加角色用 task_patch 补子目标。不给则整份计划都派 |
+| `task_patch` | object | 否 | 补进任务规格的增量，只增不减；换目标走 modify。 |
+| `preview_id` | string | 否 | 预览返回的编号。确认时带上它就按那次预览排计划；没带 task_patch 时从这里取 |
+| `constraints` | object | 否 | 每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），值是字符串数组。confirm=true 时必填，没有就传 {} |
 | `task` | string | 否 | 自定义任务书，只给 roles 指定的那一个角色用；不给则按子目标自动拼。同一个角色不要再写 plans.goals |
 | `plans` | object | 否 | 按角色补写的计划。键是这次要派的角色名；每格写 goals。acceptance_criteria 可留作主控核对，不下发子 agent。只影响这次投影，不写回规格 |
 | `timeout` | number | 否 | 整场最多等多少分钟（1–720）。留空按每个角色说明书里的时限；到点未完成记失败，不再等 |
 
 ---
 
-## 2. 领域工具（25 个模块，40 个）
+## 2. 领域工具（25 个模块，41 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -299,18 +300,22 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 登记表里有哪些产物，某个编号指的是哪一份？
 
-**输入：** handles 填编号清单，逐个展开；不填则列清单，可用 kind 与 include_archived 过滤。
+**输入：** handles 填编号清单，留空则列清单；kind 与 include_archived 过滤。detail=summary/members/rows 读清单明细，status 过滤。
 
-**输出：** 清单模式报当前受体与全部条目，每行开头就是可直接使用的 handle；展开模式给出路径、摘要、指纹、血缘、文件状态与附带字段。
+**输出：** 每行开头是可用 handle；members/rows 分页给 total、next_cursor。
 
-**边界：** 路径只供核对，传参一律用 handle；文件状态是现核对磁盘的结果，标出异常的那几条不要直接拿去算。
+**边界：** 传参用 handle；明细一次一个。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `handles` | array[string] | 否 | 要展开的编号，例如 ["receptor#1", "artifact#3"]；留空或不给则列出清单 |
-| `kind` | string | 否 | 可选值：`receptor` / `ligandset` / `artifact`。清单模式下只看某一类；留空则全看 |
-| `include_archived` | boolean | 否 | 清单模式下连被搁置的条目一起列出。切换受体后旧受体的产物会被移出默认视图，只有这一项为 true 才看得到它们 |
-| `include_lineage` | boolean | 否 | 展开模式下是否回溯完整血缘（这个产物由哪些东西一步步算出来的），默认 true |
+| `handles` | array[string] | 否 | 要展开的编号，如 ["receptor#1"]；留空列清单 |
+| `detail` | string | 否 | 可选值：`summary` / `members` / `rows` / `detail`。detail 逐个（默认）、summary 计数、members 配体逐条、rows 对接逐条 |
+| `status` | string | 否 | 过滤 ok/degraded/failed/skipped/unverified/no_pdb，留空不过滤 |
+| `limit` | integer | 否 | members/rows 每页条数，默认 20，上限 200 |
+| `cursor` | string | 否 | 上一页的 next_cursor，留空从头 |
+| `kind` | string | 否 | 可选值：`receptor` / `ligandset` / `artifact`。只看某一类；留空全看 |
+| `include_archived` | boolean | 否 | 连搁置的旧条目一起列出 |
+| `include_lineage` | boolean | 否 | 展开是否回溯完整血缘，默认 true |
 
 #### switch_receptor
 
@@ -662,7 +667,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `relax` | boolean | 否 | true 时允许丢掉模板匹配不上的残基，默认 false（拒绝并报告） |
 | `confirm` | boolean | 否 | true 才真正写盘与登记，默认 false 只做预演 |
 
-### 2.15 `ligand` 配体库（5 个）
+### 2.15 `ligand` 配体库（6 个）
 
 #### import_ligandset
 
@@ -680,6 +685,24 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `name` | string | 否 | 配体集显示名；留空用文件名 |
 | `smiles_column` | string | 否 | CSV 里 SMILES 的列名；留空依次尝试 smiles / canonical_smiles |
 | `limit` | integer | 否 | 最多保留多少个有效分子，默认 20000，上限 50000 |
+
+#### ingest_ligand_directory
+
+这个装着 PDB 的目录能不能直接变成可对接的配体集？
+
+**输入：** source 填装着 .pdb 的目录；limit 与 offset 分批；confirm=true 才转换并写盘。
+
+**输出：** 状态 prepared 的配体集（PDBQT），登记成 ligandset；每条记录转换路线与质量。
+
+**边界：** 单条失败不中断，整批全失败不登记；主路线失败后直转的分子标 degraded；不指派质子化态。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `source` | string | 是 | 装着配体 PDB 的目录，建议给绝对路径；只收 .pdb，跳过子目录与符号链接 |
+| `name` | string | 否 | 配体集显示名；留空用目录名 |
+| `limit` | integer | 否 | 本批最多转换多少个，默认 500，上限 5000 |
+| `offset` | integer | 否 | 从第几个文件开始，用于分批；默认 0，两批不重叠 |
+| `confirm` | boolean | 否 | true 才转换并写盘；缺省或 false 只扫描预演 |
 
 #### prepare_ligands
 
@@ -799,7 +822,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 已准备的受体和一组配体，对出来哪个位姿最可信？
 
-**输入：** receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批。
+**输入：** receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，only_ids 或 exclude_ids 收窄到指定编号。
 
 **输出：** 对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact。
 
@@ -817,6 +840,9 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `energy_range` | number | 否 | 保留位姿的能量窗口（kcal/mol），默认 3，范围 0.1–100 |
 | `limit` | integer | 否 | 本次最多对接多少个配体，默认 50，上限 500 |
 | `offset` | integer | 否 | 从第几个配体开始对接（按配体集顺序），默认 0；大库分批用 |
+| `only_ids` | array[string] | 否 | 只对接这些编号，与 exclude_ids 二选一。先按编号收窄，再应用 offset 与 limit；未知编号报错 |
+| `exclude_ids` | array[string] | 否 | 跳过这些编号，与 only_ids 二选一；未知编号报错 |
+| `force` | boolean | 否 | true 时忽略已有同输入产物，新建一个执行版本；默认 false 复用已有结果 |
 | `timeout` | number | 否 | 单个配体的超时秒数，默认 300，范围 10–3600；超时只跳过该配体 |
 
 ### 2.18 `finetune` 微调亲和力模型（1 个）
@@ -1156,7 +1182,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `corpus` | 1 | `corpus` |
 | `websearch` | 1 | `web` |
 | `receptor` | 1 | `prepare_receptor` |
-| `ligand` | 5 | `import_ligandset`、`prepare_ligands`、`curate_ligands`、`build_reference_set`、`align_ligands` |
+| `ligand` | 6 | `import_ligandset`、`ingest_ligand_directory`、`prepare_ligands`、`curate_ligands`、`build_reference_set`、`align_ligands` |
 | `screen` | 1 | `screen` |
 | `docking` | 1 | `dock` |
 | `finetune` | 1 | `fit_affinity` |
@@ -1168,7 +1194,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `research` | 3 | `workspace`、`add_evidence`、`review_hypothesis` |
 | `dossier` | 1 | `submit_dossier` |
 
-常驻 18 个，领域 40 个，合计 58 个。
+常驻 18 个，领域 41 个，合计 59 个。
 
 ### 3.2 按任务找工具
 

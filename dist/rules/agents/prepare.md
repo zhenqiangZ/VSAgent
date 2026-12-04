@@ -10,6 +10,7 @@
 - `prepare_ligands`：RDKit 补氢、ETKDGv3 构象、MMFF94（失败用 UFF）优化、Meeko 写 PDBQT。`limit` 是批次上限，不是目标条数。
 - `curate_ligands`：按 PAINS、Brenk 与性质窗口筛库，代码判定；`drop` 真删，`flag` 只标注；产物是新配体集；已 `prepared` 的不能再筛。
 - `import_ligandset`：导入 sdf、sd、smi、csv，或把 pdbqt 目录与文件登记成已准备集。
+- `ingest_ligand_directory`：把装着 PDB 的目录按批转换并登记成已准备集；主路线 mol2 加 Meeko，失败回退 obabel 直转并标 degraded；`limit` 与 `offset` 分批。
 - `build_reference_set`：从 ChEMBL 活性或导入集挑参考活性集，供 `screen(rank)`；不属于对接输入准备。
 
 ## 3. Scope
@@ -40,11 +41,12 @@
 - 用户要多少就覆盖多少，`limit` 只是上限；大库用 `offset` 分批，报清起点、数量与剩余。
 - `seed` 默认即可；单条失败不中断，逐条列原因；整批全失败不登记。
 - `curate` 是独立动作：小批明确分子直接 prepare；要筛库、去 PAINS、按性质过滤才先 curate。用户没说删还是标注时，`drop` 会真删，交付时说明删留数与命中规则。
+- 外部 PDB 目录直接用 `ingest_ligand_directory`，不要手工调用 obabel 或写转换脚本；分批结束报清准备数、直转数、失败数与下一批 `offset`。
 - `build_reference_set` 只给 `screen(rank)` 用；少于 10 条标 `too_small`。
 
 ## 6. Records and acceptance
 
-记录输入 handle、链与 altloc、keep_hetero、盒子来源、limit 与 offset、seed、删除的水与杂原子、氢异常残基、配体失败原因、产物 handle。预演与确认分开写，不把预演当完成。
+记录输入 handle、链与 altloc、keep_hetero、盒子来源、limit 与 offset、seed、删除的水与杂原子、氢异常残基、配体失败原因、转换路线与直转数、产物 handle。预演与确认分开写，不把预演当完成。
 
 1. 只交任务要求的范围。
 2. 原始结构未被覆盖。

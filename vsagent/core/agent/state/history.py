@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from vsagent.core.models import Event, Session
-from vsagent.core.text import terms
+from vsagent.core.text import one_line as _short, terms
 from vsagent.core.agent.tools import Tool, ToolResult, ToolSpec
 
 HISTORY_LIMIT = 8
@@ -22,12 +22,6 @@ STEP_WEIGHT = 1.0
 TITLE_CHARS = 40
 SUMMARY_CHARS = 120
 LINE_CHARS = 60
-
-
-def _short(text: str, limit: int) -> str:
-    """压成一行，超长截断并留一个省略号。"""
-    plain = " ".join(str(text).split())
-    return plain if len(plain) <= limit else plain[: limit - 1] + "…"
 
 
 def _segments(event: Event) -> list[tuple[str, float]]:

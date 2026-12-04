@@ -9,7 +9,7 @@
 # （`registry`、`add_evidence`、`workspace`），装配时并进这一档的名单。
 
 [core.orchestrator]
-tools = ["bash", "read", "write", "patch", "grep", "remember", "recall",
+tools = ["read", "write", "patch", "grep", "remember", "recall",
          "task", "hypothesis", "read_turn", "search_history", "close_topic",
          "recall_event", "write_run", "registry", "open_viewer",
          "dispatch_campaign"]
@@ -42,7 +42,7 @@ tools = ["survey_structures", "search_pdb", "load_structure",
 [agents.prepare]
 core = "worker_ro"
 tools = ["prepare_receptor", "prepare_ligands", "curate_ligands",
-         "import_ligandset", "build_reference_set"]
+         "import_ligandset", "ingest_ligand_directory", "build_reference_set"]
 
 [agents.docking]
 core = "worker_ro"

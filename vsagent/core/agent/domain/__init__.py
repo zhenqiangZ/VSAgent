@@ -68,7 +68,7 @@
 | `affinity.py` | 用微调后的权重给位姿打 pK（1 个工具；分数方向与 dock 相反，两者不可比较） |
 | `fit_train.py` | 训练脚本本体（不登记工具，交给 DTA 环境跑） |
 | `receptor.py` | 准备受体（1 个工具） |
-| `ligand.py` | 导入 / 准备 / 筛库 / 参考集 / 叠合（5 个工具） |
+| `ligand.py` | 导入 / PDB 目录接入 / 准备 / 筛库 / 参考集 / 叠合（6 个工具） |
 | `listing.py` | 浏览登记表与切换当前受体（`registry` / `switch_receptor`，2 个） |
 | `research.py` | 科研工作区与证据：`workspace`、`add_evidence`、`review_hypothesis`（3 个） |
 | `dossier.py` | 结构化调研档案：`submit_dossier` 校验对象与证据，写 `research_dossier` 产物（1 个） |

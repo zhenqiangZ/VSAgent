@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable
 
 from vsagent.core.agent.roles.contracts import AgentReport, AgentTask
 from vsagent.core.agent.roles.templates import APPROVAL_TOOLS
 from vsagent.core.models import PartType, Session, ToolStatus
+from . import coverage
 from .base import Finding
 from .output_contract import (
     contract_for,
@@ -31,8 +32,28 @@ class Acceptance:
     def ok(self) -> bool:
         return not self.findings
 
+    @property
+    def blocking(self) -> tuple[Finding, ...]:
+        """合同要求的那几条没满足。调用方据此改状态。"""
+        return tuple(item for item in self.findings if item.blocking)
+
+    @property
+    def advisory(self) -> tuple[Finding, ...]:
+        """只在任务书里出现、由父 agent 写的条件；不满足也照常结束。"""
+        return tuple(item for item in self.findings if not item.blocking)
+
+    @staticmethod
+    def _lines(items: Iterable[Finding]) -> tuple[str, ...]:
+        return tuple(f"验收未通过（{item.code}）：{item.message}" for item in items)
+
     def problems(self) -> tuple[str, ...]:
-        return tuple(f"验收未通过（{item.code}）：{item.message}" for item in self.findings)
+        return self._lines(self.findings)
+
+    def blocking_problems(self) -> tuple[str, ...]:
+        return self._lines(self.blocking)
+
+    def advisory_problems(self) -> tuple[str, ...]:
+        return self._lines(self.advisory)
 
 
 def recorded_approvals(session: Session | None) -> tuple[str, ...]:
@@ -174,6 +195,7 @@ def check(
     findings: list[Finding] = []
     checked: list[str] = []
     review: list[str] = []
+    metrics: dict[str, Any] | None = None
     for row in task.acceptance_criteria:
         kind = str(row.get("kind") or "").strip()
         target = str(row.get("target") or "").strip()
@@ -181,6 +203,11 @@ def check(
         checked.append(f"{kind}：{label}")
         if kind == "review_required":
             review.append(target)
+            continue
+        if kind in ("batch_coverage", "batch_quality"):
+            if metrics is None:
+                metrics = coverage.measure(ledger)
+            findings.extend(coverage.evaluate([row], metrics))
             continue
         if kind == "artifact_exists":
             finding = _artifact(
@@ -200,6 +227,11 @@ def check(
                 severity="warn",
             )
         if finding is not None:
+            if str(row.get("source") or "") == "contract":
+                # 模板补的这条是任务必须交的东西，不满足要拦住这一段；
+                # 父 agent 自己写的条件保留为建议，改状态会让子 agent
+                # 因为任务书里没看见的要求被判 partial。
+                finding = replace(finding, severity="deny")
             findings.append(finding)
     return Acceptance(
         findings=tuple(findings),

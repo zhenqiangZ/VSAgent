@@ -34,6 +34,9 @@ _FILE_CACHE: dict[Path, tuple[tuple[int, int, int, int], dict[str, Any], str]] =
 缓存里放的是解析出来的字典，不是会话对象：网页服务与应用跑在同一个进程里，
 共用同一个会话对象会让一边读到另一边正在改的列表。构造对象只要几十毫秒，
 比重新解析 TOML 便宜得多。
+
+两个线程都会往里写，不加锁：命中与否错了只多解析一次，而字典自身的读写是
+原子的。只在淘汰那一刻要小心，见 `_remember_file`。
 """
 
 # 侧栏宽度的取值区间。下限保证标题还能认出几个字，上限保证中间那一栏不会被挤没。
@@ -76,8 +79,8 @@ def width_from(state: dict[str, Any], key: str, default: int, low: int, high: in
 def _digest(body: dict[str, Any]) -> str:
     """一份会话正文的指纹，用来判断这次保存要不要重写它。
 
-    用 JSON 而不是 TOML 算：同一份内容 TOML 要 1.1 秒、JSON 只要 0.12 秒，
-    而这里只需要「变没变」，格式无所谓。TOML 只写给真正变过的那几份。
+    这里只需要「变没变」，格式无所谓：同一份内容用 TOML 算要 1.1 秒，
+    用 JSON 算只要 0.12 秒。TOML 只写给真正变过的那几份。
     """
     text = json.dumps(body, ensure_ascii=False, sort_keys=True)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
@@ -91,7 +94,9 @@ def _remember_file(
 ) -> None:
     """记下一份刚解析过的会话正文。超量时丢掉最早记下的那一份。"""
     if path not in _FILE_CACHE and len(_FILE_CACHE) >= _FILE_CACHE_LIMIT:
-        _FILE_CACHE.pop(next(iter(_FILE_CACHE)))
+        # 两个线程可能同时到这里，看到同一个「最早那份」。带默认值地删除，
+        # 后到的那个删不到就算了，不能让一次读取因为淘汰而抛错。
+        _FILE_CACHE.pop(next(iter(_FILE_CACHE)), None)
     _FILE_CACHE[path] = (signature, data, digest)
 
 
@@ -324,10 +329,13 @@ class SessionManager:
         if not SESSION_FILE_ID.match(session_id):
             return None
         path = self._session_path(base, session_id)
+        # 只对「正文没了」跳过：其余 OSError 直接抛出去。临时打不开（句柄耗尽、
+        # 网络盘抖动）时跳过一条，下一次保存就会把它的编号从索引里抹掉，
+        # 会话从此在界面上消失。
         try:
             info = path.stat()
             text = path.read_text(encoding="utf-8")
-        except OSError:
+        except FileNotFoundError:
             # 正文没了：跳过这一条，不编一个空会话出来。
             return None
         signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)

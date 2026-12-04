@@ -546,6 +546,36 @@ def _agreement(
     return found
 
 
+def _quantile(values: Sequence[float], fraction: float) -> float:
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    low = int(position)
+    high = min(low + 1, len(ordered) - 1)
+    weight = position - low
+    return ordered[low] * (1 - weight) + ordered[high] * weight
+
+
+def _quantiles(
+    rows: Sequence[CandidateRow], labels: Sequence[str]
+) -> dict[str, dict[str, Any]]:
+    """每路来源的分数分位数与样本数；缺这一路的分子不计入。"""
+    out: dict[str, dict[str, Any]] = {}
+    for label in labels:
+        values = [
+            float(row.scores[label]) for row in rows if label in row.scores
+        ]
+        if not values:
+            out[label] = {"n": 0}
+            continue
+        out[label] = {
+            "q25": round(_quantile(values, 0.25), 4),
+            "q50": round(_quantile(values, 0.5), 4),
+            "q75": round(_quantile(values, 0.75), 4),
+            "n": len(values),
+        }
+    return out
+
+
 def _render(
     *,
     handle: str,
@@ -877,6 +907,13 @@ class RankCandidatesTool(Tool):
             "tie_delta": TIE_DELTA,
             "cutoffs": [cutoffs[0], cutoffs[1]],
             "counts": counts,
+            "summary": {
+                "total": len(rows),
+                "analyzed": len(rows),
+                "excluded": int(counts.get(TIER_BELOW, 0)),
+                "sources": len(sources),
+            },
+            "quantiles": _quantiles(rows, [source.label for source in sources]),
             "alignment_warnings": unmatched,
             "agreement": _agreement(rows, [source.label for source in sources]),
             "rows": [row.as_dict() for row in rows],

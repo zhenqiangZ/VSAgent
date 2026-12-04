@@ -29,6 +29,8 @@ from typing import Any, Mapping
 from vsagent.core.agent.roles.catalog import AGENTS, ROLE_STAGES
 from vsagent.core.agent.roles.contracts.task import (
     ACCEPTANCE_KINDS,
+    BATCH_METRICS,
+    acceptance_scope,
     prepare_scope,
     subgoal_inputs,
 )
@@ -145,7 +147,11 @@ def _criteria(value: Any) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, row in enumerate(
-        _plan_rows(value, "IntentSpec.acceptance_criteria", ("kind", "target", "output"))
+        _plan_rows(
+            value,
+            "IntentSpec.acceptance_criteria",
+            ("kind", "target", "output", "metric", "expected", "min_rate"),
+        )
     ):
         kind = choice(
             row.get("kind"), ACCEPTANCE_KINDS, f"IntentSpec.acceptance_criteria[{index}].kind"
@@ -156,7 +162,38 @@ def _criteria(value: Any) -> tuple[dict[str, Any], ...]:
         if key in seen:
             continue
         seen.add(key)
-        out.append({"kind": kind, "target": target, "output": output})
+        item: dict[str, Any] = {"kind": kind, "target": target, "output": output}
+        if kind in ("batch_coverage", "batch_quality"):
+            metric = text(
+                row.get("metric"), f"IntentSpec.acceptance_criteria[{index}].metric"
+            )
+            if kind == "batch_coverage":
+                item["metric"] = choice(
+                    metric,
+                    BATCH_METRICS,
+                    f"IntentSpec.acceptance_criteria[{index}].metric",
+                )
+                item["expected"] = int(
+                    number(
+                        row.get("expected"),
+                        f"IntentSpec.acceptance_criteria[{index}].expected",
+                        low=1,
+                    )
+                )
+            else:
+                if metric != "pdbqt_usable_rate":
+                    raise ContractError(
+                        f"IntentSpec.acceptance_criteria[{index}].metric 只能是 "
+                        f"pdbqt_usable_rate，收到 {metric!r}"
+                    )
+                item["metric"] = metric
+                item["min_rate"] = number(
+                    row.get("min_rate"),
+                    f"IntentSpec.acceptance_criteria[{index}].min_rate",
+                    low=0.0,
+                    high=1.0,
+                )
+        out.append(item)
     return tuple(out)
 
 
@@ -212,6 +249,7 @@ class IntentSpec:
     objects: tuple[ObjectRef, ...] = ()
     operations: tuple[str, ...] = ()
     subgoals: tuple[dict[str, Any], ...] = ()
+    acceptance_scope: dict[str, Any] = field(default_factory=dict)
     acceptance_criteria: tuple[dict[str, Any], ...] = ()
     constraints: tuple[str, ...] = ()
     exclusions: tuple[str, ...] = ()
@@ -295,6 +333,11 @@ class IntentSpec:
         object.__setattr__(self, "objects", tuple(objects))
         object.__setattr__(self, "operations", tuple(kinds))
         object.__setattr__(self, "subgoals", subgoals)
+        object.__setattr__(
+            self,
+            "acceptance_scope",
+            acceptance_scope(self.acceptance_scope, "IntentSpec.acceptance_scope"),
+        )
         object.__setattr__(self, "acceptance_criteria", criteria)
         object.__setattr__(
             self, "constraints", texts(self.constraints, "IntentSpec.constraints")
@@ -347,6 +390,7 @@ class IntentSpec:
             "objects": [item.to_dict() for item in self.objects],
             "operations": list(self.operations),
             "subgoals": [dict(row) for row in self.subgoals],
+            "acceptance_scope": dict(self.acceptance_scope),
             "acceptance_criteria": [dict(row) for row in self.acceptance_criteria],
             "constraints": list(self.constraints),
             "exclusions": list(self.exclusions),
@@ -372,6 +416,7 @@ class IntentSpec:
                 "objects",
                 "operations",
                 "subgoals",
+                "acceptance_scope",
                 "acceptance_criteria",
                 "constraints",
                 "exclusions",
@@ -395,6 +440,7 @@ class IntentSpec:
             ),
             operations=tuple(data.get("operations") or ()),
             subgoals=tuple(data.get("subgoals") or ()),
+            acceptance_scope=data.get("acceptance_scope") or {},
             acceptance_criteria=tuple(data.get("acceptance_criteria") or ()),
             constraints=tuple(data.get("constraints") or ()),
             exclusions=tuple(data.get("exclusions") or ()),

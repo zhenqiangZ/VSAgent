@@ -165,6 +165,7 @@ class TaskCompiler:
         current: TaskSpec | None = None,
         task_id: str = "",
         campaign_id: str = "",
+        additive: bool = False,
     ) -> Compilation:
         if intent.needs_clarification:
             raise CompileError("意图还没解析完（需要澄清），先问用户再编译")
@@ -196,7 +197,7 @@ class TaskCompiler:
         roles = list(covered)
         if current is not None and intent.task_relation in ("continue", "resume"):
             roles = list(dict.fromkeys([*current.roles, *roles]))
-        subgoals = self._subgoals(intent, roles, current)
+        subgoals = self._subgoals(intent, roles, current, additive=additive)
         outputs, approvals = self._assets(roles, subgoals)
         checks, check_notes = self._checks(intent, outputs, current)
         warnings.extend(check_notes)
@@ -318,7 +319,7 @@ class TaskCompiler:
             inputs=inputs,
         )
         base = replace(current, subgoals=base_rows) if merged else current
-        compiled = self.compile(intent, current=base)
+        compiled = self.compile(intent, current=base, additive=True)
         return replace(compiled, affected_roles=affected)
 
     @staticmethod
@@ -343,11 +344,28 @@ class TaskCompiler:
         intent: IntentSpec,
         roles: list[str],
         current: TaskSpec | None,
+        *,
+        additive: bool = False,
     ) -> list[dict[str, object]]:
-        """模型写的子目标。延续与恢复任务补上当前规格里的旧步骤。"""
+        """模型写的子目标。延续与恢复任务补上当前规格里的旧步骤。
+
+        这一轮给某个角色重写了子目标，就只保留新的：旧步骤多半已经做过，
+        并进来会让它在重派时再跑一遍，任务书里也会同时出现两条不同目标。
+        主控按增量修订任务时（`additive`）例外：那一批只是追加，旧步骤要留着。
+        """
         merge = (
             current is not None
             and intent.task_relation in ("continue", "resume")
+        )
+        replaced = (
+            set()
+            if additive
+            else {
+                str(row.get("agent") or "").strip()
+                for row in intent.subgoals
+                if str(row.get("agent") or "").strip() in roles
+                and str(row.get("goal") or "").strip()
+            }
         )
         out: list[dict[str, object]] = []
         by_key: dict[tuple[str, str], dict[str, object]] = {}
@@ -384,6 +402,8 @@ class TaskCompiler:
 
         if merge:
             for row in current.subgoals:
+                if str(row.get("agent") or "").strip() in replaced:
+                    continue
                 add(row)
         for row in intent.subgoals:
             add(row)

@@ -24381,6 +24381,20 @@ async def check_task_compiler() -> None:
         "延续任务把新角色并进来",
     )
 
+    rewritten = compiler.compile(
+        IntentSpec(
+            goal="继续",
+            task_relation="continue",
+            operations=("pocket",),
+            subgoals=({"agent": "pocket", "goal": "补一张口袋理化画像"},),
+        ),
+        current=running,
+    ).task
+    check(
+        [row["goal"] for row in rewritten.subgoals] == ["补一张口袋理化画像"],
+        f"延续任务给同一角色换了目标，旧步骤不再并进来：{rewritten.subgoals}",
+    )
+
     try:
         compiler.compile(
             IntentSpec(goal="继续", task_relation="continue"),
@@ -28846,6 +28860,15 @@ async def check_dispatch() -> None:
     )
     check(len(host.calls) == 2, f"再派一次就再调一次 spawn：{len(host.calls)}")
 
+    # 重试带着基础任务号回来时，上一代还没跑完就沿用，不再叠一代。
+    retried = dispatcher.dispatch(parent, task)
+    check(not retried.created, "上一代还在时重试不新建")
+    check(
+        retried.session.task_id == "task_pocket#2",
+        f"重试认到最新一代：{retried.session.task_id}",
+    )
+    check(len(host.calls) == 2, f"重试不额外 spawn：{len(host.calls)}")
+
     def refusal(call: Any, label: str) -> str:
         try:
             call()
@@ -30592,6 +30615,51 @@ async def check_campaign_dispatch() -> None:
         check(
             root.campaign_state == "cancelled",
             f"取消之后战役状态是已取消：{root.campaign_state}",
+        )
+        host.shutdown()
+
+    # --- 战役异常：已经启动的子会话一起停 ---
+    with tempfile.TemporaryDirectory() as raw:
+        manager = SessionManager(Path(raw) / "state.toml")
+        gate = asyncio.Event()  # 不开门：子会话会一直挂着
+        host = AgentHost(
+            manager, lambda session, ledger: _Loop(ledger, gate), EventBus(), Path(raw)
+        )
+        root = manager.new_session("根")
+        root.task_spec = spec_for("task_boom").to_dict()
+
+        async def fail_after_spawn() -> None:
+            host.spawn(
+                root,
+                title="口袋",
+                task="找口袋",
+                start=0,
+                end=0,
+                origin="agent",
+                run=True,
+                agent_role="pocket",
+                task_id="task_boom:pocket",
+            )
+            await asyncio.sleep(0.01)
+            raise RuntimeError("状态写盘失败")
+
+        check(host.start_campaign(root, fail_after_spawn()), "异常场景的战役启动了")
+        for _ in range(200):
+            if not host.campaign_running(root.id):
+                break
+            await asyncio.sleep(0.01)
+        check(not host.campaign_running(root.id), "异常之后战役收尾")
+        check(root.campaign_state == "failed", f"战役记为失败：{root.campaign_state}")
+        children = host.children_of(root.id)
+        check(len(children) == 1, f"派出了一个子会话：{[c.task_id for c in children]}")
+        child = children[0]
+        for _ in range(200):
+            if not host.is_running(child.id):
+                break
+            await asyncio.sleep(0.01)
+        check(
+            child.status == "cancelled",
+            f"父会话失败时已启动的子会话一起停：{child.status}",
         )
         host.shutdown()
 
@@ -32354,6 +32422,49 @@ def check_state_save() -> None:
     check(
         back.tool_input == {"ok": 1},
         f"空值不在参数里，其余原样读回：{back.tool_input}",
+    )
+
+    # 授权记录同样会带空值：没有分子数可算时 `max_molecules` 若是 None，
+    # 整份会话从那一轮起再也写不进磁盘。
+    record = authorization.create(session, "literature", {})
+    authorization.grant(session, record)
+    check(
+        "max_molecules" not in record["scope"],
+        f"算不出规模时这一项不写：{record['scope']}",
+    )
+    check(
+        "规模未声明" in authorization.rules_text(record),
+        f"说明文字写明规模未声明：{authorization.rules_text(record)}",
+    )
+    manager.save_to_toml()
+    check(SessionManager(path).load_from_toml(), "带授权记录的状态写得进去也读得回来")
+
+    # 旧代码或手工改过的记录可能带 None。写盘这一层要自己收干净：
+    # 一条空值不该让整份会话从这一轮起再也写不进去。
+    session.authorizations.append(
+        {
+            "authorization_id": "auth_legacy",
+            "status": "active",
+            "scope": {"max_molecules": None, "max_runtime_hours": 2.0},
+        }
+    )
+    session.pending_approval = {"tool": "literature", "arguments": {"query": None}}
+    session.touch()
+    manager.save_to_toml()
+    cleaned = SessionManager(path)
+    check(cleaned.load_from_toml(), "带空值的授权与挂起记录写得进去也读得回来")
+    legacy = next(
+        row
+        for row in cleaned.sessions[session.id].authorizations
+        if row.get("authorization_id") == "auth_legacy"
+    )
+    check(
+        "max_molecules" not in legacy["scope"],
+        f"嵌套空值不在授权作用域里：{legacy['scope']}",
+    )
+    check(
+        "query" not in cleaned.sessions[session.id].pending_approval["arguments"],
+        f"嵌套空值不在挂起参数里：{cleaned.sessions[session.id].pending_approval}",
     )
 
     # 降级运行或手工改过的文件里可能有本版本不认识的类型：按正文读回，

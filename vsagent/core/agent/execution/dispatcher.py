@@ -112,17 +112,30 @@ class AgentDispatcher:
         self.host = host
 
     def find(self, parent: Session, task_id: str) -> Session | None:
-        """这个任务号在本会话下已经派出去的子会话。没派过返回 None。
+        """这个任务号在本会话下最新派出去的子会话。没派过返回 None。
 
         按子会话上的字段找，不另存一份映射：状态文件里已经有这一份，另存一份
         会在重启后与它不一致——尤其是"派了但还没写完状态"的那一瞬间。
+
+        同一条任务重派会换代号（`#2`、`#3`），这里要连代号一起认。只认基础号
+        的话，上一代还在跑时重试会再开一代，几代同时跑同一件事。
         """
         if not task_id:
             return None
+        prefix = f"{task_id}#"
+        newest: Session | None = None
+        newest_generation = 0
         for child in self.host.children_of(parent.id):
             if child.task_id == task_id:
-                return child
-        return None
+                generation = 1
+            elif child.task_id.startswith(prefix) and child.task_id[len(prefix):].isdigit():
+                generation = int(child.task_id[len(prefix):])
+            else:
+                continue
+            if generation > newest_generation:
+                newest = child
+                newest_generation = generation
+        return newest
 
     def dispatch(
         self,

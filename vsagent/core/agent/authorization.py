@@ -125,15 +125,19 @@ def default_scope(
                 expected = raw
                 break
     requested = requested_molecules(arguments)
-    limit = requested or (expected or None)
-    return {
-        "max_molecules": limit,
+    limit = requested or expected
+    scope = {
         "max_runtime_hours": float(hours),
         "overwrite_existing": False,
         "allow_retry": True,
         "max_retries": DEFAULT_MAX_RETRIES,
         "tool": tool,
     }
+    if limit:
+        # TOML 没有 null：算不出规模时连这一项都不写。写成 None 会让整份
+        # 会话之后再也写不进磁盘，而读的人本来就按「规模未声明」处理。
+        scope["max_molecules"] = limit
+    return scope
 
 
 def create(

@@ -664,6 +664,10 @@ class AgentHost:
                 outcome = (None, "", True)
                 raise
             except Exception as error:  # noqa: BLE001 - 后台任务不能把异常吞进事件循环
+                # 保存状态这类失败发生在子会话已经启动之后。父会话报了错，
+                # 已经派出去的子会话不能接着跑：用户看到的一次失败会变成
+                # 一群后台仍在运行的 agent，重试还会再叠一代。
+                self._stop_children(session.id)
                 message = f"{type(error).__name__}: {error}"
                 self._set_campaign_state(session, campaign_state.FAILED)
                 self.bus.publish(

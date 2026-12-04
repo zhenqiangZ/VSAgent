@@ -1393,8 +1393,10 @@ class Session:
             "status_note": self.status_note,
             "last_exit_reason": self.last_exit_reason,
             "spawned_at": self.spawned_at,
-            "authorizations": [dict(item) for item in self.authorizations],
-            "pending_approval": dict(self.pending_approval) if self.pending_approval else {},
+            # 授权与挂起记录由工具层拼出来，可能带 None；TOML 没有 null，
+            # 一条空值就能让整份会话从此写不进磁盘，所以在这里统一收干净。
+            "authorizations": [_clean_meta(dict(item)) for item in self.authorizations],
+            "pending_approval": _clean_meta(dict(self.pending_approval)) if self.pending_approval else {},
         }
 
     @classmethod

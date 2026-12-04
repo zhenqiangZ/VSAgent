@@ -192,6 +192,9 @@ MAX_STOP_RETRIES = 2
 # 只提醒一次：第二次还不调，说明这一轮它只打算直接回答；继续逼它填表，
 # 会把一句闲聊拖成两三次模型请求。
 ROUTE_NUDGES = 1
+# 一轮里意图工具最多尝试几次。编译或路由失败时给模型一次改正机会；
+# 同一个错误重复出现说明模型没有抓住原因，再试只会拖长这一轮。
+ROUTE_INTENT_ATTEMPTS = 2
 # 等意图那一步的固定提示。工具清单里只有 route_intent 时，这句话解释为什么。
 ROUTE_FIRST_INSTRUCTION = (
     "本轮还没形成结构化意图。这一步先调用 route_intent，把用户这一句的目标、"
@@ -506,6 +509,12 @@ class AgentLoop:
         self._route_runtime: Any = None
         # 第一步漏调 route_intent 的次数，用于提醒与收口。
         self._route_nudges = 0
+        # 这一轮意图工具的尝试次数与上一次错误，用于限制重试。
+        self._route_attempts = 0
+        self._route_last_error = ""
+        # 同一轮里重复的预览调用：参数完全一样时直接复用上一次结果，
+        # 避免模型在路由受阻时反复预览同一份计划。
+        self._tool_call_cache: dict[str, tuple[str, dict[str, Any]]] = {}
         # 校验器模式：off / shadow / enforce。由应用层按环境变量取值。
         self.validator_mode = validator_mode
         # 搜索增强推理：off / shadow / enforce。默认按环境变量取。
@@ -846,6 +855,7 @@ class AgentLoop:
         self._turn_plan = None
         self._turn_task = None
         self._turn_hint = None
+        self._tool_call_cache.clear()
         # 每轮先退回「主 agent 可以自己干」：只有路由真的给出计划才置位。路由关上
         # 或解析失败时保持 False，否则新加的这一层会把旧路径一起锁死。
         await self._prepare_route(session, message)
@@ -1139,6 +1149,8 @@ class AgentLoop:
         self._route_pending = False
         self._route_runtime = None
         self._route_nudges = 0
+        self._route_attempts = 0
+        self._route_last_error = ""
         if text.strip():
             # 关键词提示与路由无关：路由关掉、或者是子会话，上下文里那一行照样要给。
             self._turn_hint = intent.detect(text)
@@ -1201,11 +1213,11 @@ class AgentLoop:
         """把一次意图决策写回会话，返回这一轮给模型的短提示。
 
         出错时什么都不改：宁可这一轮退回普通对话，也不要把一份半成品计划
-        写进会话状态。只有明确拒绝时额外记一条派发禁令。
+        写进会话状态。编译或路由失败仍然可重试；明确拒绝才结束意图阶段。
         """
-        self._route_pending = False
         self._note_route_decision(decision, current)
         if decision.mode == "off":
+            self._route_pending = False
             # 关掉时不写 trace：免得每一轮多一条什么也没发生的记录，把日志冲淡。
             return ""
         # 这一块是给人看的过程记录：两种界面都按折叠块画，模型上下文里没有它。
@@ -1217,34 +1229,28 @@ class AgentLoop:
         if decision.error:
             self.bus.publish("route.error", {"session_id": session.id, "error": decision.error})
         plan = decision.plan
-        self.bus.publish(
-            "route.plan",
-            {
-                "session_id": session.id,
-                "mode": decision.mode,
-                "relation": decision.relation,
-                "action": decision.action,
-                "task_id": decision.task.task_id if decision.task else "",
-                "revision": decision.task.revision if decision.task else 0,
-                "operations": list(decision.intent.operations) if decision.intent else [],
-                "agents": list(plan.selected_agents) if plan else [],
-                "verdict": decision.verdict.decision if decision.verdict else "",
-                "warnings": list(decision.warnings),
-            },
-        )
+        if plan is not None:
+            self.bus.publish(
+                "route.plan",
+                {
+                    "session_id": session.id,
+                    "mode": decision.mode,
+                    "relation": decision.relation,
+                    "action": decision.action,
+                    "task_id": decision.task.task_id if decision.task else "",
+                    "revision": decision.task.revision if decision.task else 0,
+                    "operations": list(decision.intent.operations) if decision.intent else [],
+                    "agents": list(plan.selected_agents),
+                    "verdict": decision.verdict.decision if decision.verdict else "",
+                    "warnings": list(decision.warnings),
+                },
+            )
         if decision.error:
-            # 出错就什么都不改：宁可这一轮退回原来的路径，也不要把一份半成品
-            # 计划写进会话状态，下一轮再按它继续。
-            if (
-                getattr(self.route_adapter, "mode", "shadow") == "enforce"
-                and decision.verdict is not None
-                and decision.verdict.decision == "reject"
-            ):
-                session.route_blocked_reason = decision.error
-                session.route_note = (
-                    f"这一轮路由明确拒绝：{decision.error}。不要派发，先向用户说明原因。"
-                )
-            return session.route_note
+            return self._handle_route_error(session, decision, current)
+        session.route_blocked_reason = ""
+        self._route_pending = False
+        if self._route_runtime is not None:
+            self._route_runtime.active = False
         if decision.clarification:
             if getattr(self.route_adapter, "mode", "shadow") == "enforce":
                 session.pending_intent = {
@@ -1310,6 +1316,95 @@ class AgentLoop:
             "compare": "本轮是比较任务：只比较已有对象或结果，不要重跑上游。",
             "resume": "本轮恢复旧任务；沿用原任务号与已有产物。",
         }.get(decision.relation, "")
+        return session.route_note
+
+    def _handle_route_error(
+        self,
+        session: Session,
+        decision: Any,
+        current: TaskSpec | None,
+    ) -> str:
+        """编译或路由失败时，先给一次改正机会，再考虑沿用当前任务。"""
+        error = str(decision.error)
+        enforce = getattr(self.route_adapter, "mode", "shadow") == "enforce"
+        rejected = decision.verdict is not None and decision.verdict.decision == "reject"
+        if rejected:
+            self._route_pending = False
+            if self._route_runtime is not None:
+                self._route_runtime.active = False
+            if enforce:
+                session.route_blocked_reason = error
+                session.route_note = "这一轮路由明确拒绝，不要派发，先向用户说明原因。"
+            else:
+                session.route_note = "这一轮意图校验未通过，仅记录；直接回答用户。"
+            return session.route_note
+
+        self._route_attempts += 1
+        same_error = bool(self._route_last_error) and error == self._route_last_error
+        self._route_last_error = error
+        left = ROUTE_INTENT_ATTEMPTS - self._route_attempts
+        if not same_error and left > 0:
+            self._route_pending = True
+            if self._route_runtime is not None:
+                self._route_runtime.active = True
+            session.route_blocked_reason = error
+            session.route_note = (
+                f"修改子目标或输入后再调用 route_intent；还可以重试 {left} 次。"
+            )
+            return session.route_note
+
+        if decision.relation in ("continue", "resume") and current is not None:
+            fallback = self._fallback_to_current(
+                session, current, decision.relation, error
+            )
+            if fallback:
+                return fallback
+
+        self._route_pending = False
+        if self._route_runtime is not None:
+            self._route_runtime.active = False
+        session.route_blocked_reason = error
+        session.route_note = "这次意图无法编译，先向用户说明原因，不要派发。"
+        return session.route_note
+
+    def _fallback_to_current(
+        self,
+        session: Session,
+        current: TaskSpec,
+        relation: str,
+        error: str,
+    ) -> str:
+        """沿用已有任务重新出计划；改任务或没有当前任务时不走这里。"""
+        if self.route_adapter is None or not hasattr(self.route_adapter, "router"):
+            return ""
+        from vsagent.core.agent.planning.agent_router import RouterError
+        from vsagent.core.agent.planning.decision import active_roles, completed_roles
+
+        state = getattr(session, "task_state", None)
+        records = list(getattr(state, "completed", ()) or ())
+        satisfied = completed_roles(records)
+        active = active_roles(current.roles, records, relation)
+        try:
+            routing = self.route_adapter.router.route(
+                current,
+                active_roles=active,
+                satisfied_roles=satisfied,
+            )
+        except RouterError:
+            return ""
+        self._route_pending = False
+        if self._route_runtime is not None:
+            self._route_runtime.active = False
+        self._turn_plan = routing.plan
+        self._turn_task = current
+        session.route_blocked_reason = ""
+        session.route_note = (
+            "这次意图无法编译，沿用当前任务；不要再调用 route_intent，按现有计划继续。"
+        )
+        if self.turn_record is not None:
+            self.turn_record.task_id = current.task_id
+            self.turn_record.task_revision = current.revision
+            self.turn_record.route_error = error
         return session.route_note
 
     def _note_task_change(self, session: Session, previous: dict, task: Any) -> None:
@@ -3249,6 +3344,17 @@ class AgentLoop:
         if isinstance(pending, (list, tuple)):
             record.add_pending(pending)
 
+    @staticmethod
+    def _preview_cache_key(name: str, arguments: dict[str, Any]) -> str:
+        """只给无副作用的派发预览做去重；确认执行不缓存。"""
+        if name != "dispatch_campaign" or arguments.get("confirm") is not False:
+            return ""
+        try:
+            body = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return ""
+        return f"{name}:{body}"
+
     async def _execute_tool(
         self,
         session: Session,
@@ -3315,6 +3421,20 @@ class AgentLoop:
         error = argument_error(tool.spec, part.tool_input)
         if error:
             self._fail_tool(message, part, error, FailureKind.ARGUMENT)
+            return
+        cache_key = self._preview_cache_key(tool.spec.name, part.tool_input)
+        cached = self._tool_call_cache.get(cache_key) if cache_key else None
+        if cached is not None:
+            output, meta = cached
+            part.permission = "复用本轮上一次预览"
+            part.tool_failure = ""
+            part.tool_status = ToolStatus.COMPLETED
+            part.tool_output = (
+                output
+                + "\n\n（本轮已经预览过同样的计划，这里直接复用；不要重复调用。）"
+            )
+            part.tool_meta = dict(meta)
+            self.bus.publish("part.update", {"session_id": session.id, "message_id": message.id, "part_id": part.id})
             return
         report = await self._run_hooks(PRE_TOOL_USE, tool.spec.name, part.tool_input)
         if report.blocked:
@@ -3464,6 +3584,11 @@ class AgentLoop:
         # 界面与网页端也能直接取数字，不必去正则解析中文输出。
         part.tool_meta = dict(result.meta or {})
         part.tool_status = ToolStatus.FAILED if result.failed else ToolStatus.COMPLETED
+        if cache_key and not result.failed:
+            self._tool_call_cache[cache_key] = (
+                result.output,
+                dict(result.meta or {}),
+            )
         if result.failed:
             kind = result.failure_kind or FailureKind.TOOL
             part.tool_failure = kind.value if isinstance(kind, FailureKind) else str(kind)

@@ -198,10 +198,14 @@ PREPARE_DEFAULT_SCOPE = "both"
 
 PREPARE_SCOPE_PRODUCES: dict[str, tuple[str, ...]] = {
     "receptor": ("prepared_receptor",),
-    "ligands": ("ligand_set", "prepared_ligand_set"),
-    "both": ("ligand_set", "prepared_receptor", "prepared_ligand_set"),
+    "ligands": ("prepared_ligand_set",),
+    "both": ("prepared_receptor", "prepared_ligand_set"),
 }
-"""每种 Prepare 范围能产出哪些输入键；范围之外的产物不算已有着落。"""
+"""每种 Prepare 范围能产出哪些输入键；范围之外的产物不算已有着落。
+
+`ligand_set` 是未准备的候选集，由调研或用户提供；准备只消费它，产出
+`prepared_ligand_set`。两段都让 `prepare` 产出同名键，会让调研与准备互为上游。
+"""
 
 ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
     "prepare": ("pocket", "ligand_set"),
@@ -232,7 +236,7 @@ ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
 
 INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {
     "pocket": ("pocket",),
-    "ligand_set": ("research", "prepare"),
+    "ligand_set": ("research",),
     "prepared_receptor": ("prepare",),
     "prepared_ligand_set": ("prepare",),
     "docking_result": ("docking",),
@@ -243,7 +247,8 @@ INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {
 它与 `ROLE_PROVIDED_INPUTS` 回答的是两件事：后者问「用户给了这些，谁可以整段不跑」；
 前者问「计划里谁做得出这个输入」。用户自带 `ligand_set` 时，`research` 不在
 `ROLE_PROVIDED_INPUTS` 里，于是不会被误判成自带；路由再按 `available_inputs`
-决定要不要补 `research`。
+决定要不要补 `research`。一个键只留一个生产者；同一个键有多个生产者时，路由器
+仍要能只选一个，避免把数据来源写成相互依赖。
 """
 
 SUBGOAL_INPUT_KEYS: tuple[str, ...] = tuple(INPUT_PRODUCERS)

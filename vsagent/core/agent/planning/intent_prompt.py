@@ -20,15 +20,16 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
   · type 只能是 target、structure、pocket、ligand、pose、score、artifact、hypothesis。
   · label 是用户说的名字；ref 写已有引用，新对象留空；origin 取 existing、new、current。
 - operations：用户希望执行什么操作。取值只能是八个角色名，可以多选。
-- subgoals：可选。每项写 agent、goal，可选 stage、inputs；prepare 再写 scope。
+- subgoals：每项 agent、goal，可选 stage、inputs；prepare 再写 scope。
   · agent 取 operations 里的角色名，goal 是一句可执行子目标。
   · stage 取角色目录里该角色列出的阶段；调研检索配体写 ligand_analysis。
-  · inputs 写输入键：机制解释位姿用 docking_result，构效关系用 ligand_set，只做假设或
-    文献解释不必写；重对接验证用 prepared_receptor 与 docking_result，普通对接不必写。
-  · 亲和力训练写 affinity_training、inputs=prepared_receptor+ligand_set；预测写
-    affinity_scoring、inputs=prepared_receptor+prepared_ligand_set；两件都做写两条。
+  · inputs 写这一步开始前必须有、且该角色自己产不出的输入键（如 docking_result、
+    prepared_receptor）；构效关系写 ligand_set，只做假设或文献解释不必写。
+    **调研自己会产出 ligand_set，不要在调研子目标里再写它。**
+  · 亲和力训练写 affinity_training、inputs=prepared_receptor+ligand_set；
+    预测写 affinity_scoring、inputs=prepared_receptor+prepared_ligand_set；两件都做写两条。
   · scope 只用于 prepare：receptor、ligands、both；只做一段时务必写，否则按 both。
-- acceptance_criteria：可选。每条写 kind、target、output。
+- acceptance_criteria：每条 kind、target、output。
   · kind 只能是 artifact_exists、handle_registered、evidence_ref、approval_recorded、review_required、
     batch_coverage、batch_quality。
   · target 按固定写法：artifact:pockets、handle:receptor、path:runs、approval:名字；
@@ -43,8 +44,9 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
 - constraints：用户明确提出的要求，逐条照抄原意。
 - exclusions：用户明确禁止的事，逐条照抄。**这一项不许合并、不许改写。**
 - expected_outputs：用户希望拿到什么。
-- inputs：已知输入，键：target、structure、pocket、ligand_set、
+- inputs：用户已经给出的输入，键：target、structure、pocket、ligand_set、
   prepared_receptor、prepared_ligand_set、docking_result、affinity_scores。
+  用户没给、需要某个角色去找的输入，写在子目标的 inputs 里，不要写在这里。
 - missing_information：完成任务还缺什么。**用户要求的就是“去发现”的，不算缺。**
 - clarification_required：不回答就无法开始的问题。没有问题就给空数组。
 - confidence：0 到 1。
@@ -70,7 +72,7 @@ HEAD = """你是科研意图解析器。读用户这一句，输出结构化意�
 """
 
 TAIL = """四条硬规则：
-1. operations 只能填八个角色名，不要输出 principal，也不要输出不存在的名字。
+1. operations 只能填八个角色名，不要输出 principal 或其他名字。
 2. 不要补全用户没说的结构编号、口袋编号、突变体、物种或筛选库。
 3. 用户明确禁止某类动作时，operations 里不要出现对应的角色；
    每个角色能做什么、不能做什么，以角色目录里的「边界」为准。
@@ -87,12 +89,11 @@ TAIL = """四条硬规则：
 - 只问靶点身份用 `target_lookup`；检索活性配体或类似物写 `stage=ligand_analysis`。
 - 亲和力训练与预测分开写阶段；训练交模型、预测交预测表。
 
-“缺什么”与“问什么”的区别：
-- missing_information 是信息状态：现在还缺哪些输入，例如“结构与口袋尚未指定”。
-- clarification_required 是阻塞：不回答就无法开始；能靠自己检索或计算的不要问。
-- 典型不要问：用户要“获取某靶点的全部结构 / 所有候选口袋”——编号缺失不是阻塞，任务本身就是去发现。
-- 典型要问的情形：只给了一个名词没说想做什么；说“分析这批分子”却没给分子或文件；
-  两个目标互斥无法同时满足。
+缺什么、问什么：
+- missing_information 是信息状态：还缺哪些输入。
+- clarification_required 是阻塞：不回答就无法开始；能自己查到或算到的不要问。
+- 典型不要问：要“全部结构 / 所有候选口袋”时，编号缺失本身就是任务。
+- 典型要问：只给名词没说做什么；让分析分子却没给分子或文件；两个目标互斥。
 """
 
 

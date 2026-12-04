@@ -51,7 +51,8 @@ DESCRIPTION = (
 - 同一个目标改了对象或范围时用 task_relation=modify；只补要求或加禁止用 continue。
 - task_relation 只说明与当前任务的关系，不限制 operations 与 subgoals；
   用 continue 追加新工作时，照样把新增的角色与子目标写出来。
-- 子目标的 inputs 写这一步需要的输入键（如 docking_result、ligand_set），
+- 子目标的 inputs 写这一步开始前必须有、且该角色自己产不出的输入键（如
+  docking_result）；调研自己会产出 ligand_set，不要在调研子目标里再写。
   它决定补哪些上游；用户已经给出的输入仍写在顶层 inputs。
 """
 )
@@ -238,7 +239,10 @@ def _result_text(decision: Any, note: str) -> str:
     action = ACTION_WORDS.get(getattr(intent, "conversation_action", ""), "") if intent else ""
     if getattr(decision, "error", ""):
         head = f"这次意图不成立：{decision.error}"
-    elif getattr(decision, "clarification", ()):
+        if note:
+            head += f"\n{note}"
+        return head
+    if getattr(decision, "clarification", ()):
         head = "先向用户澄清：" + "；".join(decision.clarification)
     elif getattr(decision, "task", None) is not None:
         task = decision.task
@@ -289,7 +293,10 @@ class RouteRuntime:
             ledger=self.ledger,
             workspace=self.workspace,
         )
-        self.active = False
+        # 编译或路由失败仍可重试；循环层会在决定沿用当前任务或彻底拦下时
+        # 把运行时关掉。这里不能抢先把 active 清掉，否则提示与工具状态相反。
+        if not decision.error:
+            self.active = False
         note = self.apply(decision) or ""
         return _result_text(decision, note)
 

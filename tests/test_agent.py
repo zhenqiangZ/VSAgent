@@ -23867,6 +23867,69 @@ async def check_router() -> None:
         f"机制等配体集：{sar_plan.dependencies}",
     )
 
+    # 调研子目标声明 ligand_set 时，它自己就能产出这个输入；
+    # 不能反过来把准备角色补成调研的上游，否则两边互为前置。
+    self_produced = TaskSpec(
+        task_id="task_self_produced",
+        objective="调研补配体后准备并对接",
+        roles=("research", "prepare", "docking"),
+        subgoals=[
+            {"agent": "research", "goal": "找活性配体", "inputs": ["ligand_set"]},
+            {"agent": "prepare", "goal": "准备受体与配体", "scope": "both"},
+            {"agent": "docking", "goal": "跑对接"},
+        ],
+    )
+    self_plan = router.route(self_produced).plan
+    check(
+        {"from": "research", "to": "prepare"} in self_plan.dependencies
+        and {"from": "prepare", "to": "research"} not in self_plan.dependencies,
+        f"自产输入不补反向依赖：{self_plan.dependencies}",
+    )
+    check(
+        not self_plan.unresolved_inputs,
+        f"调研自产配体集后没有未决：{self_plan.unresolved_inputs}",
+    )
+
+    # 同一个键有多个生产者时只连一条上游边。
+    synth_edges, _ = router._dependencies(
+        ["research", "prepare", "mechanism"],
+        set(),
+        {"pocket"},
+        {
+            "prepare": ("pocket",),
+            "mechanism": ("ligand_set",),
+        },
+        {
+            "research": ("ligand_set",),
+            "prepare": ("ligand_set",),
+        },
+    )
+    check(
+        synth_edges.count({"from": "research", "to": "mechanism"}) == 1
+        and {"from": "prepare", "to": "mechanism"} not in synth_edges,
+        f"多生产者只选一个：{synth_edges}",
+    )
+
+    try:
+        router._check_cycle(
+            ["prepare", "research"],
+            [
+                {"from": "prepare", "to": "research"},
+                {"from": "research", "to": "prepare"},
+            ],
+            {
+                ("prepare", "research"): "prepare 需要 ligand_set",
+                ("research", "prepare"): "research 声明需要 ligand_set",
+            },
+        )
+    except RouterError as error:
+        check(
+            "→" in str(error) and "ligand_set" in str(error),
+            f"环错误要带完整路径与原因：{error}",
+        )
+    else:
+        raise AssertionError("依赖成环时应当抛 RouterError")
+
     # 只有角色、没有子目标时也照常路由。
     lazy = router.route(
         TaskSpec(task_id="task_lazy", objective="取口袋", roles=("pocket",))
@@ -24005,8 +24068,8 @@ async def check_prepare_scope() -> None:
     )
     check(
         ligands.produced_inputs_for("prepare")
-        == ("ligand_set", "prepared_ligand_set"),
-        f"只准备配体不算产出受体：{ligands.produced_inputs_for('prepare')}",
+        == ("prepared_ligand_set",),
+        f"只准备配体只交准备后的配体集：{ligands.produced_inputs_for('prepare')}",
     )
     ligand_plan = router.route(ligands).plan
     check(
@@ -26381,6 +26444,7 @@ async def check_route() -> None:
         def __init__(self, decision: Any) -> None:
             self.decision = decision
             self.mode = decision.mode
+            self.router = AgentRouter()
 
         async def wire(self, intent: Any, **kwargs: Any) -> Any:
             return self.decision
@@ -26604,6 +26668,123 @@ async def check_route() -> None:
     check(
         error_routes and "未解析" in error_routes[0] and "路由挂了" in error_routes[0],
         f"出错也留一块，写明为什么退回原路径：{error_routes[:1]}",
+    )
+
+    # 编译或路由失败：第一次保持可重试，同一个错误再出现时结束重试。
+    retry_session = Session(id="ses_route_retry")
+    ask(retry_session, "继续当前任务")
+    retry_decision = RouteDecision(
+        mode="enforce", relation="continue", action="execute",
+        intent=intent, error="依赖成环：prepare → research → prepare",
+    )
+    retry_loop = make_loop(_Adapter(retry_decision))
+    retry_loop._route_pending = True
+    retry_plans: list[dict[str, Any]] = []
+    retry_loop.bus.subscribe("route.plan", retry_plans.append)
+    retry_message = reply_message(retry_session)
+    retry_loop._apply_route_decision(
+        retry_session, retry_message, retry_decision, built
+    )
+    check(retry_loop._route_pending, "第一次编译失败仍可重试")
+    check(
+        "重试 1 次" in retry_session.route_note
+        and retry_session.route_blocked_reason == retry_decision.error,
+        f"重试提示要写清次数并拦住派发：{retry_session.route_note}",
+    )
+    check(not retry_plans, "出错时不发布空计划")
+
+    retry_loop._apply_route_decision(
+        retry_session, reply_message(retry_session), retry_decision, built
+    )
+    check(not retry_loop._route_pending, "同一个错误不再重试")
+    check(
+        "沿用当前任务" in retry_session.route_note
+        and not retry_session.route_blocked_reason
+        and retry_loop._turn_plan is not None,
+        f"延续任务可回退到当前计划：{retry_session.route_note}",
+    )
+    check(not retry_plans, "回退也不发布空计划")
+
+    modify_session = Session(id="ses_route_modify_error")
+    ask(modify_session, "改成另一个任务")
+    modify_decision = RouteDecision(
+        mode="enforce", relation="modify", action="execute",
+        intent=intent, error="依赖成环：prepare → research → prepare",
+    )
+    modify_loop = make_loop(_Adapter(modify_decision))
+    modify_loop._route_pending = True
+    modify_loop._apply_route_decision(
+        modify_session, reply_message(modify_session), modify_decision, built
+    )
+    modify_loop._apply_route_decision(
+        modify_session, reply_message(modify_session), modify_decision, built
+    )
+    check(
+        not modify_loop._route_pending
+        and modify_session.route_blocked_reason == modify_decision.error
+        and "向用户说明" in modify_session.route_note,
+        f"改任务不能拿旧任务顶替：{modify_session.route_note}",
+    )
+    check(modify_loop._turn_plan is None, "没有回退时不沿用旧计划")
+
+    # 同一轮里参数相同的派发预览只执行一次。
+    from vsagent.core.agent.tools import Tool, ToolSpec, ToolResult
+
+    class _PreviewStub(Tool):
+        spec = ToolSpec(
+            name="dispatch_campaign",
+            description="替身：派发预览",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "confirm": {"type": "boolean"},
+                    "preview_id": {"type": "string"},
+                },
+                "required": ["confirm"],
+                "additionalProperties": False,
+            },
+        )
+        calls = 0
+
+        async def run(self, arguments: dict[str, Any]) -> ToolResult:
+            type(self).calls += 1
+            return ToolResult(
+                output=f"预览 {type(self).calls}",
+                meta={"confirm": False, "preview_id": "pv_test"},
+            )
+
+    preview_registry = ToolRegistry()
+    preview_tool = _PreviewStub()
+    preview_registry.register(preview_tool)
+    preview_loop = AgentLoop(
+        EventBus(),
+        _NoProvider(),
+        preview_registry,
+        ProviderConfig(base_url="http://127.0.0.1:1/v1", api_key="x", model="m"),
+        workspace_root=WORKSPACE_FIXTURE,
+        validator_mode="off",
+        policy=PermissionPolicy(default_ask=frozenset()),
+    )
+    preview_session = Session(id="ses_preview_cache")
+    preview_message = preview_session.add_message(
+        Message(role="assistant", session_id=preview_session.id)
+    )
+    first_preview = preview_message.add_part(
+        Part(type=PartType.TOOL, tool_name="dispatch_campaign", tool_input={"confirm": False})
+    )
+    second_preview = preview_message.add_part(
+        Part(type=PartType.TOOL, tool_name="dispatch_campaign", tool_input={"confirm": False})
+    )
+    await preview_loop._execute_tool_once(preview_session, preview_message, first_preview)
+    await preview_loop._execute_tool_once(preview_session, preview_message, second_preview)
+    check(_PreviewStub.calls == 1, f"相同预览只执行一次：{_PreviewStub.calls}")
+    check(
+        "复用" in (second_preview.tool_output or ""),
+        f"第二次预览直接复用：{second_preview.tool_output}",
+    )
+    check(
+        preview_loop._preview_cache_key("dispatch_campaign", {"confirm": True}) == "",
+        "确认执行不进入预览缓存",
     )
 
     # 关掉：连块都不发，免得每轮多一条什么也没发生的记录。

@@ -45,8 +45,9 @@ PREREQUISITES: dict[str, tuple[str, ...]] = {
 `pocket` 不依赖 `research`——它的名单里就有取结构的工具。机制的前置不写在这里：
 `pose` 需要的是对接产物，做构效关系时则不需要，所以由子目标声明的输入决定，
 见 `INPUT_PRODUCERS` 与 `missing_prerequisites`。配体集的来源同样不写在这里：
-`research` 与 `prepare` 都能产出 `ligand_set`，由 `INPUT_PRODUCERS` 在 `_close`
-与 `_dependencies` 里补。
+`ligand_set` 由 `research` 或用户提供；`prepare` 消费它，产出
+`prepared_ligand_set`。一个输入有多个生产者时，路由只选一个，不把数据来源
+写成相互依赖。
 """
 
 SINK_ROLES: tuple[str, ...] = ("visualization",)
@@ -98,6 +99,50 @@ def _provided_roles(inputs: Any) -> set[str]:
     return out
 
 
+def _produces(
+    role: str,
+    key: str,
+    produced_inputs: Mapping[str, tuple[str, ...]] | None,
+) -> bool:
+    """这个角色在当前任务里能否产出这个键。"""
+    if produced_inputs is None:
+        return role in catalog.INPUT_PRODUCERS.get(key, ())
+    return key in produced_inputs.get(role, ())
+
+
+def _producer_candidates(
+    role: str,
+    key: str,
+    produced_inputs: Mapping[str, tuple[str, ...]] | None,
+) -> list[str]:
+    """能产出这个键、且不是消费角色自己的角色，保持目录顺序。"""
+    names = list(catalog.INPUT_PRODUCERS.get(key, ()))
+    if produced_inputs is not None:
+        names.extend(
+            item
+            for item in produced_inputs
+            if key in produced_inputs.get(item, ()) and item not in names
+        )
+    return [
+        item for item in names if item != role and _produces(item, key, produced_inputs)
+    ]
+
+
+def _reaches(out: Mapping[str, Iterable[str]], start: str, target: str) -> bool:
+    """沿着已有边从 start 能否走到 target。"""
+    seen: set[str] = set()
+    todo = [start]
+    while todo:
+        node = todo.pop()
+        if node == target:
+            return True
+        if node in seen:
+            continue
+        seen.add(node)
+        todo.extend(out.get(node, ()))
+    return False
+
+
 def missing_prerequisites(
     plan: AgentPlan,
     roles: Iterable[str] | None = None,
@@ -121,20 +166,28 @@ def missing_prerequisites(
             continue
         keys = task.required_inputs_for(role) if task is not None else ()
         given = set(task.available_inputs) if task is not None else set()
+        produced = (
+            {item: task.produced_inputs_for(item) for item in catalog.AGENTS}
+            if task is not None
+            else None
+        )
         needed = (
             list(_prerequisites_for(role, keys, given))
             if task is not None
             else list(PREREQUISITES.get(role, ()))
         )
-        for key in keys:
-            if key in given:
-                continue
-            for producer in catalog.INPUT_PRODUCERS.get(key, ()):
-                if producer != role and producer not in needed:
-                    needed.append(producer)
         lack = [item for item in needed if item not in available]
+        missing_inputs: list[str] = []
+        for key in keys:
+            if key in given or _produces(role, key, produced):
+                continue
+            producers = _producer_candidates(role, key, produced)
+            if producers and not any(item in available for item in producers):
+                missing_inputs.append(key)
         if lack:
             out.append(f"{role} 需要 {'、'.join(lack)} 的产物")
+        if missing_inputs:
+            out.append(f"{role} 还缺输入：{'、'.join(missing_inputs)}")
     return out
 
 
@@ -353,10 +406,15 @@ class AgentRouter:
         skipped: list[str] = []
         ready = {str(item) for item in provided_roles}
         inputs = {str(item) for item in available_inputs}
+        downstream: dict[str, set[str]] = {}
 
-        def visit(role: str) -> None:
-            if role in out:
+        def link(upstream: str, role: str) -> None:
+            downstream.setdefault(upstream, set()).add(role)
+
+        def visit(role: str, visiting: frozenset[str] = frozenset()) -> None:
+            if role in out or role in visiting:
                 return
+            visiting = visiting | {role}
             keys = (
                 required_inputs.get(role, ())
                 if required_inputs is not None
@@ -375,9 +433,12 @@ class AgentRouter:
                     for key in missing
                 ):
                     continue
+                if needed in visiting:
+                    continue
                 fresh = needed not in roles and needed not in added
-                visit(needed)
-                if fresh:
+                visit(needed, visiting)
+                link(needed, role)
+                if fresh and needed not in added:
                     added.append(needed)
             for key in keys:
                 if key in inputs:
@@ -386,27 +447,34 @@ class AgentRouter:
                         if note not in skipped:
                             skipped.append(note)
                     continue
-                # 自己也能产这个输入时不算数：否则 `prepare` 会误以为配体集已有着落。
-                # `produced_inputs` 再按子目标范围收窄：只准备受体的 Prepare
-                # 不能算作配体集的来源。
-                producers = [
-                    item
-                    for item in catalog.INPUT_PRODUCERS.get(key, ())
-                    if item != role
-                    and (
-                        produced_inputs is None
-                        or key in produced_inputs.get(item, ())
-                    )
-                ]
-                if any(item in roles or item in out or item in ready for item in producers):
+                # 自己也能产这个输入时，这个输入对本角色是「可自行获得」的：
+                # 再补一个外部生产者，可能把数据来源写成相互依赖。
+                if _produces(role, key, produced_inputs):
                     continue
+                producers = _producer_candidates(role, key, produced_inputs)
                 if not producers:
                     continue
-                producer = producers[0]
-                fresh = producer not in roles and producer not in added
-                visit(producer)
-                if fresh:
-                    added.append(producer)
+                chosen = next(
+                    (
+                        item
+                        for item in producers
+                        if item in ready or item in roles or item in out
+                    ),
+                    None,
+                )
+                if chosen is not None:
+                    if chosen not in visiting and not _reaches(downstream, role, chosen):
+                        link(chosen, role)
+                    continue
+                for producer in producers:
+                    if producer in visiting or _reaches(downstream, role, producer):
+                        continue
+                    fresh = producer not in roles and producer not in added
+                    visit(producer, visiting)
+                    link(producer, role)
+                    if fresh and producer not in added:
+                        added.append(producer)
+                    break
             out.append(role)
 
         for role in roles:
@@ -437,23 +505,26 @@ class AgentRouter:
         produced_inputs: Mapping[str, tuple[str, ...]] | None = None,
     ) -> tuple[list[dict[str, str]], list[str]]:
         edges: list[dict[str, str]] = []
+        reasons: dict[tuple[str, str], str] = {}
         unresolved: list[str] = []
         given = {str(item) for item in provided_roles}
         inputs = {str(item) for item in available_inputs}
         selected = set(agents)
-        produced = {
-            key
-            for role in selected | given
-            for key in (
-                produced_inputs.get(role, ())
-                if produced_inputs is not None
-                else tuple(
-                    key
-                    for key, producers in catalog.INPUT_PRODUCERS.items()
-                    if role in producers
-                )
-            )
-        }
+        downstream: dict[str, set[str]] = {agent: set() for agent in agents}
+
+        def add_edge(upstream: str, role: str, reason: str) -> bool:
+            if upstream == role or upstream not in selected or role not in selected:
+                return False
+            edge = {"from": upstream, "to": role}
+            if edge in edges:
+                return True
+            if _reaches(downstream, role, upstream):
+                return False
+            edges.append(edge)
+            downstream.setdefault(upstream, set()).add(role)
+            reasons[(upstream, role)] = reason
+            return True
+
         for role in agents:
             keys = (
                 required_inputs.get(role, ())
@@ -468,49 +539,49 @@ class AgentRouter:
             ]
             for needed in lacking:
                 unresolved.append(f"{role} 需要 {needed} 的产物，但计划里没有这一步")
-            missing_inputs = [
-                key
-                for key in keys
-                if key not in inputs and key not in produced
-            ]
-            if missing_inputs and not lacking:
-                unresolved.append(f"{role} 还缺输入：{'、'.join(missing_inputs)}")
-            upstream = list(needed_roles)
-            # 必需输入在计划里由别人产出时，也得等它先跑完；用户自带的输入不算。
+            missing_inputs: list[str] = []
             for key in keys:
                 if key in inputs:
                     continue
-                upstream.extend(
-                    item
-                    for item in catalog.INPUT_PRODUCERS.get(key, ())
-                    if item != role
-                    and (
-                        produced_inputs is None
-                        or key in produced_inputs.get(item, ())
-                    )
-                )
-            for needed in upstream:
+                # 自己能产这个输入时，这个输入对本角色是「可自行获得」的；
+                # 这样调研声明 ligand_set 时，不会反过来等准备角色。
+                if _produces(role, key, produced_inputs):
+                    continue
+                candidates = _producer_candidates(role, key, produced_inputs)
+                planned = [item for item in candidates if item in selected]
+                if planned:
+                    if not any(
+                        add_edge(item, role, f"上游产出 {key}") for item in planned
+                    ):
+                        unresolved.append(
+                            f"{role} 需要 {key}，来源 {'、'.join(planned)} 都会让依赖成环"
+                        )
+                    continue
+                if any(item in given for item in candidates):
+                    continue
+                missing_inputs.append(key)
+            if missing_inputs and not lacking:
+                unresolved.append(f"{role} 还缺输入：{'、'.join(missing_inputs)}")
+            for needed in needed_roles:
                 if needed == role or needed in lacking:
                     continue
-                if needed not in selected:
-                    continue
-                edge = {"from": needed, "to": role}
-                if edge not in edges:
-                    edges.append(edge)
+                add_edge(needed, role, "角色前置")
         for role in agents:
             if role not in SINK_ROLES:
                 continue
             for other in agents:
                 if other == role:
                     continue
-                edge = {"from": other, "to": role}
-                if edge not in edges:
-                    edges.append(edge)
-        self._check_cycle(agents, edges)
+                add_edge(other, role, "展示汇点")
+        self._check_cycle(agents, edges, reasons)
         return edges, unresolved
 
     @staticmethod
-    def _check_cycle(agents: list[str], edges: list[dict[str, str]]) -> None:
+    def _check_cycle(
+        agents: list[str],
+        edges: list[dict[str, str]],
+        reasons: Mapping[tuple[str, str], str] | None = None,
+    ) -> None:
         indegree = {agent: 0 for agent in agents}
         out: dict[str, list[str]] = {agent: [] for agent in agents}
         for edge in edges:
@@ -525,9 +596,49 @@ class AgentRouter:
                 indegree[target] -= 1
                 if indegree[target] == 0:
                     ready.append(target)
-        if seen != len(agents):
-            stuck = [agent for agent in agents if indegree[agent] > 0]
-            raise RouterError(f"依赖成环，调度器会永远启动不了这些角色：{'、'.join(stuck)}")
+        if seen == len(agents):
+            return
+        stuck = [agent for agent in agents if indegree[agent] > 0]
+        path = AgentRouter._cycle_path(out, stuck)
+        shown = " → ".join(path) if path else "、".join(stuck)
+        detail = ""
+        if reasons and path:
+            notes = [
+                f"{left} → {right}：{reasons.get((left, right), '依赖')}"
+                for left, right in zip(path, path[1:])
+            ]
+            detail = "；" + "；".join(notes)
+        raise RouterError(f"依赖成环：{shown}{detail}")
+
+    @staticmethod
+    def _cycle_path(out: Mapping[str, Iterable[str]], nodes: Iterable[str]) -> list[str]:
+        """从卡住的角色里找出一条闭合路径，供报错直接指向环。"""
+        allowed = set(nodes)
+        path: list[str] = []
+        on_path: dict[str, int] = {}
+
+        def walk(node: str) -> list[str] | None:
+            on_path[node] = len(path)
+            path.append(node)
+            for target in out.get(node, ()):
+                if target not in allowed:
+                    continue
+                if target in on_path:
+                    return path[on_path[target]:] + [target]
+                found = walk(target)
+                if found:
+                    return found
+            path.pop()
+            on_path.pop(node, None)
+            return None
+
+        for node in nodes:
+            if node in on_path:
+                continue
+            found = walk(node)
+            if found:
+                return found
+        return []
 
     @staticmethod
     def _parallel(agents: list[str], edges: list[dict[str, str]]) -> list[list[str]]:

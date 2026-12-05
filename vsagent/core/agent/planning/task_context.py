@@ -95,6 +95,26 @@ class TaskContextResolver:
             )
 
         if task is None:
+            if relation in ("continue", "resume") and intent.operations:
+                # 只是给了提示而不改关系时，派发会因为没有规格被拒，而这一轮
+                # 又不允许再调用 route_intent，模型没有补救路径。上一轮若只是
+                # 方案，本来就不会留下任务，这里直接按新任务编译。
+                # 没有 operations 的意图提升成 new 会违反新任务的约束，留原样，
+                # 让兜底提示要求模型补操作。
+                return RouteDecision(
+                    relation="new",
+                    action=action,
+                    intent=replace(intent, task_relation="new"),
+                    task=None,
+                    warnings=(
+                        Note(
+                            "relation_without_task",
+                            "relation",
+                            f"标成 {relation}，但没有当前任务，本轮按新任务编译",
+                        ),
+                    ),
+                    source_refs=source_refs,
+                )
             return RouteDecision(
                 relation=relation,
                 action=action,

@@ -274,12 +274,43 @@ def download_entry(
 
     url = f"{RCSB_DOWNLOAD_URL}/{entry_id}.pdb"
     try:
-        text = http.get_text(url, timeout=timeout)
+        text = http.get_text(url, timeout=timeout, headers={"Accept": "text/plain"})
+        source_format = "PDB"
+    except http.NotFound:
+        # 大条目只提供 mmCIF，`.pdb` 就是 404；再试一次 `.cif` 并现场转换，
+        # 否则同一条结构会在「open_structure 能打开」与「口袋下载失败」两条路
+        # 上给出相反结论（21TP 就是这样被漏掉的）。
+        cif_text = http.get_text_or_none(
+            f"{RCSB_DOWNLOAD_URL}/{entry_id}.cif",
+            {},
+            timeout=timeout,
+            headers={"Accept": "text/plain"},
+        )
+        if cif_text is None:
+            raise ComplexError(
+                f"RCSB 里没有编号为 {entry_id} 的条目（.pdb 与 .cif 都是 404）"
+            ) from None
+        try:
+            text = structure._cif_to_pdb(cif_text)
+        except ImportError as error:
+            raise ComplexError(
+                f"{entry_id} 只提供 mmCIF，而本机没有 gemmi，转换不了；"
+                "装上化学依赖（requirements-chem.txt）后重试"
+            ) from error
+        except Exception as error:
+            raise ComplexError(
+                f"{entry_id} 只有 mmCIF，转换成 PDB 失败（{type(error).__name__}：{error}）"
+            ) from error
+        source_format = "mmCIF"
     except RetryableToolError:
         # 下载是最该重试的一步：一次抖动丢掉整条链，代价比再拉一次大得多。
         raise
     except Exception as error:
         raise ComplexError(f"下载 {entry_id} 没成：{error}") from error
+
+    if source_format == "mmCIF":
+        # 缓存只按 `<编号>.pdb` 一份文件存放，来源要写进正文，下一轮读盘才认得。
+        text = f"{structure.CIF_CONVERTED_MARKER}\n{text}"
 
     # 代理或登录页会用 200 回一段 HTML：不检查就把网页当成坐标永久缓存，
     # 这个编号之后每次都被当作「有坐标」再静默剔除。

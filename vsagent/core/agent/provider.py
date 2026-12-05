@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, AsyncIterator, Protocol
@@ -406,6 +407,9 @@ class OpenAICompatProvider:
             "Authorization": f"Bearer {self.config.api_key}",
             "User-Agent": APP_USER_AGENT,
             "x-opencode-session": self.session_id,
+            # 流式 SSE 让接口一侧压缩，解析端无法保证每个分片都能独立解压；
+            # 一旦网关把编码标错，整轮会在最后一步丢掉已经做好的内容。
+            "Accept-Encoding": "identity",
         }
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
         collected: dict[int, dict[str, str]] = {}
@@ -416,12 +420,23 @@ class OpenAICompatProvider:
                     if response.status_code != 200:
                         await response.aread()
                         raise self._error(response)
-                    async for line in response.aiter_lines():
-                        for event in self._parse_line(line, collected):
-                            if event.type is ProviderEventType.USAGE:
-                                pending_usage.append(event)
-                            else:
-                                yield event
+                    try:
+                        async for line in response.aiter_lines():
+                            for event in self._parse_line(line, collected):
+                                if event.type is ProviderEventType.USAGE:
+                                    pending_usage.append(event)
+                                else:
+                                    yield event
+                    except (httpx.DecodingError, zlib.error) as error:
+                        # 解压失败不是模型或协议的错误，是传输层把响应弄坏了。
+                        # 单独报出来，才能和连接中断分开处理；内容编码写进消息，
+                        # 下次能直接看出网关回了什么。
+                        encoding = response.headers.get("content-encoding") or "未标注"
+                        raise ProviderError(
+                            f"响应解压失败（Content-Encoding={encoding}）：{error}",
+                            status_code=response.status_code,
+                            retryable=True,
+                        ) from error
             except httpx.HTTPError as error:
                 raise ProviderError(f"连接失败：{error}", retryable=True) from error
         for event in self._flush_calls(collected):

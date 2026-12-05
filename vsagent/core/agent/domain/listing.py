@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 from pathlib import Path
 from typing import Any, Sequence
@@ -54,6 +55,17 @@ REGISTRY_PAGE = 20
 REGISTRY_PAGE_MAX = 200
 MANIFEST_FILE = "manifest.json"
 DETAIL_MODES = ("summary", "members", "rows", "detail")
+
+# 登记成条目时，产物目录里的自述文件。manifest 放最前：同一目录若同时有
+# manifest.json，它就是这一份产物的主描述。
+PRODUCT_FILES = (
+    (MANIFEST_FILE, ""),
+    ("survey.json", "survey"),
+    ("pocket_intel.json", "pocket_intel"),
+    ("pockets.json", "pockets"),
+    ("pocket.json", "pocket"),
+)
+MEMBER_KINDS = frozenset({"ligandset", "survey", "pocket_intel", "pockets", "pocket"})
 
 
 # ---------------------------------------------------------------------------
@@ -101,22 +113,66 @@ def path_display(path: Path | None, *, empty: str = EMPTY_PATH_NOTE) -> str:
     return path.as_posix()
 
 
-def _read_manifest(entry: Any) -> tuple[Path, dict[str, Any]] | None:
-    """条目目录里的清单；读不到返回 None（缺清单、半成品、坏 JSON 都算）。"""
+def _read_product(entry: Any) -> tuple[Path, dict[str, Any], str] | None:
+    """条目对应的产物；读不到返回 None（缺文件、半成品、坏 JSON 都算）。
+
+    产物有两种布局：目录里带 manifest.json / survey.json / pocket_intel.json /
+    pockets.json / pocket.json，或直接是一张扁平 CSV 配体表。只认 manifest.json
+    会把后两类条目在明细里判成「没有产物」，模型于是退回猜路径。
+    """
     path = getattr(entry, "path", None)
     if path is None:
         return None
-    directory = Path(path)
-    manifest_path = directory / MANIFEST_FILE
-    if not directory.is_dir() or not manifest_path.is_file():
+    target = Path(path)
+    if target.is_file():
+        if target.suffix.lower() != ".csv":
+            return None
+        return target, {"kind": "ligandset", "format": "flat_csv"}, "ligandset"
+    if not target.is_dir():
         return None
-    try:
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    return directory, data
+    for filename, default_kind in PRODUCT_FILES:
+        product = target / filename
+        if not product.is_file():
+            continue
+        try:
+            data = json.loads(product.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        kind = str(data.get("kind") or default_kind or "").strip()
+        if not kind:
+            kind = str(getattr(getattr(entry, "handle", None), "kind", "") or "")
+        return target, data, kind
+    return None
+
+
+def _row_id(record: dict[str, Any]) -> str:
+    """配体表里的编号列。导入配体集与 ChEMBL 产物用两套列名。"""
+    for key in ("id", "molecule_chembl_id", "name", "molecule_pref_name"):
+        value = str(record.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _flat_csv_rows(path: Path) -> list[dict[str, Any]]:
+    """扁平配体表逐条：只有编号，质量状态要等准备之后才知道。"""
+    rows: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        for index, record in enumerate(csv.DictReader(handle), start=1):
+            identifier = _row_id(record) or f"#{index}"
+            rows.append(
+                {
+                    "id": identifier,
+                    "status": "unverified",
+                    "route": "",
+                    "usable": False,
+                    "error_kind": "",
+                    "error": "",
+                }
+            )
+    return rows
 
 
 def _member_rows(directory: Path, manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -124,7 +180,10 @@ def _member_rows(directory: Path, manifest: dict[str, Any]) -> list[dict[str, An
 
     旧清单没有 `quality_status` 时按 `status` 推：成功即 ok，其余 failed。
     原始配体集没有逐条 records，退回读 `ligands.csv`，标为 unverified。
+    扁平 CSV 配体表（ChEMBL 产物）直接读文件，编号列见 `_row_id`。
     """
+    if str(manifest.get("format") or "") == "flat_csv" and directory.is_file():
+        return _flat_csv_rows(directory)
     rows: list[dict[str, Any]] = []
     records = manifest.get("records")
     if isinstance(records, list) and records:
@@ -149,11 +208,9 @@ def _member_rows(directory: Path, manifest: dict[str, Any]) -> list[dict[str, An
         return rows
     csv_path = directory / "ligands.csv"
     if csv_path.is_file():
-        import csv as _csv
-
-        with csv_path.open(encoding="utf-8", newline="") as handle:
-            for record in _csv.DictReader(handle):
-                identifier = str(record.get("id") or record.get("name") or "").strip()
+        with csv_path.open(encoding="utf-8-sig", newline="") as handle:
+            for record in csv.DictReader(handle):
+                identifier = _row_id(record)
                 if not identifier:
                     continue
                 rows.append(
@@ -234,6 +291,170 @@ def _format_result(row: dict[str, Any]) -> str:
     )
     if row.get("error"):
         line += f" · {row['error']}"
+    return line
+
+
+def _text(value: Any, limit: int) -> str:
+    """把自由文本压成一行；超长截断，附剩余字数。"""
+    cleaned = " ".join(str(value or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[:limit]}…（另有 {len(cleaned) - limit} 字）"
+
+
+def _survey_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """结构全景逐条：取到明细的结构，加上没取到明细的编号。
+
+    两类分开标：`missing` 不代表这套结构没有配体，只代表这次没取回明细。
+    """
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in payload.get("entries") or []:
+        if not isinstance(item, dict):
+            continue
+        identifier = str(item.get("pdb_id") or "").strip()
+        if not identifier:
+            continue
+        seen.add(identifier)
+        ligands = [str(code) for code in (item.get("ligands") or []) if str(code).strip()]
+        rows.append(
+            {
+                "id": identifier,
+                "status": "ok",
+                "resolution": item.get("resolution"),
+                "method": str(item.get("method") or ""),
+                "ligands": ligands,
+            }
+        )
+    for value in payload.get("missing") or []:
+        identifier = str(value).strip()
+        if not identifier or identifier in seen:
+            continue
+        rows.append(
+            {
+                "id": identifier,
+                "status": "missing",
+                "resolution": None,
+                "method": "",
+                "ligands": [],
+            }
+        )
+    return rows
+
+
+def _pocket_intel_rows(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """口袋先验逐条：名称、置信度、关键残基数、结构依据。"""
+    prior = payload.get("prior")
+    prior = prior if isinstance(prior, dict) else {}
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(prior.get("pockets") or [], start=1):
+        if not isinstance(item, dict):
+            continue
+        rows.append(
+            {
+                "id": f"{index:03d}",
+                "index": index,
+                "name": str(item.get("name") or "").strip(),
+                "status": str(item.get("confidence") or ""),
+                "residues": len(item.get("key_residues") or []),
+                "basis": str(item.get("structural_basis") or ""),
+                "center": None,
+            }
+        )
+    return rows
+
+
+def _pocket_rows(payload: dict[str, Any], *, single: bool = False) -> list[dict[str, Any]]:
+    """口袋集或单个口袋逐条：来源层、中心、残基数。"""
+    items = [payload] if single else payload.get("pockets") or []
+    rows: list[dict[str, Any]] = []
+    for fallback, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            continue
+        index = item.get("index")
+        if isinstance(index, bool) or not isinstance(index, int):
+            index = fallback
+        rows.append(
+            {
+                "id": f"{index:03d}",
+                "index": index,
+                "name": str(item.get("name") or "").strip(),
+                "status": str(item.get("layer") or item.get("source") or ""),
+                "residues": len(item.get("residues") or []),
+                "basis": "",
+                "center": item.get("center"),
+            }
+        )
+    return rows
+
+
+def _summary_counts(
+    kind: str, manifest: dict[str, Any], rows: Sequence[dict[str, Any]]
+) -> dict[str, int]:
+    """summary 该给哪些计数。每种产物的「总量」口径不同，不共用一份。"""
+    if kind == "survey":
+        missing = sum(1 for row in rows if row.get("status") == "missing")
+        counts = {
+            "结构总数": int(manifest.get("total") or len(rows)),
+            "明细已取": int(manifest.get("fetched") or len(rows) - missing),
+            "明细缺失": missing,
+            "配体组": len(manifest.get("groups") or []),
+            "无配体": len(manifest.get("apo") or []),
+        }
+        return counts
+    if kind == "pocket_intel":
+        prior = manifest.get("prior")
+        prior = prior if isinstance(prior, dict) else {}
+        return {
+            "先验口袋": len(prior.get("pockets") or []),
+            "带关键残基": sum(1 for row in rows if row.get("residues")),
+        }
+    if kind in ("pockets", "pocket"):
+        return {
+            "口袋数": len(rows),
+            "带残基": sum(1 for row in rows if row.get("residues")),
+        }
+    counts = manifest.get("counts")
+    return counts if isinstance(counts, dict) else {}
+
+
+def _format_structure(row: dict[str, Any]) -> str:
+    resolution = row.get("resolution")
+    text = f"{resolution:.2f} Å" if isinstance(resolution, (int, float)) else "分辨率未知"
+    line = f"- {row['id']} · {text} · {row.get('method') or '方法未知'}"
+    ligands = row.get("ligands") or []
+    if ligands:
+        shown = "、".join(ligands[:8])
+        if len(ligands) > 8:
+            shown += f" 等 {len(ligands)} 个"
+        line += f" · 配体={shown}"
+    if row.get("status") == "missing":
+        line += " · 明细没取到，不能当成无配体"
+    return line
+
+
+def _format_pocket(row: dict[str, Any], *, confidence: bool) -> str:
+    line = f"- 口袋{row['index']}"
+    if row.get("name"):
+        line += f" · {row['name']}"
+    if confidence:
+        line += f" · 置信度={row.get('status') or '未标'}"
+        line += f" · 关键残基={row.get('residues', 0)}"
+        basis = row.get("basis") or ""
+        if basis:
+            line += f" · 依据={_text(basis, 60)}"
+        return line
+    line += f" · 层={row.get('status') or '未知'}"
+    center = row.get("center")
+    if isinstance(center, (list, tuple)) and len(center) >= 3:
+        values = "、".join(
+            f"{float(value):.2f}"
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+            else str(value)
+            for value in center[:3]
+        )
+        line += f" · 中心=({values})"
+    line += f" · 残基={row.get('residues', 0)}"
     return line
 
 
@@ -430,25 +651,30 @@ class RegistryTool(Tool):
             entry = ledger.get(handle)
         except Exception as error:  # LedgerError：编号没查到
             return ToolResult(output=f"{note}{handle}：{error}", failed=True)
-        found = _read_manifest(entry)
+        found = _read_product(entry)
         if found is None:
             return ToolResult(
                 output=(
-                    f"{note}{handle} 的产物目录里读不到 {MANIFEST_FILE}；"
-                    "可能还没写完或已被移走。用 registry 重新确认条目，再产出一份。"
+                    f"{note}{handle} 的产物读不出来：既没有 "
+                    "manifest.json / survey.json / pocket_intel.json / "
+                    "pockets.json / pocket.json，也不是 CSV 配体表。"
+                    "可能还没写完或已被移走；用 registry 重新确认条目，再产出一份。"
                 ),
                 failed=True,
             )
-        directory, manifest = found
-        kind = str(manifest.get("kind") or getattr(entry, "kind", ""))
+        directory, manifest, kind = found
         try:
-            schema = int(manifest.get("schema_version") or 1)
+            schema = int(manifest.get("schema_version") or manifest.get("format") or 1)
         except (TypeError, ValueError):
             schema = 1
+        has_schema = bool(manifest.get("schema_version") or manifest.get("format"))
 
-        if detail == "members" and kind != "ligandset":
+        if detail == "members" and kind not in MEMBER_KINDS:
             return ToolResult(
-                output=f"{note}{handle} 是 {kind or '未知类型'}，members 只用于配体集。",
+                output=(
+                    f"{note}{handle} 是 {kind or '未知类型'}，members 只用于配体集、"
+                    "结构全景、口袋先验或口袋。"
+                ),
                 failed=True,
             )
         if detail == "rows" and kind != "docking":
@@ -457,27 +683,37 @@ class RegistryTool(Tool):
                 failed=True,
             )
 
-        rows = (
-            _member_rows(directory, manifest)
-            if kind == "ligandset"
-            else _result_rows(manifest)
-        )
+        if kind == "ligandset":
+            rows = _member_rows(directory, manifest)
+        elif kind == "docking":
+            rows = _result_rows(manifest)
+        elif kind == "survey":
+            rows = _survey_rows(manifest)
+        elif kind == "pocket_intel":
+            rows = _pocket_intel_rows(manifest)
+        elif kind in ("pockets", "pocket"):
+            rows = _pocket_rows(manifest, single=kind == "pocket")
+        else:
+            rows = []
         distribution = _distribution(rows)
+        header = f"{handle} · {kind or '未知'}"
+        if has_schema:
+            header += f" · 产物格式 v{schema}"
         head = [
-            f"{handle} · {kind or '未知'} · 清单 schema v{schema}",
+            header,
             f"共 {len(rows)} 条；状态分布："
             + ("、".join(f"{key}={value}" for key, value in sorted(distribution.items())) or "（空）"),
         ]
 
         if detail == "summary":
-            counts = manifest.get("counts") or {}
+            counts = _summary_counts(kind, manifest, rows)
             if counts:
                 head.append(
                     "计数：" + "、".join(f"{key}={value}" for key, value in counts.items())
                 )
             output = note + "\n".join(head)
             output += (
-                "\n看逐条用 detail=members（配体集）或 detail=rows（对接）。"
+                "\n看逐条用 detail=members（配体集、结构全景、口袋）或 detail=rows（对接）。"
             )
             return ToolResult(
                 output=output,
@@ -514,7 +750,16 @@ class RegistryTool(Tool):
         if not page:
             lines.append("这一页没有条目。留空 cursor 从第一页开始，或换一个 status。")
         else:
-            formatter = _format_member if kind == "ligandset" else _format_result
+            if kind == "ligandset":
+                formatter = _format_member
+            elif kind == "docking":
+                formatter = _format_result
+            elif kind == "survey":
+                formatter = _format_structure
+            elif kind == "pocket_intel":
+                formatter = lambda row: _format_pocket(row, confidence=True)
+            else:
+                formatter = lambda row: _format_pocket(row, confidence=False)
             lines.extend(formatter(row) for row in page)
         if next_cursor:
             lines.append(

@@ -97,6 +97,28 @@ def _optional_text(value: Any, label: str, limit: int) -> tuple[str, str]:
     return text, ""
 
 
+def _evenly_spaced_numbers(residues: Any) -> tuple[int, ...]:
+    """四个及以上残基编号连续等距时，返回那一段。
+
+    步长为 1 的区间不算：那可能只是老实列出的一段序列。螺旋上每隔几个残基挑
+    一个时编号会呈等差，这更像按步长推断出来的，需要模型回到结构里逐条核对。
+    """
+    numbers: list[int] = []
+    for text in residues:
+        match = re.fullmatch(r"[A-Z]([0-9]+)[A-Z]?", str(text or "").strip().upper())
+        if match:
+            numbers.append(int(match.group(1)))
+    ordered = sorted(set(numbers))
+    for start in range(len(ordered) - 3):
+        window = ordered[start : start + 4]
+        steps = {right - left for left, right in zip(window, window[1:])}
+        if len(steps) == 1:
+            step = next(iter(steps))
+            if 1 < step <= 8:
+                return tuple(window)
+    return ()
+
+
 def _validate_prior(payload: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
     allowed = {"overview", "pockets"}
     extra = sorted(set(payload) - allowed)
@@ -149,6 +171,13 @@ def _validate_prior(payload: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
                 return {}, f"模型第 {index} 个口袋的关键残基格式不对：{residue}"
             if text not in cleaned:
                 cleaned.append(text)
+        spaced = _evenly_spaced_numbers(cleaned)
+        if spaced:
+            return {}, (
+                f"模型第 {index} 个口袋的关键残基编号等距排列（"
+                f"{'、'.join(str(value) for value in spaced)}）；"
+                "这像是按步长推断出来的，请只保留能逐条对照结构或文献的残基"
+            )
         note = raw.get("overview", "")
         if not isinstance(note, str):
             return {}, f"模型第 {index} 个口袋的 overview 不是字符串"

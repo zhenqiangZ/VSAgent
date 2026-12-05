@@ -301,9 +301,10 @@ class AgentScheduler:
             advisories.extend(checked.advisory_problems())
 
         status = str(session.status or "")
+        report_ok = built is not None and bool(getattr(built, "acceptable", False))
         if status == "cancelled":
             outcome = "cancelled"
-        elif status == "failed":
+        elif status == "failed" and not report_ok:
             outcome = "failed"
         elif problems:
             # 跑完了但报告不合格：算 partial。下游仍然可以跑——它缺的可能是
@@ -311,6 +312,10 @@ class AgentScheduler:
             outcome = "partial"
         else:
             outcome = "done"
+        if status == "failed" and report_ok:
+            # 报告已经过验收，失败只发生在收尾请求上。整段工作可以复用，
+            # 不该按「没做完」算，否则下一轮会把同样的活重派一次。
+            advisories.append("会话收尾请求失败，报告已经交付")
 
         outcomes[task_id] = Outcome(
             task_id=task_id,

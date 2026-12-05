@@ -336,8 +336,8 @@ class DispatchCampaignTool(Tool):
                 "preview_id": {
                     "type": "string",
                     "description": (
-                        "预览返回的编号。确认时带上它就按那次预览排计划；"
-                        "没带 task_patch 时从这里取"
+                        "confirm=false 返回的预览编号（pv_ 开头）。确认时带上它；"
+                        "不带编号时 confirm=true 直接按当前计划启动"
                     ),
                 },
                 "constraints": {
@@ -471,8 +471,9 @@ class DispatchCampaignTool(Tool):
             raise ToolError(f"这一轮不能派发：{blocked}")
         if not session.task_spec:
             raise ToolError(
-                "还没有任务规格，不能发起多角色执行。先把要做什么说清楚"
-                "（目标、对象、限制），再调用一次。"
+                "还没有任务规格，不能发起多角色执行。先调用 route_intent，"
+                "把 task_relation 写成 new（上一轮若只是方案，不会留下任务规格），"
+                "写清目标、对象、限制与 operations，再派发。"
             )
         try:
             spec = TaskSpec.from_dict(session.task_spec)
@@ -663,15 +664,15 @@ class DispatchCampaignTool(Tool):
         # 计划编出来了：这一步就是「排计划」。预演也算——它确实排了一遍。
         _advance_state(session, campaign_state.PLANNING)
         if not arguments.get("confirm"):
-            preview_id = ""
-            if raw_patch is not None:
-                preview_id = _store_preview(
-                    session, base_spec, raw_patch, affected=affected, tasks=tasks
-                )
-                preview += (
-                    f"\n预览编号：{preview_id}。确认时带上 preview_id，"
-                    "也可以直接 confirm=true 复用最近一次预览。"
-                )
+            # 没有补丁的预览也要留编号：模型确认时需要一个能回传的凭据，
+            # 只给「计划 task_xxx」会让它把任务编号当成预览编号。
+            preview_id = _store_preview(
+                session, base_spec, raw_patch, affected=affected, tasks=tasks
+            )
+            preview += (
+                f"\n预览编号：{preview_id}。确认时带上它；"
+                "不带编号直接 confirm=true 也会按当前计划启动。"
+            )
             return ToolResult(
                 output=preview + "\n\n这只是预览。确认之后用 confirm=true 启动。",
                 meta={
@@ -814,12 +815,15 @@ def _dispatch_outcomes(
         rows: list[dict[str, Any]] = []
         for task_id, outcome in schedule.outcomes.items():
             problems = list(outcome.problems)
+            advisories = list(outcome.advisories)
             child = children_by_task.get(task_id)
             if child is not None and child.status_note:
                 # 调度器记的是报告缺了什么，真正让子会话失败的那句在状态说明里；
                 # 两处都带上，父 agent 才知道是接口断了还是结论没写清。
-                if child.status_note not in problems:
-                    problems.append(child.status_note)
+                # 报告已交付、只是收尾失败时放提示，不混进「没做完」的原因。
+                target = advisories if outcome.status == "done" else problems
+                if child.status_note not in target:
+                    target.append(child.status_note)
             rows.append(
                 {
                     "task_id": task_id,
@@ -827,7 +831,7 @@ def _dispatch_outcomes(
                     "status": outcome.status,
                     "session_id": outcome.session_id,
                     "problems": problems,
-                    "advisories": list(outcome.advisories),
+                    "advisories": advisories,
                 }
             )
         return rows
@@ -926,6 +930,15 @@ def _campaign_result(
     evidence: list[dict] = []
     for child in children[:MAX_REPORTS]:
         status = "待开始" if child.has_pending_prompt else _status_text(child.status)
+        report = built.get(child.id)
+        if (
+            child.status == "failed"
+            and report is not None
+            and bool(getattr(report, "acceptable", False))
+        ):
+            # 报告已经过验收，失败只在收尾请求上。这里写「完成」，
+            # 明细里的「说明」仍然保留原始错误。
+            status = "完成（收尾失败）"
         lines.append(
             f"■「{child.title}」（{child.id}）"
             f"　{status} · {len(child.messages)} 条 · "
@@ -1180,9 +1193,10 @@ def _store_preview(
     affected: Iterable[str],
     tasks: list[Any],
 ) -> str:
-    """把这次预览补的 patch 暂存下来，返回预览编号。
+    """把这次预览暂存下来，返回预览编号。
 
-    只存补丁，不存整份计划：确认时按当前规格重算，规格变了就拒绝旧预览。
+    有补丁时存补丁，没有补丁时也留一条基准记录：确认要能核对规格版本，
+    不能让模型拿任务编号当预览编号猜。确认时按当前规格重算，规格变了就拒绝旧预览。
     """
     _prune_previews(session)
     preview_id = f"pv_{uuid.uuid4().hex[:8]}"
@@ -1215,6 +1229,10 @@ def _resolve_preview(
     if wanted:
         entry = cache.get(wanted)
         if entry is None:
+            if not wanted.startswith("pv_"):
+                raise ToolError(
+                    f"{wanted} 不是预览编号：预览编号以 pv_ 开头，由 confirm=false 返回。"
+                )
             raise ToolError(
                 f"预览 {wanted} 找不到或已经过期：重新用 confirm=false 预览一次。"
             )

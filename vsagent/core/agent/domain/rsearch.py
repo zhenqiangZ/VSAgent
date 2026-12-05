@@ -874,7 +874,8 @@ def _render(
     if total > len(entries):
         lines.append(
             f"（命中 {total} 条，这里只列了 {len(entries)} 条；要更全请把条件写细，"
-            "或调大 limit）"
+            "或调大 limit。要看某个靶点的全部实验结构，用 survey_structures："
+            "它一次取回全部明细并按配体分组，避免把列表里的几条当成全集）"
         )
     lines.append(
         "以上是候选清单，**不含任何归类判断**：哪些配体算真配体、哪个是结合位点，"

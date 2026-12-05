@@ -282,7 +282,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 | `confirm` | boolean | 是 | false=只预览计划（推荐）；true=真正启动并等全部结束。必填，无默认值。示例：{"confirm": false} |
 | `roles` | array[string] | 否 | 只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。计划外的角色会被拒绝，加角色用 task_patch 补子目标。不给则整份计划都派 |
 | `task_patch` | object | 否 | 补进任务规格的增量，只增不减；换目标走 modify。 |
-| `preview_id` | string | 否 | 预览返回的编号。确认时带上它就按那次预览排计划；没带 task_patch 时从这里取 |
+| `preview_id` | string | 否 | confirm=false 返回的预览编号（pv_ 开头）。确认时带上它；不带编号时 confirm=true 直接按当前计划启动 |
 | `constraints` | object | 否 | 每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），值是字符串数组。confirm=true 时必填，没有就传 {} |
 | `task` | string | 否 | 自定义任务书，只给 roles 指定的那一个角色用；不给则按子目标自动拼。同一个角色不要再写 plans.goals |
 | `plans` | object | 否 | 按角色补写的计划。键是这次要派的角色名；每格写 goals。acceptance_criteria 可留作主控核对，不下发子 agent。只影响这次投影，不写回规格 |

@@ -29,6 +29,9 @@ sys.path.insert(0, str(ROOT / "tests"))
 os.environ.setdefault("VSA_ROUTE", "off")
 os.environ.setdefault("VSA_VALIDATE", "off")
 os.environ.setdefault("VSA_SAR", "off")
+# 本机的 .vsagent/corpus.toml 可能开着语义通道。记忆工具会照它去加载真实模型，
+# 判据就依赖起本机模型与内存；关掉后语义那一路由各组的替身单独验。
+os.environ.setdefault("VSA_CORPUS_EMBED", "0")
 
 from textual import events  # noqa: E402
 from textual.widgets import Input, TextArea  # noqa: E402
@@ -3469,6 +3472,26 @@ async def check_provider(server: FakeModelServer) -> None:
     check(partial == "断在这里", "连接断开之前已经收到的增量照常产出")
     check(broken.startswith("True"), f"流中途断开抛出可以重试的错误：{broken}")
 
+    # 网关把编码标错：解压失败要单独报出来，不能伪装成连接中断或协议错误。
+    server.clear()
+    server.script(
+        Reply(
+            chunks=text_chunks("这一段读不到"),
+            content_encoding="gzip",
+            corrupt_encoding=True,
+        )
+    )
+    decoding = ""
+    try:
+        async for _ in provider.stream([{"role": "user", "content": "hi"}], tools):
+            pass
+    except ProviderError as error:
+        decoding = f"{error.retryable} {error}"
+    check(
+        decoding.startswith("True") and "响应解压失败" in decoding and "gzip" in decoding,
+        f"解压失败单独报出且可以重试：{decoding}",
+    )
+
 
 def build_loop(
     server: FakeModelServer,
@@ -4497,7 +4520,7 @@ async def check_step_limit(server: FakeModelServer) -> None:
     session = Session(id="ses_limit", title="步数上限")
     ask(session, "一直调用工具")
     server.clear()
-    for _ in range(limit):
+    for index in range(limit):
         server.script(
             Reply(
                 chunks=[
@@ -4505,9 +4528,13 @@ async def check_step_limit(server: FakeModelServer) -> None:
                         tool_calls=[
                             tool_call_delta(
                                 0,
-                                call_id="c1",
+                                call_id=f"c{index}",
                                 name="echo",
-                                arguments=json.dumps({"text": "再来"}, ensure_ascii=False),
+                                # 每步参数都不同：逐字重复的调用会被内核拦下，
+                                # 这里测的是走满步数，不是重复调用。
+                                arguments=json.dumps(
+                                    {"text": f"再来{index}"}, ensure_ascii=False
+                                ),
                             )
                         ]
                     ),
@@ -4588,7 +4615,7 @@ async def check_step_limit(server: FakeModelServer) -> None:
     session_topic = Session(id="ses_topic_full", title="主题太长")
     ask(session_topic, "一直调用工具")
     server.clear()
-    for _ in range(TOPIC_STEP_LIMIT):
+    for index in range(TOPIC_STEP_LIMIT):
         server.script(
             Reply(
                 chunks=[
@@ -4596,9 +4623,13 @@ async def check_step_limit(server: FakeModelServer) -> None:
                         tool_calls=[
                             tool_call_delta(
                                 0,
-                                call_id="c1",
+                                call_id=f"c{index}",
                                 name="echo",
-                                arguments=json.dumps({"text": "再来"}, ensure_ascii=False),
+                                # 参数每步都换：逐字重复会被当成原地打转拦下，
+                                # 这里要测的是主题预算那一条收尾路径。
+                                arguments=json.dumps(
+                                    {"text": f"再来{index}"}, ensure_ascii=False
+                                ),
                             )
                         ]
                     ),
@@ -4771,15 +4802,16 @@ async def check_wrap_up_fallbacks(server: FakeModelServer) -> None:
     session = Session(id="ses_wrap_fail", title="收尾请求失败")
     ask(session, "一直调用工具")
     server.clear()
-    for _ in range(loop.max_steps):
+    for index in range(loop.max_steps):
         server.script(
             Reply(
                 chunks=[
                     delta_chunk(
                         tool_calls=[
                             tool_call_delta(
-                                0, call_id="c1", name="echo",
-                                arguments=json.dumps({"text": "再来"}),
+                                0, call_id=f"c{index}", name="echo",
+                                # 每步参数不同：逐字重复会被内核拦下，这里要先走到步数上限。
+                                arguments=json.dumps({"text": f"再来{index}"}),
                             )
                         ]
                     ),
@@ -6611,12 +6643,22 @@ def check_focus() -> None:
 
 def check_intent_block() -> None:
     """意图摘要：字段齐全、模式标签、超长丢弃、进入 TASK 层。"""
+    from vsagent.core.agent.planning.intent_prompt import INTENT_PROMPT
     from vsagent.core.agent.planning.intent_summary import render_intent
     from vsagent.core.agent.roles.contracts import (
         AgentPlan,
         IntentSpec,
         ObjectRef,
         TaskSpec,
+    )
+
+    check(
+        "只要解释、方案或计划" in INTENT_PROMPT,
+        "只要计划不要求执行时归到 chat，不自动派发",
+    )
+    check(
+        "配体库、口袋或选择性" in INTENT_PROMPT,
+        "要开始筛选却缺关键范围时先提问",
     )
 
     intent = IntentSpec(
@@ -10034,6 +10076,39 @@ def check_complexes() -> None:
             bad = str(error)
         check(bad is not None and "没成" in bad, f"下载失败报错而不是返回空文本：{bad}")
 
+        # 只有 mmCIF 的大条目：`.pdb` 404 时改取 `.cif` 并现场转换。
+        structure_module = complexes_module.structure
+        original_cif = structure_module._cif_to_pdb
+        original_none = complexes_module.http.get_text_or_none
+        fetched: list[str] = []
+
+        def fake_pdb(url, **kwargs):
+            fetched.append(url)
+            raise complexes_module.http.NotFound("模拟 .pdb 404")
+
+        def fake_cif(url, params=None, **kwargs):
+            fetched.append(url)
+            return "data_21TP\n"
+
+        structure_module._cif_to_pdb = lambda text: "ATOM      1  CA  ALA A   1       1.0   1.0   1.0\n"
+        complexes_module.http.get_text = fake_pdb
+        complexes_module.http.get_text_or_none = fake_cif
+        try:
+            converted = complexes_module.download_entry("21TP")
+        finally:
+            complexes_module.http.get_text = fake_get_text
+            complexes_module.http.get_text_or_none = original_none
+            structure_module._cif_to_pdb = original_cif
+        check(
+            converted.startswith(structure_module.CIF_CONVERTED_PREFIX)
+            and "ATOM" in converted,
+            f"只有 mmCIF 的条目也能下载：{converted[:80]}",
+        )
+        check(
+            any(url.endswith(".cif") for url in fetched),
+            f".pdb 404 之后改取 .cif：{fetched}",
+        )
+
         # 一批下载：第 3 个失败，前两个仍入库、总数不超过 N。
         class _Entry:
             def __init__(self, pid): self.pdb_id = pid
@@ -13291,6 +13366,114 @@ async def check_registry_detail() -> None:
         check(
             not too_many.failed and "一次只看一个" in too_many.output,
             f"多个 handle 时明说只看第一个：{too_many.output}",
+        )
+
+        # 扁平 CSV 配体表：ChEMBL 产物只落一张表，没有 manifest.json。
+        flat_path = work / "chembl_actives.csv"
+        flat_path.write_text(
+            "molecule_chembl_id,molecule_pref_name,smiles\n"
+            "CHEMBL1,first,CCO\n"
+            "CHEMBL2,second,CCN\n",
+            encoding="utf-8",
+        )
+        flat = ledger.add(
+            "ligandset", path=flat_path, summary="扁平表", fingerprint="fp-flat",
+            meta={"accession": "P00533"}, link_current_receptor=False,
+        )
+        flat_page = await tool.execute(
+            {"handles": [str(flat.handle)], "detail": "members"}, context=ledger
+        )
+        check(
+            not flat_page.failed and flat_page.meta["total"] == 2
+            and "CHEMBL1" in flat_page.output and "CHEMBL2" in flat_page.output,
+            f"扁平 CSV 也能逐条列出：{flat_page.output}",
+        )
+        flat_summary = await tool.execute(
+            {"handles": [str(flat.handle)], "detail": "summary"}, context=ledger
+        )
+        check(
+            "unverified=2" in flat_summary.output,
+            f"扁平表的质量状态标为未核验：{flat_summary.output}",
+        )
+
+        # 结构全景：members 列结构，missing 单独标出。
+        survey_dir = work / "survey"
+        survey_dir.mkdir()
+        products_module.write_json_atomic(
+            survey_dir / "survey.json",
+            {
+                "format": 1,
+                "accession": "Q15858",
+                "total": 3,
+                "fetched": 2,
+                "groups": [{"code": "A1E26", "count": 1}],
+                "entries": [
+                    {
+                        "pdb_id": "21TP",
+                        "title": "开放态",
+                        "resolution": 3.0,
+                        "method": "EM",
+                        "ligands": ["A1E26"],
+                    }
+                ],
+                "apo": [],
+                "missing": ["9ZZZ"],
+            },
+        )
+        survey_entry = ledger.add(
+            "artifact", path=survey_dir, summary="结构全景", fingerprint="fp-survey",
+            meta={"kind": "survey"}, link_current_receptor=False,
+        )
+        survey_page = await tool.execute(
+            {"handles": [str(survey_entry.handle)], "detail": "members"}, context=ledger
+        )
+        check(
+            not survey_page.failed and survey_page.meta["total"] == 2
+            and "21TP" in survey_page.output and "3.00 Å" in survey_page.output
+            and "配体=A1E26" in survey_page.output
+            and "9ZZZ" in survey_page.output and "明细没取到" in survey_page.output,
+            f"结构全景逐条含缺失编号：{survey_page.output}",
+        )
+        survey_summary = await tool.execute(
+            {"handles": [str(survey_entry.handle)], "detail": "summary"}, context=ledger
+        )
+        check(
+            "结构总数=3" in survey_summary.output and "配体组=1" in survey_summary.output,
+            f"结构全景摘要给总量与分组数：{survey_summary.output}",
+        )
+
+        # 口袋先验：members 列置信度与关键残基数。
+        intel_dir = work / "pocket_intel"
+        intel_dir.mkdir()
+        products_module.write_json_atomic(
+            intel_dir / "pocket_intel.json",
+            {
+                "schema_version": 2,
+                "target": {"uniprot": "P00533"},
+                "prior": {
+                    "overview": "说明",
+                    "pockets": [
+                        {
+                            "name": "ATP",
+                            "confidence": "high",
+                            "key_residues": ["L718", "T790"],
+                            "overview": "铰链区",
+                        }
+                    ],
+                },
+            },
+        )
+        intel_entry = ledger.add(
+            "artifact", path=intel_dir, summary="口袋先验", fingerprint="fp-intel",
+            meta={"kind": "pocket_intel"}, link_current_receptor=False,
+        )
+        intel_page = await tool.execute(
+            {"handles": [str(intel_entry.handle)], "detail": "members"}, context=ledger
+        )
+        check(
+            not intel_page.failed and "置信度=high" in intel_page.output
+            and "关键残基=2" in intel_page.output,
+            f"口袋先验逐条可查：{intel_page.output}",
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -19589,6 +19772,25 @@ async def check_research_intelligence() -> None:
         )
         check(len(ledger.entries()) == before, "不合规的先验不登记")
 
+        # 关键残基按固定步长排列：像推断出来的，不能拿去定义对接盒子。
+        prior_payload = {
+            "overview": "说明",
+            "pockets": [
+                {
+                    "name": "孔道",
+                    "confidence": "high",
+                    "key_residues": ["Y362", "F366", "S370", "L374"],
+                    "overview": "说明",
+                }
+            ],
+        }
+        spaced = await pocket_tool.execute({"target": "P00533"}, context=ledger)
+        check(
+            spaced.failed and "等距" in spaced.output,
+            f"等距排列的关键残基被拒：{spaced.output[:200]}",
+        )
+        check(len(ledger.entries()) == before, "等距残基的先验不登记")
+
         # ---- 调研档案：目标层级可交，先验口袋接进交付合同 ----
         prior_pocket = {
             "name": "ATP",
@@ -24844,6 +25046,25 @@ async def check_task_context() -> None:
     fresh = resolver.resolve(intent("new"))
     check(fresh.task is None and fresh.recompile, "新任务不接旧任务、要重新编译")
 
+    promoted = resolver.resolve(intent("continue", operations=("pocket",)))
+    check(
+        promoted.relation == "new" and promoted.recompile,
+        f"没有当前任务时延续要按新任务编译：{promoted.relation}",
+    )
+    check(
+        promoted.intent.task_relation == "new",
+        f"提升后的意图也改成新任务：{promoted.intent.task_relation}",
+    )
+    check(
+        any(note.code == "relation_without_task" for note in promoted.warnings),
+        f"提升时留一条提示：{promoted.warnings}",
+    )
+    resumed = resolver.resolve(intent("resume", operations=("pocket",)))
+    check(
+        resumed.relation == "new" and resumed.intent.task_relation == "new",
+        "没有旧任务时恢复也按新任务编译",
+    )
+
     chat = resolver.resolve(intent("none", "chat"))
     check(chat.task is None and not chat.recompile, "闲聊不建任务")
 
@@ -26316,6 +26537,21 @@ async def check_route() -> None:
     check(decision.plan is not None, "计划带着角色")
     check(decision.task.status == "ready", "编译出来的任务是 ready")
 
+    promoted_intent = IntentSpec(
+        goal="取 EGFR 的全部实验结构",
+        task_relation="continue",
+        operations=("pocket",),
+        objects=(ObjectRef(type="target", label="EGFR", origin="new"),),
+        **_plan_kwargs(("pocket",)),
+    )
+    promoted_decision = await RouteAdapter(mode="shadow").wire(
+        promoted_intent, text="取 EGFR 的全部实验结构"
+    )
+    check(
+        promoted_decision.relation == "new" and promoted_decision.task is not None,
+        f"没有当前任务时延续直接编出新规格：{promoted_decision.relation}",
+    )
+
     # 3. 还没解析完就编译：先问，不产出任务。
     unclear = IntentSpec(goal="EGFR", clarification_required=("想做什么？",))
     rejected = await RouteAdapter(mode="shadow").wire(unclear, text="EGFR")
@@ -26727,6 +26963,58 @@ async def check_route() -> None:
     )
     check(modify_loop._turn_plan is None, "没有回退时不沿用旧计划")
 
+    # 执行轮没有编出规格：留下一次补路由的机会，不要直接锁住 route_intent。
+    recovery_session = Session(id="ses_route_recovery")
+    ask(recovery_session, "取 EGFR 的全部实验结构")
+    recovery_decision = RouteDecision(
+        mode="enforce",
+        relation="continue",
+        action="execute",
+        intent=intent,
+        task=None,
+    )
+    recovery_loop = make_loop(_Adapter(recovery_decision))
+    recovery_loop._apply_route_decision(
+        recovery_session, reply_message(recovery_session), recovery_decision, None
+    )
+    check(
+        recovery_loop._route_pending
+        and "任务规格没有建立" in recovery_session.route_note
+        and "task_relation" in recovery_session.route_note,
+        f"没有规格时留下补路由的机会：{recovery_session.route_note}",
+    )
+    check(
+        recovery_session.route_blocked_reason.startswith("任务规格没有建立"),
+        f"阻塞原因写进会话：{recovery_session.route_blocked_reason}",
+    )
+    for _ in range(2):
+        recovery_loop._apply_route_decision(
+            recovery_session, reply_message(recovery_session), recovery_decision, None
+        )
+    check(
+        not recovery_loop._route_pending
+        and "不能派发" in recovery_session.route_note,
+        f"补路由次数用完后停止重开：{recovery_session.route_note}",
+    )
+
+    from vsagent.core.agent.execution.spawn import DispatchCampaignTool
+
+    try:
+        await DispatchCampaignTool().execute(
+            {"confirm": True},
+            session=Session(id="ses_no_spec"),
+            spawner=object(),
+            context=SessionLedger(),
+        )
+    except ToolError as error:
+        text = str(error)
+        check(
+            "route_intent" in text and "task_relation" in text and "new" in text,
+            f"缺规格时点名下一步：{text}",
+        )
+    else:
+        raise AssertionError("没有任务规格时派发应当被拒绝")
+
     # 同一轮里参数相同的派发预览只执行一次。
     from vsagent.core.agent.tools import Tool, ToolSpec, ToolResult
 
@@ -26786,6 +27074,59 @@ async def check_route() -> None:
         preview_loop._preview_cache_key("dispatch_campaign", {"confirm": True}) == "",
         "确认执行不进入预览缓存",
     )
+
+    # 逐字重复的非预览调用：第二次直接拦下，不要把整轮步数耗在同一个动作上。
+    class _RepeatStub(Tool):
+        spec = ToolSpec(
+            name="task",
+            description="替身：记录任务状态",
+            parameters={
+                "type": "object",
+                "properties": {"goal": {"type": "string"}},
+                "required": ["goal"],
+                "additionalProperties": False,
+            },
+        )
+        calls = 0
+
+        async def run(self, arguments: dict[str, Any]) -> ToolResult:
+            type(self).calls += 1
+            return ToolResult(output=f"已更新 {type(self).calls}")
+
+    repeat_registry = ToolRegistry()
+    repeat_registry.register(_RepeatStub())
+    repeat_loop = AgentLoop(
+        EventBus(),
+        _NoProvider(),
+        repeat_registry,
+        ProviderConfig(base_url="http://127.0.0.1:1/v1", api_key="x", model="m"),
+        workspace_root=WORKSPACE_FIXTURE,
+        validator_mode="off",
+        policy=PermissionPolicy(default_ask=frozenset()),
+    )
+    repeat_session = Session(id="ses_repeat_guard")
+    repeat_message = repeat_session.add_message(
+        Message(role="assistant", session_id=repeat_session.id)
+    )
+
+    def repeat_part(goal: str) -> Part:
+        return repeat_message.add_part(
+            Part(type=PartType.TOOL, tool_name="task", tool_input={"goal": goal})
+        )
+
+    first_repeat = repeat_part("继续")
+    second_repeat = repeat_part("继续")
+    third_repeat = repeat_part("换一个目标")
+    await repeat_loop._execute_tool_once(repeat_session, repeat_message, first_repeat)
+    await repeat_loop._execute_tool_once(repeat_session, repeat_message, second_repeat)
+    check(_RepeatStub.calls == 1, f"逐字重复的调用不再执行：{_RepeatStub.calls}")
+    check(
+        second_repeat.tool_status is ToolStatus.FAILED
+        and "完全相同" in (second_repeat.tool_output or ""),
+        f"重复调用被明确拦下：{second_repeat.tool_output}",
+    )
+    await repeat_loop._execute_tool_once(repeat_session, repeat_message, third_repeat)
+    check(_RepeatStub.calls == 2, f"换了参数就照常执行：{_RepeatStub.calls}")
 
     # 关掉：连块都不发，免得每轮多一条什么也没发生的记录。
     off_session = Session(id="ses_route_off")
@@ -29464,6 +29805,50 @@ async def check_scheduler() -> None:
     check("t_struct" not in result.unfinished(), "partial 不算没来得及跑")
     check(result.partial() == ["t_struct"], f"partial 单列：{result.partial()}")
 
+    # --- 报告已验收、会话在收尾请求上失败：算完成并留一条建议 ---
+    class _FailedWithReportHost(_Host):
+        def _fill(self, child: Session) -> None:
+            super()._fill(child)
+            # 已有报告要过得了验收，收尾失败这一档才有意义。
+            child.messages[-1].add_part(
+                Part(
+                    type=PartType.TEXT,
+                    text=(
+                        "结论：已核对 4HJO 的口袋分布与已知配体，登记了两个可复用的产物，"
+                        "后续可以直接用于筛选步骤。"
+                    ),
+                )
+            )
+
+        async def wait(self, ids: list[str], timeout: float = 20.0) -> list[str]:
+            self.batches.append(list(ids))
+            out: list[str] = []
+            for child in self.children:
+                if child.id not in ids:
+                    continue
+                child.status = "failed"
+                child.last_exit_reason = "error"
+                self._fill(child)
+                out.append(child.id)
+            return out
+
+    host = _FailedWithReportHost()
+    scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
+    salvaged = await scheduler.run(parent, [task("t_salvage", "pocket")])
+    outcome = salvaged.outcomes["t_salvage"]
+    check(
+        outcome.status == "done",
+        f"报告已交付时收尾失败不算没做完：{outcome}",
+    )
+    check(
+        any("收尾请求失败" in item for item in outcome.advisories),
+        f"收尾失败单独留在建议里：{outcome.advisories}",
+    )
+    check(
+        not outcome.problems,
+        f"已交付的报告不混进问题清单：{outcome.problems}",
+    )
+
     # --- 合同验收：只进建议，不改任务状态 ---
     class _AcceptEntry:
         kind = "ligandset"
@@ -30175,6 +30560,22 @@ async def check_campaign_dispatch() -> None:
         check("这次会派 2 个角色" in preview.output, f"预演列出角色数：{preview.output}")
         check("口袋" in preview.output and "调研" in preview.output, "预演列出角色名")
         check("只是预览" in preview.output, "预演要说明还没启动")
+        preview_id = str(preview.meta.get("preview_id") or "")
+        check(
+            preview_id.startswith("pv_") and preview_id in preview.output,
+            f"没有补丁的预演也要给可回传的预览编号：{preview.meta}",
+        )
+        try:
+            await tool.execute(
+                {"confirm": True, "constraints": {}, "preview_id": "task_camp"},
+                session=root,
+                spawner=host,
+            )
+        except ToolError as error:
+            check("不是预览编号" in str(error), f"任务编号不能当预览编号：{error}")
+        else:
+            raise AssertionError("用任务编号确认时应当被拒")
+        check(not [c for c in host.children_of(root.id) if c.task_id], "拒绝之后不建子会话")
         # 整场时限：给了就写进预览，别让用户以为它会一直等（P-83）。
         timed_preview = await tool.execute(
             {"confirm": False, "timeout": 5}, session=root, spawner=host

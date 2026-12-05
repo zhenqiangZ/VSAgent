@@ -515,6 +515,11 @@ class AgentLoop:
         # 同一轮里重复的预览调用：参数完全一样时直接复用上一次结果，
         # 避免模型在路由受阻时反复预览同一份计划。
         self._tool_call_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+        # 上一次成功的调用。逐字重复的下一步不会再拿到新结果；实测模型会在
+        # 路由受阻时连续十几次调用同一个 task，把整轮预算耗完。
+        self._last_successful_call = ""
+        # 这一轮最近一次工具失败的说明，给重复调用的拦截文案用。
+        self._last_tool_failure = ""
         # 校验器模式：off / shadow / enforce。由应用层按环境变量取值。
         self.validator_mode = validator_mode
         # 搜索增强推理：off / shadow / enforce。默认按环境变量取。
@@ -856,6 +861,8 @@ class AgentLoop:
         self._turn_task = None
         self._turn_hint = None
         self._tool_call_cache.clear()
+        self._last_successful_call = ""
+        self._last_tool_failure = ""
         # 每轮先退回「主 agent 可以自己干」：只有路由真的给出计划才置位。路由关上
         # 或解析失败时保持 False，否则新加的这一层会把旧路径一起锁死。
         await self._prepare_route(session, message)
@@ -1306,6 +1313,25 @@ class AgentLoop:
                 decision.plan,
                 mode=decision.mode,
             )
+        if decision.action == "execute" and decision.task is None:
+            session.pending_intent = None
+            self._turn_plan = None
+            self._turn_task = None
+            blocker = "任务规格没有建立：上一轮没有留下可延续的任务"
+            if self._route_attempts < ROUTE_INTENT_ATTEMPTS:
+                self._route_attempts += 1
+                self._route_pending = True
+                if self._route_runtime is not None:
+                    self._route_runtime.active = True
+                session.route_blocked_reason = blocker
+                session.route_note = (
+                    f"{blocker}。请把 task_relation 写成 new，再调用一次 "
+                    "route_intent；不要反复更新 task。"
+                )
+                return session.route_note
+            session.route_blocked_reason = blocker
+            session.route_note = f"{blocker}，这一轮不能派发；先向用户说明原因。"
+            return session.route_note
         session.pending_intent = None
         self._turn_plan = decision.plan
         self._turn_task = decision.task
@@ -1334,9 +1360,13 @@ class AgentLoop:
                 self._route_runtime.active = False
             if enforce:
                 session.route_blocked_reason = error
-                session.route_note = "这一轮路由明确拒绝，不要派发，先向用户说明原因。"
+                session.route_note = (
+                    f"这一轮路由明确拒绝：{error}。不要派发，先向用户说明原因。"
+                )
             else:
-                session.route_note = "这一轮意图校验未通过，仅记录；直接回答用户。"
+                session.route_note = (
+                    f"这一轮意图校验未通过：{error}。仅记录，直接回答用户。"
+                )
             return session.route_note
 
         self._route_attempts += 1
@@ -1349,7 +1379,8 @@ class AgentLoop:
                 self._route_runtime.active = True
             session.route_blocked_reason = error
             session.route_note = (
-                f"修改子目标或输入后再调用 route_intent；还可以重试 {left} 次。"
+                f"{error}。修改子目标或输入后再调用 route_intent；"
+                f"还可以重试 {left} 次。"
             )
             return session.route_note
 
@@ -1364,7 +1395,9 @@ class AgentLoop:
         if self._route_runtime is not None:
             self._route_runtime.active = False
         session.route_blocked_reason = error
-        session.route_note = "这次意图无法编译，先向用户说明原因，不要派发。"
+        session.route_note = (
+            f"这次意图无法编译：{error}。先向用户说明原因，不要派发。"
+        )
         return session.route_note
 
     def _fallback_to_current(
@@ -1399,7 +1432,8 @@ class AgentLoop:
         self._turn_task = current
         session.route_blocked_reason = ""
         session.route_note = (
-            "这次意图无法编译，沿用当前任务；不要再调用 route_intent，按现有计划继续。"
+            f"这次意图无法编译（{error}），沿用当前任务；"
+            "不要再调用 route_intent，按现有计划继续。"
         )
         if self.turn_record is not None:
             self.turn_record.task_id = current.task_id
@@ -3355,6 +3389,15 @@ class AgentLoop:
             return ""
         return f"{name}:{body}"
 
+    @staticmethod
+    def _tool_call_key(name: str, arguments: dict[str, Any]) -> str:
+        """一次调用的身份：工具名加规范化后的参数，用来拦逐字重复。"""
+        try:
+            body = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return ""
+        return f"{name}:{body}"
+
     async def _execute_tool(
         self,
         session: Session,
@@ -3368,6 +3411,10 @@ class AgentLoop:
             await self._execute_tool_once(session, message, part, explicit)
         finally:
             self._record_tool_outcome(part, before)
+            if part.tool_status is ToolStatus.FAILED:
+                self._last_tool_failure = " ".join(
+                    (part.tool_output or "").split()
+                )[:400]
 
     async def _execute_tool_once(
         self,
@@ -3435,6 +3482,29 @@ class AgentLoop:
             )
             part.tool_meta = dict(meta)
             self.bus.publish("part.update", {"session_id": session.id, "message_id": message.id, "part_id": part.id})
+            return
+        call_key = self._tool_call_key(tool.spec.name, part.tool_input)
+        # 只拦有副作用的工具：只读查询逐字重复时交给空转计数处理，
+        # 那里会先收束再停下，不会误伤「反复查同一处」。
+        if (
+            call_key
+            and tool.spec.name not in READ_ONLY_TOOLS
+            and call_key == self._last_successful_call
+        ):
+            note = (
+                f"最近一次失败：{self._last_tool_failure}\n"
+                if self._last_tool_failure
+                else ""
+            )
+            self._fail_tool(
+                message,
+                part,
+                "这一步与上一次成功的调用完全相同（工具与参数逐字一致），"
+                "再执行一次结果不会变化，已跳过。\n"
+                + note
+                + "不要重复同一次调用：要改就改参数，或者换一个工具推进。",
+                FailureKind.ARGUMENT,
+            )
             return
         report = await self._run_hooks(PRE_TOOL_USE, tool.spec.name, part.tool_input)
         if report.blocked:
@@ -3584,6 +3654,8 @@ class AgentLoop:
         # 界面与网页端也能直接取数字，不必去正则解析中文输出。
         part.tool_meta = dict(result.meta or {})
         part.tool_status = ToolStatus.FAILED if result.failed else ToolStatus.COMPLETED
+        if call_key:
+            self._last_successful_call = "" if result.failed else call_key
         if cache_key and not result.failed:
             self._tool_call_cache[cache_key] = (
                 result.output,

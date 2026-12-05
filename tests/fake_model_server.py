@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import json
 import threading
 import time
@@ -25,6 +26,11 @@ class Reply:
     disconnect_after: int | None = None
     body: str = ""
     delay: float = 0.0
+    content_encoding: str = ""
+    """声明响应编码。留空按原样发送；填 gzip 时按声明压缩。"""
+
+    corrupt_encoding: bool = False
+    """声明了编码却不压缩，用来模拟网关把编码标错的解压失败。"""
 
 
 def delta_chunk(
@@ -166,6 +172,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Transfer-Encoding", "chunked")
         self.send_header("Connection", "close")
+        if reply.content_encoding:
+            self.send_header("Content-Encoding", reply.content_encoding)
         self.end_headers()
         for index, chunk in enumerate(reply.chunks):
             if reply.disconnect_after is not None and index >= reply.disconnect_after:
@@ -174,15 +182,27 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if reply.delay:
                 time.sleep(reply.delay)
-            self._write_block(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self._write_block(
+                f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"),
+                encoding=reply.content_encoding,
+                corrupt=reply.corrupt_encoding,
+            )
         if reply.disconnect_after is None:
-            self._write_block(b"data: [DONE]\n\n")
+            self._write_block(
+                b"data: [DONE]\n\n",
+                encoding=reply.content_encoding,
+                corrupt=reply.corrupt_encoding,
+            )
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
         self.close_connection = True
 
-    def _write_block(self, payload: bytes) -> None:
-        """按分块传输的格式写出一块。"""
+    def _write_block(
+        self, payload: bytes, *, encoding: str = "", corrupt: bool = False
+    ) -> None:
+        """按分块传输的格式写出一块；声明了 gzip 就真的压缩。"""
+        if encoding == "gzip" and not corrupt:
+            payload = gzip.compress(payload)
         self.wfile.write(f"{len(payload):x}\r\n".encode("ascii"))
         self.wfile.write(payload + b"\r\n")
         self.wfile.flush()

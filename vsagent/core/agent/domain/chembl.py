@@ -98,6 +98,15 @@ MOLECULE_URL = f"{BASE_URL}/molecule"
 MECHANISM_URL = f"{BASE_URL}/mechanism.json"
 DRUG_INDICATION_URL = f"{BASE_URL}/drug_indication.json"
 
+ASSAY_TYPE_LABELS = {
+    "B": "生化结合",
+    "F": "细胞功能",
+    "A": "ADME",
+    "T": "毒性",
+    "P": "理化",
+    "U": "未分类",
+}
+
 TIMEOUT = 60.0
 
 PAGE_SIZE = 1000
@@ -1399,9 +1408,14 @@ def _render_digest(
     kinds = ", ".join(
         f"{name} {count}" for name, count in _take_n(_count_by(molecules, "standard_type"), 4)
     )
+    assays = ", ".join(
+        f"{ASSAY_TYPE_LABELS.get(str(name), str(name))} {count}"
+        for name, count in _take_n(_count_by(molecules, "assay_type"), 4)
+    )
     scores = sorted({int(item["confidence_score"]) for item in molecules})
     low = scores[0] if scores else 0
-    lines.append(f"  测定类型：{kinds}；置信度均不低于 {low}（靶点归属为直接测定）")
+    lines.append(f"  测定类型：{kinds}；实验体系：{assays}")
+    lines.append(f"  置信度均不低于 {low}（靶点归属为直接测定）")
 
     named = [item for item in molecules if item["molecule_pref_name"]]
     if named:

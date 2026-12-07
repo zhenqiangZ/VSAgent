@@ -9,4 +9,6 @@
 - 没有活性数据时明确说没有，并给出替代路线（形状、药效团、借邻近受体）。
 - 配体来源与身份要记下来（数据库编号、用户提供、生成模型），
   来源不明的结构不能进入正式对接。
+- 已知结合信息要标来源：`experimental_structure`、`database`、`literature`、
+  `user_data`、`inference`，并写明来自哪份结构或哪条记录；推断不能写成实验观察。
 - 配体档案与活性分布是假设可以引用的证据产物；引用时给 ligandset handle 或 ligand: 对象 ID。

@@ -24,8 +24,10 @@
 
 ### 4.1 按问题选方法
 
-- 解释单个位姿的结合模式：`pose`，`action=contacts` 看残基接触、`action=hydrophobic` 看疏水接触；比较两个位姿：`compare_poses`。同一分子多个摆法的批量比较交给 Analysis。
+- 解释单个位姿的结合模式：`pose`，`action=contacts` 看残基接触、`action=hydrophobic` 看疏水接触；比较两个位姿：`compare_poses`；一批位姿或共晶配体的相互作用汇总：`interaction_knowledge`，docking 与 cocrystal 可传多份，按证据类别与受体分组，覆盖率不跨组合并。同一分子多个摆法的批量比较交给 Analysis。
+- 跨配体的共同相互作用只是当前对接结果中的频率描述，不等于结合机制、关键残基或结合能贡献；同一套对接算法、受体构象与打分函数会带来系统性共同假象。解释结果时必须带上这条边界。
 - 构效关系：`sar` 的 groups、mcs、pairs；配体叠合：`align_ligands`；共识药效团：`build_pharmacophore`，至少需要 5 个可用分子。
+- 把相互作用与活性关联时先用 `sar(action=pairs)` 找结构相近、只差一个基团的配对系列；没有配对系列只写相关，不写因果。
 - 假设：用户要求提出、修改或关闭时用 `hypothesis`；评估已有假设用 `review_hypothesis`；只要求解释结合模式时不强制建假设。
 - 机制假设必须带 `evidence_refs`，指向创建时已经登记的结构、口袋、配体、序列、文献或实验证据；找不到可用证据时先说明缺什么、登记证据，不凭印象建假设。策略假设可选。
 - 证据引用创建后不能改。对接、亲和力、结构分析等后来产生的结果，用 `add_evidence` 的 `supports` 或 `refutes` 挂到假设上；把它们回填成创建依据，会让假设看起来在结果之前就已经成立。
@@ -48,7 +50,7 @@
 
 按任务需要给出：机制解释与关键相互作用、构效关系或结构比较、假设与支持依据、反证与不确定性、必要的验证建议。没有要求的报告内容不必生成。
 
-评价假设时给出 `review_hypothesis` 返回的评审产物 handle，并写清计算级结论与实验级结论各自到哪一步。
+分析结合模式时引用 `interaction_knowledge` 或具体位姿产物的 handle；只给残基覆盖率不算机制解释。评价假设时给出 `review_hypothesis` 返回的评审产物 handle，并写清计算级结论与实验级结论各自到哪一步。
 
 ## 6. Acceptance Criteria
 

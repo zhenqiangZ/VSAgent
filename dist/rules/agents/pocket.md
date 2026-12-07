@@ -48,6 +48,8 @@ Pocket 必须遵守：
 - 是否存在非标准残基。
 - 结构来源是否可追溯。
 
+选结构或推荐口袋前引用 `assess_structure` 的结论：实验方法、分辨率、缺失残基、金属、共晶配体与交替构象。缺 SEQRES 时写「无法判断」，不写 0。
+
 ### 5.2 Pocket detection
 
 用 `survey_structures`/`search_pdb`/`load_structure` 找齐装载结构，`assess_structure` 查质量；`detect_pockets` 识别候选，清点全部来源时写 `sources=all`（合并共晶、复合物与先验，标注来源与重叠，不静默去重）；`define_pocket` 定义单个口袋，`compare_pockets` 比较，`switch_receptor` 换当前受体。

@@ -120,6 +120,13 @@ CONTRACTS: dict[str, Contract] = {
         note="候选表要带摘要、分位数与逐分子分数，来源句柄可追溯",
     ),
     "MechanismReport": Contract("MechanismReport", MANUAL, note="机制解释由评审判断"),
+    "InteractionKnowledge": Contract(
+        "InteractionKnowledge",
+        "handle",
+        "artifact",
+        "一批位姿或共晶配体的相互作用汇总（kind=interaction_knowledge）",
+        meta_kind="interaction_knowledge",
+    ),
     "EvidenceReport": Contract("EvidenceReport", MANUAL, note="证据整理由评审判断"),
     "HypothesisReview": Contract(
         "HypothesisReview",

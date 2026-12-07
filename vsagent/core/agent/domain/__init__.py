@@ -53,7 +53,7 @@
 | `pocket_intel.py` | 靶点口袋情报：模型先验与口袋表、`pocket_intel` 产物（1 个工具） |
 | `pocketcmp.py` | `compare_pockets` 一个入口：mode=anti 同家族两个受体逐残基比差异、mode=similar 按口袋窗口的局部序列相似性找可借配体的邻近受体（1 个工具） |
 | `survey.py` | 全部实验结构的全景 `survey_structures`：按配体分组、每组套数与最佳分辨率，产物进页面。**常驻** |
-| `analysis.py` | 候选表合成（平均秩、分档与并列组）、`pose` 一个入口（action=contacts / alternatives / coverage / hydrophobic）、效率体检（LE/LELP/LLE）、重对接验证、两个位姿逐原子比较；5 个工具 |
+| `analysis.py` | 候选表合成（平均秩、分档与并列组）、`pose` 一个入口（action=contacts / alternatives / coverage / hydrophobic）、效率体检（LE/LELP/LLE）、重对接验证、两个位姿逐原子比较、整批相互作用汇总（`interaction_knowledge`）；6 个工具 |
 | `interactions.py` | 位姿的相互作用：接触 / 几何氢键 / 冲突 + PLIP 指纹，整理成 Mol* 能画的三维端点（不登记工具，`pose(action=contacts)` 与 `write_run` 共用） |
 | `screen.py` | 不看靶点的通道：`screen` 一个入口，action=rank 用 2D 指纹或 3D 形状排序，action=pick 按位姿去重与骨架配额挑一批交给实验（1 个工具） |
 | `admet.py` | 类药性规则层：ESOL / Veber / BBB / CYP 警示（1 个工具） |

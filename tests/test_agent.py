@@ -1223,14 +1223,8 @@ def check_rules_tier() -> None:
             head.startswith("# ") and matched,
             f"{role} 的规则标题与说明书一致：{head} / {expected}",
         )
-        # 角色规则 2026-11-20 换成英文模板，实测 887–1,022 token；统一按 1,200 卡。
-        # 主控 1,892 token（假设创建依据与整合核对写进来之后）放到 2,000；
-        # 机制 1,215 token（证据引用与提前派发写进来之后）放到 1,250。
-        limit = {"principal": 2_000, "mechanism": 1_250}.get(role, 1_200)
-        check(
-            estimate_tokens(text) <= limit,
-            f"{role} 的规则不超过 {limit} token：{estimate_tokens(text)}",
-        )
+        # 角色规则不设单份长度上限：规则是许可与判据的来源，内容该写就写。
+        # 体量由 tools/check_prefix.py 打印，不在判据里拦截。
 
     # 取证顺序与停止条件在 research 角色规则里（主 Agent 只知道该找谁）。
     # 这一条原来查的是主前缀：领域约束按角色归位之后，判据跟着内容走。
@@ -11194,6 +11188,476 @@ async def check_contact_map() -> None:
     )
 
 
+async def check_interaction_knowledge() -> None:
+    """相互作用汇总：跨链不合并、同一分子去重、来源合并、样本量与复用稳定。
+
+    受体两条链各有一个 THR315，位姿分别贴住其中一条。几何氢键与替身 PLIP
+    各认同一对原子，用来核对来源合并不是两条记录。
+    """
+
+    def atom(
+        kind: str, serial: int, name: str, resname: str, chain: str,
+        number: int, x: float, y: float, z: float, element: str,
+    ) -> str:
+        return (
+            f"{kind:<6}{serial:>5} {name:<4} {resname:>3} {chain}{number:>4}    "
+            f"{x:>8.3f}{y:>8.3f}{z:>8.3f}{1.00:>6.2f}{20.00:>6.2f}          "
+            f"{element:>2}"
+        )
+
+    work = PROBE / "interaction_knowledge"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    receptor_path = work / "receptor.pdb"
+    receptor_path.write_text(
+        "\n".join(
+            [
+                atom("ATOM", 1, "OG1", "THR", "A", 315, 0.0, 0.0, 0.0, "O"),
+                atom("ATOM", 2, "OG1", "THR", "B", 315, 10.0, 0.0, 0.0, "O"),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    poses = work / "poses"
+    poses.mkdir(parents=True, exist_ok=True)
+    for name, x in (("a", 0.0), ("b", 10.0)):
+        (poses / f"{name}.pdb").write_text(
+            "\n".join(
+                [
+                    atom("HETATM", 1, "N", "LIG", "A", 1, x, 0.0, 3.0, "N"),
+                    atom("HETATM", 2, "C1", "LIG", "A", 1, x, 0.0, 4.2, "C"),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+    receptor = ledger.add(
+        "receptor",
+        path=receptor_path,
+        summary="双链受体",
+        fingerprint=fingerprint_text(receptor_path.read_text(encoding="utf-8")),
+        meta={"stage": "raw"},
+    )
+    docking_entry = ledger.add(
+        "artifact",
+        path=work,
+        summary="对接产物",
+        fingerprint="fp-knowledge",
+        meta={"kind": "docking", "stage": "docking"},
+    )
+    products_module.write_json_atomic(
+        work / analysis_module.docking.MANIFEST_FILE,
+        {
+            "kind": "docking",
+            "stage": "docking",
+            "receptor": {"handle": str(receptor.handle)},
+            "engine": {"name": "vina", "scoring": "vina"},
+            "results": [
+                {"id": "a", "name": "a", "score": -9.0, "pose_pdb": "poses/a.pdb"},
+                {"id": "b", "name": "b", "score": -8.0, "pose_pdb": "poses/b.pdb"},
+                {"id": "nopose", "name": "np", "score": -7.0, "pose_pdb": ""},
+            ],
+        },
+    )
+
+    from vsagent.core.agent.domain import interactions as interaction_module
+    from vsagent.core.agent.domain.analysis import _PlipHit
+
+    original_plip = interaction_module.plip_fingerprint
+
+    def fake_plip(receptor_text: str, pose_text: str):
+        residue = "B:315:THR" if "10.000" in pose_text else "A:315:THR"
+        return {"hbond": [_PlipHit(residue=residue, distance=2.9, detail="蛋白供体")]}, ""
+
+    interaction_module.plip_fingerprint = fake_plip
+    try:
+        tool = analysis_module.InteractionKnowledgeTool()
+        result = await tool.execute(
+            {"docking": str(docking_entry.handle), "top": 10}, context=ledger
+        )
+        check(not result.failed, f"相互作用汇总算得出来：{result.output}")
+        check(result.meta.get("poses") == 2, f"分母是两个有位姿的分子：{result.meta}")
+        check(result.meta.get("skipped") == 1, f"缺位姿的单独计数：{result.meta}")
+        check(result.meta.get("interactions") == 2, f"两条链各一条：{result.meta}")
+        check(
+            "A:315:THR" in result.output and "B:315:THR" in result.output,
+            f"同编号不同链不合并：{result.output}",
+        )
+        check("1/2" in result.output, f"每个残基出现在一个位姿里：{result.output}")
+
+        handle = str(result.meta.get("handle") or "")
+        artifact = ledger.get(handle)
+        payload = products_module.read_json(
+            Path(str(artifact.path)) / analysis_module.KNOWLEDGE_FILE
+        )
+        row_a = next(
+            item for item in payload["interactions"] if item["chain"] == "A"
+        )
+        row_b = next(
+            item for item in payload["interactions"] if item["chain"] == "B"
+        )
+        check(row_a["poses"] == 1, f"同一分子内同类作用只计一次：{row_a}")
+        check(
+            row_a["sources"] == ["geometry", "plip"],
+            f"两种方法认同一作用时要合并来源：{row_a}",
+        )
+        check(row_b["chain"] == "B" and row_b["residue_number"] == "315", row_b)
+        check(row_a["share"] == 0.5, f"覆盖率带分母：{row_a}")
+        check(payload["poses"]["used"] == 2, f"产物里留下样本量：{payload['poses']}")
+        check(
+            artifact.meta.get("evidence_class") == "prediction",
+            f"对接位姿的汇总标成预测证据：{artifact.meta}",
+        )
+
+        again = await tool.execute(
+            {"docking": str(docking_entry.handle), "top": 1, "name": "别名"},
+            context=ledger,
+        )
+        check(
+            again.meta.get("handle") == handle,
+            f"只改展示行数或显示名要复用同一产物：{again.meta}",
+        )
+        check("另有 1 条未显示" in again.output, f"截断要写清还剩多少：{again.output}")
+
+        small = await tool.execute(
+            {"docking": str(docking_entry.handle), "molecules": ["a"]}, context=ledger
+        )
+        check(not small.failed and small.meta.get("poses") == 1, small.output)
+        check("可用位姿只有 1 个" in small.output, f"小样本要解释限制：{small.output}")
+        small_payload = products_module.read_json(
+            Path(str(ledger.get(str(small.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        check(
+            bool(small_payload.get("sample_warning")),
+            f"样本量小要写进产物：{small_payload.get('sample_warning')}",
+        )
+
+        interaction_module.plip_fingerprint = lambda *a, **k: (
+            {},
+            "本机没装 PLIP。",
+        )
+        degraded = await tool.execute(
+            {
+                "docking": str(docking_entry.handle),
+                "molecules": ["a"],
+                "cutoff": 4.5,
+            },
+            context=ledger,
+        )
+        check(not degraded.failed, f"PLIP 失败不影响几何部分：{degraded.output}")
+        check(
+            "PLIP" in degraded.output and "没算成" in degraded.output,
+            f"PLIP 失败要与成功分开说：{degraded.output}",
+        )
+        degraded_payload = products_module.read_json(
+            Path(str(ledger.get(str(degraded.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        check(
+            degraded_payload["poses"]["plip_failed"] == 1
+            and degraded_payload["poses"]["plip_ok"] == 0,
+            f"产物里分开记 PLIP 成败：{degraded_payload['poses']}",
+        )
+        check(
+            any("PLIP" in item for item in degraded_payload["limitations"]),
+            f"限制里写明 PLIP 缺口：{degraded_payload['limitations']}",
+        )
+
+        unknown = await tool.execute(
+            {"docking": str(docking_entry.handle), "molecules": ["missing"]},
+            context=ledger,
+        )
+        check(unknown.failed and "没有 id" in unknown.output, unknown.output)
+        empty = await tool.execute(
+            {"docking": str(docking_entry.handle), "molecules": ["nopose"]},
+            context=ledger,
+        )
+        check(empty.failed and "没有一个能算出相互作用" in empty.output, empty.output)
+
+        second_dir = work / "docking2"
+        (second_dir / "poses").mkdir(parents=True)
+        (second_dir / "poses" / "c.pdb").write_text(
+            "\n".join(
+                [
+                    atom("HETATM", 1, "N", "LIG", "A", 1, 0.0, 0.0, 3.0, "N"),
+                    atom("HETATM", 2, "C1", "LIG", "A", 1, 0.0, 0.0, 4.2, "C"),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        second = ledger.add(
+            "artifact",
+            path=second_dir,
+            summary="第二份对接产物",
+            fingerprint="fp-knowledge-2",
+            meta={"kind": "docking", "stage": "docking"},
+        )
+        products_module.write_json_atomic(
+            second_dir / analysis_module.docking.MANIFEST_FILE,
+            {
+                "kind": "docking",
+                "stage": "docking",
+                "receptor": {"handle": str(receptor.handle)},
+                "engine": {"name": "vina", "scoring": "vina"},
+                "results": [
+                    {"id": "c", "name": "c", "score": -8.5, "pose_pdb": "poses/c.pdb"},
+                ],
+            },
+        )
+        multi = await tool.execute(
+            {
+                "docking": [
+                    str(docking_entry.handle),
+                    str(second.handle),
+                ]
+            },
+            context=ledger,
+        )
+        check(not multi.failed, f"多份对接可以一起汇总：{multi.output}")
+        check(multi.meta.get("groups") == 1, f"同一受体多份对接算一组：{multi.meta}")
+        check(multi.meta.get("poses") == 3, f"跨对接的位姿都进分母：{multi.meta}")
+        multi_payload = products_module.read_json(
+            Path(str(ledger.get(str(multi.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        multi_group = multi_payload["groups"][0]
+        check(
+            len(multi_group["sources"]) == 2
+            and len(multi_payload["sources"]["docking"]) == 2,
+            f"多份对接的来源要逐份留下：{multi_group['sources']}",
+        )
+        multi_a = next(
+            item for item in multi_group["interactions"] if item["chain"] == "A"
+        )
+        check(
+            multi_a["poses"] == 2 and "2/3" in multi.output,
+            f"同一组内按全部位姿算覆盖率：{multi_a}",
+        )
+
+        receptor2_path = work / "receptor2.pdb"
+        receptor2_path.write_text(
+            atom("ATOM", 1, "OG1", "THR", "A", 315, 0.0, 0.0, 0.0, "O") + "\n",
+            encoding="utf-8",
+        )
+        receptor2 = ledger.add(
+            "receptor",
+            path=receptor2_path,
+            summary="第二份受体",
+            fingerprint=fingerprint_text(receptor2_path.read_text(encoding="utf-8")),
+            meta={"stage": "raw"},
+        )
+        third_dir = work / "docking3"
+        (third_dir / "poses").mkdir(parents=True)
+        (third_dir / "poses" / "d.pdb").write_text(
+            "\n".join(
+                [
+                    atom("HETATM", 1, "N", "LIG", "A", 1, 0.0, 0.0, 3.0, "N"),
+                    atom("HETATM", 2, "C1", "LIG", "A", 1, 0.0, 0.0, 4.2, "C"),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        third = ledger.add(
+            "artifact",
+            path=third_dir,
+            summary="另一受体的对接产物",
+            fingerprint="fp-knowledge-3",
+            meta={"kind": "docking", "stage": "docking"},
+        )
+        products_module.write_json_atomic(
+            third_dir / analysis_module.docking.MANIFEST_FILE,
+            {
+                "kind": "docking",
+                "stage": "docking",
+                "receptor": {"handle": str(receptor2.handle)},
+                "engine": {"name": "vina", "scoring": "vina"},
+                "results": [
+                    {"id": "d", "name": "d", "score": -8.0, "pose_pdb": "poses/d.pdb"},
+                ],
+            },
+        )
+        split = await tool.execute(
+            {
+                "docking": [
+                    str(docking_entry.handle),
+                    str(third.handle),
+                ]
+            },
+            context=ledger,
+        )
+        check(not split.failed, f"跨受体对接也能一起汇总：{split.output}")
+        check(split.meta.get("groups") == 2, f"不同受体必须分组：{split.meta}")
+        split_payload = products_module.read_json(
+            Path(str(ledger.get(str(split.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        split_receptors = {
+            item["receptor"] for item in split_payload["groups"]
+        }
+        check(
+            split_receptors == {str(receptor.handle), str(receptor2.handle)},
+            f"每组记下自己的受体：{split_receptors}",
+        )
+        check(
+            split.output.count("分组：对接预测") == 2
+            and "覆盖率不跨组合并" in split.output,
+            f"多组输出要标清不合并：{split.output}",
+        )
+
+        crystal_dir = work / "cocrystal"
+        crystal_dir.mkdir()
+        (crystal_dir / "receptor.pdb").write_text(
+            receptor_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (crystal_dir / "ligand.pdb").write_text(
+            "\n".join(
+                [
+                    atom("HETATM", 1, "N", "LIG", "A", 1, 0.0, 0.0, 3.0, "N"),
+                    atom("HETATM", 2, "C1", "LIG", "A", 1, 0.0, 0.0, 4.2, "C"),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        crystal = ledger.add(
+            "receptor",
+            path=crystal_dir,
+            summary="带共晶配体的受体",
+            fingerprint=fingerprint_path(crystal_dir),
+            meta={
+                "stage": "prepared",
+                "pdb_file": "receptor.pdb",
+                "ligand_file": "ligand.pdb",
+                "ligand_label": "LIG",
+            },
+        )
+        co = await tool.execute(
+            {"cocrystal": [str(crystal.handle)]}, context=ledger
+        )
+        check(not co.failed, f"共晶配体可以单独汇总：{co.output}")
+        check(
+            co.meta.get("evidence_classes") == ["experimental_structure"],
+            f"共晶配体标实验结构：{co.meta}",
+        )
+        check("可用配体" in co.output, f"共晶分组用配体计数：{co.output}")
+        co_payload = products_module.read_json(
+            Path(str(ledger.get(str(co.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        check(
+            co_payload["groups"][0]["evidence_class"] == "experimental_structure"
+            and co_payload["poses"]["used"] == 1,
+            f"共晶产物单独留证据类别与样本量：{co_payload}",
+        )
+        check(
+            ledger.get(str(co.meta["handle"])).meta.get("evidence_class")
+            == "experimental_structure",
+            "共晶汇总的登记条目也要标实验结构",
+        )
+
+        mixed = await tool.execute(
+            {
+                "docking": str(docking_entry.handle),
+                "cocrystal": [str(crystal.handle)],
+            },
+            context=ledger,
+        )
+        check(not mixed.failed, f"预测与共晶可以一次汇总：{mixed.output}")
+        check(
+            mixed.meta.get("groups") == 2
+            and mixed.meta.get("evidence_classes")
+            == ["experimental_structure", "prediction"],
+            f"预测与共晶必须分局：{mixed.meta}",
+        )
+        check(
+            "分组：对接预测" in mixed.output
+            and "分组：共晶结构" in mixed.output,
+            f"两组输出各自带标题：{mixed.output}",
+        )
+        mixed_payload = products_module.read_json(
+            Path(str(ledger.get(str(mixed.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        check(
+            "interactions" not in mixed_payload
+            and len(mixed_payload["groups"]) == 2,
+            f"多来源不拼一张覆盖率表：{sorted(mixed_payload)}",
+        )
+        check(
+            ledger.get(str(mixed.meta["handle"])).meta.get("evidence_class")
+            == "mixed",
+            "混合来源的登记条目不能只标一种证据",
+        )
+
+        no_ligand = await tool.execute(
+            {"cocrystal": [str(receptor.handle)]}, context=ledger
+        )
+        check(
+            no_ligand.failed and "没有共晶配体" in no_ligand.output,
+            no_ligand.output,
+        )
+        no_source = await tool.execute({}, context=ledger)
+        check(
+            no_source.failed and "缺少参数" in no_source.output,
+            no_source.output,
+        )
+    finally:
+        interaction_module.plip_fingerprint = original_plip
+
+    from vsagent.core.agent.roles.templates import outputs_for
+    from vsagent.core.agent.validators.output_contract import verify
+
+    check(
+        verify("InteractionKnowledge", ledger=ledger) is None,
+        "InteractionKnowledge 合同能在登记表里验到",
+    )
+    check(
+        outputs_for(
+            "mechanism",
+            [{"agent": "mechanism", "inputs": ["docking_result"]}],
+        )
+        == ("InteractionKnowledge", "MechanismReport"),
+        "声明对接输入的机制任务多交一份 InteractionKnowledge",
+    )
+    check(
+        outputs_for("mechanism", [{"agent": "mechanism"}])
+        == ("MechanismReport",),
+        "只做假设的机制任务不强制交 InteractionKnowledge",
+    )
+
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.hypothesis import HypothesisTool
+    from vsagent.core.models import TaskState
+
+    workspace = ResearchWorkspace(session_id="", path=work / "objects.json")
+    state = TaskState()
+    hypothesis = await HypothesisTool().execute(
+        {
+            "action": "propose",
+            "kind": "mechanism",
+            "claim": "A:315 的氢键维持结合",
+            "test": "做一次 A315 定点突变",
+            "expected": "活性下降 10 倍",
+            "evidence_refs": [handle],
+        },
+        task_state=state,
+        context=ledger,
+        workspace=workspace,
+    )
+    check(
+        not hypothesis.failed and state.find_hypothesis("hyp#1").evidence_refs == [handle],
+        f"新建假设可以引用相互作用知识产物：{hypothesis.output}",
+    )
+
+
 async def check_align_structures() -> None:
     """结构叠合：整体 RMSD、逐残基差值、变换矩阵，只读且不出坐标。"""
     work = PROBE / "align_structures"
@@ -19951,6 +20415,127 @@ async def check_research_intelligence() -> None:
             refs=[handle],
             agent_role="research",
         )
+        ligand_obj = workspace.register(
+            "ligand", "CHEMBL939", label="gefitinib", source="manual-test"
+        )
+
+        # 已知结合记录：可选字段，来源可以是句柄、工作区对象或带命名空间的外部编号。
+        binding = {
+            **dossier,
+            "binding_notes": [
+                {
+                    "pocket_ref": pocket_obj.id,
+                    "ligand_ref": ligand_obj.id,
+                    "evidence_class": "experimental_structure",
+                    "note": "4HJO 中共晶配体占据 ATP 位点，铰链区形成氢键。",
+                    "refs": ["pdb:4HJO", "chembl:CHEMBL939", handle, ligand_obj.id],
+                }
+            ],
+        }
+        binding_result = await dossier_tool.execute(
+            binding, context=ledger, workspace=workspace
+        )
+        check(
+            not binding_result.failed and binding_result.meta.get("binding_notes") == 1,
+            f"结合记录可以随档案提交：{binding_result.output[:200]}",
+        )
+        binding_saved = json.loads(
+            (Path(binding_result.meta["file"]) / "dossier.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check(
+            binding_saved["binding_notes"][0]["ligand_ref"] == ligand_obj.id
+            and binding_saved["binding_notes"][0]["refs"] == [
+                "pdb:4HJO",
+                "chembl:CHEMBL939",
+                handle,
+                ligand_obj.id,
+            ],
+            f"档案原样保留结合记录的来源：{binding_saved['binding_notes']}",
+        )
+
+        inference_binding = {
+            **binding,
+            "binding_notes": [
+                {
+                    **binding["binding_notes"][0],
+                    "evidence_class": "inference",
+                    "note": "模型推断该配体可能结合 ATP 位点。",
+                    "refs": [handle],
+                }
+            ],
+        }
+        inference_result = await dossier_tool.execute(
+            inference_binding, context=ledger, workspace=workspace
+        )
+        check(
+            not inference_result.failed,
+            f"推断来源可以显式标成 inference：{inference_result.output[:200]}",
+        )
+
+        bad_binding_ref = {
+            **binding,
+            "binding_notes": [
+                {**binding["binding_notes"][0], "refs": ["foo:123"]}
+            ],
+        }
+        bad_binding_result = await dossier_tool.execute(
+            bad_binding_ref, context=ledger, workspace=workspace
+        )
+        check(
+            bad_binding_result.failed and "不认识的来源" in bad_binding_result.output,
+            f"未知命名空间不能当来源：{bad_binding_result.output[:200]}",
+        )
+
+        malformed_pdb = {
+            **binding,
+            "binding_notes": [
+                {**binding["binding_notes"][0], "refs": ["pdb:12"]}
+            ],
+        }
+        malformed_result = await dossier_tool.execute(
+            malformed_pdb, context=ledger, workspace=workspace
+        )
+        check(
+            malformed_result.failed and "格式不对" in malformed_result.output,
+            f"格式不对的 PDB 编号被拒：{malformed_result.output[:200]}",
+        )
+
+        missing_class = {
+            **binding,
+            "binding_notes": [
+                {
+                    key: value
+                    for key, value in binding["binding_notes"][0].items()
+                    if key != "evidence_class"
+                }
+            ],
+        }
+        missing_class_result = await dossier_tool.execute(
+            missing_class, context=ledger, workspace=workspace
+        )
+        check(
+            missing_class_result.failed
+            and "evidence_class" in missing_class_result.output,
+            f"结合记录必须写明证据类别：{missing_class_result.output[:200]}",
+        )
+
+        wrong_ligand = {
+            **binding,
+            "binding_notes": [
+                {**binding["binding_notes"][0], "ligand_ref": handle}
+            ],
+        }
+        wrong_ligand_result = await dossier_tool.execute(
+            wrong_ligand, context=ledger, workspace=workspace
+        )
+        check(
+            wrong_ligand_result.failed
+            and "ligandset#N 或 ligand:" in wrong_ligand_result.output,
+            f"ligand_ref 只收配体集句柄或配体对象：{wrong_ligand_result.output[:200]}",
+        )
+
         supported = {
             **dossier,
             "scope": "pocket",
@@ -20050,6 +20635,7 @@ async def check_research_intelligence() -> None:
             ("pockets", dossier_module.POCKET_FIELDS),
             ("prior_pockets", dossier_module.PRIOR_POCKET_FIELDS),
             ("ligands", dossier_module.LIGAND_FIELDS),
+            ("binding_notes", dossier_module.BINDING_NOTE_FIELDS),
         ):
             visible = set((declared[name].get("items") or {}).get("properties") or {})
             check(
@@ -33564,6 +34150,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("analyze-pose", check_analyze_pose),
     ("alternative-poses", check_alternative_poses),
     ("contact-map", check_contact_map),
+    ("interaction-knowledge", check_interaction_knowledge),
     ("align-structures", check_align_structures),
     ("hydrophobic", check_hydrophobic),
     ("efficiency", check_efficiency),

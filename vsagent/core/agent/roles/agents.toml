@@ -60,7 +60,8 @@ tools = ["rank_candidates", "pose", "efficiency_profile", "predict_admet",
 [agents.mechanism]
 core = "worker_ro"
 tools = ["hypothesis", "review_hypothesis", "pose", "compare_poses",
-         "sar", "build_pharmacophore", "align_ligands", "record_assay"]
+         "interaction_knowledge", "sar", "build_pharmacophore",
+         "align_ligands", "record_assay"]
 
 [agents.visualization]
 core = "worker_ro"

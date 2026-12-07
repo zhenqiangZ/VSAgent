@@ -212,6 +212,8 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     }),
     # 整批的接触频次：这一批是不是都挤在同一个亚口袋。只读，不登记。
     ("pose", {"action": "coverage", "docking": "{artifact:docking}", "top": 10}),
+    # 整批的相互作用汇总：哪些残基以什么方式反复参与，登记成 interaction_knowledge 产物。
+    ("interaction_knowledge", {"docking": "{artifact:docking}", "top": 10}),
     # 整批的效率体检：每颗重原子换来多少分、有没有靠亲脂性堆出来的「大而油」。
     ("efficiency_profile", {"docking": "{artifact:docking}", "top": 5}),
     # 参考活性集：导一份带 pChEMBL 的 CSV（第三个收路径的动作），按活性下限筛一遍。

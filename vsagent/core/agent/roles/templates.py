@@ -109,7 +109,8 @@ def outputs_for(
 
     模板保留 PocketAtlas、两份亲和力产物与两份调研档案作为旧规格的认领依据；
     新编译的任务按子目标阶段收窄：训练只交模型，预测只交预测表，调研只有检索
-    配体时才多交 LigandDossier。
+    配体时才多交 LigandDossier。机制子目标声明对接输入时多交一份
+    InteractionKnowledge，只做假设或文献解释的机制任务不受影响。
     """
     template = template_for(role)
     if role == "affinity":
@@ -144,6 +145,16 @@ def outputs_for(
         if RESEARCH_LIGAND_STAGE in stages:
             return template.required_outputs
         return ("ResearchDossier",)
+    if role == "mechanism":
+        for row in subgoals:
+            if str(row.get("agent") or "") != role:
+                continue
+            inputs = row.get("inputs") or ()
+            if isinstance(inputs, str):
+                inputs = (inputs,)
+            if "docking_result" in {str(item) for item in inputs}:
+                return ("InteractionKnowledge", "MechanismReport")
+        return template.required_outputs
     if role != "pocket":
         return template.required_outputs
     if "PocketAtlas" in set(declared):

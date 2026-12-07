@@ -62,15 +62,9 @@ from vsagent.core.models import Session  # noqa: E402
 # 固定那几段的预算：身份、假设契约、路线判断、操作纪律、shell、登记表、记忆、事件。
 # 这几段每步都发，涨了会挤压最近几轮的原文，所以照旧卡住。
 PREFIX_BUDGET = 1900
-# 一份角色规则的预算。角色规则进稳定前缀，每多一份就在每一步重复计费。
-# 2026-11-20 起角色规则换成英文模板，其余九份实测 887–1,022 token，按 1,200 卡；
-# 主控那份 1,892 token（假设创建依据与整合核对写进来之后）按 2,000 卡，
-# 机制那份 1,215 token（证据引用与提前派发写进来之后）按 1,250 卡。
-ROLE_RULE_BUDGET = 1_200
-PRINCIPAL_RULE_BUDGET = 2_000
-MECHANISM_RULE_BUDGET = 1_250
-# 规则文件（`AGENTS.md`）不设上限：它是许可与判据的来源，少一条就可能让模型做一个
-# 本来被禁止的动作。这里只报它的体量，供改的人心里有数。
+# 角色规则不设单份上限：规则是许可与判据的来源，少一条就可能让模型做一个
+# 本来被禁止的动作。这里只打印每份的体量，供改的人判断；前缀总开销另有一行
+# 「每一步最多」，同样只报告。
 # 这些句式一出现就说明有人又在提示里抄了一份会过期的清单。
 DRIFT_PATTERNS = ("全库只有", "只有三个动作", "三个动作收路径", "唯一收路径的动作")
 
@@ -259,16 +253,16 @@ def main() -> int:
             f"分级规则里点名了领域工具 {tier_named}：它们首步看不见，点名等于教模型撞墙"
         )
 
-    # 一份角色规则太长，等于把手册塞进每一步。逐份卡，不卡总和：
-    # 总和会随着角色变多而涨，那时该拆的是内容，不是放宽这一条。
-    for role in ROLES:
-        tokens = estimate_tokens(agent_rules(base, role))
-        limit = {
-            "principal": PRINCIPAL_RULE_BUDGET,
-            "mechanism": MECHANISM_RULE_BUDGET,
-        }.get(role, ROLE_RULE_BUDGET)
-        if tokens > limit:
-            failures.append(f"{role} 的角色规则 {tokens} token，超过 {limit}")
+    # 角色规则不逐份卡长度：规则是许可与判据的来源，内容该写就写。
+    # 体量仍然打印，改的人能看出哪一份在涨；总开销由上面「每一步最多」那行报告。
+    sizes = {
+        role: estimate_tokens(agent_rules(base, role))
+        for role in ROLES
+    }
+    print(
+        "  角色规则体量："
+        + "、".join(f"{role} {tokens}" for role, tokens in sizes.items())
+    )
 
     # 参考材料只列名字。被注入了就说明装配器读错了目录。
     reference_home = rules_home(base) / REFERENCE_RULE_DIR

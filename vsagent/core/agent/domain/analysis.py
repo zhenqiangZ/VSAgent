@@ -27,9 +27,10 @@ import io
 import math
 import statistics
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from vsagent.core.agent.state.ledger import (
     ArtifactHandle,
@@ -37,8 +38,10 @@ from vsagent.core.agent.state.ledger import (
     ReceptorHandle,
     SessionLedger,
     expect_handle,
+    fingerprint_parts,
     fingerprint_path,
 )
+from vsagent.core.paths import config_home
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
 from . import affinity, docking, export, pdbtext, products, screen
 
@@ -49,10 +52,12 @@ __all__ = [
     "CandidateRow",
     "ContactMapTool",
     "EfficiencyProfileTool",
+    "InteractionKnowledgeTool",
     "PickControlsTool",
     "RankCandidatesTool",
     "candidates_dir",
     "domain_tools",
+    "knowledge_dir",
     "read_candidates",
 ]
 
@@ -2309,6 +2314,806 @@ class ContactMapTool(Tool):
 
 
 # ---------------------------------------------------------------------------
+# 相互作用知识：一批位姿里哪些残基以什么方式反复参与
+# ---------------------------------------------------------------------------
+KNOWLEDGE_FILE = "knowledge.json"
+KNOWLEDGE_SCHEMA_VERSION = 2
+KNOWLEDGE_ALGORITHM_VERSION = 2
+KNOWLEDGE_PREDICTION = "prediction"
+KNOWLEDGE_COCRYSTAL = "experimental_structure"
+KNOWLEDGE_SHARED = 0.6
+KNOWLEDGE_RECURRENT = 0.3
+KNOWLEDGE_SMALL_SAMPLE = 5
+
+
+def knowledge_dir() -> Path:
+    """相互作用知识产物目录。判据里替换它，避免写到真实用户目录。"""
+    return config_home() / "interaction_knowledge"
+
+
+def _interaction_identity(
+    item: dict[str, Any],
+) -> tuple[tuple[str, str, str, str, str], dict[str, str]] | None:
+    """一条相互作用记录的身份：链、残基号、插入码、残基名与作用类型。
+
+    链与编号必须一起进键：不同链可以有同一个编号，只按编号合并会把两个
+    残基的证据算到同一条上。`a` 是 `interactions.compute` 已经整理好的字段，
+    这里不重新解析残基标签。
+    """
+    a = item.get("a") or {}
+    chain = str(a.get("auth_asym_id") or "").strip()
+    number = str(a.get("auth_seq_id") or "").strip()
+    resname = str(a.get("auth_comp_id") or item.get("resname") or "").strip()
+    label = str(item.get("residue") or "").strip()
+    if not chain:
+        head = label.split(":", 1)[0] if ":" in label else ""
+        chain = "" if head == "·" else head
+    if not number or not resname:
+        return None
+    kind = str(item.get("kind") or "").strip()
+    if not kind:
+        return None
+    insertion = str(a.get("pdbx_PDB_ins_code") or "").strip()
+    key = (chain, number, insertion, resname, kind)
+    return key, {
+        "chain": chain,
+        "residue_number": number,
+        "insertion_code": insertion,
+        "resname": resname,
+        "label": label or f"{chain or '·'}:{number}:{resname}",
+        "kind": kind,
+    }
+
+
+def _knowledge_rows(
+    poses: Sequence[tuple[str, Sequence[dict[str, Any]]]],
+    used: int,
+) -> list[dict[str, Any]]:
+    """按身份聚合，分母是成功解析的位姿数。
+
+    同一分子内同一作用只算一次：PLIP 与几何各给一条时，`poses` 不能加两次，
+    来源另存成集合。
+    """
+    buckets: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    for molecule, records in poses:
+        seen: set[tuple[str, str, str, str, str]] = set()
+        for item in records:
+            parsed = _interaction_identity(item)
+            if parsed is None:
+                continue
+            key, info = parsed
+            bucket = buckets.get(key)
+            if bucket is None:
+                bucket = {
+                    **info,
+                    "molecules": set(),
+                    "sources": set(),
+                    "nearest_distance": math.inf,
+                }
+                buckets[key] = bucket
+            sources = item.get("sources") or [item.get("source")]
+            bucket["sources"].update(str(source) for source in sources if source)
+            distance = _number(item.get("distance"))
+            if distance is not None:
+                bucket["nearest_distance"] = min(bucket["nearest_distance"], distance)
+            if key not in seen:
+                bucket["molecules"].add(molecule)
+                seen.add(key)
+
+    rows: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        count = len(bucket["molecules"])
+        share = count / used if used else 0.0
+        if share >= KNOWLEDGE_SHARED:
+            tier = "shared"
+        elif share >= KNOWLEDGE_RECURRENT:
+            tier = "recurrent"
+        else:
+            tier = "individual"
+        nearest = bucket["nearest_distance"]
+        rows.append(
+            {
+                "chain": bucket["chain"],
+                "residue_number": bucket["residue_number"],
+                "insertion_code": bucket["insertion_code"],
+                "resname": bucket["resname"],
+                "label": bucket["label"],
+                "kind": bucket["kind"],
+                "poses": count,
+                "share": round(share, 4),
+                "sources": sorted(bucket["sources"]),
+                "nearest_distance": (
+                    None if nearest == math.inf else round(float(nearest), 2)
+                ),
+                "prevalence_class": tier,
+            }
+        )
+    rows.sort(
+        key=lambda item: (
+            -int(item["poses"]),
+            item["nearest_distance"] if item["nearest_distance"] is not None else math.inf,
+            str(item["label"]),
+            str(item["kind"]),
+        )
+    )
+    return rows
+
+
+def _knowledge_text(
+    rows: Sequence[dict[str, Any]],
+    *,
+    used: int,
+    skipped: int,
+    plip_ok: int,
+    plip_failed: int,
+    plip_reasons: Sequence[str],
+    top: int,
+    sample_warning: str,
+    kind_labels: dict[str, str],
+    evidence_class: str,
+    heading: str = "",
+) -> str:
+    unit = "配体" if evidence_class == KNOWLEDGE_COCRYSTAL else "位姿"
+    lines: list[str] = []
+    if heading:
+        lines.append(heading)
+    if sample_warning:
+        lines.append(f"说明：{sample_warning}")
+    if rows:
+        leader = rows[0]
+        label = kind_labels.get(str(leader["kind"]), str(leader["kind"]))
+        percent = float(leader["share"]) * 100
+        lines.append(
+            f"结论：{used} 个可用{unit}里，{leader['label']} 的 {label} "
+            f"出现 {leader['poses']}/{used} 次（{percent:.0f}%）。"
+        )
+    else:
+        lines.append(f"结论：{used} 个可用{unit}里没有识别到相互作用。")
+    if evidence_class == KNOWLEDGE_COCRYSTAL:
+        lines.append(
+            "口径：每份共晶结构取产物里记录的配体；分母是成功解析的配体数；"
+            "同一配体同类作用只计一次；来源 geometry 与 plip 合并，不重复计数。"
+        )
+    else:
+        lines.append(
+            "口径：每个分子取对接产物里记录的一条位姿；分母是成功解析的位姿数；"
+            "同一分子内同类作用只计一次；来源 geometry 与 plip 合并，不重复计数。"
+        )
+    if skipped:
+        lines.append(f"跳过 {skipped} 条缺{unit}的分子（不计入分母）。")
+    if plip_failed:
+        lines.append(
+            f"PLIP：{plip_ok} 个{unit}算成，{plip_failed} 个没算成。"
+            + (f"首个原因：{plip_reasons[0]}" if plip_reasons else "")
+        )
+    elif used:
+        lines.append(f"PLIP：{plip_ok} 个{unit}都算成。")
+
+    if rows:
+        lines.append("残基              作用          出现      最近距离   来源")
+        for item in rows[:top]:
+            label = kind_labels.get(str(item["kind"]), str(item["kind"]))
+            nearest = item["nearest_distance"]
+            distance = f"{float(nearest):6.2f} Å" if nearest is not None else "  未知"
+            sources = "+".join(item["sources"]) or "未知"
+            lines.append(
+                f"  {str(item['label']):<16}{label:<12}"
+                f"{item['poses']:>3}/{used:<5}{distance}   {sources}"
+            )
+        if len(rows) > top:
+            lines.append(f"  ……另有 {len(rows) - top} 条未显示（调大 top 再看）")
+    if plip_failed:
+        lines.append(
+            f"边界：PLIP 没算成的{unit}上，盐桥、π 堆积、疏水、卤键、水桥与金属配位可能缺失；"
+            "几何氢键仍然计算。"
+        )
+    if evidence_class == KNOWLEDGE_COCRYSTAL:
+        lines.append(
+            "边界：共晶结构里的相互作用是实验观察，但只覆盖这些结构里的配体；"
+            "不等于对所有配体的机制或结合能贡献。"
+        )
+    else:
+        lines.append(
+            "边界：共同相互作用只是当前对接结果中的频率描述，"
+            "不等于结合机制、关键残基或结合能贡献；"
+            "因果判断需要共晶结构、活性数据或突变实验。"
+        )
+    return "\n".join(lines)
+
+
+def _knowledge_handles(
+    raw: Any, label: str
+) -> tuple[list[str], ToolResult | None]:
+    if raw is None:
+        return [], None
+    if isinstance(raw, str):
+        text = raw.strip()
+        return ([text] if text else []), None
+    if not isinstance(raw, (list, tuple)):
+        return [], ToolResult(
+            output=f"{label} 要写成 handle 或 handle 数组。", failed=True
+        )
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return [], ToolResult(
+                output=f"{label} 里每一项都要是非空 handle。", failed=True
+            )
+        out.append(item.strip())
+    return out, None
+
+
+def _knowledge_molecules(raw: Any) -> tuple[list[str] | None, ToolResult | None]:
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        return None, ToolResult(
+            output="molecules 要写成 id 的数组，不能是一段字符串。", failed=True
+        )
+    if not isinstance(raw, (list, tuple)):
+        return None, ToolResult(output="molecules 要写成 id 的数组。", failed=True)
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return None, ToolResult(
+                output="molecules 里每一项都要是非空 id。", failed=True
+            )
+        text = item.strip()
+        if text not in out:
+            out.append(text)
+    return out, None
+
+
+def _knowledge_group(
+    groups: dict[tuple[str, str], dict[str, Any]],
+    evidence_class: str,
+    receptor: str,
+) -> dict[str, Any]:
+    key = (evidence_class, receptor)
+    group = groups.get(key)
+    if group is None:
+        group = {
+            "evidence_class": evidence_class,
+            "receptor": receptor,
+            "sources": [],
+            "source_fingerprints": [],
+            "ligand_labels": [],
+            "poses": [],
+            "requested": 0,
+            "skipped": 0,
+            "plip_ok": 0,
+            "plip_failed": 0,
+            "plip_reasons": [],
+        }
+        groups[key] = group
+    return group
+
+
+def _knowledge_heading(group: Mapping[str, Any]) -> str:
+    label = "共晶结构" if group["evidence_class"] == KNOWLEDGE_COCRYSTAL else "对接预测"
+    return f"分组：{label} · {group['receptor']}"
+
+
+class InteractionKnowledgeTool(Tool):
+    """把一批位姿或共晶配体的相互作用按残基与作用类型汇总成可复用的产物。"""
+
+    spec = ToolSpec(
+        name="interaction_knowledge",
+        description=(
+            "这一批位姿或共晶配体里，哪些残基以什么方式反复参与？\n"
+            "输入：docking 填一份或多份对接产物；cocrystal 填带 ligand.pdb 的受体；"
+            "molecules 只筛对接 id；cutoff 是接触判据；top 控制文本行数。\n"
+            "输出：按证据类别与受体分组的残基覆盖率、来源（geometry / plip）与最近距离；"
+            "登记为 interaction_knowledge 产物并返回 handle。\n"
+            "边界：对接位姿标 prediction，共晶配体标 experimental_structure，两组不合并覆盖率；"
+            "每个分子只取一条记录位姿；共同相互作用不等于结合机制或结合能贡献。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "docking": {
+                    "type": ["string", "array"],
+                    "items": {"type": "string"},
+                    "description": "一份或多份对接产物 handle；与 cocrystal 至少给一个",
+                },
+                "cocrystal": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "带共晶配体的受体 handle；从产物里的 ligand.pdb 提取相互作用",
+                },
+                "molecules": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "只汇总这些对接分子 id；省略时汇总全部结果",
+                },
+                "cutoff": {
+                    "type": "number",
+                    "description": (
+                        f"接触判据（埃），默认 {CONTACT_CUTOFF:g}，"
+                        f"范围 {MIN_CONTACT_CUTOFF:g}–{MAX_CONTACT_CUTOFF:g}"
+                    ),
+                },
+                "top": {
+                    "type": "integer",
+                    "description": (
+                        f"文本最多列几条，默认 {DEFAULT_CONTACT_MAP_ROWS}，"
+                        f"上限 {MAX_CONTACT_MAP_ROWS}"
+                    ),
+                },
+                "name": {
+                    "type": "string",
+                    "description": "可选显示名，不影响产物复用",
+                },
+            },
+            "required": [],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "docking"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：interaction_knowledge 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+
+        try:
+            cutoff = _number_argument(
+                arguments, "cutoff", CONTACT_CUTOFF, MIN_CONTACT_CUTOFF, MAX_CONTACT_CUTOFF
+            )
+            top = _int_argument(
+                arguments, "top", DEFAULT_CONTACT_MAP_ROWS, 1, MAX_CONTACT_MAP_ROWS
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        raw_docking = arguments.get("docking")
+        dockings, failure = _knowledge_handles(raw_docking, "docking")
+        if failure is not None:
+            return failure
+        cocrystals, failure = _knowledge_handles(arguments.get("cocrystal"), "cocrystal")
+        if failure is not None:
+            return failure
+        dockings = list(dict.fromkeys(dockings))
+        cocrystals = list(dict.fromkeys(cocrystals))
+        if not dockings and not cocrystals:
+            return ToolResult(
+                output=(
+                    "缺少参数 docking 或 cocrystal。"
+                    "先 registry 看清有哪份对接产物或带配体的受体。"
+                ),
+                failed=True,
+            )
+
+        selected_molecules, failure = _knowledge_molecules(arguments.get("molecules"))
+        if failure is not None:
+            return failure
+
+        from . import interactions as interaction_module
+
+        groups: dict[tuple[str, str], dict[str, Any]] = {}
+        receptors: dict[str, dict[str, str]] = {}
+        docking_records: list[dict[str, str]] = []
+        cocrystal_records: list[dict[str, str]] = []
+        available: dict[str, list[str]] = {}
+        requested_by_handle: dict[str, list[str]] = {}
+
+        def remember_receptor(entry: Any) -> None:
+            handle = str(entry.handle)
+            if handle not in receptors:
+                receptors[handle] = {
+                    "handle": handle,
+                    "fingerprint": str(entry.fingerprint or ""),
+                }
+
+        for handle in dockings:
+            entry, failure = _docking_entry(
+                ledger, {"docking": handle}, tool_name="interaction_knowledge"
+            )
+            if failure is not None:
+                return failure
+            try:
+                manifest = _read_manifest(entry, docking.MANIFEST_FILE)
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+            receptor, failure = _receptor_of(ledger, entry, manifest)
+            if failure is not None:
+                return failure
+            remember_receptor(receptor.entry)
+
+            results = manifest.get("results") or []
+            by_id = {str(item.get("id") or ""): item for item in results}
+            available[str(entry.handle)] = list(by_id)
+            if not by_id:
+                return ToolResult(
+                    output=f"{entry.handle} 里没有可汇总的分子。", failed=True
+                )
+            if selected_molecules is None:
+                ids = list(by_id)
+            else:
+                ids = [item for item in selected_molecules if item in by_id]
+            requested_by_handle[str(entry.handle)] = ids
+            if not ids:
+                continue
+
+            docking_records.append(
+                {
+                    "handle": str(entry.handle),
+                    "fingerprint": str(entry.fingerprint or ""),
+                }
+            )
+            group = _knowledge_group(
+                groups, KNOWLEDGE_PREDICTION, str(receptor.entry.handle)
+            )
+            group["sources"].append(str(entry.handle))
+            group["source_fingerprints"].append(str(entry.fingerprint or ""))
+            group["requested"] += len(ids)
+            for molecule in ids:
+                record = by_id[molecule]
+                relative = str(record.get("pose_pdb") or "").strip()
+                if not relative:
+                    group["skipped"] += 1
+                    continue
+                pose_path = Path(str(entry.path)) / relative
+                try:
+                    pose_text = pose_path.read_text(encoding="utf-8")
+                    document = pdbtext.parse(pose_text)
+                except (OSError, pdbtext.PdbEditError):
+                    group["skipped"] += 1
+                    continue
+                if not any(pdbtext.is_heavy(atom) for atom in document.atoms):
+                    group["skipped"] += 1
+                    continue
+                result = interaction_module.compute(
+                    receptor.text,
+                    pose_text,
+                    cutoff=cutoff,
+                    want_hbond=True,
+                    want_plip=True,
+                )
+                group["poses"].append(
+                    (f"{entry.handle}:{molecule}", result.interactions)
+                )
+                if result.plip_reason:
+                    group["plip_failed"] += 1
+                    if result.plip_reason not in group["plip_reasons"]:
+                        group["plip_reasons"].append(result.plip_reason)
+                else:
+                    group["plip_ok"] += 1
+
+        if selected_molecules is not None:
+            found = {
+                molecule
+                for ids in requested_by_handle.values()
+                for molecule in ids
+            }
+            missing = [item for item in selected_molecules if item not in found]
+            if missing:
+                shown: list[str] = []
+                for ids in available.values():
+                    for item in ids:
+                        if item not in shown:
+                            shown.append(item)
+                listing = (
+                    "、".join(shown[:MAX_IDS_SHOWN])
+                    if shown
+                    else "（这些产物里一条结果都没有）"
+                )
+                label = "、".join(dockings)
+                return ToolResult(
+                    output=(
+                        f"{label} 里没有 id 为 {'、'.join(missing)} 的分子。"
+                        f"可用的 id：{listing}"
+                        + ("……" if len(shown) > MAX_IDS_SHOWN else "")
+                    ),
+                    failed=True,
+                )
+
+        for handle in cocrystals:
+            try:
+                entry = ledger.get(handle)
+                expect_handle(entry, ReceptorHandle, "cocrystal")
+            except Exception as error:
+                return ToolResult(output=str(error), failed=True)
+            coordinate = export._receptor_coordinate(entry)
+            if coordinate is None:
+                return ToolResult(
+                    output=f"{entry.handle} 找不到坐标文件（准备产物不完整？）",
+                    failed=True,
+                )
+            meta = entry.meta or {}
+            ligand_relative = str(meta.get("ligand_file") or "").strip()
+            if not ligand_relative:
+                return ToolResult(
+                    output=(
+                        f"{entry.handle} 没有共晶配体。"
+                        "先准备一份保留共晶配体的受体，再用它的 handle。"
+                    ),
+                    failed=True,
+                )
+            ligand_path = Path(str(entry.path)) / ligand_relative
+            try:
+                ligand_text = ligand_path.read_text(encoding="utf-8")
+                ligand_document = pdbtext.parse(ligand_text)
+                receptor_text = coordinate.read_text(encoding="utf-8")
+            except (OSError, pdbtext.PdbEditError) as error:
+                return ToolResult(
+                    output=f"读 {entry.handle} 的坐标或配体失败：{error}", failed=True
+                )
+            if not any(pdbtext.is_heavy(atom) for atom in ligand_document.atoms):
+                return ToolResult(
+                    output=f"{entry.handle} 的共晶配体里没有重原子。", failed=True
+                )
+
+            remember_receptor(entry)
+            cocrystal_records.append(
+                {
+                    "handle": str(entry.handle),
+                    "fingerprint": str(entry.fingerprint or ""),
+                }
+            )
+            group = _knowledge_group(
+                groups, KNOWLEDGE_COCRYSTAL, str(entry.handle)
+            )
+            group["sources"].append(str(entry.handle))
+            group["source_fingerprints"].append(str(entry.fingerprint or ""))
+            label = str(meta.get("ligand_label") or ligand_relative)
+            if label not in group["ligand_labels"]:
+                group["ligand_labels"].append(label)
+            group["requested"] += 1
+            result = interaction_module.compute(
+                receptor_text,
+                ligand_text,
+                cutoff=cutoff,
+                want_hbond=True,
+                want_plip=True,
+            )
+            group["poses"].append((f"{entry.handle}:{label}", result.interactions))
+            if result.plip_reason:
+                group["plip_failed"] += 1
+                if result.plip_reason not in group["plip_reasons"]:
+                    group["plip_reasons"].append(result.plip_reason)
+            else:
+                group["plip_ok"] += 1
+
+        if not groups:
+            return ToolResult(
+                output="没有可汇总的来源（分子筛选后没有剩下任何位姿）。",
+                failed=True,
+            )
+        for group in groups.values():
+            if group["poses"]:
+                continue
+            cocrystal = group["evidence_class"] == KNOWLEDGE_COCRYSTAL
+            unit = "配体" if cocrystal else "位姿"
+            detail = (
+                "全部缺配体或配体里没有重原子"
+                if cocrystal
+                else "全部缺位姿文件或位姿里没有重原子"
+            )
+            sources = "、".join(group["sources"])
+            return ToolResult(
+                output=(
+                    f"{sources} 里没有一个能算出相互作用的{unit}（共 "
+                    f"{group['requested']} 条，{detail}）。"
+                ),
+                failed=True,
+            )
+
+        kind_labels = {
+            str(mol_kind): str(label)
+            for mol_kind, label in interaction_module.MOL_KIND.values()
+        }
+        group_payloads: list[dict[str, Any]] = []
+        for _, group in sorted(groups.items()):
+            used = len(group["poses"])
+            rows = _knowledge_rows(group["poses"], used)
+            unit = "配体" if group["evidence_class"] == KNOWLEDGE_COCRYSTAL else "位姿"
+            sample_warning = ""
+            if used < KNOWLEDGE_SMALL_SAMPLE:
+                sample_warning = (
+                    f"可用{unit}只有 {used} 个（少于 {KNOWLEDGE_SMALL_SAMPLE}），"
+                    "覆盖率只能当方向参考。"
+                )
+            limitations: list[str] = []
+            if group["plip_failed"]:
+                limitations.append(
+                    f"PLIP 有 {group['plip_failed']} 个{unit}没算成："
+                    "盐桥、π 堆积、疏水、卤键、水桥与金属配位可能缺失；"
+                    "几何氢键仍然计算。"
+                )
+            if group["evidence_class"] == KNOWLEDGE_COCRYSTAL:
+                limitations.append(
+                    "共晶结构里的相互作用是实验观察，但只覆盖这些结构里的配体；"
+                    "不等于对所有配体的机制或结合能贡献。"
+                )
+            else:
+                limitations.append(
+                    "共同相互作用只是当前对接结果中的频率描述，"
+                    "不等于结合机制、关键残基或结合能贡献；"
+                    "因果判断需要共晶结构、活性数据或突变实验。"
+                )
+            source_pairs = sorted(
+                zip(group["sources"], group["source_fingerprints"])
+            )
+            group_payloads.append(
+                {
+                    "evidence_class": group["evidence_class"],
+                    "receptor": group["receptor"],
+                    "sources": [source for source, _ in source_pairs],
+                    "sources_detail": [
+                        {"handle": source, "fingerprint": fingerprint}
+                        for source, fingerprint in source_pairs
+                    ],
+                    "ligand_labels": group["ligand_labels"],
+                    "poses": {
+                        "requested": group["requested"],
+                        "used": used,
+                        "skipped": group["skipped"],
+                        "plip_ok": group["plip_ok"],
+                        "plip_failed": group["plip_failed"],
+                    },
+                    "sample_warning": sample_warning,
+                    "plip_reasons": group["plip_reasons"],
+                    "interactions": rows,
+                    "limitations": limitations,
+                }
+            )
+
+        total_used = sum(item["poses"]["used"] for item in group_payloads)
+        total_skipped = sum(item["poses"]["skipped"] for item in group_payloads)
+        total_rows = sum(len(item["interactions"]) for item in group_payloads)
+        docking_records.sort(key=lambda item: item["handle"])
+        cocrystal_records.sort(key=lambda item: item["handle"])
+        source_records = docking_records + cocrystal_records
+        source_handles = [item["handle"] for item in source_records]
+        receptor_handles = sorted(receptors)
+        evidence_classes = sorted(
+            {str(item["evidence_class"]) for item in group_payloads}
+        )
+        overall_limitations: list[str] = []
+        if len(group_payloads) > 1:
+            overall_limitations.append(
+                f"这些结果分成 {len(group_payloads)} 组（按证据类别与受体），"
+                "覆盖率不跨组相加或合并；比较前先确认组间口径一致。"
+            )
+        for item in group_payloads:
+            for limitation in item["limitations"]:
+                if limitation not in overall_limitations:
+                    overall_limitations.append(limitation)
+
+        identity = {
+            "schema_version": KNOWLEDGE_SCHEMA_VERSION,
+            "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+            "docking": docking_records,
+            "cocrystal": cocrystal_records,
+            "receptors": [receptors[handle] for handle in receptor_handles],
+            "molecules": sorted(selected_molecules or []),
+            "cutoff": cutoff,
+        }
+        fingerprint = fingerprint_parts(identity)
+        existing = [
+            item
+            for item in ledger.find(
+                kind="artifact", fingerprint=fingerprint, include_archived=True
+            )
+            if str((item.meta or {}).get("kind") or "") == "interaction_knowledge"
+            and item.path is not None
+            and products.has_product(Path(str(item.path)), (KNOWLEDGE_FILE, PARAMS_FILE))
+        ]
+        if existing:
+            artifact = existing[0]
+        else:
+            target, reused = products.content_dir(
+                knowledge_dir(),
+                "interactions",
+                identity,
+                (KNOWLEDGE_FILE, PARAMS_FILE),
+            )
+            if not reused:
+                payload: dict[str, Any] = {
+                    "schema_version": KNOWLEDGE_SCHEMA_VERSION,
+                    "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+                    "created_at": time.time(),
+                    "sources": {
+                        "docking": docking_records,
+                        "cocrystal": cocrystal_records,
+                    },
+                    "receptors": [receptors[handle] for handle in receptor_handles],
+                    "evidence_classes": evidence_classes,
+                    "cutoff": cutoff,
+                    "groups": group_payloads,
+                    "limitations": overall_limitations,
+                }
+                if len(group_payloads) == 1:
+                    item = group_payloads[0]
+                    payload.update(
+                        {
+                            "source": {
+                                "evidence_class": item["evidence_class"],
+                                "receptor": item["receptor"],
+                                "sources": item["sources"],
+                            },
+                            "poses": item["poses"],
+                            "sample_warning": item["sample_warning"],
+                            "interactions": item["interactions"],
+                        }
+                    )
+                products.write_json_atomic(target / KNOWLEDGE_FILE, payload)
+                products.write_json_atomic(target / PARAMS_FILE, identity)
+            artifact = ledger.add(
+                "artifact",
+                path=target,
+                summary=(
+                    f"相互作用知识 · {len(group_payloads)} 组 · "
+                    f"{total_used} 个对象"
+                ),
+                fingerprint=fingerprint,
+                parents=tuple(dict.fromkeys(source_handles + receptor_handles)),
+                meta={
+                    "kind": "interaction_knowledge",
+                    "source": source_handles[0] if len(source_handles) == 1 else "",
+                    "sources": source_handles,
+                    "receptor": (
+                        receptor_handles[0] if len(receptor_handles) == 1 else ""
+                    ),
+                    "receptors": receptor_handles,
+                    "evidence_class": (
+                        evidence_classes[0] if len(evidence_classes) == 1 else "mixed"
+                    ),
+                    "evidence_classes": evidence_classes,
+                    "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+                    "poses": total_used,
+                    "skipped": total_skipped,
+                    "interactions": total_rows,
+                    "groups": len(group_payloads),
+                    "cutoff": cutoff,
+                },
+            )
+
+        texts: list[str] = []
+        for item in group_payloads:
+            texts.append(
+                _knowledge_text(
+                    item["interactions"],
+                    used=item["poses"]["used"],
+                    skipped=item["poses"]["skipped"],
+                    plip_ok=item["poses"]["plip_ok"],
+                    plip_failed=item["poses"]["plip_failed"],
+                    plip_reasons=item["plip_reasons"],
+                    top=top,
+                    sample_warning=item["sample_warning"],
+                    kind_labels=kind_labels,
+                    evidence_class=str(item["evidence_class"]),
+                    heading=_knowledge_heading(item) if len(group_payloads) > 1 else "",
+                )
+            )
+        output = "\n\n".join(texts)
+        if len(group_payloads) > 1:
+            output = (
+                f"共 {len(group_payloads)} 组来源，按证据类别与受体分开统计，"
+                "覆盖率不跨组合并。\n\n" + output
+            )
+        return ToolResult(
+            output=output,
+            meta={
+                "handle": str(artifact.handle),
+                "artifact": str(artifact.handle),
+                "poses": total_used,
+                "skipped": total_skipped,
+                "interactions": total_rows,
+                "groups": len(group_payloads),
+                "evidence_classes": evidence_classes,
+                "cutoff": cutoff,
+                "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
 # 疏水分账：接触数（HP）/ 疏水匹配（HM）/ 埋藏极性（脱水账）
 # ---------------------------------------------------------------------------
 HYDROPHOBIC_ELEMENTS = frozenset({"C", "F", "Cl", "Br", "I"})
@@ -3843,6 +4648,7 @@ def domain_tools() -> list[Tool]:
         EfficiencyProfileTool(),
         ValidateDockingTool(),
         ComparePosesTool(),
+        InteractionKnowledgeTool(),
     ]
 
 

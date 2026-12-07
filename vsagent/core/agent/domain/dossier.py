@@ -30,6 +30,12 @@ POCKET_SUPPORT = frozenset(
     {"experimental_structure", "database", "literature", "user_data"}
 )
 RESIDUE_PATTERN = re.compile(r"^[A-Z][0-9]+[A-Z]?$")
+EXTERNAL_REF_PATTERNS = {
+    "pdb": re.compile(r"^[0-9][0-9A-Za-z]{3}$"),
+    "chembl": re.compile(r"^CHEMBL[0-9]+$", re.IGNORECASE),
+    "doi": re.compile(r"^10\.[0-9]{4,9}/\S+$"),
+    "pmid": re.compile(r"^[0-9]+$"),
+}
 
 TOP_FIELDS = {
     "schema_version",
@@ -40,6 +46,7 @@ TOP_FIELDS = {
     "pockets",
     "prior_pockets",
     "ligands",
+    "binding_notes",
     "conclusions",
     "evidence_refs",
     "limitations",
@@ -59,6 +66,13 @@ PRIOR_POCKET_FIELDS = {
     "evidence_class",
 }
 LIGAND_FIELDS = {"ref", "pocket_ref", "evidence_class", "note"}
+BINDING_NOTE_FIELDS = {
+    "pocket_ref",
+    "ligand_ref",
+    "evidence_class",
+    "note",
+    "refs",
+}
 
 
 def dossier_dir() -> Path:
@@ -141,6 +155,138 @@ def _evidence_ref(value: str, ledger: SessionLedger, workspace: Any) -> str:
         if workspace.get(make_id(kind, _key)) is None:
             return f"evidence_refs 指向的对象不在工作区里：{text}"
     return ""
+
+
+def _binding_ref(value: str, ledger: SessionLedger, workspace: Any, label: str) -> str:
+    """结合记录里的来源：本会话句柄、工作区对象或带命名空间的外部编号。
+
+    外部编号必须格式正确才收；`foo:123` 这类看起来像编号的字符串一旦放行，
+    模型会把编出来的值当作证据交下去。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return f"{label} 里每一项都要是非空字符串"
+    if "#" in text and text.split("#", 1)[0] in {"receptor", "ligandset", "artifact"}:
+        try:
+            ledger.get(text)
+        except LedgerError as error:
+            return f"{label}：{error}"
+        return ""
+    head, sep, tail = text.partition(":")
+    if not sep or not tail:
+        return f"{label} 要写成 handle、对象 ID 或带命名空间的编号：{text}"
+    if head in KINDS:
+        try:
+            kind, _key = split_id(text)
+        except ObjectError as error:
+            return f"{label}：{error}"
+        _, problem = _workspace_object(
+            workspace, make_id(kind, _key), kind, label
+        )
+        return problem
+    if head == "uniprot":
+        try:
+            uniprot.normalize_accession(tail)
+        except ValueError:
+            return f"{label} 不是合法的 UniProt 编号：{text}"
+        return ""
+    pattern = EXTERNAL_REF_PATTERNS.get(head)
+    if pattern is None or not pattern.fullmatch(tail):
+        allowed = "、".join(["handle", "对象 ID", *EXTERNAL_REF_PATTERNS, "uniprot"])
+        return f"{label} 不认识的来源或格式不对：{text}；可用：{allowed}"
+    return ""
+
+
+def _normalize_binding_notes(
+    raw: Any, ledger: SessionLedger, workspace: Any
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], ["binding_notes 应当是数组"]
+    out: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for index, item in enumerate(raw, start=1):
+        label = f"binding_notes 第 {index} 条"
+        if not isinstance(item, Mapping):
+            problems.append(f"{label} 应当是对象")
+            continue
+        problem = _extra(item, BINDING_NOTE_FIELDS, label)
+        if problem:
+            problems.append(problem)
+            continue
+        # refs 是数组，单独判断；其余四项必须是非空字符串。
+        missing = [
+            name
+            for name in ("pocket_ref", "ligand_ref", "evidence_class", "note")
+            if not str(item.get(name) or "").strip()
+        ]
+        if not isinstance(item.get("refs"), list):
+            missing.append("refs")
+        if missing:
+            problems.append(f"{label} 缺少或格式不对：{'、'.join(missing)}")
+            continue
+        pocket_ref = str(item.get("pocket_ref") or "").strip()
+        _, problem = _workspace_object(
+            workspace, pocket_ref, "pocket", f"{label} 的 pocket_ref "
+        )
+        if problem:
+            problems.append(problem)
+            continue
+        ligand_ref = str(item.get("ligand_ref") or "").strip()
+        if ligand_ref.startswith("ligandset#"):
+            try:
+                entry = ledger.get(ligand_ref)
+            except LedgerError as error:
+                problems.append(f"{label} 的 ligand_ref：{error}")
+                continue
+            if entry.handle.kind != "ligandset":
+                problems.append(
+                    f"{label} 的 ligand_ref 必须是 ligandset，{ligand_ref} 是 "
+                    f"{entry.handle.kind}"
+                )
+                continue
+        elif ligand_ref.startswith("ligand:"):
+            _, problem = _workspace_object(
+                workspace, ligand_ref, "ligand", f"{label} 的 ligand_ref "
+            )
+            if problem:
+                problems.append(problem)
+                continue
+        else:
+            problems.append(
+                f"{label} 的 ligand_ref 要写成 ligandset#N 或 ligand:对象ID"
+            )
+            continue
+        evidence = str(item.get("evidence_class") or "").strip()
+        try:
+            check_class(evidence)
+        except ObjectError as error:
+            problems.append(f"{label}：{error}")
+            continue
+        note = str(item.get("note") or "").strip()
+        refs, problem = _text_list(item.get("refs"), f"{label} 的 refs")
+        if problem:
+            problems.append(problem)
+            continue
+        bad_ref = ""
+        for ref in refs:
+            bad_ref = _binding_ref(ref, ledger, workspace, f"{label} 的 refs")
+            if bad_ref:
+                break
+        if bad_ref:
+            problems.append(bad_ref)
+            continue
+        out.append(
+            {
+                "pocket_ref": pocket_ref,
+                "ligand_ref": ligand_ref,
+                "evidence_class": evidence,
+                "note": note,
+                "refs": refs,
+            }
+        )
+    return out, problems
 
 
 def _normalize_targets(
@@ -432,6 +578,9 @@ def _render(
         lines.append("口袋对象：" + "、".join(pockets))
     if ligands:
         lines.append("配体集：" + "、".join(ligands))
+    notes = dossier.get("binding_notes") or []
+    if notes:
+        lines.append(f"结合记录：{len(notes)} 条")
     lines.append(f"报告对象：{report_id}")
     limitations = dossier.get("limitations") or []
     lines.append("局限：" + ("；".join(limitations) if limitations else "未填写"))
@@ -547,6 +696,26 @@ class SubmitDossierTool(Tool):
                         "pocket_ref 可选且必须是已登记 pocket"
                     ),
                 },
+                "binding_notes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "pocket_ref": {"type": "string"},
+                            "ligand_ref": {"type": "string"},
+                            "evidence_class": {"type": "string"},
+                            "note": {"type": "string"},
+                            "refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                        },
+                    },
+                    "description": (
+                        "可选：已知配体的结合记录。每条含 pocket_ref、ligand_ref、"
+                        "evidence_class、note、refs；refs 收 handle、对象 ID 或命名空间编号"
+                    ),
+                },
                 "conclusions": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -568,7 +737,9 @@ class SubmitDossierTool(Tool):
                     "description": "还没解决的问题",
                 },
             },
-            "required": sorted(TOP_FIELDS - {"scope", "pocket_overview"}),
+            "required": sorted(
+                TOP_FIELDS - {"scope", "pocket_overview", "binding_notes"}
+            ),
             "additionalProperties": False,
         },
     )
@@ -630,6 +801,10 @@ class SubmitDossierTool(Tool):
             arguments.get("ligands"), ledger, workspace
         )
         problems.extend(section)
+        binding_notes, section = _normalize_binding_notes(
+            arguments.get("binding_notes"), ledger, workspace
+        )
+        problems.extend(section)
         conclusions, problem = _text_list(arguments.get("conclusions"), "conclusions")
         if problem:
             problems.append(problem)
@@ -673,6 +848,7 @@ class SubmitDossierTool(Tool):
             "pockets": pockets,
             "prior_pockets": prior_pockets,
             "ligands": ligands,
+            "binding_notes": binding_notes,
             "conclusions": conclusions,
             "evidence_refs": evidence_refs,
             "limitations": limitations,
@@ -730,6 +906,7 @@ class SubmitDossierTool(Tool):
                     "targets": [item["ref"] for item in targets],
                     "pockets": [item["ref"] for item in pockets],
                     "ligands": [item["ref"] for item in ligands],
+                    "binding_notes": len(binding_notes),
                     "evidence_refs": evidence_refs,
                 },
                 link_current_receptor=False,
@@ -795,6 +972,7 @@ class SubmitDossierTool(Tool):
                 "targets": target_ids,
                 "pockets": [item["ref"] for item in pockets],
                 "ligands": [item["ref"] for item in ligands],
+                "binding_notes": len(binding_notes),
                 "evidence_refs": evidence_refs,
                 "limitations": limitations,
                 "unresolved_questions": unresolved,

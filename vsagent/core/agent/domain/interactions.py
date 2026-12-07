@@ -186,6 +186,24 @@ def compute(
 
     records: dict[tuple[str, str, str], dict[str, Any]] = {}
 
+    def merge(item: dict[str, Any]) -> None:
+        """同一端点被两种方法各认一次时，来源合并，记录只留一条。
+
+        几何与 PLIP 都可能给出同一残基同一类氢键；覆盖会让一条来源消失，
+        而「两种方法都看到了」正是需要保留的信息。
+        """
+        key = (item["kind"], item["residue"], item["ligand_atom"])
+        previous = records.get(key)
+        if previous is None:
+            item["sources"] = [item["source"]]
+            records[key] = item
+            return
+        sources = set(previous.get("sources") or [previous.get("source")])
+        sources.add(item["source"])
+        previous["sources"] = sorted(source for source in sources if source)
+        if float(item["distance"]) < float(previous["distance"]):
+            previous["distance"] = item["distance"]
+
     for bond in hbonds:
         if bond.donor_label == "配体":
             protein_label = bond.acceptor_label
@@ -212,7 +230,7 @@ def compute(
             angle=bond.angle,
         )
         if item is not None:
-            records[(item["kind"], item["residue"], item["ligand_atom"])] = item
+            merge(item)
 
     for kind, hits in fingerprint.items():
         if kind not in MOL_KIND:
@@ -233,7 +251,7 @@ def compute(
                 count=hit.count,
             )
             if item is not None:
-                records[(item["kind"], item["residue"], item["ligand_atom"])] = item
+                merge(item)
 
     ordered = sorted(
         records.values(),

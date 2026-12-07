@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **59 个**：常驻 18 个，领域 41 个（25 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **60 个**：常驻 18 个，领域 42 个（25 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -293,7 +293,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 ---
 
-## 2. 领域工具（25 个模块，41 个）
+## 2. 领域工具（25 个模块，42 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -893,7 +893,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。推理设备，默认 auto（有 GPU 用 GPU，否则 CPU） |
 | `model` | string | 是 | 必填：fit_affinity 产出的模型 artifact（kind=model）。用它自己的权重与口袋打分。先微调再推理，零样本不进入流程 |
 
-### 2.20 `analysis` 结果分析（5 个）
+### 2.20 `analysis` 结果分析（6 个）
 
 #### rank_candidates
 
@@ -991,6 +991,25 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `molecule_b` | string | 是 | 第二份里的分子 id |
 | `cutoff` | number | 否 | 接触判据（埃），默认 4，范围 2.5–6 |
 | `top` | integer | 否 | 每类差异最多列几条，默认 20 |
+
+#### interaction_knowledge
+
+这一批位姿或共晶配体里，哪些残基以什么方式反复参与？
+
+**输入：** docking 填一份或多份对接产物；cocrystal 填带 ligand.pdb 的受体；molecules 只筛对接 id；cutoff 是接触判据；top 控制文本行数。
+
+**输出：** 按证据类别与受体分组的残基覆盖率、来源（geometry / plip）与最近距离；登记为 interaction_knowledge 产物并返回 handle。
+
+**边界：** 对接位姿标 prediction，共晶配体标 experimental_structure，两组不合并覆盖率；每个分子只取一条记录位姿；共同相互作用不等于结合机制或结合能贡献。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `docking` | ['string', 'array'] | 否 | 一份或多份对接产物 handle；与 cocrystal 至少给一个 |
+| `cocrystal` | array[string] | 否 | 带共晶配体的受体 handle；从产物里的 ligand.pdb 提取相互作用 |
+| `molecules` | array[string] | 否 | 只汇总这些对接分子 id；省略时汇总全部结果 |
+| `cutoff` | number | 否 | 接触判据（埃），默认 4，范围 2.5–6 |
+| `top` | integer | 否 | 文本最多列几条，默认 30，上限 100 |
+| `name` | string | 否 | 可选显示名，不影响产物复用 |
 
 ### 2.21 `admet` 类药性（1 个）
 
@@ -1158,6 +1177,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `pockets` | array[object] | 是 | 只收已登记的 pocket 对象，没有就传空数组；research 不登记正式口袋。每条 {ref, artifact_ref, evidence_class, note}，evidence_class 不能是 inference |
 | `prior_pockets` | array[object] | 是 | 模型推断的口袋，每条必填 name、confidence（high/medium/low）、evidence_class=inference、artifact_ref（pocket_intel 产物）、key_residues（数组，至多 20 条，可照抄口袋情报）；其余字段可选 |
 | `ligands` | array[object] | 是 | 已知活性配体集。每条 {ref, pocket_ref, evidence_class, note}：ref 是 ligandset，evidence_class 必填，pocket_ref 可选且必须是已登记 pocket |
+| `binding_notes` | array[object] | 否 | 可选：已知配体的结合记录。每条含 pocket_ref、ligand_ref、evidence_class、note、refs；refs 收 handle、对象 ID 或命名空间编号 |
 | `conclusions` | array[string] | 是 | 结论，一条一句 |
 | `evidence_refs` | array[string] | 是 | 证据引用：handle、工作区对象 ID 或文献编号 |
 | `limitations` | array[string] | 是 | 这次调研的局限 |
@@ -1190,14 +1210,14 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `docking` | 1 | `dock` |
 | `finetune` | 1 | `fit_affinity` |
 | `affinity` | 1 | `score_affinity` |
-| `analysis` | 5 | `rank_candidates`、`pose`、`efficiency_profile`、`validate_docking`、`compare_poses` |
+| `analysis` | 6 | `rank_candidates`、`pose`、`efficiency_profile`、`validate_docking`、`compare_poses`、`interaction_knowledge` |
 | `admet` | 1 | `predict_admet` |
 | `sar` | 2 | `sar`、`record_assay` |
 | `pharmacophore` | 1 | `build_pharmacophore` |
 | `research` | 3 | `workspace`、`add_evidence`、`review_hypothesis` |
 | `dossier` | 1 | `submit_dossier` |
 
-常驻 18 个，领域 41 个，合计 59 个。
+常驻 18 个，领域 42 个，合计 60 个。
 
 ### 3.2 按任务找工具
 

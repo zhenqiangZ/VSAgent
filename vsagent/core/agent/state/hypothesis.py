@@ -23,8 +23,10 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
+from vsagent.core.agent.research import references
 from vsagent.core.models import (
     HYPOTHESIS_KINDS,
     HYPOTHESIS_MODES,
@@ -105,6 +107,8 @@ class HypothesisTool(Tool):
             "（例如「IC50 < 100 nM」）。\n"
             "`kind` 按问题选：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子"
             "为什么活。只解释结合模式不必建假设；建假设时写清主张、预期与否证条件。\n"
+            "机制假设要带 `evidence_refs`，指向已登记的产物或科研对象；"
+            "创建后不能改，后来结果用 add_evidence 挂上。\n"
             "两条假设给出**不同预期**时写 `rivals` 与 `discriminator`；同一批竞争假设用 "
             "`action=group` 一次提出，组内用 key 互指，任何一条不合法就整组不写。"
         ),
@@ -132,7 +136,19 @@ class HypothesisTool(Tool):
                 },
                 "claim": {"type": "string", "description": "主张，一句话，必须可判真假"},
                 "mechanism": {"type": "string", "description": "机制：你认为它为什么成立"},
-                "evidence": {"type": "string", "description": "已有证据与出处（handle / 文献引用号）"},
+                "evidence": {
+                    "type": "string",
+                    "description": "为什么这些引用支持判断；引用写到 evidence_refs",
+                },
+                "evidence_refs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "创建时依据的已登记证据：artifact#N、receptor#N、"
+                        "ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。"
+                        "机制假设至少一项；创建后不能改，后来的结果走 add_evidence"
+                    ),
+                },
                 "test": {"type": "string", "description": "怎么检验：做什么实验或算什么"},
                 "expected": {
                     "type": "string",
@@ -180,6 +196,11 @@ class HypothesisTool(Tool):
                             "claim": {"type": "string", "description": "主张"},
                             "mechanism": {"type": "string", "description": "机制"},
                             "evidence": {"type": "string", "description": "证据与出处"},
+                            "evidence_refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "已登记的引用；机制假设必填",
+                            },
                             "test": {"type": "string", "description": "怎么检验"},
                             "expected": {"type": "string", "description": "要含数值或对照"},
                             "rivals": {
@@ -208,6 +229,8 @@ class HypothesisTool(Tool):
         },
     )
     task_argument = "state"
+    context_argument = "ledger"
+    workspace_argument = "workspace"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         state: TaskState = arguments["state"]
@@ -281,6 +304,19 @@ class HypothesisTool(Tool):
         if rivals:
             _check_discriminator(discriminator, rivals, test)
 
+        problems, resolved = references.check(
+            arguments.get("evidence_refs"),
+            arguments["ledger"],
+            arguments["workspace"],
+            required=(kind == "mechanism"),
+        )
+        if problems:
+            raise ToolError(
+                "；".join(problems)
+                + "。可引用："
+                + references.available(arguments["ledger"], arguments["workspace"])
+            )
+
         item = Hypothesis(
             id=state.next_hypothesis_id(),
             kind=kind,
@@ -288,6 +324,8 @@ class HypothesisTool(Tool):
             claim=claim,
             mechanism=str(arguments.get("mechanism") or "").strip(),
             evidence=str(arguments.get("evidence") or "").strip(),
+            evidence_refs=[entry.ref for entry in resolved],
+            created_at=time.time(),
             test=test,
             expected=expected,
             rivals=rivals,
@@ -365,6 +403,20 @@ class HypothesisTool(Tool):
                     f"{key} 的 expected 太含糊（{expected!r}）：要含数值、阈值或对照。"
                 )
 
+            problems, resolved = references.check(
+                entry.get("evidence_refs"),
+                arguments["ledger"],
+                arguments["workspace"],
+                required=(kind == "mechanism"),
+                label=key,
+            )
+            if problems:
+                raise ToolError(
+                    "；".join(problems)
+                    + "。可引用："
+                    + references.available(arguments["ledger"], arguments["workspace"])
+                )
+
             raw_rivals = entry.get("rivals") or []
             if not isinstance(raw_rivals, list):
                 raise ToolError(f"{key} 的 rivals 要写成数组，元素是本组 key。")
@@ -382,6 +434,7 @@ class HypothesisTool(Tool):
                     "claim": claim,
                     "mechanism": str(entry.get("mechanism") or "").strip(),
                     "evidence": str(entry.get("evidence") or "").strip(),
+                    "evidence_refs": [item.ref for item in resolved],
                     "test": test,
                     "expected": expected,
                     "rivals": rivals,
@@ -425,6 +478,8 @@ class HypothesisTool(Tool):
                 claim=entry["claim"],
                 mechanism=entry["mechanism"],
                 evidence=entry["evidence"],
+                evidence_refs=list(entry["evidence_refs"]),
+                created_at=time.time(),
                 test=entry["test"],
                 expected=entry["expected"],
                 discriminator=entry["discriminator"],
@@ -453,6 +508,12 @@ class HypothesisTool(Tool):
 
     # ------------------------------------------------------------------
     def _update(self, state: TaskState, arguments: dict[str, Any]) -> ToolResult:
+        if "evidence_refs" in arguments:
+            raise ToolError(
+                "evidence_refs 只在创建时写。对接、亲和力、结构分析等后来产生的证据，"
+                "用 add_evidence(supports=... 或 refutes=...) 挂到假设上；"
+                "回填成创建依据会让假设看起来在结果之前就已经成立。"
+            )
         item = self._require(state, arguments)
         if not item.is_open():
             raise ToolError(

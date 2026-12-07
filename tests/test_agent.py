@@ -1224,8 +1224,9 @@ def check_rules_tier() -> None:
             f"{role} 的规则标题与说明书一致：{head} / {expected}",
         )
         # 角色规则 2026-11-20 换成英文模板，实测 887–1,022 token；统一按 1,200 卡。
-        # 主控那份 1,651 token，英文模板比中文长，单独放到 1,700。
-        limit = 1_700 if role == "principal" else 1_200
+        # 主控 1,892 token（假设创建依据与整合核对写进来之后）放到 2,000；
+        # 机制 1,215 token（证据引用与提前派发写进来之后）放到 1,250。
+        limit = {"principal": 2_000, "mechanism": 1_250}.get(role, 1_200)
         check(
             estimate_tokens(text) <= limit,
             f"{role} 的规则不超过 {limit} token：{estimate_tokens(text)}",
@@ -14320,13 +14321,27 @@ async def check_hypothesis() -> None:
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
 
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+
+    ws = ResearchWorkspace(session_id="ses_hypothesis", path=work / "objects.json")
+    ledger = SessionLedger(session_id="ses_hypothesis", snapshot_path=work / "ledger.json")
+    dossier = ledger.add(
+        "artifact",
+        path=work / "dossier.json",
+        summary="EGFR 调研档案",
+        meta={"kind": "research_dossier"},
+    )
+    evidence_ref = str(dossier.handle)
+
     state = TaskState()
     tool = HypothesisTool()
 
     async def call(payload: dict[str, Any]) -> ToolResult:
         """内核那一侧会把 `ToolError` 转成一条失败结果；这里照做，好断言文本。"""
         try:
-            return await tool.execute(payload, task_state=state)
+            return await tool.execute(
+                payload, task_state=state, context=ledger, workspace=ws
+            )
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
 
@@ -14378,7 +14393,8 @@ async def check_hypothesis() -> None:
     for index in range(3):
         await call(
             {"action": "propose", "kind": "mechanism",
-             "claim": f"机制假设 {index}", "test": "做一次突变", "expected": "活性下降 10 倍"}
+             "claim": f"机制假设 {index}", "test": "做一次突变", "expected": "活性下降 10 倍",
+             "evidence_refs": [evidence_ref]}
         )
     rendered = state.render()
     check(
@@ -14391,7 +14407,8 @@ async def check_hypothesis() -> None:
     for index in range(3, 5):
         await call(
             {"action": "propose", "kind": "mechanism",
-             "claim": f"机制假设 {index}", "test": "做一次突变", "expected": "活性下降 10 倍"}
+             "claim": f"机制假设 {index}", "test": "做一次突变", "expected": "活性下降 10 倍",
+             "evidence_refs": [evidence_ref]}
         )
     rendered = state.render()
     check(
@@ -14410,7 +14427,8 @@ async def check_hypothesis() -> None:
         {"action": "propose", "kind": "mechanism",
          "claim": "活性来自疏水锚定",
          "test": "测一批去掉疏水基团的类似物，与 hyp#1 的骨架优化对照",
-         "expected": "活性下降 ≥10 倍", "rivals": ["hyp#1"]}
+         "expected": "活性下降 ≥10 倍", "rivals": ["hyp#1"],
+         "evidence_refs": [evidence_ref]}
     )
     check(competing.meta.get("id") == "hyp#7", f"带竞争的假设正常建号：{competing.meta}")
     check(
@@ -14420,7 +14438,7 @@ async def check_hypothesis() -> None:
     bad_rival = await call(
         {"action": "propose", "kind": "mechanism",
          "claim": "编号写错的竞争", "test": "测一批", "expected": "IC50 < 100 nM",
-         "rivals": ["hyp#99"]}
+         "rivals": ["hyp#99"], "evidence_refs": [evidence_ref]}
     )
     check(
         bad_rival.failed and "不存在" in bad_rival.output,
@@ -14429,7 +14447,7 @@ async def check_hypothesis() -> None:
     no_test = await call(
         {"action": "propose", "kind": "mechanism",
          "claim": "没写怎么区分的竞争", "test": "测一批", "expected": "IC50 < 100 nM",
-         "rivals": ["hyp#1"]}
+         "rivals": ["hyp#1"], "evidence_refs": [evidence_ref]}
     )
     check(
         no_test.failed and "区分" in no_test.output,
@@ -14633,6 +14651,7 @@ async def check_hypothesis() -> None:
                     "kind": "mechanism",
                     "claim": "命中物占据 stem 沟槽而不是唾液酸位点",
                     "mechanism": "沟槽闭合锁定融合前构象",
+                    "evidence_refs": [evidence_ref],
                     "test": "同一批命中物分别对接 stem 与 RBS",
                     "expected": "≥70% 命中物 stem 分数优于 RBS 1 kcal/mol",
                 },
@@ -14668,6 +14687,7 @@ async def check_hypothesis() -> None:
                     "key": "ok",
                     "kind": "mechanism",
                     "claim": "组内合法的一条",
+                    "evidence_refs": [evidence_ref],
                     "test": "做一次突变",
                     "expected": "活性下降 10 倍",
                 },
@@ -14675,6 +14695,7 @@ async def check_hypothesis() -> None:
                     "key": "bad",
                     "kind": "mechanism",
                     "claim": "预期含糊的一条",
+                    "evidence_refs": [evidence_ref],
                     "test": "做一次突变",
                     "expected": "会变好",
                 },
@@ -14694,6 +14715,7 @@ async def check_hypothesis() -> None:
                     "key": "one",
                     "kind": "mechanism",
                     "claim": "指向组外对手的一组",
+                    "evidence_refs": [evidence_ref],
                     "test": "做一次突变",
                     "expected": "活性下降 10 倍",
                     "rivals": ["missing"],
@@ -14703,6 +14725,7 @@ async def check_hypothesis() -> None:
                     "key": "two",
                     "kind": "mechanism",
                     "claim": "同组的第二条",
+                    "evidence_refs": [evidence_ref],
                     "test": "做一次突变",
                     "expected": "活性下降 10 倍",
                 },
@@ -31903,8 +31926,131 @@ async def check_hypothesis_review() -> None:
             raise AssertionError("空编号应当报错")
 
 
+async def check_hypothesis_evidence() -> None:
+    """机制假设创建时的证据引用：只收本会话已登记的句柄，创建后不能再补。"""
+    from vsagent.core.agent.planning.task_compiler import TaskCompiler
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.roles.contracts.base import ContractError
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "hypothesis_evidence"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    ws = ResearchWorkspace(session_id="ses_evidence", path=work / "objects.json")
+    ledger = SessionLedger(session_id="ses_evidence", snapshot_path=work / "ledger.json")
+    dossier = ledger.add(
+        "artifact", path=work / "dossier.json", summary="调研档案",
+        meta={"kind": "research_dossier"},
+    )
+    receptor = ledger.add("receptor", path=work / "receptor.pdb", summary="受体")
+    tool = HypothesisTool()
+    state = TaskState()
+
+    async def run(payload: dict[str, Any]) -> ToolResult:
+        try:
+            return await tool.execute(
+                payload, task_state=state, context=ledger, workspace=ws
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+    async def propose(**payload: Any) -> ToolResult:
+        base = {
+            "action": "propose", "kind": "mechanism",
+            "claim": "铰链区氢键决定选择性", "test": "做一次突变",
+            "expected": "活性下降 10 倍",
+        }
+        base.update(payload)
+        return await run(base)
+
+    missing = await propose()
+    check(
+        missing.failed and "evidence_refs" in missing.output,
+        f"机制假设没有证据引用要拒绝：{missing.output}",
+    )
+    check(
+        str(dossier.handle) in missing.output,
+        f"拒绝时列出可用句柄：{missing.output}",
+    )
+
+    unknown = await propose(evidence_refs=["artifact#99"])
+    check(
+        unknown.failed and "artifact#99" in unknown.output and "不在" in unknown.output,
+        f"没登记过的句柄要拒绝：{unknown.output}",
+    )
+
+    raw_id = await propose(evidence_refs=["PMID:12345678"])
+    check(raw_id.failed, f"文献编号不能当句柄：{raw_id.output}")
+    path_ref = await propose(evidence_refs=[str(work / "dossier.json")])
+    check(path_ref.failed and "只收登记表" in path_ref.output, f"路径不能当句柄：{path_ref.output}")
+    self_ref = await propose(evidence_refs=["hypothesis:hyp#1"])
+    check(self_ref.failed, f"假设不能引用自己：{self_ref.output}")
+
+    accepted = await propose(
+        evidence_refs=[str(dossier.handle), str(receptor.handle)]
+    )
+    check(
+        not accepted.failed and accepted.meta.get("id") == "hyp#1",
+        f"本会话已登记的句柄放行：{accepted.output}",
+    )
+    check(
+        state.find_hypothesis("hyp#1").evidence_refs
+        == [str(dossier.handle), str(receptor.handle)],
+        "引用随假设保存",
+    )
+
+    edited = await run(
+        {"action": "update", "id": "hyp#1", "evidence_refs": [str(dossier.handle)]}
+    )
+    check(
+        edited.failed and "只在创建时写" in edited.output,
+        f"创建后不能补证据引用：{edited.output}",
+    )
+    check(
+        state.find_hypothesis("hyp#1").evidence_refs
+        == [str(dossier.handle), str(receptor.handle)],
+        "被拒的修改没有写进假设",
+    )
+
+    old = Hypothesis.from_dict(
+        {"id": "hyp#2", "claim": "旧会话", "test": "测一批", "expected": "< 100"}
+    )
+    check(old.evidence_refs == [], "旧会话缺 evidence_refs 时是空表")
+
+    # 机制假设可以先于对接派发：不写 stage 允许；写别人的阶段才拒。
+    compiler = TaskCompiler()
+    early = compiler.compile(
+        IntentSpec(
+            goal="先提出可检验的结合模式假设",
+            operations=("mechanism",),
+            subgoals=({"agent": "mechanism", "goal": "提出铰链区氢键假设"},),
+        )
+    )
+    check(not early.task.subgoals[0].get("stage"), "机制假设可以不带阶段")
+    try:
+        compiler.compile(
+            IntentSpec(
+                goal="先提出假设",
+                operations=("mechanism",),
+                subgoals=(
+                    {
+                        "agent": "mechanism",
+                        "goal": "提出假设",
+                        "stage": "pocket_analysis",
+                    },
+                ),
+            )
+        )
+    except ContractError as error:
+        check("不可用" in str(error), f"机制不能用别人的阶段：{error}")
+    else:
+        raise AssertionError("机制带 pocket_analysis 阶段应当被拒")
+
+
 async def check_research_tools() -> None:
     """科研工作区工具：登记、证据分级、索引、假设评审，以及内核接线。"""
+    from vsagent.core.agent.domain import research as research_module
     from vsagent.core.agent.domain.research import (
         AddEvidenceTool,
         ListObjectsTool,
@@ -31922,6 +32068,9 @@ async def check_research_tools() -> None:
     with tempfile.TemporaryDirectory() as raw:
         path = Path(raw) / "objects.json"
         ws = ResearchWorkspace(session_id="ses_tools", path=path)
+        ledger = SessionLedger(session_id="ses_tools", snapshot_path=Path(raw) / "ledger.json")
+        original_review_dir = research_module.review_dir
+        research_module.review_dir = lambda: Path(raw) / "reviews"
 
         empty = await listing.execute({}, workspace=ws)
         check("还没有这一类对象" in empty.output, f"空工作区要说清：{empty.output}")
@@ -32013,16 +32162,36 @@ async def check_research_tools() -> None:
 
         # ---- 评审：只有实验级证据能改假设状态 ----
         state = TaskState(hypotheses=[Hypothesis(id="hyp#1", claim="活性由铰链区氢键决定")])
-        weak = await reviewer.execute({"hypothesis": "hyp#1"}, workspace=ws, task_state=state)
+        weak = await reviewer.execute(
+            {"hypothesis": "hyp#1"}, workspace=ws, task_state=state, context=ledger
+        )
         check("支持" in weak.output and "建议状态：supported" in weak.output, f"有实测支持：{weak.output}")
+        review_handle = weak.meta.get("handle")
+        check(
+            isinstance(review_handle, str) and review_handle.startswith("artifact#"),
+            f"评审登记成 artifact：{weak.meta}",
+        )
+        review_entry = ledger.get(review_handle)
+        check(
+            review_entry.meta.get("kind") == "hypothesis_review"
+            and review_entry.meta.get("verdict") == "support",
+            f"评审产物记下意见：{review_entry.meta}",
+        )
+        from vsagent.core.agent.validators.output_contract import verify
+
+        check(
+            verify("HypothesisReview", ledger=ledger) is None,
+            "评审产物满足 HypothesisReview 合同",
+        )
         not_applied = await reviewer.execute(
-            {"hypothesis": "hyp#1"}, workspace=ws, task_state=state
+            {"hypothesis": "hyp#1"}, workspace=ws, task_state=state, context=ledger
         )
         check(not not_applied.failed, "只看不改时照常返回")
         check(state.hypotheses[0].status == "open", "不给 apply 就不动任务状态")
 
         applied = await reviewer.execute(
-            {"hypothesis": "hyp#1", "apply": True}, workspace=ws, task_state=state
+            {"hypothesis": "hyp#1", "apply": True}, workspace=ws, task_state=state,
+            context=ledger,
         )
         check("已写回任务状态" in applied.output, f"apply 才写回：{applied.output}")
         check(state.hypotheses[0].status == "supported", "状态改成 supported")
@@ -32042,10 +32211,12 @@ async def check_research_tools() -> None:
             workspace=ws,
         )
         missing = await reviewer.execute(
-            {"hypothesis": "hyp#2", "apply": True}, workspace=ws, task_state=state
+            {"hypothesis": "hyp#2", "apply": True}, workspace=ws, task_state=state,
+            context=ledger,
         )
         check("没有这个编号" in missing.output, f"找不到的假设不新建：{missing.output}")
         check(len(state.hypotheses) == 1, "评审不会往任务状态里加假设")
+        research_module.review_dir = original_review_dir
 
         # ---- 接线：内核把工作区交给工具，循环层跑完真的落到工作区里 ----
         no_workspace = await register.execute({"kind": "structure", "key": "1M17"})
@@ -33477,6 +33648,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("campaign-state", check_campaign_state),
     ("research-workspace", check_research_workspace),
     ("hypothesis-review", check_hypothesis_review),
+    ("hypothesis-evidence", check_hypothesis_evidence),
     ("research-tools", check_research_tools),
     ("delivery", check_delivery),
     ("structured-acceptance", check_delivery),

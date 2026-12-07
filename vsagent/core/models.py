@@ -412,6 +412,11 @@ class Hypothesis:
     expected: str = ""
     status: str = "open"
     result_ref: str = ""
+    # 创建这条假设时引用的证据对象（handle 或科研对象 ID）。只在创建时写：
+    # 后来跑出的对接、亲和力结果走 `add_evidence` 挂到假设上，不能回填成创建依据。
+    evidence_refs: list[str] = field(default_factory=list)
+    # 创建时间。用于主控核对「假设形成于对接之前」还是之后；旧会话没有这个键时为 0。
+    created_at: float = 0.0
     # 与哪几条假设在竞争。**两条假设给出不同预期时才填**：没有竞争关系的假设
     # 各自检验，填进来只会让「谁被实验排除」这件事读不清。
     rivals: list[str] = field(default_factory=list)
@@ -460,6 +465,8 @@ class Hypothesis:
             "expected": self.expected,
             "status": self.status,
             "result_ref": self.result_ref,
+            "evidence_refs": list(self.evidence_refs),
+            "created_at": self.created_at,
             "rivals": list(self.rivals),
             "discriminator": self.discriminator,
         }
@@ -480,6 +487,13 @@ class Hypothesis:
             expected=str(data.get("expected") or ""),
             status=status if status in HYPOTHESIS_STATUSES else "open",
             result_ref=str(data.get("result_ref") or ""),
+            # 旧会话没有这两个键：空表与 0 就是「没有登记证据引用与创建时间」。
+            evidence_refs=[
+                str(item).strip()
+                for item in (data.get("evidence_refs") or [])
+                if str(item).strip()
+            ],
+            created_at=float(data.get("created_at") or 0.0),
             # 旧会话没有这个键：空表就是「没有登记竞争关系」，不需要迁移。
             rivals=[
                 str(item).strip()

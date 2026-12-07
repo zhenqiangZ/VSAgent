@@ -20,6 +20,8 @@
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Any
 
 from vsagent.core.agent.research.evidence_registry import CLASSES, EXPERIMENTAL, LABELS
@@ -27,8 +29,11 @@ from vsagent.core.agent.research.evidence_registry import add as add_evidence
 from vsagent.core.agent.state.hypothesis_review import VERDICT_LABELS
 from vsagent.core.agent.state.hypothesis_review import apply as apply_review
 from vsagent.core.agent.state.hypothesis_review import review
+from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_path
 from vsagent.core.agent.research.research_objects import KINDS, KIND_LABELS, ObjectError, make_id
+from vsagent.core.paths import config_home
 from ..tools import Tool, ToolResult, ToolSpec
+from . import products
 
 __all__ = [
     "AddEvidenceTool",
@@ -330,16 +335,106 @@ class WorkspaceTool(Tool):
         )
 
 
+REVIEW_FILE = "review.json"
+"""评审产物文件名。参数文件用 `products.PARAMS_FILE`。"""
+
+
+def review_dir() -> Path:
+    """评审产物目录。判据里替换它，避免写到真实用户目录。"""
+    return config_home() / "hypothesis_reviews"
+
+
+def _write_review(result: Any, workspace: Any, ledger: SessionLedger) -> str:
+    """把一条评审意见写成 artifact 并登记，返回 handle。
+
+    参数里不放 `created_at`：同一组证据重复评审要复用同一份产物，
+    时间戳只写进 `review.json`，供人翻看。
+    """
+    params = {
+        "schema_version": 1,
+        "hypothesis": result.hypothesis_id,
+        "verdict": result.verdict,
+        "suggested_status": result.status,
+        "strongest": result.strongest,
+        "reasons": list(result.reasons),
+        "support": [obj.id for obj in result.support],
+        "refute": [obj.id for obj in result.refute],
+    }
+    target, reused = products.content_dir(
+        review_dir(),
+        f"{result.hypothesis_id}-review",
+        params,
+        (REVIEW_FILE, products.PARAMS_FILE),
+    )
+    if not reused:
+        record = {
+            **params,
+            "verdict_label": VERDICT_LABELS.get(result.verdict, result.verdict),
+            "support": [
+                {
+                    "id": obj.id,
+                    "evidence_class": obj.evidence_class,
+                    "refs": list(obj.refs),
+                }
+                for obj in result.support
+            ],
+            "refute": [
+                {
+                    "id": obj.id,
+                    "evidence_class": obj.evidence_class,
+                    "refs": list(obj.refs),
+                }
+                for obj in result.refute
+            ],
+            "created_at": time.time(),
+        }
+        products.write_json_atomic(target / REVIEW_FILE, record)
+        products.write_json_atomic(target / products.PARAMS_FILE, params)
+
+    fingerprint = fingerprint_path(target)
+    existing = ledger.find(
+        kind="artifact", fingerprint=fingerprint, include_archived=True
+    )
+    entry = next(
+        (
+            item
+            for item in existing
+            if str(item.meta.get("kind") or "") == "hypothesis_review"
+        ),
+        None,
+    )
+    if entry is None:
+        entry = ledger.add(
+            "artifact",
+            path=target,
+            summary=(
+                f"假设评审 · {result.hypothesis_id} · "
+                f"{VERDICT_LABELS.get(result.verdict, result.verdict)}"
+            ),
+            fingerprint=fingerprint,
+            meta={
+                "kind": "hypothesis_review",
+                "hypothesis": result.hypothesis_id,
+                "verdict": result.verdict,
+                "suggested_status": result.status,
+                "workspace": getattr(workspace, "session_id", ""),
+            },
+            link_current_receptor=False,
+        )
+    return str(entry.handle)
+
+
 class ReviewHypothesisTool(Tool):
-    """把一条假设的支持与反证摆在一起，给出意见。"""
+    """把一条假设的支持与反证摆在一起，给出意见，并登记一份评审产物。"""
 
     spec = ToolSpec(
         name="review_hypothesis",
         description=(
             "这条假设现在站不站得住？\n"
-            "输入：hypothesis 填假设编号；apply=true 才写回状态。\n"
-            "输出：支持、削弱、需要修正、暂缓、否定五种意见之一，并摆出支持与反证。\n"
-            "边界：只有实验级证据能改假设状态，预测与推断只记录；找不到编号就不写，也不新建；证据不足时建议暂缓并说明缺什么。"
+            "输入：hypothesis 是假设编号；apply=true 才写回状态。\n"
+            "输出：支持、削弱、需要修正、暂缓、否定之一，并摆出支持与反证；"
+            "每次评审产出一份 hypothesis_review 产物并返回 handle。\n"
+            "边界：只有实验级证据能改假设状态，预测与推断只记录；找不到编号不新建；证据不足时建议暂缓并说明缺什么。"
         ),
         parameters={
             "type": "object",
@@ -359,6 +454,7 @@ class ReviewHypothesisTool(Tool):
     )
     workspace_argument = "workspace"
     task_argument = "task_state"
+    context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         workspace = arguments["workspace"]
@@ -368,6 +464,14 @@ class ReviewHypothesisTool(Tool):
         except ValueError as error:
             return ToolResult(output=str(error), failed=True)
 
+        try:
+            handle = _write_review(result, workspace, arguments["ledger"])
+        except OSError as error:
+            return ToolResult(
+                output=f"评审产物写盘失败（{type(error).__name__}：{error}）",
+                failed=True,
+            )
+
         lines = [f"{result.hypothesis_id}：{VERDICT_LABELS.get(result.verdict, result.verdict)}"]
         for reason in result.reasons:
             lines.append(f"- {reason}")
@@ -375,6 +479,7 @@ class ReviewHypothesisTool(Tool):
             lines.append(f"建议状态：{result.status}")
         else:
             lines.append("建议状态：不动（证据还不够结案）")
+        lines.append(f"评审产物：{handle}")
 
         if arguments.get("apply"):
             if not result.status:
@@ -388,6 +493,7 @@ class ReviewHypothesisTool(Tool):
         return ToolResult(
             output="\n".join(lines),
             meta={
+                "handle": handle,
                 "hypothesis": result.hypothesis_id,
                 "verdict": result.verdict,
                 "status": result.status,

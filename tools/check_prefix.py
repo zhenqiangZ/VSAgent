@@ -64,9 +64,11 @@ from vsagent.core.models import Session  # noqa: E402
 PREFIX_BUDGET = 1900
 # 一份角色规则的预算。角色规则进稳定前缀，每多一份就在每一步重复计费。
 # 2026-11-20 起角色规则换成英文模板，其余九份实测 887–1,022 token，按 1,200 卡；
-# 主控那份 1,651 token，英文模板比中文长，单独按 1,700 卡，仍能拦住继续膨胀。
+# 主控那份 1,892 token（假设创建依据与整合核对写进来之后）按 2,000 卡，
+# 机制那份 1,215 token（证据引用与提前派发写进来之后）按 1,250 卡。
 ROLE_RULE_BUDGET = 1_200
-PRINCIPAL_RULE_BUDGET = 1_700
+PRINCIPAL_RULE_BUDGET = 2_000
+MECHANISM_RULE_BUDGET = 1_250
 # 规则文件（`AGENTS.md`）不设上限：它是许可与判据的来源，少一条就可能让模型做一个
 # 本来被禁止的动作。这里只报它的体量，供改的人心里有数。
 # 这些句式一出现就说明有人又在提示里抄了一份会过期的清单。
@@ -261,7 +263,10 @@ def main() -> int:
     # 总和会随着角色变多而涨，那时该拆的是内容，不是放宽这一条。
     for role in ROLES:
         tokens = estimate_tokens(agent_rules(base, role))
-        limit = PRINCIPAL_RULE_BUDGET if role == "principal" else ROLE_RULE_BUDGET
+        limit = {
+            "principal": PRINCIPAL_RULE_BUDGET,
+            "mechanism": MECHANISM_RULE_BUDGET,
+        }.get(role, ROLE_RULE_BUDGET)
         if tokens > limit:
             failures.append(f"{role} 的角色规则 {tokens} token，超过 {limit}")
 

@@ -123,6 +123,8 @@
 
 `kind` 按问题选：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子为什么活。只解释结合模式不必建假设；建假设时写清主张、预期与否证条件。
 
+机制假设要带 `evidence_refs`，指向已登记的产物或科研对象；创建后不能改，后来结果用 add_evidence 挂上。
+
 两条假设给出**不同预期**时写 `rivals` 与 `discriminator`；同一批竞争假设用 `action=group` 一次提出，组内用 key 互指，任何一条不合法就整组不写。
 
 | 参数 | 类型 | 必填 | 说明 |
@@ -133,7 +135,8 @@
 | `mode` | string | 否 | 可选值：`expand` / `narrow`。策略假设必填：expand 组外找新骨架 / narrow 组内优化 |
 | `claim` | string | 否 | 主张，一句话，必须可判真假 |
 | `mechanism` | string | 否 | 机制：你认为它为什么成立 |
-| `evidence` | string | 否 | 已有证据与出处（handle / 文献引用号） |
+| `evidence` | string | 否 | 为什么这些引用支持判断；引用写到 evidence_refs |
+| `evidence_refs` | array[string] | 否 | 创建时依据的已登记证据：artifact#N、receptor#N、ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。机制假设至少一项；创建后不能改，后来的结果走 add_evidence |
 | `test` | string | 否 | 怎么检验：做什么实验或算什么 |
 | `expected` | string | 否 | 预期结果，要含数值、阈值或对照，例如「IC50 < 100 nM」 |
 | `rivals` | array[string] | 否 | 与之竞争的假设编号（如 hyp#2）。只在两条假设给出不同预期时填，且要写 discriminator 说明哪个结果能区分它们 |
@@ -1122,11 +1125,11 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 这条假设现在站不站得住？
 
-**输入：** hypothesis 填假设编号；apply=true 才写回状态。
+**输入：** hypothesis 是假设编号；apply=true 才写回状态。
 
-**输出：** 支持、削弱、需要修正、暂缓、否定五种意见之一，并摆出支持与反证。
+**输出：** 支持、削弱、需要修正、暂缓、否定之一，并摆出支持与反证；每次评审产出一份 hypothesis_review 产物并返回 handle。
 
-**边界：** 只有实验级证据能改假设状态，预测与推断只记录；找不到编号就不写，也不新建；证据不足时建议暂缓并说明缺什么。
+**边界：** 只有实验级证据能改假设状态，预测与推断只记录；找不到编号不新建；证据不足时建议暂缓并说明缺什么。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|

@@ -121,7 +121,13 @@ CONTRACTS: dict[str, Contract] = {
     ),
     "MechanismReport": Contract("MechanismReport", MANUAL, note="机制解释由评审判断"),
     "EvidenceReport": Contract("EvidenceReport", MANUAL, note="证据整理由评审判断"),
-    "HypothesisReview": Contract("HypothesisReview", MANUAL, note="假设评审必须由人做"),
+    "HypothesisReview": Contract(
+        "HypothesisReview",
+        "handle",
+        "artifact",
+        "假设评审意见（支持、反证与建议状态）",
+        meta_kind="hypothesis_review",
+    ),
     "TaskReport": Contract("TaskReport", MANUAL, note="通用模板的交付物"),
 }
 

@@ -2,7 +2,7 @@
 
 This file provides guidance to the AI agent when working with code in this repository.
 
-本文件是编码指引，主控与子 agent 都不读它。运行时规则在 `dist/AGENTS.md` 与 `dist/rules/`（主控以 `dist/rules/agents/principal.md` 为准），由 `roles/prompt.py:rules_directory()` 定位、`vsagent.spec` 打包；两份不要互相复制或移动。用户说「AGENTS.md」指根目录这份，重读再继续。
+本文件是编码指引，主控与子 agent 都不读它，`dist/AGENTS.md` 同样只给人读。运行时规则只在 `dist/rules/`：三份全局不变式在 `global/`，角色规则按角色名取 `agents/<角色>.md`（主控以 `principal.md` 为准），阶段规则按子目标取 `stages/<阶段>.md`，由 `roles/prompt.py:stable_prefix()` 装配、`vsagent.spec` 打包；两份 AGENTS.md 不要互相复制或移动。用户说「AGENTS.md」指根目录这份，重读再继续。
 
 ## 强制规则
 

@@ -45,6 +45,7 @@ from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_parts, fi
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
 from ...file_log import record as log_read
 from . import pdbtext
+from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 from .pdbtext import HeteroGroup, PdbDocument, PdbEditError
 from .structure import StructureFacts, parse_pdb
@@ -345,6 +346,7 @@ class Built:
     chains_dropped: dict[str, int]
     hetero_removed: tuple[HeteroGroup, ...]
     extra_models: int
+    setup_warnings: tuple[str, ...] = ()
 
 
 def _select_chains(
@@ -454,6 +456,7 @@ def _build(
     size_raw: str,
     pocket_box: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
     pocket_label: str = "",
+    pocket_residues: Sequence[dict[str, Any]] = (),
     padding: float,
     altloc: str,
     relax: bool,
@@ -483,6 +486,21 @@ def _build(
     extra_models = doc.extra_models
 
     doc, chains_dropped = pdbtext.keep_chains(doc, chains)
+
+    # 口袋与嘴里的结构必须落在同一条链、同一套坐标上。放到写盘与参数化之前，
+    # 是因为「盒子在 A 链、受体留了 B 链」跑到 Vina 也不会报错，只会得到空网格。
+    setup_issues = docking_setup.validate_prepare(
+        doc.text,
+        chains_kept=chains,
+        pocket_residues=pocket_residues,
+        box=pocket_box,
+    )
+    denied = [item.message for item in setup_issues if item.severity == "deny"]
+    if denied:
+        raise ToolError("；".join(denied))
+    setup_warnings = tuple(
+        item.message for item in setup_issues if item.severity != "deny"
+    )
 
     # 交替构象在**文本层面**就选掉：选完之后进 Meeko 的坐标只有一个构象。
     # 放在这一步（而不是交给 Meeko 的 default_altloc）有两个好处：
@@ -584,6 +602,7 @@ def _build(
         chains_dropped=chains_dropped,
         hetero_removed=removed,
         extra_models=extra_models,
+        setup_warnings=setup_warnings,
     )
 
 
@@ -723,6 +742,7 @@ class Situation:
     product_dir: Path | None = None
     registered: str = ""
     reused: bool = False
+    setup_warnings: tuple[str, ...] = ()
 
 
 def _count_span(groups: Sequence[HeteroGroup]) -> str:
@@ -789,6 +809,8 @@ def _situation_lines(situation: Situation) -> list[str]:
         f"受体：{situation.receptor_residues} 个残基、{situation.receptor_atoms} 个坐标行"
         "（写进 receptor.pdb；原文件的表头与 REMARK 一并保留，氢在 pdbqt 里）"
     )
+    for note in situation.setup_warnings:
+        lines.append(f"结构核对提示：{note}")
     return lines
 
 
@@ -987,6 +1009,15 @@ def _read_pocket_box(
     )
 
 
+def _read_pocket_residues(path: Path) -> list[dict[str, Any]]:
+    """读口袋圈住的残基。只取校验要用的链与编号，不复算距离。"""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    rows = payload.get("residues") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict)]
+
+
 class PrepareReceptorTool(Tool):
     """把一套实验坐标准备成可以直接对接的受体。"""
 
@@ -1145,6 +1176,7 @@ class PrepareReceptorTool(Tool):
         raw_pocket = str(arguments.get("pocket") or "").strip()
         pocket_box = None
         pocket_label = ""
+        pocket_residues: list[dict[str, Any]] = []
         if raw_pocket:
             if str(arguments.get("box_center") or "").strip() or str(
                 arguments.get("box_size") or ""
@@ -1193,6 +1225,9 @@ class PrepareReceptorTool(Tool):
                 pocket_box = _read_pocket_box(
                     Path(pocket_entry.path) / "pocket.json", str(pocket_entry.handle)
                 )
+                pocket_residues = _read_pocket_residues(
+                    Path(pocket_entry.path) / "pocket.json"
+                )
                 pocket_label = str(pocket_entry.handle)
             except (OSError, ValueError) as error:
                 return ToolResult(
@@ -1213,6 +1248,7 @@ class PrepareReceptorTool(Tool):
                 size_raw=str(arguments.get("box_size") or ""),
                 pocket_box=pocket_box,
                 pocket_label=pocket_label,
+                pocket_residues=pocket_residues,
                 padding=padding,
                 altloc=altloc,
                 relax=bool(arguments.get("relax")),
@@ -1249,6 +1285,7 @@ class PrepareReceptorTool(Tool):
             box_source=plan.box_source,
             receptor_atoms=len(built.doc.atoms),
             receptor_residues=len({atom.key for atom in built.doc.atoms}),
+            setup_warnings=built.setup_warnings,
         )
 
         params = plan.params(

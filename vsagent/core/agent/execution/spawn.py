@@ -1449,6 +1449,11 @@ def _completion_record(
         "task_id": str(getattr(spec, "task_id", "") or ""),
         "revision": int(getattr(spec, "revision", 0) or 0),
         "outcome": "done",
+        "required_outputs": [
+            str(item).strip()
+            for item in getattr(task, "required_outputs", ())
+            if str(item).strip()
+        ],
         "artifact_refs": list(outputs),
         "inputs": inputs,
         "outputs": outputs,

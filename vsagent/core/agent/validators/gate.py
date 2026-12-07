@@ -23,6 +23,7 @@ from vsagent.core.agent.roles.contracts import TaskSpec
 from . import coverage
 from .base import Finding
 from .delivery import check as check_outputs
+from .output_contract import contract_for
 
 NAME = "gate"
 
@@ -82,6 +83,8 @@ def _covers(record: dict[str, Any], agent: str, goal: str, task: TaskSpec) -> bo
     wanted = goal.strip()
     if not wanted:
         return False
+    if _unbacked(record):
+        return False
     return wanted in _goal_texts(record)
 
 
@@ -93,6 +96,31 @@ def _subgoals(task: TaskSpec) -> list[tuple[str, str]]:
         if agent and goal:
             out.append((agent, goal))
     return out
+
+
+def _same_item(record: dict[str, Any], agent: str, goal: str) -> bool:
+    if str(record.get("role") or "") != agent:
+        return False
+    return goal.strip() in _goal_texts(record)
+
+
+def _unbacked(record: dict[str, Any]) -> tuple[str, ...]:
+    """完成记录声称交了带句柄的产物，但一条句柄也没有。
+
+    报告里的产物引用与登记表实际条目是两件事：只按记录判「做完」，
+    会把登记表里查不到的东西当成已交付。
+    """
+    required = [
+        str(item).strip()
+        for item in record.get("required_outputs") or ()
+        if str(item).strip()
+    ]
+    handle_outputs = [name for name in required if contract_for(name).kind == "handle"]
+    if not handle_outputs:
+        return ()
+    if record.get("artifact_refs"):
+        return ()
+    return tuple(handle_outputs)
 
 
 def _output_findings(
@@ -125,6 +153,7 @@ def check(
     records = _records(session)
     used: set[int] = set()
     missing: list[str] = []
+    findings: list[Finding] = []
     for agent, goal in _subgoals(task):
         found = None
         for index, record in enumerate(records):
@@ -133,12 +162,33 @@ def check(
             if _covers(record, agent, goal, task):
                 found = index
                 break
-        if found is None:
-            missing.append(f"{agent}：{goal}")
-        else:
+        if found is not None:
             used.add(found)
+            continue
+        thin = next(
+            (
+                record
+                for record in records
+                if _same_item(record, agent, goal) and _unbacked(record)
+            ),
+            None,
+        )
+        if thin is not None:
+            expected = "、".join(_unbacked(thin))
+            findings.append(
+                Finding(
+                    validator=NAME,
+                    code="unbacked_completion",
+                    message=(
+                        f"子目标有完成记录，但没有登记产物：{agent}：{goal}；"
+                        f"这次应交 {expected}。先确认登记表里有对应句柄。"
+                    ),
+                    severity="deny",
+                )
+            )
+            continue
+        missing.append(f"{agent}：{goal}")
 
-    findings: list[Finding] = []
     for label in missing:
         findings.append(
             Finding(

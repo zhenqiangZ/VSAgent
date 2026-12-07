@@ -1146,11 +1146,12 @@ class AgentLoop:
         """
         text = self._last_user_text(session)
         self._note_pending_reply(session, text)
-        # 这三个字段只在内存里，每轮重写。`route_note` 是给模型的短提示，
+        # 这四个字段只在内存里，每轮重写。`route_note` 是给模型的短提示，
         # `route_intent` 是解析结果的摘要，两者都进 TASK 层；
-        # `route_blocked_reason` 由派发工具用来拦一次。
+        # `route_state` 与 `route_blocked_reason` 由派发工具用来拦一次。
         session.route_note = ""
         session.route_intent = ""
+        session.route_state = "ready"
         session.route_blocked_reason = ""
         session.route_relation = ""
         self._route_pending = False
@@ -1255,6 +1256,7 @@ class AgentLoop:
         if decision.error:
             return self._handle_route_error(session, decision, current)
         session.route_blocked_reason = ""
+        session.route_state = "ready"
         self._route_pending = False
         if self._route_runtime is not None:
             self._route_runtime.active = False
@@ -1266,6 +1268,8 @@ class AgentLoop:
                     "task_id": decision.task.task_id if decision.task else (current.task_id if current else ""),
                     "goal": decision.intent.goal if decision.intent else "",
                 }
+                session.route_state = "clarify"
+                session.route_blocked_reason = "；".join(decision.clarification)
                 session.route_note = (
                     "本轮先向用户澄清："
                     + "；".join(decision.clarification)
@@ -1274,12 +1278,20 @@ class AgentLoop:
             return session.route_note
         if decision.action == "status_query":
             session.route_note = "本轮只回答当前进度，不要重新编译任务，也不要派发新的角色。"
+            if getattr(self.route_adapter, "mode", "shadow") == "enforce":
+                session.route_state = "answer_only"
+                session.route_blocked_reason = "本轮只回答进度，不派发任务"
             return session.route_note
         if decision.action == "ask_result":
             session.route_note = "本轮只解释已有结果与产物，不要重新计算，也不要派发新的角色。"
+            if getattr(self.route_adapter, "mode", "shadow") == "enforce":
+                session.route_state = "answer_only"
+                session.route_blocked_reason = "本轮只解释已有结果，不重新计算"
             return session.route_note
         if decision.action == "cancel":
             if getattr(self.route_adapter, "mode", "shadow") == "enforce":
+                session.route_state = "answer_only"
+                session.route_blocked_reason = "本轮用户要求终止任务"
                 if self.spawner is not None and hasattr(self.spawner, "cancel_campaign"):
                     try:
                         self.spawner.cancel_campaign(session.id)
@@ -1296,6 +1308,9 @@ class AgentLoop:
             return session.route_note
         if decision.action == "chat" or decision.relation == "none":
             session.route_note = "本轮是闲聊或概念问答，不要建任务，也不要派发。"
+            if getattr(self.route_adapter, "mode", "shadow") == "enforce":
+                session.route_state = "answer_only"
+                session.route_blocked_reason = "本轮是闲聊或概念问答，不建任务"
             return session.route_note
         session.route_relation = decision.relation or ""
         if decision.relation in ("new", "modify"):
@@ -1359,6 +1374,7 @@ class AgentLoop:
             if self._route_runtime is not None:
                 self._route_runtime.active = False
             if enforce:
+                session.route_state = "clarify"
                 session.route_blocked_reason = error
                 session.route_note = (
                     f"这一轮路由明确拒绝：{error}。不要派发，先向用户说明原因。"
@@ -1377,6 +1393,7 @@ class AgentLoop:
             self._route_pending = True
             if self._route_runtime is not None:
                 self._route_runtime.active = True
+            session.route_state = "clarify"
             session.route_blocked_reason = error
             session.route_note = (
                 f"{error}。修改子目标或输入后再调用 route_intent；"
@@ -1394,6 +1411,7 @@ class AgentLoop:
         self._route_pending = False
         if self._route_runtime is not None:
             self._route_runtime.active = False
+        session.route_state = "clarify"
         session.route_blocked_reason = error
         session.route_note = (
             f"这次意图无法编译：{error}。先向用户说明原因，不要派发。"
@@ -1430,6 +1448,7 @@ class AgentLoop:
             self._route_runtime.active = False
         self._turn_plan = routing.plan
         self._turn_task = current
+        session.route_state = "ready"
         session.route_blocked_reason = ""
         session.route_note = (
             f"这次意图无法编译（{error}），沿用当前任务；"

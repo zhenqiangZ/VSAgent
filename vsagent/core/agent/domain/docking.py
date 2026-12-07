@@ -43,6 +43,7 @@ from ..tools import (
     terminate_tree,
 )
 from . import products
+from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 MANIFEST_FILE = "manifest.json"
@@ -615,6 +616,49 @@ def ligand_efficiency(score: float, heavy_atoms: int) -> float | None:
     return round(-score / heavy_atoms, 3)
 
 
+def score_health(
+    scores: Sequence[float], warnings: Sequence[str] = ()
+) -> dict[str, Any]:
+    """一整批分数的健康读数。
+
+    全零不作为失败判据：真实打分也可能接近零。它只说明这次结果需要复核，
+    真正的前提错误由 `docking_setup` 在计算前拦住。
+    """
+    notes = [str(item) for item in warnings if str(item).strip()]
+    values = sorted(float(value) for value in scores if math.isfinite(float(value)))
+    if not values:
+        return {
+            "zero_score_count": 0,
+            "score_min": None,
+            "score_median": None,
+            "score_max": None,
+            "warnings": notes,
+        }
+    zero = sum(1 for value in values if abs(value) < 1e-3)
+    middle = len(values) // 2
+    median = (
+        values[middle]
+        if len(values) % 2
+        else (values[middle - 1] + values[middle]) / 2
+    )
+    if zero == len(values):
+        notes.append(
+            f"degenerate_distribution：{len(values)} 个配体的最佳分数全部接近零。"
+            "先核对受体、盒子与口袋是否落在同一处，再解释为不结合。"
+        )
+    elif zero >= max(3, len(values) // 2):
+        notes.append(
+            f"degenerate_distribution：{zero}/{len(values)} 个配体的最佳分数接近零。"
+        )
+    return {
+        "zero_score_count": zero,
+        "score_min": round(values[0], 3),
+        "score_median": round(median, 3),
+        "score_max": round(values[-1], 3),
+        "warnings": notes,
+    }
+
+
 def best_pose_to_pdb(pose_pdbqt: Path, dest: Path) -> bool:
     """把 Vina 输出里的第一个 pose 转成 PDB。
 
@@ -652,6 +696,15 @@ def best_pose_to_pdb(pose_pdbqt: Path, dest: Path) -> bool:
 # ---------------------------------------------------------------------------
 # 输入
 # ---------------------------------------------------------------------------
+def _meta_chains(entry: Any) -> tuple[str, ...]:
+    raw = (getattr(entry, "meta", None) or {}).get("chains")
+    if isinstance(raw, str):
+        return (raw.strip(),) if raw.strip() else ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(item).strip() for item in raw if str(item).strip())
+    return ()
+
+
 def _receptor_inputs(entry: Any) -> tuple[Path, Box]:
     meta = dict(entry.meta or {})
     if str(meta.get("stage") or "") != "prepared":
@@ -844,6 +897,8 @@ def _render_docked(
             f"位姿可导出 PDB 的比例 {counts['pose_pdb_exportable_rate']}；"
             "没有 PDB 的条目仍有分数，但按原子坐标复核时要先补导出。"
         )
+    for note in (manifest.get("scientific") or {}).get("warnings") or ():
+        lines.append(f"科学复核提示：{note}")
     unusable_ids = manifest.get("unusable_ids") or []
     if unusable_ids:
         sample = "、".join(str(item) for item in unusable_ids[:8])
@@ -1329,6 +1384,26 @@ class DockTool(Tool):
             return ToolResult(
                 output=f"读对接输入失败（{type(error).__name__}：{error}）", failed=True
             )
+        try:
+            receptor_text = receptor_pdbqt.read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            return ToolResult(
+                output=f"读取受体 PDBQT 失败（{type(error).__name__}：{error}）",
+                failed=True,
+            )
+        # 盒子与受体必须在同一处。空网格交给 Vina 也会返回一堆接近零的分数，
+        # 看起来像「分子都不结合」，实际上是计算前提错了。
+        setup_issues = docking_setup.validate_dock(
+            receptor_text,
+            box=(box.center, box.size),
+            chains_kept=_meta_chains(receptor_entry),
+        )
+        denied = [item.message for item in setup_issues if item.severity == "deny"]
+        if denied:
+            return ToolResult(output="；".join(denied), failed=True)
+        setup_warnings = tuple(
+            item.message for item in setup_issues if item.severity != "deny"
+        )
         if not records:
             return ToolResult(
                 output=(
@@ -1643,6 +1718,9 @@ class DockTool(Tool):
         degraded = sum(
             1 for record in selected if record.get("quality_status") == "degraded"
         )
+        scientific = score_health(
+            [item["score"] for item in results], setup_warnings
+        )
         counts: dict[str, Any] = {
             "input": available,
             "selected": len(selected),
@@ -1652,6 +1730,7 @@ class DockTool(Tool):
             "degraded": degraded,
             "remaining": remaining,
             "best_score": best_score,
+            "zero_scores": scientific["zero_score_count"],
             "pose_pdb_exportable_rate": (
                 round(pdb_count / len(results), 4) if results else 0.0
             ),
@@ -1705,6 +1784,7 @@ class DockTool(Tool):
             "params": params.as_dict(),
             "params_fingerprint": fingerprint_parts(cache_params, length=16),
             "counts": counts,
+            "scientific": scientific,
             "results": results,
             "failures": failures,
         }

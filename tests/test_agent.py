@@ -7791,7 +7791,11 @@ async def check_docking() -> None:
 
         receptor_dir = work / "receptor"
         receptor_dir.mkdir(parents=True, exist_ok=True)
-        (receptor_dir / "receptor.pdbqt").write_text("REMARK receptor\n", encoding="utf-8")
+        (receptor_dir / "receptor.pdbqt").write_text(
+            "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
         (receptor_dir / "box.txt").write_text(
             "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
             "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
@@ -7867,9 +7871,16 @@ async def check_docking() -> None:
                 "degraded": 0,
                 "remaining": 0,
                 "best_score": -8.0,
+                "zero_scores": 0,
                 "pose_pdb_exportable_rate": 0.5,
             },
             f"计数口径：{counts}",
+        )
+        scientific = manifest.get("scientific") or {}
+        check(
+            scientific.get("zero_score_count") == 0
+            and scientific.get("warnings") == [],
+            f"正常分数不报科学异常：{scientific}",
         )
         results = manifest["results"]
         check(
@@ -12793,6 +12804,62 @@ async def check_screen_shape() -> None:
         screen_module.candidates_dir = original_dir
 
 
+def check_docking_setup() -> None:
+    """对接前的结构核对：链、口袋残基与盒内原子数。"""
+    from vsagent.core.agent.domain import docking_setup
+
+    def atom(serial: int, name: str, chain: str, number: int, x: float, y: float, z: float) -> str:
+        return (
+            f"ATOM  {serial:>5} {name:<4} {'ALA':>3} {chain}{number:>4}    "
+            f"{x:>8.3f}{y:>8.3f}{z:>8.3f}{1.00:>6.2f}{20.00:>6.2f}          {name[0]:>2}"
+        )
+
+    structure = "\n".join(
+        [
+            atom(1, "CA", "A", 100, 0.0, 0.0, 0.0),
+            atom(2, "CA", "B", 200, 40.0, 40.0, 40.0),
+        ]
+    )
+    pocket = [{"chain": "A", "resseq": 100, "resname": "ALA"}]
+    wrong_chain = docking_setup.validate_prepare(
+        structure,
+        chains_kept=("B",),
+        pocket_residues=pocket,
+        box=((0.0, 0.0, 0.0), (10.0, 10.0, 10.0)),
+    )
+    codes = {item.code for item in wrong_chain}
+    check(
+        {"chain_inconsistent", "box_empty"} <= codes,
+        f"口袋在 A 链、只留 B 链要在准备前拦住：{codes}",
+    )
+    matched = docking_setup.validate_prepare(
+        structure,
+        chains_kept=("A",),
+        pocket_residues=pocket,
+        box=((0.0, 0.0, 0.0), (10.0, 10.0, 10.0)),
+    )
+    check(
+        not [item for item in matched if item.severity == "deny"],
+        f"同一链同一处不应报错：{[(item.code, item.message) for item in matched]}",
+    )
+
+    far = docking_setup.validate_dock(
+        structure,
+        box=((90.0, 90.0, 90.0), (10.0, 10.0, 10.0)),
+        chains_kept=("A",),
+    )
+    check(
+        any(item.code == "box_empty" for item in far),
+        f"盒内没有受体重原子要拦住对接：{[(item.code, item.severity) for item in far]}",
+    )
+    near = docking_setup.validate_dock(
+        structure,
+        box=((0.0, 0.0, 0.0), (10.0, 10.0, 10.0)),
+        chains_kept=("A",),
+    )
+    check(not near, f"盒内有原子时不该报：{[(item.code, item.message) for item in near]}")
+
+
 async def check_validate_docking() -> None:
     """重对接：原地 RMSD（不重新叠合）、阈值、无共晶配体不假装通过、gate 进候选表。"""
     work = PROBE / "validate_docking"
@@ -13074,7 +13141,11 @@ async def check_batch_offset() -> None:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
         receptor_dir = work / "receptor"
         receptor_dir.mkdir(parents=True, exist_ok=True)
-        (receptor_dir / "receptor.pdbqt").write_text("REMARK receptor\n", encoding="utf-8")
+        (receptor_dir / "receptor.pdbqt").write_text(
+            "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
         (receptor_dir / "box.txt").write_text(
             "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
             "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
@@ -13518,7 +13589,11 @@ async def check_dock_subset() -> None:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
         receptor_dir = work / "receptor"
         receptor_dir.mkdir()
-        (receptor_dir / "receptor.pdbqt").write_text("REMARK receptor\n", encoding="utf-8")
+        (receptor_dir / "receptor.pdbqt").write_text(
+            "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
         (receptor_dir / "box.txt").write_text(
             "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
             "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
@@ -26276,6 +26351,60 @@ def check_acceptance() -> None:
         "没有 permission 记录的工具不进审批账",
     )
 
+    # 完成记录声称交了句柄类产物，但记录里一条句柄也没有：不能算覆盖子目标。
+    from vsagent.core.agent.roles.contracts import TaskSpec
+    from vsagent.core.agent.validators import gate
+
+    spec = TaskSpec(
+        task_id="task_gate",
+        objective="跑一次对接",
+        revision=1,
+        subgoals=[{"agent": "docking", "goal": "跑完对接"}],
+    )
+    gate_session = Session(id="ses_gate_accept", campaign_state="integration")
+    gate_session.task_state.record_completion(
+        {
+            "role": "docking",
+            "goal_id": "gate-1",
+            "goals": ["跑完对接"],
+            "task_id": "task_gate",
+            "revision": 1,
+            "status": "done",
+            "required_outputs": ["DockingRun"],
+            "artifact_refs": [],
+        }
+    )
+    verdict = gate.check(
+        gate_session,
+        spec,
+        ledger=_Ledger([_Entry("artifact", {"kind": "docking"})]),
+        workspace=None,
+    )
+    check(
+        not verdict.passed
+        and any(item.code == "unbacked_completion" for item in verdict.findings),
+        f"没有句柄的完成记录不算覆盖：{verdict.problems}",
+    )
+    gate_session.task_state.record_completion(
+        {
+            "role": "docking",
+            "goal_id": "gate-1",
+            "goals": ["跑完对接"],
+            "task_id": "task_gate",
+            "revision": 1,
+            "status": "done",
+            "required_outputs": ["DockingRun"],
+            "artifact_refs": ["artifact#1"],
+        }
+    )
+    verdict = gate.check(
+        gate_session,
+        spec,
+        ledger=_Ledger([_Entry("artifact", {"kind": "docking"})]),
+        workspace=None,
+    )
+    check(verdict.passed, f"登记了产物就放行：{verdict.problems}")
+
 
 def _report_session(answer: str, *, exit_reason: str = "") -> Session:
     """造一份跑完的子会话：一次成功的结构调用、一次失败的口袋调用、一段回答。"""
@@ -27014,6 +27143,65 @@ async def check_route() -> None:
         )
     else:
         raise AssertionError("没有任务规格时派发应当被拒绝")
+
+    # 澄清与只回答两种状态都由内核拦住派发，模型的 confirm=true 不能越过。
+    clarify_session = Session(id="ses_route_clarify")
+    ask(clarify_session, "看一眼前面那个口袋")
+    clarify_decision = RouteDecision(
+        mode="enforce",
+        relation="continue",
+        action="execute",
+        intent=intent,
+        clarification=("要看哪个口袋？",),
+    )
+    clarify_loop = make_loop(_Adapter(clarify_decision))
+    clarify_loop._apply_route_decision(
+        clarify_session, reply_message(clarify_session), clarify_decision, None
+    )
+    check(
+        clarify_session.route_state == "clarify"
+        and "哪个口袋" in clarify_session.route_blocked_reason,
+        f"澄清轮记成 clarify 并写明原因：{clarify_session.route_state} "
+        f"{clarify_session.route_blocked_reason}",
+    )
+    try:
+        await DispatchCampaignTool().execute(
+            {"confirm": True},
+            session=clarify_session,
+            spawner=object(),
+            context=SessionLedger(),
+        )
+    except ToolError as error:
+        check("哪个口袋" in str(error), f"澄清轮 confirm=true 也拦：{error}")
+    else:
+        raise AssertionError("澄清状态仍允许派发")
+
+    answer_session = Session(id="ses_route_answer_only")
+    ask(answer_session, "现在跑到哪了")
+    answer_decision = RouteDecision(
+        mode="enforce", relation="continue", action="status_query", intent=intent
+    )
+    answer_loop = make_loop(_Adapter(answer_decision))
+    answer_loop._apply_route_decision(
+        answer_session, reply_message(answer_session), answer_decision, None
+    )
+    check(
+        answer_session.route_state == "answer_only"
+        and answer_session.route_blocked_reason,
+        f"只回答轮不许派发：{answer_session.route_state} "
+        f"{answer_session.route_blocked_reason}",
+    )
+    try:
+        await DispatchCampaignTool().execute(
+            {"confirm": True},
+            session=answer_session,
+            spawner=object(),
+            context=SessionLedger(),
+        )
+    except ToolError as error:
+        check("只回答进度" in str(error), f"只回答轮 confirm=true 也拦：{error}")
+    else:
+        raise AssertionError("只回答状态仍允许派发")
 
     # 同一轮里参数相同的派发预览只执行一次。
     from vsagent.core.agent.tools import Tool, ToolSpec, ToolResult
@@ -33213,6 +33401,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("screen-similarity", check_screen_similarity),
     ("screen-shape", check_screen_shape),
     ("validate-docking", check_validate_docking),
+    ("docking-setup", check_docking_setup),
     ("batch-offset", check_batch_offset),
     ("mmcif", check_mmcif),
     ("assess-structure", check_assess_structure),

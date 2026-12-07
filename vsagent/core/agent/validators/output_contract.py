@@ -177,6 +177,22 @@ def unverifiable(outputs: list[str]) -> list[str]:
     return [name for name in outputs if contract_for(name).kind == MANUAL]
 
 
+def _available(entries: Any, limit: int = 6) -> str:
+    """登记表里现有的句柄与 kind，给「没找到」那句一个可核对的方向。"""
+    labels: list[str] = []
+    for entry in entries:
+        handle = str(getattr(entry, "handle", "") or "")
+        if not handle:
+            continue
+        kind = str((getattr(entry, "meta", None) or {}).get("kind") or "")
+        label = f"{handle}（{kind}）" if kind else handle
+        if label not in labels:
+            labels.append(label)
+        if len(labels) >= limit:
+            break
+    return "、".join(labels)
+
+
 def verify_handle(
     output: str,
     *,
@@ -213,7 +229,10 @@ def verify_handle(
         return Finding(
             validator=NAME,
             code="missing_handle",
-            message=f"{output} 要求登记表里有 {exact}，实际没有",
+            message=(
+                f"{output} 要求登记表里有 {exact}，实际没有。"
+                f"现有：{_available(entries) or '一条也没有'}"
+            ),
             severity="warn",
         )
     hit = [
@@ -235,7 +254,10 @@ def verify_handle(
     return Finding(
         validator=NAME,
         code="missing_handle",
-        message=f"{output} 要求登记表里有 {wanted}，实际一条也没有",
+        message=(
+            f"{output} 要求登记表里有 {wanted}，实际一条也没有。"
+            f"现有：{_available(entries) or '一条也没有'}"
+        ),
         severity="warn",
     )
 

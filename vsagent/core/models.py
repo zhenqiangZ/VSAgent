@@ -533,6 +533,7 @@ def _completion_rows(raw: Any) -> list[dict[str, Any]]:
                 "task_id": str(item.get("task_id") or "").strip(),
                 "revision": int(item.get("revision") or 0),
                 "outcome": str(item.get("outcome") or "").strip(),
+                "required_outputs": strings("required_outputs"),
                 "artifact_refs": strings("artifact_refs"),
                 "inputs": table("inputs"),
                 "outputs": strings("outputs"),
@@ -1194,6 +1195,9 @@ class Session:
     # 解析出的目标、对象、角色、约束，那一份是要模型照做的短提示。
     # 只在内存里，每轮重写，不写盘。
     route_intent: str = ""
+    # 这一轮路由的状态：ready / clarify / answer_only。
+    # 与 `route_blocked_reason` 一起决定能不能派发；只在内存里。
+    route_state: str = "ready"
     # 这一轮路由判定为不可执行时的原因。`dispatch_campaign` 用它拦一次，
     # 避免模型在明确拒绝之后仍然派发。只在内存里。
     route_blocked_reason: str = ""

@@ -26,7 +26,11 @@ from vsagent.core.agent.roles.catalog import (
     ROLE_STAGES,
 )
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
-from vsagent.core.agent.roles.contracts.task import prepare_scope, subgoal_inputs
+from vsagent.core.agent.roles.contracts.task import (
+    prepare_scope,
+    screening_plan,
+    subgoal_inputs,
+)
 from vsagent.core.agent.roles.contracts.base import (
     ContractError,
     choice,
@@ -70,15 +74,17 @@ class Compilation:
 class TaskPatch:
     """主控在派发时对当前任务规格提出的一组增量。
 
-    只支持新增。它解决的是「意图解析没有识别出任务扩展」这一情形：主控看到
-    用户的新要求后，可以在派发前把新的子目标写进任务规格，而不必要求用户
-    重新说一遍。修改目标、删除子目标不在这里，前者仍走 `modify`。
+    子目标、约束、排除项与输入只增不减；`set_screening_plan` 例外，它替换
+    当前筛选策略。它解决的是「策略要等研究结果出来才定」这一情形：主控在派发
+    前把当前策略写进任务规格，策略变化时用 `revision_note` 说明原因。修改目标、
+    删除子目标不在这里，前者仍走 `modify`。
     """
 
     add_subgoals: tuple[dict[str, Any], ...] = ()
     add_constraints: tuple[str, ...] = ()
     add_exclusions: tuple[str, ...] = ()
     add_inputs: dict[str, Any] = field(default_factory=dict)
+    set_screening_plan: dict[str, Any] | None = None
 
     def is_empty(self) -> bool:
         return not (
@@ -86,6 +92,7 @@ class TaskPatch:
             or self.add_constraints
             or self.add_exclusions
             or self.add_inputs
+            or self.set_screening_plan is not None
         )
 
     @classmethod
@@ -94,7 +101,13 @@ class TaskPatch:
         row = mapping(data, "task_patch")
         reject_unknown(
             row,
-            {"add_subgoals", "add_constraints", "add_exclusions", "add_inputs"},
+            {
+                "add_subgoals",
+                "add_constraints",
+                "add_exclusions",
+                "add_inputs",
+                "set_screening_plan",
+            },
             name="task_patch",
         )
         subgoals: list[dict[str, Any]] = []
@@ -134,16 +147,22 @@ class TaskPatch:
                 entry["inputs"] = list(keys)
             subgoals.append(entry)
 
+        raw_plan = row.get("set_screening_plan")
         patch = cls(
             add_subgoals=tuple(subgoals),
             add_constraints=texts(row.get("add_constraints"), "task_patch.add_constraints"),
             add_exclusions=texts(row.get("add_exclusions"), "task_patch.add_exclusions"),
             add_inputs=mapping(row.get("add_inputs"), "task_patch.add_inputs"),
+            set_screening_plan=(
+                screening_plan(raw_plan, "task_patch.set_screening_plan")
+                if raw_plan is not None
+                else None
+            ),
         )
         if patch.is_empty():
             raise ContractError(
                 "task_patch 是空的：至少写 add_subgoals、add_constraints、"
-                "add_exclusions 或 add_inputs 之一"
+                "add_exclusions、add_inputs 或 set_screening_plan 之一"
             )
         return patch
 
@@ -208,6 +227,7 @@ class TaskCompiler:
         available_inputs = dict(intent.inputs)
         acceptance_scope_row = dict(intent.acceptance_scope)
         scope = {self._object_key(item): item.ref or item.label for item in intent.objects}
+        plan: dict[str, Any] = {}
         revision = 0
         status = "ready"
         identifier = task_id or default_task_id(intent)
@@ -223,6 +243,8 @@ class TaskCompiler:
             available_inputs = {**current.available_inputs, **available_inputs}
             acceptance_scope_row = {**current.acceptance_scope, **acceptance_scope_row}
             scope = {**current.research_scope, **scope}
+            if intent.task_relation in ("continue", "resume"):
+                plan = current.screening_plan
 
         task = TaskSpec(
             task_id=identifier,
@@ -230,6 +252,7 @@ class TaskCompiler:
             objective=objective,
             roles=tuple(roles),
             research_scope=scope,
+            screening_plan=plan,
             subgoals=subgoals,
             constraints=constraints,
             exclusions=exclusions,
@@ -291,21 +314,34 @@ class TaskCompiler:
             for key, value in patch.add_inputs.items()
             if current.available_inputs.get(key) != value
         }
-        if not (fresh or constraints or exclusions or inputs or merged):
+        plan = (
+            screening_plan(patch.set_screening_plan, "task_patch.set_screening_plan")
+            if patch.set_screening_plan is not None
+            else None
+        )
+        plan_changed = plan is not None and plan != current.screening_plan
+        if plan_changed and not str(plan.get("revision_note") or "").strip():
+            raise ContractError(
+                "筛选策略变化时要在 set_screening_plan.revision_note 写清原因"
+            )
+        if not (fresh or constraints or exclusions or inputs or merged or plan_changed):
             return Compilation(task=current)
 
         affected = tuple(
             dict.fromkeys([str(row["agent"]) for row in fresh] + merged)
         )
         if not fresh:
-            updated = current.with_updates(
-                subgoals=base_rows,
-                constraints=tuple(current.constraints) + constraints,
-                exclusions=tuple(current.exclusions) + exclusions,
-                available_inputs={**current.available_inputs, **inputs},
-                status=current.status if current.status in ("running", "blocked") else "ready",
-                revision=current.revision + 1,
-            )
+            changes: dict[str, Any] = {
+                "subgoals": base_rows,
+                "constraints": tuple(current.constraints) + constraints,
+                "exclusions": tuple(current.exclusions) + exclusions,
+                "available_inputs": {**current.available_inputs, **inputs},
+                "status": current.status if current.status in ("running", "blocked") else "ready",
+                "revision": current.revision + 1,
+            }
+            if plan_changed:
+                changes["screening_plan"] = plan
+            updated = current.with_updates(**changes)
             return Compilation(task=updated, affected_roles=affected)
 
         intent = IntentSpec(
@@ -320,6 +356,11 @@ class TaskCompiler:
         )
         base = replace(current, subgoals=base_rows) if merged else current
         compiled = self.compile(intent, current=base, additive=True)
+        if plan_changed:
+            # compile 已经加过这一版；策略在编译后写入，不再加第二次版本。
+            compiled = replace(
+                compiled, task=compiled.task.with_updates(screening_plan=plan)
+            )
         return replace(compiled, affected_roles=affected)
 
     @staticmethod

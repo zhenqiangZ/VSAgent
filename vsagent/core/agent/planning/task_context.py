@@ -27,6 +27,7 @@ from dataclasses import replace
 from vsagent.core.agent.planning.decision import RECOMPILE_RELATIONS, RouteDecision
 from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
+from vsagent.core.agent.roles.contracts.task import screening_plan_line
 
 NON_EXECUTING_ACTIONS: frozenset[str] = frozenset(
     {"status_query", "ask_result", "clarify", "cancel", "chat"}
@@ -279,6 +280,10 @@ def context_line(task: TaskSpec | None) -> str:
         return ""
     parts = [f"任务：{task.task_id}（第 {task.revision} 版）"]
     parts.append(f"目标：{task.objective}")
+    if task.screening_plan:
+        line = screening_plan_line(task.screening_plan, limit=100)
+        if line:
+            parts.append("策略：" + line)
     roles = list(task.roles)
     if roles:
         parts.append("角色：" + "、".join(roles))

@@ -71,6 +71,33 @@ COVERAGE_MODES: tuple[str, ...] = ("pilot", "full_library")
 BATCH_METRICS: tuple[str, ...] = ("ingest", "prepare", "docking", "qualified")
 """`batch_coverage` 能比的计数；`qualified` 比的是可对接集合内的完成率。"""
 
+SCREENING_STRATEGIES: tuple[str, ...] = (
+    "structure_based",
+    "similarity_based",
+    "hypothesis_driven",
+    "generative",
+)
+"""筛选主策略与辅助策略。多标签表达混合策略，不做互斥枚举。"""
+
+LIGAND_SOURCE_KINDS: tuple[str, ...] = (
+    "known_ligands",
+    "homolog_ligands",
+    "commercial_library",
+    "fragment_library",
+    "custom_library",
+    "generated_library",
+    "user_supplied",
+)
+"""配体来源类别。具体库名写在 `label`，类别只用于规则与统计。"""
+
+CANDIDATE_OBJECTIVES: tuple[str, ...] = (
+    "hit_discovery",
+    "mechanism_probe",
+    "negative_control",
+    "reference",
+)
+"""本轮预期产生的候选组。具体分子的用途由 Analysis 在候选表或报告中标注。"""
+
 
 def acceptance_scope(value: Any, field: str = "acceptance_scope") -> dict[str, Any]:
     """验收规模：以完整源清单为分母，系统不能自行缩小。
@@ -184,6 +211,128 @@ def _unique_texts(value: Any, field_name: str) -> tuple[str, ...]:
     return out
 
 
+def screening_plan(value: Any, field: str = "TaskSpec.screening_plan") -> dict[str, Any]:
+    """归一化当前筛选策略。空对象表示本轮没有声明策略。
+
+    策略只在 Research 给出配体空间之后才可靠，所以所有字段都可省略；
+    一旦写了主策略或配体来源，就必须说明理由，免得变成没有依据的标签。
+    """
+    row = mapping(value, field)
+    reject_unknown(
+        row,
+        {
+            "primary_strategy",
+            "supporting_strategies",
+            "ligand_sources",
+            "candidate_objectives",
+            "strategy_rationale",
+            "revision_note",
+        },
+        name=field,
+    )
+    out: dict[str, Any] = {}
+    primary = text(
+        row.get("primary_strategy"), f"{field}.primary_strategy", allow_empty=True
+    )
+    if primary:
+        out["primary_strategy"] = choice(
+            primary, SCREENING_STRATEGIES, f"{field}.primary_strategy"
+        )
+
+    raw_support = row.get("supporting_strategies")
+    supporting = (
+        _unique_texts(raw_support, f"{field}.supporting_strategies")
+        if raw_support
+        else ()
+    )
+    for index, item in enumerate(supporting):
+        choice(item, SCREENING_STRATEGIES, f"{field}.supporting_strategies[{index}]")
+    if primary and primary in supporting:
+        raise ContractError(f"{field}.supporting_strategies 不能重复主策略 {primary}")
+    if supporting:
+        out["supporting_strategies"] = list(supporting)
+
+    raw_sources = records(row.get("ligand_sources"), f"{field}.ligand_sources")
+    sources: list[dict[str, Any]] = []
+    for index, source in enumerate(raw_sources):
+        where = f"{field}.ligand_sources[{index}]"
+        reject_unknown(
+            source,
+            {"source", "label", "rationale", "evidence_refs"},
+            name=where,
+        )
+        kind = choice(source.get("source"), LIGAND_SOURCE_KINDS, f"{where}.source")
+        label = text(source.get("label"), f"{where}.label", allow_empty=True)
+        rationale = text(source.get("rationale"), f"{where}.rationale")
+        raw_refs = source.get("evidence_refs")
+        refs = _unique_texts(raw_refs, f"{where}.evidence_refs") if raw_refs else ()
+        entry: dict[str, Any] = {"source": kind, "rationale": rationale}
+        if label:
+            entry["label"] = label
+        if refs:
+            entry["evidence_refs"] = list(refs)
+        sources.append(entry)
+    if sources:
+        out["ligand_sources"] = sources
+
+    raw_objectives = row.get("candidate_objectives")
+    objectives = (
+        _unique_texts(raw_objectives, f"{field}.candidate_objectives")
+        if raw_objectives
+        else ()
+    )
+    for index, item in enumerate(objectives):
+        choice(item, CANDIDATE_OBJECTIVES, f"{field}.candidate_objectives[{index}]")
+    if objectives:
+        out["candidate_objectives"] = list(objectives)
+
+    rationale = text(
+        row.get("strategy_rationale"), f"{field}.strategy_rationale", allow_empty=True
+    )
+    if (primary or sources) and not rationale:
+        raise ContractError(f"{field}.strategy_rationale 不能为空：写了策略或来源就要说明依据")
+    if rationale:
+        out["strategy_rationale"] = rationale
+
+    note = text(row.get("revision_note"), f"{field}.revision_note", allow_empty=True)
+    if note:
+        out["revision_note"] = note
+    return out
+
+
+def screening_plan_line(plan: Any, limit: int = 160) -> str:
+    """把当前策略压成一行，给上下文与派发预览用。"""
+    row = mapping(plan, "screening_plan")
+    strategies = [
+        str(row.get("primary_strategy") or "").strip(),
+        *[str(item).strip() for item in row.get("supporting_strategies") or ()],
+    ]
+    strategies = [item for item in strategies if item]
+    source_labels = []
+    for item in row.get("ligand_sources") or ():
+        if not isinstance(item, dict):
+            continue
+        source = str(item.get("label") or item.get("source") or "").strip()
+        if source and source not in source_labels:
+            source_labels.append(source)
+    objectives = [
+        str(item).strip()
+        for item in row.get("candidate_objectives") or ()
+        if str(item).strip()
+    ]
+    parts = []
+    if strategies:
+        parts.append(" + ".join(strategies))
+    if source_labels:
+        parts.append("来源：" + "、".join(source_labels[:4]))
+    if objectives:
+        parts.append("目的：" + "、".join(objectives))
+    rationale = str(row.get("strategy_rationale") or "").strip()
+    if rationale:
+        parts.append("理由：" + rationale)
+    return "；".join(parts)[:limit]
+
+
 @dataclass
 class TaskSpec:
     """一次科研任务的合同。"""
@@ -193,6 +342,7 @@ class TaskSpec:
     campaign_id: str = ""
     roles: tuple[str, ...] = ()
     research_scope: dict[str, Any] = field(default_factory=dict)
+    screening_plan: dict[str, Any] = field(default_factory=dict)
     subgoals: list[dict[str, Any]] = field(default_factory=list)
     constraints: tuple[str, ...] = ()
     exclusions: tuple[str, ...] = ()
@@ -214,6 +364,9 @@ class TaskSpec:
         self.status = choice(self.status, TASK_STATUSES, "TaskSpec.status")
         self.revision = int(number(self.revision, "TaskSpec.revision", low=0))
         self.research_scope = mapping(self.research_scope, "TaskSpec.research_scope")
+        self.screening_plan = screening_plan(
+            self.screening_plan, "TaskSpec.screening_plan"
+        )
         self.available_inputs = mapping(self.available_inputs, "TaskSpec.available_inputs")
         self.constraints = texts(self.constraints, "TaskSpec.constraints")
         self.exclusions = texts(self.exclusions, "TaskSpec.exclusions")
@@ -408,6 +561,7 @@ class TaskSpec:
             "objective": self.objective,
             "roles": list(self.roles),
             "research_scope": dict(self.research_scope),
+            "screening_plan": dict(self.screening_plan),
             "subgoals": [dict(row) for row in self.subgoals],
             "constraints": list(self.constraints),
             "exclusions": list(self.exclusions),
@@ -433,6 +587,7 @@ class TaskSpec:
                 "objective",
                 "roles",
                 "research_scope",
+                "screening_plan",
                 "subgoals",
                 "constraints",
                 "exclusions",
@@ -454,6 +609,7 @@ class TaskSpec:
             campaign_id=data.get("campaign_id", ""),
             roles=tuple(data.get("roles") or ()),
             research_scope=data.get("research_scope") or {},
+            screening_plan=data.get("screening_plan") or {},
             subgoals=data.get("subgoals") or [],
             constraints=tuple(data.get("constraints") or ()),
             exclusions=tuple(data.get("exclusions") or ()),

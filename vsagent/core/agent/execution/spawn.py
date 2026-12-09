@@ -23,7 +23,13 @@ from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.execution.projection import RolePlan
 from vsagent.core.agent.planning.decision import active_roles, completed_roles
 from vsagent.core.agent.roles import catalog
-from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS
+from vsagent.core.agent.roles.contracts.task import (
+    ACCEPTANCE_KINDS,
+    CANDIDATE_OBJECTIVES,
+    LIGAND_SOURCE_KINDS,
+    SCREENING_STRATEGIES,
+    screening_plan_line,
+)
 from vsagent.core.agent.roles.prompt import estimate_tokens, translate_message
 from vsagent.core.agent.roles.templates import outputs_for
 from vsagent.core.agent.state.ledger import SessionLedger
@@ -284,7 +290,10 @@ class DispatchCampaignTool(Tool):
                 },
                 "task_patch": {
                     "type": "object",
-                    "description": "补进任务规格的增量，只增不减；换目标走 modify。",
+                    "description": (
+                        "补进任务规格的增量。子目标、约束、排除项与输入只增不减；"
+                        "set_screening_plan 替换当前筛选策略。换目标走 modify。"
+                    ),
                     "properties": {
                         "add_subgoals": {
                             "type": "array",
@@ -329,6 +338,68 @@ class DispatchCampaignTool(Tool):
                         "add_inputs": {
                             "type": "object",
                             "description": "键与 route_intent 的 inputs 一致",
+                        },
+                        "set_screening_plan": {
+                            "type": "object",
+                            "description": (
+                                "替换当前筛选策略。空对象表示清空。策略变化必须在 "
+                                "revision_note 写清原因；主策略与配体来源至少写一项"
+                            ),
+                            "properties": {
+                                "primary_strategy": {
+                                    "type": "string",
+                                    "enum": list(SCREENING_STRATEGIES),
+                                },
+                                "supporting_strategies": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "enum": list(SCREENING_STRATEGIES),
+                                    },
+                                },
+                                "ligand_sources": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "source": {
+                                                "type": "string",
+                                                "enum": list(LIGAND_SOURCE_KINDS),
+                                            },
+                                            "label": {
+                                                "type": "string",
+                                                "description": "具体库名或来源名称，可省略",
+                                            },
+                                            "rationale": {
+                                                "type": "string",
+                                                "description": "为什么用这个来源",
+                                            },
+                                            "evidence_refs": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                            },
+                                        },
+                                        "required": ["source", "rationale"],
+                                        "additionalProperties": False,
+                                    },
+                                },
+                                "candidate_objectives": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "enum": list(CANDIDATE_OBJECTIVES),
+                                    },
+                                },
+                                "strategy_rationale": {
+                                    "type": "string",
+                                    "description": "写主策略或配体来源时必填",
+                                },
+                                "revision_note": {
+                                    "type": "string",
+                                    "description": "策略变化的原因；首次写入可省略",
+                                },
+                            },
+                            "additionalProperties": False,
                         },
                     },
                     "additionalProperties": False,
@@ -1316,6 +1387,17 @@ def _campaign_preview(
             + "；".join(
                 f"{row.get('agent')}：{row.get('goal')}" for row in spec.subgoals
             )
+        )
+    if spec is not None and spec.screening_plan:
+        line = screening_plan_line(spec.screening_plan)
+        if line:
+            lines.append("筛选策略：" + line)
+    elif spec is not None and any(
+        task.role in ("docking", "affinity", "analysis") for task in tasks
+    ):
+        lines.append(
+            "这次计划包含筛选用途的角色，但任务规格里还没有 screening_plan；"
+            "确认前建议先用 task_patch.set_screening_plan 写清策略与来源。"
         )
     fresh = list((patch or {}).get("add_subgoals") or ())
     if fresh:

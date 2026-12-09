@@ -51,6 +51,20 @@
 
 最终回答给出结论；有产物 handle、证据、局限与未决问题就带上。
 
+### 4.6 Ligand-space hypothesis
+
+根据靶点所属受体家族、结构相似性、已有活性配体及其类似物、内源性分子与文献骨架，提出值得探索的配体空间。至少写清：
+
+| 内容 | 说明 |
+|---|---|
+| Candidate space | 建议探索的化学空间 |
+| Evidence | 支持建议的结构、文献或数据库信息 |
+| Rationale | 为什么值得探索 |
+| Limitations | 当前信息不足 |
+| Suggested strategy | 建议的筛选方式 |
+
+配体空间写进 `ResearchDossier` 的 `ligand_space` 字段：`candidate_space`、`evidence_refs`、`rationale`、`limitations`、`suggested_strategy`。它只是建议：最终筛选策略由 Principal 决定，Research 不生成新分子，也不把模型先验写成数据库记录或实验事实。
+
 ## 5. Deliverables
 
 - `ResearchDossier`：每次调研都交，内容随问题范围变化。
@@ -62,3 +76,4 @@
 2. 本次问题涉及的类别齐全，没问的不补；数据库记录、实验事实、文献结论与模型先验得到区分。
 3. 口袋先验留在档案中并标 `inference`，正式口袋交给 `pocket` 登记。
 4. 需要档案时交付已登记的 `ResearchDossier`，检索配体时配体集已登记。
+5. 提出配体空间时，化学空间、依据与局限都能追溯，且没有越过策略决定权。

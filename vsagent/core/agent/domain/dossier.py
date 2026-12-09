@@ -46,6 +46,7 @@ TOP_FIELDS = {
     "pockets",
     "prior_pockets",
     "ligands",
+    "ligand_space",
     "binding_notes",
     "conclusions",
     "evidence_refs",
@@ -66,6 +67,13 @@ PRIOR_POCKET_FIELDS = {
     "evidence_class",
 }
 LIGAND_FIELDS = {"ref", "pocket_ref", "evidence_class", "note"}
+LIGAND_SPACE_FIELDS = {
+    "candidate_space",
+    "evidence_refs",
+    "rationale",
+    "limitations",
+    "suggested_strategy",
+}
 BINDING_NOTE_FIELDS = {
     "pocket_ref",
     "ligand_ref",
@@ -555,6 +563,55 @@ def _normalize_ligands(
     return out, problems
 
 
+def _normalize_ligand_space(
+    raw: Any, ledger: SessionLedger, workspace: Any
+) -> tuple[dict[str, Any], list[str]]:
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, Mapping):
+        return {}, ["ligand_space 应当是对象"]
+    problem = _extra(raw, LIGAND_SPACE_FIELDS, "ligand_space")
+    if problem:
+        return {}, [problem]
+    problems: list[str] = []
+    candidate_space, problem = _text(
+        raw.get("candidate_space"), "ligand_space.candidate_space"
+    )
+    if problem:
+        problems.append(problem)
+    rationale, problem = _text(raw.get("rationale"), "ligand_space.rationale")
+    if problem:
+        problems.append(problem)
+    refs, problem = _text_list(
+        raw.get("evidence_refs"), "ligand_space.evidence_refs"
+    )
+    if problem:
+        problems.append(problem)
+    limitations, problem = _text_list(
+        raw.get("limitations"), "ligand_space.limitations"
+    )
+    if problem:
+        problems.append(problem)
+    strategy = str(raw.get("suggested_strategy") or "").strip()
+    for ref in refs:
+        problem = _evidence_ref(ref, ledger, workspace)
+        if problem:
+            problems.append(f"ligand_space.evidence_refs：{problem}")
+            break
+    if problems:
+        return {}, problems
+    return (
+        {
+            "candidate_space": candidate_space,
+            "evidence_refs": refs,
+            "rationale": rationale,
+            "limitations": limitations,
+            "suggested_strategy": strategy,
+        },
+        [],
+    )
+
+
 def _render(
     handle: str,
     dossier: Mapping[str, Any],
@@ -578,6 +635,11 @@ def _render(
         lines.append("口袋对象：" + "、".join(pockets))
     if ligands:
         lines.append("配体集：" + "、".join(ligands))
+    space = dossier.get("ligand_space") or {}
+    if space:
+        lines.append("配体空间：" + str(space.get("candidate_space") or ""))
+        if space.get("suggested_strategy"):
+            lines.append("策略建议：" + str(space["suggested_strategy"]))
     notes = dossier.get("binding_notes") or []
     if notes:
         lines.append(f"结合记录：{len(notes)} 条")
@@ -596,7 +658,8 @@ class SubmitDossierTool(Tool):
             "调研做完了，把结论、靶点、口袋、配体与证据整理成一份结构化档案？\n"
             "输入：question、targets 必填；pocket_overview 在涉及口袋时填写；"
             "pockets 的 ref 必须是工作区里的"
-            "证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集。\n"
+            "证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集；"
+            "ligand_space 可选，写配体空间假设与建议。\n"
             "输出：内容寻址的 research_dossier artifact，并挂到靶点、口袋与报告对象上。\n"
             "边界：handle 不存在、证据类别不认识或字段缺失时直接失败，不写半份文件；"
             "模型推断只能进 prior_pockets，不能混进证据支持的口袋；"
@@ -696,6 +759,27 @@ class SubmitDossierTool(Tool):
                         "pocket_ref 可选且必须是已登记 pocket"
                     ),
                 },
+                "ligand_space": {
+                    "type": "object",
+                    "properties": {
+                        "candidate_space": {"type": "string"},
+                        "evidence_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "rationale": {"type": "string"},
+                        "limitations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "suggested_strategy": {"type": "string"},
+                    },
+                    "description": (
+                        "可选：配体空间假设。candidate_space 写候选空间，rationale 写依据，"
+                        "evidence_refs 收 handle 或对象 ID，limitations 写局限，"
+                        "suggested_strategy 只是建议，不决定最终策略"
+                    ),
+                },
                 "binding_notes": {
                     "type": "array",
                     "items": {
@@ -738,7 +822,7 @@ class SubmitDossierTool(Tool):
                 },
             },
             "required": sorted(
-                TOP_FIELDS - {"scope", "pocket_overview", "binding_notes"}
+                TOP_FIELDS - {"scope", "pocket_overview", "binding_notes", "ligand_space"}
             ),
             "additionalProperties": False,
         },
@@ -801,6 +885,10 @@ class SubmitDossierTool(Tool):
             arguments.get("ligands"), ledger, workspace
         )
         problems.extend(section)
+        ligand_space, section = _normalize_ligand_space(
+            arguments.get("ligand_space"), ledger, workspace
+        )
+        problems.extend(section)
         binding_notes, section = _normalize_binding_notes(
             arguments.get("binding_notes"), ledger, workspace
         )
@@ -848,6 +936,7 @@ class SubmitDossierTool(Tool):
             "pockets": pockets,
             "prior_pockets": prior_pockets,
             "ligands": ligands,
+            "ligand_space": ligand_space,
             "binding_notes": binding_notes,
             "conclusions": conclusions,
             "evidence_refs": evidence_refs,
@@ -906,6 +995,7 @@ class SubmitDossierTool(Tool):
                     "targets": [item["ref"] for item in targets],
                     "pockets": [item["ref"] for item in pockets],
                     "ligands": [item["ref"] for item in ligands],
+                    "ligand_space": bool(ligand_space),
                     "binding_notes": len(binding_notes),
                     "evidence_refs": evidence_refs,
                 },
@@ -972,6 +1062,7 @@ class SubmitDossierTool(Tool):
                 "targets": target_ids,
                 "pockets": [item["ref"] for item in pockets],
                 "ligands": [item["ref"] for item in ligands],
+                "ligand_space": ligand_space,
                 "binding_notes": len(binding_notes),
                 "evidence_refs": evidence_refs,
                 "limitations": limitations,

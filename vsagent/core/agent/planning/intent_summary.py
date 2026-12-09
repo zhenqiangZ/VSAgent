@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from vsagent.core.agent.roles.contracts import AgentPlan, IntentSpec, TaskSpec
+from vsagent.core.agent.roles.contracts.task import screening_plan_line
 from vsagent.core.agent.roles.prompt import estimate_tokens
 from vsagent.core.text import one_line as _clip
 
@@ -27,6 +28,7 @@ CONSTRAINT_LIMIT = 120
 EXCLUSION_COUNT = 3
 EXCLUSION_LIMIT = 80
 OUTPUT_LIMIT = 80
+SCREENING_LIMIT = 160
 ACCEPTANCE_COUNT = 3
 ACCEPTANCE_LIMIT = 120
 APPROVAL_COUNT = 4
@@ -57,6 +59,7 @@ DROP_ORDER: tuple[str, ...] = (
     "acceptance",
     "objects",
     "outputs",
+    "screening",
     "exclusions",
 )
 """超长时按这个顺序整行丢弃。越靠前越先丢，越不重要的越先走。"""
@@ -85,7 +88,7 @@ def render_intent(
         head += f" · {task.task_id}"
     head += "）"
 
-    order: list[str] = ["head", "goal", "objects", "operations", "subgoals"]
+    order: list[str] = ["head", "goal", "objects", "operations", "screening", "subgoals"]
     fields: dict[str, str] = {
         "head": head,
         "goal": f"目标：{_clip(intent.goal, GOAL_LIMIT)}",
@@ -101,6 +104,11 @@ def render_intent(
     roles = list(plan.selected_agents) if plan is not None else list(intent.operations)
     if roles:
         fields["operations"] = "操作：" + "、".join(roles)
+
+    if task is not None and task.screening_plan:
+        line = screening_plan_line(task.screening_plan, limit=SCREENING_LIMIT)
+        if line:
+            fields["screening"] = "策略：" + _clip(line, SCREENING_LIMIT)
 
     if task is not None and task.subgoals:
         rows = [

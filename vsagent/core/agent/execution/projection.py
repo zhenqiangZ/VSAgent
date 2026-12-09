@@ -26,6 +26,7 @@ from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.roles.contracts import AgentPlan, AgentTask, TaskSpec
+from vsagent.core.agent.roles.contracts.task import screening_plan_line
 from vsagent.core.agent.roles.profiles import profile
 from vsagent.core.agent.roles.templates import outputs_for, template_for
 from vsagent.core.agent.validators.output_contract import default_criterion
@@ -379,6 +380,10 @@ def project(
     per_role = role_constraints(written, chosen)
 
     context: dict[str, str] = {}
+    if spec is not None and spec.screening_plan:
+        line = screening_plan_line(spec.screening_plan, limit=160)
+        if line:
+            context["筛选策略"] = line
     if spec is not None and spec.exclusions:
         context["不做的事"] = "、".join(spec.exclusions)
     if plan.unresolved_inputs:

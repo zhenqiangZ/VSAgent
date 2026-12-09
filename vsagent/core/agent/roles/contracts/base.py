@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 """当前协议版本。
 
 2：`IntentSpec` 增加 `turn_mode`（Phase 3，轮次类型并进同一次解析）。
@@ -25,6 +25,7 @@ SCHEMA_VERSION = 10
 8：`IntentSpec` 增加模型写的 `subgoals` 与 `acceptance_criteria`。
 9：`TaskSpec` 增加 `roles`，子目标与验收条件可以留空；旧数据从子目标推导角色。
 10：Prepare 子目标增加可选的 `scope`（receptor / ligands / both），决定输入与交付物。
+11：`TaskSpec` 增加可选的 `screening_plan`，记录当前筛选策略、配体来源与候选目的。
 旧数据没有这组字段，读取时按空列表处理——升版本是为了让"读到更新版本的
 数据"能被拒绝，不是为了让旧数据读不进来。第 6 版例外：旧的 `task_spec` 形状
 对不上，`Session.from_dict` 会直接丢弃它，不写迁移分支。"""

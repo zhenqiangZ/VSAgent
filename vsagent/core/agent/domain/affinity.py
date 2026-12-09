@@ -22,6 +22,7 @@ import csv
 import json
 import math
 import os
+import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,7 +47,7 @@ from ..tools import (
     release_pipes,
     terminate_tree,
 )
-from . import products
+from . import computation_quality, products
 from .docking import read_box
 
 PYTHON_ENV = "VSA_DTA_PYTHON"
@@ -539,6 +540,9 @@ def _render_scored(*, handle: str, reused: bool, target: Path, manifest: dict[st
         lines.append(f"模型：{model.get('handle')}，未记录训练规模。")
     for warning in (manifest.get("applicability") or {}).get("warnings") or []:
         lines.append(f"适用性：{warning}")
+    quality_block = manifest.get("quality") or {}
+    if quality_block and computation_quality.overall_status(quality_block) != "ok":
+        lines.append(computation_quality.summary(quality_block))
     lines.append(
         f"计数：输入 {counts.get('input', 0)}、成功 {counts.get('scored', 0)}、"
         f"失败 {counts.get('failed', 0)}。")
@@ -568,7 +572,7 @@ def _summary_text(manifest: dict[str, Any], handle: str) -> str:
 
 def _affinity_meta(manifest: dict[str, Any]) -> dict[str, Any]:
     """artifact 的 meta 是导出层认它的唯一凭据。"""
-    return {
+    meta = {
         "kind": "affinity",
         "stage": "affinity",
         "tool": "score_affinity",
@@ -581,6 +585,9 @@ def _affinity_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "manifest": MANIFEST_FILE,
         "scores": SCORES_FILE,
     }
+    if manifest.get("quality"):
+        meta["quality"] = computation_quality.meta(manifest["quality"])
+    return meta
 
 
 def _register_affinity(ledger, *, target, fingerprint, summary, manifest,
@@ -610,7 +617,7 @@ def _entry_complete(entry: Any) -> bool:
 def _meta_result(manifest, handle, fingerprint, ledger_reused) -> dict[str, Any]:
     counts = manifest.get("counts") or {}
     results = manifest.get("results") or []
-    return {
+    meta = {
         "handle": handle,
         "fingerprint": fingerprint,
         "reused": ledger_reused,
@@ -623,6 +630,9 @@ def _meta_result(manifest, handle, fingerprint, ledger_reused) -> dict[str, Any]
         "training": (manifest.get("model") or {}).get("training") or {},
         "kind": "affinity",
     }
+    if manifest.get("quality"):
+        meta["quality"] = computation_quality.meta(manifest["quality"])
+    return meta
 
 
 # ---------------------------------------------------------------------------
@@ -911,6 +921,89 @@ class ScoreAffinityTool(Tool):
             "requested": requested,
             "remaining": max(requested - len(selected), 0),
         }
+        input_issues = list(applicability_warnings)
+        if not str(receptor_entry.fingerprint or ""):
+            input_issues.append("受体指纹未记录。")
+        if not str(ligand_entry.fingerprint or ""):
+            input_issues.append("配体集指纹未记录。")
+        execution_issues: list[str] = []
+        result_issues: list[str] = []
+        if not results:
+            execution_status = "fail"
+            result_status = "fail"
+            execution_issues.append("没有配体打分成功。")
+            result_issues.append("没有可用的 pK 结果。")
+        else:
+            missing = max(len(selected) - len(results), 0)
+            if failures:
+                execution_issues.append(f"{len(failures)} 个配体打分失败。")
+            if missing:
+                execution_issues.append(f"{missing} 个配体没有返回结果。")
+            execution_status = "warn" if execution_issues else "ok"
+            if failures or missing:
+                result_issues.append(f"{len(selected) - len(results)} 个配体缺少预测。")
+            result_status = "warn" if result_issues else "ok"
+        limits = computation_quality.scope_limits("affinity")
+        span = training.get("pchembl") or []
+        if len(span) == 2:
+            limits.append(f"训练 pK 范围 {span[0]:.2f}–{span[1]:.2f}。")
+        limits.append("pK 越高结合越强，与对接分数方向相反。")
+        quality_block = computation_quality.block(
+            input_status="warn" if input_issues else "ok",
+            input_issues=input_issues,
+            execution_status=execution_status,
+            execution_issues=execution_issues,
+            result_status=result_status,
+            result_issues=result_issues,
+            scope=f"训练受体与口袋内的 pK 预测（{params.aff_unit}）",
+            limits=limits,
+        )
+        pks = sorted(float(item["pk"]) for item in results)
+        diagnostics = {
+            "pK_min": round(pks[0], 3) if pks else None,
+            "pK_median": round(statistics.median(pks), 3) if pks else None,
+            "pK_max": round(pks[-1], 3) if pks else None,
+            "missing": max(len(selected) - len(results), 0),
+        }
+        protocol = computation_quality.protocol_signature(
+            method="affinity",
+            engine="vcrossformer",
+            receptor_fingerprint=str(receptor_entry.fingerprint or ""),
+            pocket_or_box={
+                "center": [round(value, 3) for value in center],
+                "radius": params.pocket_radius,
+            },
+            model_fingerprint=(
+                str(model_entry.fingerprint or "") if model_entry is not None else ""
+            ),
+            parameter_fingerprint=fingerprint_parts(cache_params, length=16),
+        )
+        provenance = computation_quality.provenance(
+            parent_handles=[
+                str(receptor_entry.handle),
+                str(ligand_entry.handle),
+                *([str(model_entry.handle)] if model_entry is not None else []),
+            ],
+            input_fingerprints=[
+                str(receptor_entry.fingerprint or ""),
+                str(ligand_entry.fingerprint or ""),
+                *(
+                    [str(model_entry.fingerprint or "")]
+                    if model_entry is not None
+                    else []
+                ),
+            ],
+            shared_pose_refs=(
+                [str(ligand_entry.handle)] if source_kind == "docking" else []
+            ),
+            shared_receptor_refs=[
+                str(receptor_entry.fingerprint or ""),
+                *([train_receptor] if train_receptor else []),
+            ],
+            derived_from=(
+                [str(ligand_entry.handle)] if source_kind == "docking" else []
+            ),
+        )
         manifest = {
             "kind": "affinity",
             "stage": "affinity",
@@ -953,6 +1046,10 @@ class ScoreAffinityTool(Tool):
                 ),
                 "warnings": applicability_warnings,
             },
+            "protocol": protocol,
+            "provenance": provenance,
+            "quality": quality_block,
+            "diagnostics": diagnostics,
             "counts": counts,
             "results": results,
             "failures": failures,

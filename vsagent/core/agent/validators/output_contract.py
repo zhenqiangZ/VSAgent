@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
+
 from .base import Finding
 
 NAME = "output_contract"
@@ -119,7 +121,20 @@ CONTRACTS: dict[str, Contract] = {
         "candidates",
         note="候选表要带摘要、分位数与逐分子分数，来源句柄可追溯",
     ),
-    "MechanismReport": Contract("MechanismReport", MANUAL, note="机制解释由评审判断"),
+    "MechanismReport": Contract(
+        "MechanismReport",
+        "handle",
+        "artifact",
+        "机制报告是 artifact（kind=mechanism_report）",
+        meta_kind="mechanism_report",
+    ),
+    "CandidateEvaluationReport": Contract(
+        "CandidateEvaluationReport",
+        "handle",
+        "artifact",
+        "候选决策报告是 artifact（kind=candidate_evaluation）",
+        meta_kind="candidate_evaluation",
+    ),
     "InteractionKnowledge": Contract(
         "InteractionKnowledge",
         "handle",
@@ -370,6 +385,32 @@ def verify_table(output: str, *, ledger: Any = None) -> Finding | None:
             isinstance(value, (int, float)) for value in scores.values()
         ):
             return _table_error("table_schema", f"{output} 的第 {index + 1} 行没有分数")
+        purpose = row.get("purpose")
+        if purpose in (None, "", []):
+            continue
+        if not isinstance(purpose, list) or any(
+            not isinstance(item, str) for item in purpose
+        ):
+            return _table_error(
+                "table_purpose",
+                f"{output} 的第 {index + 1} 行 purpose 应当是字符串数组",
+            )
+        unknown = sorted(set(purpose) - set(CANDIDATE_OBJECTIVES))
+        if unknown:
+            return _table_error(
+                "table_purpose",
+                f"{output} 的第 {index + 1} 行有不认识的用途：{'、'.join(unknown)}；"
+                f"可用：{'、'.join(CANDIDATE_OBJECTIVES)}",
+            )
+        if "mechanism_probe" in purpose:
+            refs = row.get("hypothesis_refs")
+            readout = str(row.get("expected_readout") or "").strip()
+            if not isinstance(refs, list) or not refs or not readout:
+                return _table_error(
+                    "table_purpose",
+                    f"{output} 的第 {index + 1} 行标了 mechanism_probe，"
+                    "但缺少 hypothesis_refs 或 expected_readout",
+                )
 
     summary = payload.get("summary")
     if not isinstance(summary, dict):

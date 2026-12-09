@@ -34,6 +34,7 @@ from typing import Any, Mapping, Sequence
 
 from vsagent.core.agent.state.ledger import (
     ArtifactHandle,
+    LedgerError,
     LigandSetHandle,
     ReceptorHandle,
     SessionLedger,
@@ -41,21 +42,26 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
 from vsagent.core.paths import config_home
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import affinity, docking, export, pdbtext, products, screen
+from . import affinity, computation_quality, docking, export, pdbtext, products, screen
 
 __all__ = [
     "AlternativePosesTool",
     "AnalyzeHydrophobicTool",
     "AnalyzePoseTool",
+    "AnnotateCandidatesTool",
     "CandidateRow",
+    "CompareComputationsTool",
     "ContactMapTool",
     "EfficiencyProfileTool",
     "InteractionKnowledgeTool",
+    "ParetoFrontTool",
     "PickControlsTool",
     "RankCandidatesTool",
     "candidates_dir",
+    "computations_dir",
     "domain_tools",
     "knowledge_dir",
     "read_candidates",
@@ -63,6 +69,7 @@ __all__ = [
 
 CANDIDATES_FILE = "candidates.json"
 CANDIDATES_CSV = "candidates.csv"
+PARETO_FILE = "pareto.json"
 PARAMS_FILE = products.PARAMS_FILE
 
 DEFAULT_TOP = 20
@@ -107,6 +114,9 @@ class CandidateRow:
     consensus: float = 0.0
     tier: str = TIER_LOW
     tie: str = ""
+    purpose: list[str] = field(default_factory=list)
+    hypothesis_refs: list[str] = field(default_factory=list)
+    expected_readout: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -120,6 +130,9 @@ class CandidateRow:
             "tie": self.tie,
             "gates": self.gates,
             "sources": list(self.sources),
+            "purpose": list(self.purpose),
+            "hypothesis_refs": list(self.hypothesis_refs),
+            "expected_readout": self.expected_readout,
         }
 
 
@@ -494,6 +507,7 @@ def _csv_text(rows: Sequence[CandidateRow], labels: Sequence[str]) -> str:
     for label in labels:
         header.extend([label, f"{label}_rank"])
     header.append("sources")
+    header.extend(["purpose", "hypothesis_refs", "expected_readout"])
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(header)
     for row in rows:
@@ -504,6 +518,13 @@ def _csv_text(rows: Sequence[CandidateRow], labels: Sequence[str]) -> str:
             line.append("" if label not in row.scores else f"{row.scores[label]:g}")
             line.append("" if label not in row.ranks else f"{row.ranks[label]:g}")
         line.append(",".join(row.sources))
+        line.extend(
+            [
+                ",".join(row.purpose),
+                ",".join(row.hypothesis_refs),
+                row.expected_readout,
+            ]
+        )
         writer.writerow(line)
     return buffer.getvalue()
 
@@ -908,6 +929,10 @@ class RankCandidatesTool(Tool):
         payload = {
             "kind": "candidates",
             "sources": [source.handle for source in sources],
+            "directions": {
+                source.label: ("max" if source.higher_is_better else "min")
+                for source in sources
+            },
             "tier_method": "percentile+tie",
             "tie_delta": TIE_DELTA,
             "cutoffs": [cutoffs[0], cutoffs[1]],
@@ -1003,9 +1028,518 @@ def _rows_from_payload(payload: dict[str, Any]) -> list[CandidateRow]:
                 consensus=float(item.get("consensus_rank") or 0.0),
                 tier=str(item.get("tier") or TIER_LOW),
                 tie=str(item.get("tie") or ""),
+                purpose=[str(v) for v in (item.get("purpose") or [])],
+                hypothesis_refs=[str(v) for v in (item.get("hypothesis_refs") or [])],
+                expected_readout=str(item.get("expected_readout") or ""),
             )
         )
     return rows
+
+
+ANNOTATION_FIELDS = {"purpose", "hypothesis_refs", "expected_readout"}
+
+
+def _purpose_list(value: Any, label: str) -> tuple[list[str], str]:
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, list):
+        values = value
+    else:
+        return [], f"{label} 应当是字符串数组"
+    out: list[str] = []
+    for item in values:
+        if not isinstance(item, str) or not item.strip():
+            return [], f"{label} 里每一项都要是非空字符串"
+        name = item.strip()
+        if name not in CANDIDATE_OBJECTIVES:
+            return [], (
+                f"{label} 里有不认识的用途：{name}；"
+                f"可用：{'、'.join(CANDIDATE_OBJECTIVES)}"
+            )
+        if name not in out:
+            out.append(name)
+    return out, ""
+
+
+def _read_candidates_entry(
+    ledger: SessionLedger, handle: str
+) -> tuple[Any, dict[str, Any]]:
+    entry = ledger.get(handle)
+    expect_handle(entry, ArtifactHandle, "artifact")
+    if str((entry.meta or {}).get("kind") or "") != "candidates":
+        raise ToolError(
+            f"{handle} 是 {(entry.meta or {}).get('kind') or '未知类型'}，"
+            "这个工具只处理候选表（kind=candidates）"
+        )
+    return entry, _read_manifest(entry, CANDIDATES_FILE)
+
+
+class AnnotateCandidatesTool(Tool):
+    """给候选表里的分子标注用途；机制探针必须带假设与预期读出。"""
+
+    spec = ToolSpec(
+        name="annotate_candidates",
+        description=(
+            "候选表里的分子各自是什么用途？\n"
+            "输入：source 是候选表 handle；annotations 是 {分子 id: {purpose, "
+            "hypothesis_refs, expected_readout}}；purpose 取 hit_discovery、"
+            "mechanism_probe、negative_control、reference。\n"
+            "输出：一份新的候选表 artifact，原有分数、排名与分档不变，只多用途字段。\n"
+            "边界：mechanism_probe 必须给 hypothesis_refs 与 expected_readout；"
+            "没有假设的分子不要标成探针；同一分子可以有多用途。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {
+                    "type": "string",
+                    "description": "候选表 handle，例如 artifact#7",
+                },
+                "annotations": {
+                    "type": "object",
+                    "description": "键是候选表里的分子 id，值是该分子的用途标注",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "purpose": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "enum": list(CANDIDATE_OBJECTIVES),
+                                },
+                            },
+                            "hypothesis_refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "expected_readout": {"type": "string"},
+                        },
+                        "additionalProperties": False,
+                    },
+                },
+                "name": {"type": "string", "description": "显示名，只影响产物目录名"},
+            },
+            "required": ["source", "annotations"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "source"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：annotate_candidates 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        source = str(arguments.get("source") or "").strip()
+        if not source:
+            return ToolResult(output="缺少参数 source。先 registry 看清候选表 handle。", failed=True)
+        raw = arguments.get("annotations")
+        if not isinstance(raw, dict) or not raw:
+            return ToolResult(output="参数 annotations 要是非空对象，键为分子 id。", failed=True)
+        try:
+            entry, payload = _read_candidates_entry(ledger, source)
+        except (ToolError, LedgerError) as error:
+            return ToolResult(output=str(error), failed=True)
+
+        rows = _rows_from_payload(payload)
+        if not rows:
+            return ToolResult(output=f"{source} 里没有候选行。", failed=True)
+        by_id = {row.id: row for row in rows}
+        unknown = sorted(set(raw) - set(by_id))
+        if unknown:
+            return ToolResult(
+                output=f"这些 id 不在 {source} 里：{'、'.join(unknown)}；可用：{'、'.join(by_id)}",
+                failed=True,
+            )
+
+        cleaned: dict[str, dict[str, Any]] = {}
+        for molecule, item in raw.items():
+            if not isinstance(item, dict):
+                return ToolResult(output=f"{molecule} 的标注应当是对象。", failed=True)
+            extra = sorted(set(item) - ANNOTATION_FIELDS)
+            if extra:
+                return ToolResult(
+                    output=(
+                        f"{molecule} 的标注里有不认识的字段：{'、'.join(extra)}；"
+                        f"可用：{'、'.join(sorted(ANNOTATION_FIELDS))}"
+                    ),
+                    failed=True,
+                )
+            if not item:
+                return ToolResult(output=f"{molecule} 的标注是空的。", failed=True)
+            purpose, problem = _purpose_list(item.get("purpose", []), f"{molecule}.purpose")
+            if problem:
+                return ToolResult(output=problem, failed=True)
+            refs_raw = item.get("hypothesis_refs", [])
+            if not isinstance(refs_raw, list) or any(
+                not isinstance(v, str) or not v.strip() for v in refs_raw
+            ):
+                return ToolResult(
+                    output=f"{molecule}.hypothesis_refs 应当是非空字符串数组。",
+                    failed=True,
+                )
+            refs = [v.strip() for v in refs_raw]
+            readout = str(item.get("expected_readout") or "").strip()
+            if "mechanism_probe" in purpose and (not refs or not readout):
+                return ToolResult(
+                    output=(
+                        f"{molecule} 标了 mechanism_probe，但缺少 "
+                        "hypothesis_refs 或 expected_readout；没有假设就把它标成 "
+                        "hit_discovery 或先建假设。"
+                    ),
+                    failed=True,
+                )
+            cleaned[molecule] = {
+                "purpose": purpose,
+                "hypothesis_refs": refs,
+                "expected_readout": readout,
+            }
+
+        for molecule, item in cleaned.items():
+            row = by_id[molecule]
+            row.purpose = item["purpose"]
+            row.hypothesis_refs = item["hypothesis_refs"]
+            row.expected_readout = item["expected_readout"]
+
+        lens: list[str] = []
+        for row in rows:
+            for label in row.scores:
+                if label not in lens:
+                    lens.append(label)
+        params = {
+            "source": source,
+            "annotations": {
+                molecule: cleaned[molecule] for molecule in sorted(cleaned)
+            },
+        }
+        stem = str(arguments.get("name") or f"{entry.path.name if entry.path else 'candidates'}-purposes")
+        try:
+            target, reused = products.content_dir(
+                candidates_dir(), stem, params, (CANDIDATES_FILE, CANDIDATES_CSV, PARAMS_FILE)
+            )
+        except OSError as error:
+            return ToolResult(output=f"建产物目录失败：{error}", failed=True)
+
+        purpose_counts: dict[str, int] = {name: 0 for name in CANDIDATE_OBJECTIVES}
+        for row in rows:
+            for name in row.purpose:
+                purpose_counts[name] += 1
+        if not reused:
+            payload = {
+                **payload,
+                "rows": [row.as_dict() for row in rows],
+                "purpose_counts": purpose_counts,
+                "annotated_from": source,
+            }
+            try:
+                products.write_json_atomic(target / CANDIDATES_FILE, payload)
+                products.write_text_atomic(target / CANDIDATES_CSV, _csv_text(rows, lens))
+                products.write_json_atomic(target / PARAMS_FILE, params)
+            except OSError as error:
+                return ToolResult(output=f"写候选表失败：{error}", failed=True)
+
+        fingerprint = fingerprint_path(target)
+        existing = ledger.find(kind="artifact", fingerprint=fingerprint, include_archived=True)
+        handle = ""
+        for candidate in existing:
+            if str((candidate.meta or {}).get("kind") or "") == "candidates":
+                handle = str(candidate.handle)
+                break
+        if not handle:
+            new_entry = ledger.add(
+                "artifact",
+                path=target,
+                summary=f"候选表 · {len(rows)} 条 · 已标用途",
+                fingerprint=fingerprint,
+                parents=[source],
+                meta={
+                    "kind": "candidates",
+                    "stage": "candidates",
+                    "tool": "annotate_candidates",
+                    "sources": [source],
+                    "purpose_counts": purpose_counts,
+                    "annotated_from": source,
+                    "file": CANDIDATES_FILE,
+                    "csv": CANDIDATES_CSV,
+                },
+            )
+            handle = str(new_entry.handle)
+
+        lines = [f"候选表已标注用途，登记为 {handle}。"]
+        lines.append(
+            "用途计数："
+            + "、".join(f"{name} {count}" for name, count in purpose_counts.items())
+            + "（同一分子可有多用途）。"
+        )
+        shown = [row for row in rows if row.purpose][:10]
+        for row in shown:
+            text = f"{row.id}（{row.name or '未命名'}）：{'、'.join(row.purpose)}"
+            if row.expected_readout:
+                text += f"；预期读出：{row.expected_readout}"
+            lines.append(text)
+        if len(shown) < len([row for row in rows if row.purpose]):
+            lines.append("其余已标注分子见 candidates.json。")
+        lines.append("用途标注不改变分数、排名与分档，也不等于实验优先级。")
+        return ToolResult(
+            output="\n".join(lines),
+            meta={
+                "handle": handle,
+                "kind": "candidates",
+                "count": len(rows),
+                "purpose_counts": purpose_counts,
+                "reused": reused,
+            },
+        )
+
+
+def _directions_from_payload(
+    ledger: SessionLedger, payload: dict[str, Any]
+) -> dict[str, str]:
+    recorded = payload.get("directions")
+    found: dict[str, str] = {}
+    if isinstance(recorded, dict):
+        for label, value in recorded.items():
+            text = str(value or "").lower()
+            if text in ("min", "max"):
+                found[str(label)] = text
+    for handle in payload.get("sources") or []:
+        if not isinstance(handle, str) or not handle:
+            continue
+        try:
+            entry = ledger.get(handle)
+            label, _records, higher, _note = _records_of(entry, ledger)
+        except Exception:
+            continue
+        found.setdefault(label, "max" if higher else "min")
+    return found
+
+
+def _parse_directions(raw: Any) -> tuple[dict[str, str], str]:
+    text = str(raw or "").strip()
+    if not text:
+        return {}, ""
+    out: dict[str, str] = {}
+    for piece in text.replace("，", ",").split(","):
+        token = piece.strip()
+        if not token:
+            continue
+        label, _, direction = token.partition(":")
+        name = label.strip()
+        value = direction.strip().lower()
+        if not name or value not in ("min", "max"):
+            return {}, f"objectives 要写成 列名:min 或 列名:max，现在是：{token}"
+        out[name] = value
+    return out, ""
+
+
+class ParetoFrontTool(Tool):
+    """按多个目标找非支配候选，不决定权重与最终名单。"""
+
+    spec = ToolSpec(
+        name="pareto_front",
+        description=(
+            "按多个评价目标哪些候选没有被别的候选全面超过？\n"
+            "输入：source 是候选表 handle；objectives 可选，写成 dock:min,affinity:max；"
+            "不写时按各来源的方向判断。\n"
+            "输出：非支配集合、被谁支配与因缺值跳过的分子，登记成 artifact。\n"
+            "边界：只做非支配筛选，不合成单一排名，也不代替可获得性、合成难度与实验成本判断；"
+            "缺目标的分子不补 0，单独列出。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "source": {"type": "string", "description": "候选表 handle"},
+                "objectives": {
+                    "type": "string",
+                    "description": "可选，例如 dock:min,affinity:max；不写按来源方向",
+                },
+                "top": {
+                    "type": "integer",
+                    "description": f"输出里列几条被支配关系，默认 {DEFAULT_TOP}",
+                },
+                "name": {"type": "string", "description": "显示名，只影响产物目录名"},
+            },
+            "required": ["source"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "source"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：pareto_front 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        source = str(arguments.get("source") or "").strip()
+        if not source:
+            return ToolResult(output="缺少参数 source。先 registry 看清候选表 handle。", failed=True)
+        try:
+            entry, payload = _read_candidates_entry(ledger, source)
+        except (ToolError, LedgerError) as error:
+            return ToolResult(output=str(error), failed=True)
+        rows = _rows_from_payload(payload)
+        if not rows:
+            return ToolResult(output=f"{source} 里没有候选行。", failed=True)
+
+        directions = _directions_from_payload(ledger, payload)
+        override, problem = _parse_directions(arguments.get("objectives"))
+        if problem:
+            return ToolResult(output=problem, failed=True)
+        directions.update(override)
+        available = set()
+        for row in rows:
+            available.update(row.scores)
+        objectives = [label for label in directions if label in available]
+        if not objectives:
+            return ToolResult(
+                output=(
+                    "算不出多目标支配关系：表里的分数列是 "
+                    f"{'、'.join(sorted(available)) or '空'}，没有可用的方向。"
+                    "用 objectives 写成 列名:min,列名:max 再调用。"
+                ),
+                failed=True,
+            )
+        missing_direction = sorted(available - set(directions))
+        if missing_direction:
+            return ToolResult(
+                output=(
+                    f"这些分数列没有方向：{'、'.join(missing_direction)}。"
+                    "在 objectives 里补上 列名:min 或 列名:max。"
+                ),
+                failed=True,
+            )
+        if len(objectives) < 2:
+            return ToolResult(
+                output="Pareto 至少要有两个目标；单个目标直接排序就够，不需要支配关系。",
+                failed=True,
+            )
+
+        indexed: list[tuple[CandidateRow, dict[str, float]]] = []
+        skipped: list[str] = []
+        for row in rows:
+            if any(label not in row.scores for label in objectives):
+                skipped.append(row.id)
+                continue
+            values = {
+                label: (
+                    row.scores[label]
+                    if directions[label] == "max"
+                    else -row.scores[label]
+                )
+                for label in objectives
+            }
+            indexed.append((row, values))
+
+        front: list[str] = []
+        dominated: list[dict[str, Any]] = []
+        for row, values in indexed:
+            dominators: list[str] = []
+            for other, other_values in indexed:
+                if other is row:
+                    continue
+                if all(other_values[label] >= values[label] for label in objectives) and any(
+                    other_values[label] > values[label] for label in objectives
+                ):
+                    dominators.append(other.id)
+            if dominators:
+                dominated.append({"id": row.id, "dominated_by": dominators[:5]})
+            else:
+                front.append(row.id)
+
+        top = _int_argument(arguments, "top", DEFAULT_TOP, MIN_TOP, MAX_TOP)
+        params = {
+            "source": source,
+            "objectives": {label: directions[label] for label in objectives},
+            "top": top,
+        }
+        stem = str(arguments.get("name") or f"{entry.path.name if entry.path else 'candidates'}-pareto")
+        try:
+            target, reused = products.content_dir(
+                candidates_dir(), stem, params, (PARETO_FILE, PARAMS_FILE)
+            )
+        except OSError as error:
+            return ToolResult(output=f"建产物目录失败：{error}", failed=True)
+        report = {
+            "kind": "pareto_front",
+            "source": source,
+            "objectives": [
+                {"label": label, "direction": directions[label]} for label in objectives
+            ],
+            "front": front,
+            "front_count": len(front),
+            "evaluated": len(indexed),
+            "skipped": skipped,
+            "dominated": dominated,
+        }
+        if not reused:
+            try:
+                products.write_json_atomic(target / PARETO_FILE, report)
+                products.write_json_atomic(target / PARAMS_FILE, params)
+            except OSError as error:
+                return ToolResult(output=f"写 Pareto 结果失败：{error}", failed=True)
+        fingerprint = fingerprint_path(target)
+        existing = ledger.find(kind="artifact", fingerprint=fingerprint, include_archived=True)
+        handle = ""
+        for candidate in existing:
+            if str((candidate.meta or {}).get("kind") or "") == "pareto_front":
+                handle = str(candidate.handle)
+                break
+        if not handle:
+            new_entry = ledger.add(
+                "artifact",
+                path=target,
+                summary=f"Pareto 非支配集 · {len(front)} / {len(indexed)} 条",
+                fingerprint=fingerprint,
+                parents=[source],
+                meta={
+                    "kind": "pareto_front",
+                    "stage": "analysis",
+                    "tool": "pareto_front",
+                    "source": source,
+                    "objectives": params["objectives"],
+                    "front_count": len(front),
+                    "skipped": skipped,
+                    "file": PARETO_FILE,
+                },
+            )
+            handle = str(new_entry.handle)
+
+        lines = [f"Pareto 非支配集已生成，登记为 {handle}。"]
+        lines.append(
+            "目标："
+            + "、".join(f"{label} {'越低越好' if directions[label] == 'min' else '越高越好'}"
+                       for label in objectives)
+            + f"；参与 {len(indexed)} 条，非支配 {len(front)} 条。"
+        )
+        lines.append("非支配：" + ("、".join(front) if front else "没有"))
+        for item in dominated[:top]:
+            lines.append(f"被支配：{item['id']} ← {'、'.join(item['dominated_by'])}")
+        if len(dominated) > top:
+            lines.append(f"其余 {len(dominated) - top} 条被支配关系见 {PARETO_FILE}。")
+        if skipped:
+            lines.append(
+                f"缺目标值跳过 {len(skipped)} 条：{'、'.join(skipped[:10])}"
+                + ("…" if len(skipped) > 10 else "")
+                + "；缺值没有补 0。"
+            )
+        lines.append("非支配只说明没有被全面超过，不等于最终实验名单或优先级。")
+        return ToolResult(
+            output="\n".join(lines),
+            meta={
+                "handle": handle,
+                "kind": "pareto_front",
+                "front": front,
+                "front_count": len(front),
+                "skipped": skipped,
+                "reused": reused,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2995,6 +3529,72 @@ class InteractionKnowledgeTool(Tool):
             "cutoff": cutoff,
         }
         fingerprint = fingerprint_parts(identity)
+        input_issues: list[str] = []
+        if any(not item["fingerprint"] for item in source_records):
+            input_issues.append("部分来源指纹未记录。")
+        if any(not receptors[handle]["fingerprint"] for handle in receptor_handles):
+            input_issues.append("部分受体指纹未记录。")
+        total_plip_failed = sum(
+            item["poses"]["plip_failed"] for item in group_payloads
+        )
+        execution_issues: list[str] = []
+        if total_skipped:
+            execution_issues.append(f"{total_skipped} 个对象被跳过。")
+        if total_plip_failed:
+            execution_issues.append(f"PLIP 有 {total_plip_failed} 个对象没算成。")
+        result_issues = [
+            item["sample_warning"]
+            for item in group_payloads
+            if item["sample_warning"]
+        ]
+        quality_block = computation_quality.block(
+            input_status="warn" if input_issues else "ok",
+            input_issues=input_issues,
+            execution_status="warn" if execution_issues else "ok",
+            execution_issues=execution_issues,
+            result_status="warn" if result_issues else "ok",
+            result_issues=result_issues,
+            scope="当前位姿或共晶配体集合中的相互作用频率",
+            limits=overall_limitations,
+        )
+        protocol = computation_quality.protocol_signature(
+            method="interaction",
+            engine="geometry+plip",
+            engine_version=str(KNOWLEDGE_ALGORITHM_VERSION),
+            receptor_fingerprint=(
+                receptors[receptor_handles[0]]["fingerprint"]
+                if len(receptor_handles) == 1
+                else ""
+            ),
+            pocket_or_box={"cutoff": cutoff},
+            parameter_fingerprint=fingerprint_parts(identity, length=16),
+        )
+        provenance = computation_quality.provenance(
+            parent_handles=source_handles + receptor_handles,
+            input_fingerprints=[
+                item["fingerprint"] for item in source_records
+            ]
+            + [
+                receptors[handle]["fingerprint"] for handle in receptor_handles
+            ],
+            shared_pose_refs=[item["handle"] for item in docking_records],
+            shared_receptor_refs=[
+                receptors[handle]["fingerprint"]
+                for handle in receptor_handles
+                if receptors[handle]["fingerprint"]
+            ],
+            derived_from=[item["handle"] for item in source_records],
+        )
+        diagnostics = {
+            "groups": len(group_payloads),
+            "requested": sum(
+                item["poses"]["requested"] for item in group_payloads
+            ),
+            "used": total_used,
+            "skipped": total_skipped,
+            "plip_ok": sum(item["poses"]["plip_ok"] for item in group_payloads),
+            "plip_failed": total_plip_failed,
+        }
         existing = [
             item
             for item in ledger.find(
@@ -3006,7 +3606,14 @@ class InteractionKnowledgeTool(Tool):
         ]
         if existing:
             artifact = existing[0]
+            try:
+                stored_quality = bool(
+                    _read_manifest(artifact, KNOWLEDGE_FILE).get("quality")
+                )
+            except ToolError:
+                stored_quality = False
         else:
+            stored_quality = True
             target, reused = products.content_dir(
                 knowledge_dir(),
                 "interactions",
@@ -3027,6 +3634,10 @@ class InteractionKnowledgeTool(Tool):
                     "cutoff": cutoff,
                     "groups": group_payloads,
                     "limitations": overall_limitations,
+                    "protocol": protocol,
+                    "provenance": provenance,
+                    "quality": quality_block,
+                    "diagnostics": diagnostics,
                 }
                 if len(group_payloads) == 1:
                     item = group_payloads[0]
@@ -3044,6 +3655,27 @@ class InteractionKnowledgeTool(Tool):
                     )
                 products.write_json_atomic(target / KNOWLEDGE_FILE, payload)
                 products.write_json_atomic(target / PARAMS_FILE, identity)
+            artifact_meta = {
+                "kind": "interaction_knowledge",
+                "source": source_handles[0] if len(source_handles) == 1 else "",
+                "sources": source_handles,
+                "receptor": (
+                    receptor_handles[0] if len(receptor_handles) == 1 else ""
+                ),
+                "receptors": receptor_handles,
+                "evidence_class": (
+                    evidence_classes[0] if len(evidence_classes) == 1 else "mixed"
+                ),
+                "evidence_classes": evidence_classes,
+                "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+                "poses": total_used,
+                "skipped": total_skipped,
+                "interactions": total_rows,
+                "groups": len(group_payloads),
+                "cutoff": cutoff,
+            }
+            if stored_quality:
+                artifact_meta["quality"] = computation_quality.meta(quality_block)
             artifact = ledger.add(
                 "artifact",
                 path=target,
@@ -3053,25 +3685,7 @@ class InteractionKnowledgeTool(Tool):
                 ),
                 fingerprint=fingerprint,
                 parents=tuple(dict.fromkeys(source_handles + receptor_handles)),
-                meta={
-                    "kind": "interaction_knowledge",
-                    "source": source_handles[0] if len(source_handles) == 1 else "",
-                    "sources": source_handles,
-                    "receptor": (
-                        receptor_handles[0] if len(receptor_handles) == 1 else ""
-                    ),
-                    "receptors": receptor_handles,
-                    "evidence_class": (
-                        evidence_classes[0] if len(evidence_classes) == 1 else "mixed"
-                    ),
-                    "evidence_classes": evidence_classes,
-                    "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
-                    "poses": total_used,
-                    "skipped": total_skipped,
-                    "interactions": total_rows,
-                    "groups": len(group_payloads),
-                    "cutoff": cutoff,
-                },
+                meta=artifact_meta,
             )
 
         texts: list[str] = []
@@ -3097,6 +3711,8 @@ class InteractionKnowledgeTool(Tool):
                 f"共 {len(group_payloads)} 组来源，按证据类别与受体分开统计，"
                 "覆盖率不跨组合并。\n\n" + output
             )
+        if computation_quality.overall_status(quality_block) != "ok":
+            output += "\n\n" + computation_quality.summary(quality_block)
         return ToolResult(
             output=output,
             meta={
@@ -3109,6 +3725,753 @@ class InteractionKnowledgeTool(Tool):
                 "evidence_classes": evidence_classes,
                 "cutoff": cutoff,
                 "algorithm_version": KNOWLEDGE_ALGORITHM_VERSION,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
+# 计算比较：来源关系、候选覆盖与名次一致性
+# ---------------------------------------------------------------------------
+COMPARISON_FILE = "comparison.json"
+COMPARISON_SCHEMA_VERSION = 1
+COMPARISON_ALGORITHM_VERSION = 1
+COMPARISON_FOCUS = ("binding_mode", "ranking", "affinity", "interaction", "protocol")
+COMPARISON_MAX_QUESTION = 500
+COMPARISON_MAX_TOP = 50
+COMPARISON_TOP_AGREEMENT = 10
+RELATION_PRIORITY = (
+    "derived_from",
+    "same_input",
+    "same_protocol",
+    "shared_input",
+    "independent_method",
+    "unknown",
+)
+RELATION_LABELS = {
+    "derived_from": "派生",
+    "same_input": "同一输入",
+    "same_protocol": "同一协议",
+    "shared_input": "部分共享输入",
+    "independent_method": "独立方法",
+    "unknown": "来源不明",
+}
+
+
+def computations_dir() -> Path:
+    """计算比较产物目录。判据里替换它，避免写到真实用户目录。"""
+    return config_home() / "computations"
+
+
+@dataclass(frozen=True)
+class _ComparisonSource:
+    handle: str
+    kind: str
+    higher_is_better: bool | None
+    records: tuple[dict[str, Any], ...]
+    protocol: dict[str, Any]
+    provenance: dict[str, Any]
+    quality: dict[str, Any]
+    receptors: tuple[str, ...]
+
+    @property
+    def ranking(self) -> bool:
+        return self.higher_is_better is not None and bool(self.records)
+
+
+def _receptor_fingerprints(
+    protocol: Mapping[str, Any], provenance: Mapping[str, Any]
+) -> tuple[str, ...]:
+    found: list[str] = []
+    direct = str(protocol.get("receptor_fingerprint") or "").strip()
+    if direct:
+        found.append(direct)
+    for value in provenance.get("shared_receptor_refs") or []:
+        text = str(value).strip()
+        if text and text not in found:
+            found.append(text)
+    return tuple(found)
+
+
+def _protocol_complete(protocol: Mapping[str, Any]) -> bool:
+    if not isinstance(protocol, Mapping):
+        return False
+    method = str(protocol.get("method") or "").strip()
+    if method not in computation_quality.REQUIRED_PROTOCOL_FIELDS:
+        return False
+    return not computation_quality.protocol_gaps(protocol, method)
+
+
+def _protocol_equivalent(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> bool:
+    if not _protocol_complete(left) or not _protocol_complete(right):
+        return False
+    method = str(left.get("method") or "").strip()
+    if method != str(right.get("method") or "").strip():
+        return False
+    fields = computation_quality.REQUIRED_PROTOCOL_FIELDS.get(method, ())
+    return all(left.get(field) == right.get(field) for field in fields)
+
+
+def _parent_handles(source: _ComparisonSource) -> set[str]:
+    values = list(source.provenance.get("derived_from") or [])
+    values.extend(source.provenance.get("parent_handles") or [])
+    return {str(value) for value in values if str(value)}
+
+
+def _source_relation(
+    left: _ComparisonSource, right: _ComparisonSource
+) -> dict[str, Any]:
+    relations: list[str] = []
+    if right.handle in _parent_handles(left) or left.handle in _parent_handles(right):
+        relations.append("derived_from")
+    left_inputs = {
+        str(value)
+        for value in (left.provenance.get("input_fingerprints") or [])
+        if str(value)
+    }
+    right_inputs = {
+        str(value)
+        for value in (right.provenance.get("input_fingerprints") or [])
+        if str(value)
+    }
+    if left_inputs and left_inputs == right_inputs:
+        relations.append("same_input")
+    elif left_inputs & right_inputs:
+        relations.append("shared_input")
+    if "derived_from" not in relations:
+        if _protocol_equivalent(left.protocol, right.protocol):
+            relations.append("same_protocol")
+        elif (
+            _protocol_complete(left.protocol)
+            and _protocol_complete(right.protocol)
+            and left_inputs
+            and right_inputs
+        ):
+            relations.append("independent_method")
+    if not relations:
+        relations.append("unknown")
+    primary = next(
+        (name for name in RELATION_PRIORITY if name in relations), "unknown"
+    )
+    return {
+        "left": left.handle,
+        "right": right.handle,
+        "left_kind": left.kind,
+        "right_kind": right.kind,
+        "relations": relations,
+        "primary": primary,
+    }
+
+
+def _quality_record(quality: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(quality, Mapping) or not quality:
+        return {
+            "status": "unknown",
+            "summary": "没有质量记录。",
+            "blocking": False,
+        }
+    status = computation_quality.overall_status(quality)
+    return {
+        "status": status,
+        "summary": computation_quality.summary(quality),
+        "blocking": status == "fail",
+    }
+
+
+def _comparison_gaps(source: _ComparisonSource) -> list[str]:
+    gaps: list[str] = []
+    if not source.quality:
+        gaps.append(
+            f"{source.handle} 没有质量记录，结果仍可用，只少一层判断依据。"
+        )
+    if source.kind in {"docking", "affinity", "interaction"}:
+        method = str(source.protocol.get("method") or "").strip()
+        missing = computation_quality.protocol_gaps(source.protocol, method)
+        if missing:
+            gaps.append(f"{source.handle} 的协议缺：{'、'.join(missing)}。")
+    missing_provenance = computation_quality.provenance_gaps(source.provenance)
+    if missing_provenance:
+        gaps.append(f"{source.handle} 的来源缺：{'、'.join(missing_provenance)}。")
+    return gaps
+
+
+def _row_identity(row: CandidateRow) -> str:
+    return row.id or row.name or _molecule_key(row.smiles)
+
+
+def _receptor_match(
+    left: _ComparisonSource, right: _ComparisonSource
+) -> bool | None:
+    if not left.receptors or not right.receptors:
+        return None
+    return bool(set(left.receptors) & set(right.receptors))
+
+
+def _pair_candidates(
+    left: _ComparisonSource,
+    right: _ComparisonSource,
+    rows: Sequence[CandidateRow],
+    relation: Mapping[str, Any],
+    top: int,
+) -> dict[str, Any]:
+    if not left.ranking or not right.ranking:
+        return {
+            "left": left.handle,
+            "right": right.handle,
+            "coverage": None,
+            "ranks": None,
+            "raw_comparable": False,
+            "receptor_match": _receptor_match(left, right),
+            "note": "其中一路没有按分子打分的记录，只比较来源关系与质量。",
+        }
+    left_rows = [row for row in rows if left.handle in row.scores]
+    right_rows = [row for row in rows if right.handle in row.scores]
+    shared = [
+        row
+        for row in rows
+        if left.handle in row.scores and right.handle in row.scores
+    ]
+    coverage = {
+        "shared": len(shared),
+        "left": len(left_rows),
+        "right": len(right_rows),
+        "left_fraction": (
+            round(len(shared) / len(left_rows), 3) if left_rows else None
+        ),
+        "right_fraction": (
+            round(len(shared) / len(right_rows), 3) if right_rows else None
+        ),
+        "left_only": len(left_rows) - len(shared),
+        "right_only": len(right_rows) - len(shared),
+    }
+    ranks: dict[str, Any] | None = None
+    if len(shared) >= 3:
+        pairs = [
+            (
+                float(row.ranks[left.handle]),
+                float(row.ranks[right.handle]),
+                _row_identity(row),
+            )
+            for row in shared
+        ]
+        try:
+            rho = statistics.correlation(
+                [item[0] for item in pairs], [item[1] for item in pairs]
+            )
+        except statistics.StatisticsError:
+            rho = None
+        count = len(pairs)
+        top_n = min(COMPARISON_TOP_AGREEMENT, count)
+        bottom_cut = max(top_n, math.ceil(count * 0.75))
+        left_top = {item[2] for item in pairs if item[0] <= top_n}
+        right_top = {item[2] for item in pairs if item[1] <= top_n}
+        divergent = [
+            item[2]
+            for item in pairs
+            if (item[0] <= top_n and item[1] > bottom_cut)
+            or (item[1] <= top_n and item[0] > bottom_cut)
+        ][:top]
+        ranks = {
+            "count": count,
+            "rho": None if rho is None else round(rho, 3),
+            "top_overlap": len(left_top & right_top),
+            "top_size": top_n,
+            "divergent": divergent,
+        }
+    same_protocol = "same_protocol" in relation.get("relations", ())
+    raw_comparable = (
+        same_protocol
+        and left.higher_is_better == right.higher_is_better
+        and "derived_from" not in relation.get("relations", ())
+    )
+    raw_pairs: list[dict[str, Any]] = []
+    if raw_comparable:
+        raw_pairs = [
+            {
+                "id": _row_identity(row),
+                "left": row.scores[left.handle],
+                "right": row.scores[right.handle],
+            }
+            for row in shared[:top]
+        ]
+    return {
+        "left": left.handle,
+        "right": right.handle,
+        "coverage": coverage,
+        "ranks": ranks,
+        "raw_comparable": raw_comparable,
+        "raw_pairs": raw_pairs,
+        "receptor_match": _receptor_match(left, right),
+        "directions": {
+            left.handle: "max" if left.higher_is_better else "min",
+            right.handle: "max" if right.higher_is_better else "min",
+        },
+    }
+
+
+def _render_comparison(
+    *,
+    focus: str,
+    question: str,
+    sources: Sequence[_ComparisonSource],
+    relations: Sequence[Mapping[str, Any]],
+    pairs: Sequence[Mapping[str, Any]],
+    quality: Mapping[str, Mapping[str, Any]],
+    gaps: Sequence[str],
+    top: int,
+) -> str:
+    lines = [f"计算比较（关注 {focus}）。"]
+    if question:
+        lines.append(f"问题：{question}")
+    lines.append(
+        "来源："
+        + "；".join(
+            f"{source.handle}（{source.kind}，质量 {quality[source.handle]['status']}）"
+            for source in sources
+        )
+        + "。"
+    )
+    for relation in relations:
+        labels = "、".join(
+            f"{name}（{RELATION_LABELS.get(name, name)}）"
+            for name in relation["relations"]
+        )
+        lines.append(
+            f"关系：{relation['left']} 与 {relation['right']}：{labels}；"
+            f"主关系 {RELATION_LABELS.get(relation['primary'], relation['primary'])}。"
+        )
+    for pair in pairs:
+        coverage = pair.get("coverage")
+        if coverage:
+            lines.append(
+                f"候选：{pair['left']} {coverage['left']} 个、"
+                f"{pair['right']} {coverage['right']} 个；"
+                f"共有 {coverage['shared']} 个（左侧覆盖 "
+                f"{_percent(coverage['left_fraction'])}、右侧覆盖 "
+                f"{_percent(coverage['right_fraction'])}），"
+                f"只在左侧 {coverage['left_only']} 个、只在右侧 "
+                f"{coverage['right_only']} 个。"
+            )
+        else:
+            lines.append(f"候选：{pair.get('note') or '没有可对齐的候选记录。'}")
+        ranks = pair.get("ranks")
+        if ranks:
+            rho = ranks["rho"]
+            rho_text = "不给相关系数" if rho is None else f"ρ={rho:+.3f}"
+            line = (
+                f"名次：共有 {ranks['count']} 个，{rho_text}；"
+                f"前 {ranks['top_size']} 重合 {ranks['top_overlap']} 个"
+            )
+            if ranks["divergent"]:
+                line += (
+                    "；背离：" + "、".join(ranks["divergent"][:top])
+                )
+            lines.append(line + "。")
+        elif pair.get("coverage"):
+            lines.append("名次：共有候选少于 3 个，不给名次相关。")
+        match = pair.get("receptor_match")
+        if match is False:
+            lines.append(
+                f"{pair['left']} 与 {pair['right']} 的受体不同，"
+                "原始分数不并列；名次只描述各自口袋内的排序，可用于选择性线索。"
+            )
+        if pair.get("raw_comparable") and pair.get("raw_pairs"):
+            shown = "、".join(
+                f"{item['id']}={item['left']:g}/{item['right']:g}"
+                for item in pair["raw_pairs"]
+            )
+            lines.append(
+                f"同协议原始分数（前 {len(pair['raw_pairs'])} 个共有候选）：{shown}。"
+            )
+    for source in sources:
+        record = quality[source.handle]
+        if record["status"] == "unknown":
+            continue
+        if record["status"] != "ok":
+            lines.append(f"质量：{source.handle} {record['summary']}")
+    blockers = [
+        source.handle
+        for source in sources
+        if quality[source.handle]["blocking"]
+    ]
+    if blockers:
+        lines.append(
+            "阻断："
+            + "、".join(blockers)
+            + " 的质量为不可用，涉及它们的结论不能交付。"
+        )
+    if gaps:
+        lines.append("信息缺口：" + " ".join(gaps))
+    lines.append(
+        "边界：名次一致只说明排序相似，不是机制证据；不同受体或不同协议的"
+        "原始分数不并列；warn 不阻断，单路结果也可以交付。"
+    )
+    return "\n".join(lines)
+
+
+def _percent(value: Any) -> str:
+    number = _number(value)
+    if number is None:
+        return "未知"
+    return f"{number * 100:.0f}%"
+
+
+class CompareComputationsTool(Tool):
+    """比较两份计算结果的来源关系、候选覆盖与名次一致性。只读原始产物。"""
+
+    spec = ToolSpec(
+        name="compare_computations",
+        description=(
+            "这两份计算结果能不能互相印证，还是只是同一来源换了说法？\n"
+            "输入：sources 必填，填两个及以上计算产物 handle，逗号分隔；"
+            "focus 选 ranking、binding_mode、affinity、interaction 或 protocol。\n"
+            "输出：来源关系、候选覆盖、名次一致性与质量摘要，登记成 artifact。\n"
+            "边界：只比较、不合并分数；不同受体或不同协议的原始分数不并列；"
+            "名次一致不等于机制证据；单路结果也可以交付。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "sources": {
+                    "type": "string",
+                    "description": (
+                        "两个及以上计算产物 handle，逗号分隔，"
+                        "例如 artifact#4,artifact#5"
+                    ),
+                },
+                "focus": {
+                    "type": "string",
+                    "enum": list(COMPARISON_FOCUS),
+                    "description": "这次比较最关心的问题，默认 ranking",
+                },
+                "question": {
+                    "type": "string",
+                    "description": (
+                        f"要回答的具体问题，可选，最多 {COMPARISON_MAX_QUESTION} 字符"
+                    ),
+                },
+                "top": {
+                    "type": "integer",
+                    "description": (
+                        f"每类最多列几条，默认 {DEFAULT_TOP}，"
+                        f"上限 {COMPARISON_MAX_TOP}"
+                    ),
+                },
+            },
+            "required": ["sources"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "sources"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output=(
+                    "内核装配问题：compare_computations 需要一个会话登记表，"
+                    "但这次调用没有拿到。"
+                ),
+                failed=True,
+            )
+        raw = str(arguments.get("sources") or "").strip()
+        tokens = [
+            piece.strip()
+            for piece in raw.replace("，", ",").split(",")
+            if piece.strip()
+        ]
+        if len(tokens) < 2:
+            return ToolResult(
+                output=(
+                    "sources 至少要有两个计算产物；单路结果直接看质量与局限，"
+                    "不需要做来源比较。"
+                ),
+                failed=True,
+            )
+        if len(set(tokens)) != len(tokens):
+            return ToolResult(
+                output=f"sources 里有重复的 handle：{raw}（同一份会和自己比较）。",
+                failed=True,
+            )
+        focus = str(arguments.get("focus") or "ranking").strip()
+        if focus not in COMPARISON_FOCUS:
+            return ToolResult(
+                output=(
+                    f"不认识的 focus：{focus}；可选 "
+                    + "、".join(COMPARISON_FOCUS)
+                    + "。"
+                ),
+                failed=True,
+            )
+        question = str(arguments.get("question") or "").strip()
+        if len(question) > COMPARISON_MAX_QUESTION:
+            return ToolResult(
+                output=(
+                    f"question 太长（{len(question)} 字符），"
+                    f"上限 {COMPARISON_MAX_QUESTION}。"
+                ),
+                failed=True,
+            )
+        try:
+            top = _int_argument(
+                arguments, "top", DEFAULT_TOP, MIN_TOP, COMPARISON_MAX_TOP
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        sources: list[_ComparisonSource] = []
+        try:
+            for token in tokens:
+                entry = ledger.get(token)
+                expect_handle(entry, ArtifactHandle, "artifact")
+                kind = str((entry.meta or {}).get("kind") or "")
+                if kind == "interaction_knowledge":
+                    manifest = _read_manifest(entry, KNOWLEDGE_FILE)
+                    protocol = dict(manifest.get("protocol") or {})
+                    provenance = dict(manifest.get("provenance") or {})
+                    quality = dict(manifest.get("quality") or {})
+                    records: tuple[dict[str, Any], ...] = ()
+                    higher: bool | None = None
+                elif kind in {"docking", "affinity", "candidates"}:
+                    filename = {
+                        "docking": docking.MANIFEST_FILE,
+                        "affinity": affinity.MANIFEST_FILE,
+                        "candidates": CANDIDATES_FILE,
+                    }[kind]
+                    manifest = _read_manifest(entry, filename)
+                    protocol = dict(manifest.get("protocol") or {})
+                    provenance = dict(manifest.get("provenance") or {})
+                    quality = dict(manifest.get("quality") or {})
+                    _, records, higher, _note = _records_of(entry, ledger)
+                    if kind == "candidates":
+                        meta = dict(entry.meta or {})
+                        parents = [
+                            str(item) for item in (meta.get("sources") or [])
+                        ]
+                        provenance = computation_quality.provenance(
+                            parent_handles=parents, derived_from=parents
+                        )
+                        quality = dict(meta.get("quality") or {})
+                        protocol = {}
+                else:
+                    return ToolResult(
+                        output=(
+                            f"{entry.handle} 是 {kind or '未知类型'}，"
+                            "不能参与计算比较。"
+                        ),
+                        failed=True,
+                    )
+                sources.append(
+                    _ComparisonSource(
+                        handle=str(entry.handle),
+                        kind=kind,
+                        higher_is_better=higher,
+                        records=records,
+                        protocol=protocol,
+                        provenance=provenance,
+                        quality=quality,
+                        receptors=_receptor_fingerprints(
+                            protocol, provenance
+                        ),
+                    )
+                )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        except Exception as error:
+            return ToolResult(output=str(error), failed=True)
+
+        relations = [
+            _source_relation(sources[left], sources[right])
+            for left in range(len(sources))
+            for right in range(left + 1, len(sources))
+        ]
+        relation_by_pair = {
+            (item["left"], item["right"]): item for item in relations
+        }
+        ranking_sources = [source for source in sources if source.ranking]
+        merge_sources = [
+            _Source(
+                handle=source.handle,
+                kind=source.kind,
+                label=source.handle,
+                higher_is_better=bool(source.higher_is_better),
+                records=source.records,
+            )
+            for source in ranking_sources
+        ]
+        rows, unmatched = _merge(merge_sources)
+        for source in ranking_sources:
+            values = [
+                (str(index), row.scores[source.handle])
+                for index, row in enumerate(rows)
+                if source.handle in row.scores
+            ]
+            ranks = _average_ranks(
+                values, higher_is_better=bool(source.higher_is_better)
+            )
+            for index, row in enumerate(rows):
+                if str(index) in ranks:
+                    row.ranks[source.handle] = ranks[str(index)]
+        pairs = [
+            _pair_candidates(
+                sources[left],
+                sources[right],
+                rows,
+                relation_by_pair[(sources[left].handle, sources[right].handle)],
+                top,
+            )
+            for left in range(len(sources))
+            for right in range(left + 1, len(sources))
+        ]
+        quality = {
+            source.handle: _quality_record(source.quality) for source in sources
+        }
+        gaps: list[str] = []
+        for source in sources:
+            for gap in _comparison_gaps(source):
+                if gap not in gaps:
+                    gaps.append(gap)
+        for pair in pairs:
+            coverage = pair.get("coverage")
+            if not coverage:
+                continue
+            smaller = min(coverage["left"], coverage["right"])
+            if smaller and coverage["shared"] / smaller < 0.5:
+                gaps.append(
+                    f"{pair['left']} 与 {pair['right']} 的共有候选只占较小一方的 "
+                    f"{_percent(coverage['shared'] / smaller)}，名次相关只覆盖这部分。"
+                )
+
+        params = {
+            "schema_version": COMPARISON_SCHEMA_VERSION,
+            "algorithm_version": COMPARISON_ALGORITHM_VERSION,
+            "sources": [
+                {"handle": source.handle, "kind": source.kind}
+                for source in sources
+            ],
+            "focus": focus,
+            "question": question,
+            "top": top,
+        }
+        try:
+            target, directory_reused = products.content_dir(
+                computations_dir(),
+                "comparison",
+                params,
+                (COMPARISON_FILE, PARAMS_FILE),
+            )
+        except OSError as error:
+            return ToolResult(output=f"建产物目录失败：{error}", failed=True)
+        fingerprint = fingerprint_parts(
+            "computation_comparison", COMPARISON_ALGORITHM_VERSION, params
+        )
+        handle = ""
+        reused = False
+        for candidate in ledger.find(
+            kind="artifact", fingerprint=fingerprint, include_archived=True
+        ):
+            if (
+                str((candidate.meta or {}).get("kind") or "")
+                == "computation_comparison"
+                and candidate.path is not None
+                and products.has_product(
+                    Path(str(candidate.path)), (COMPARISON_FILE, PARAMS_FILE)
+                )
+            ):
+                handle = str(candidate.handle)
+                reused = True
+                break
+        if not handle:
+            if not directory_reused:
+                payload = {
+                    "schema_version": COMPARISON_SCHEMA_VERSION,
+                    "algorithm_version": COMPARISON_ALGORITHM_VERSION,
+                    "created_at": time.time(),
+                    "focus": focus,
+                    "question": question,
+                    "sources": [
+                        {
+                            "handle": source.handle,
+                            "kind": source.kind,
+                            "higher_is_better": source.higher_is_better,
+                            "protocol": source.protocol,
+                            "provenance": source.provenance,
+                            "quality": quality[source.handle],
+                            "receptors": list(source.receptors),
+                            "candidates": len(source.records),
+                        }
+                        for source in sources
+                    ],
+                    "relations": relations,
+                    "pairs": pairs,
+                    "alignment_warnings": unmatched,
+                    "information_gaps": gaps,
+                }
+                try:
+                    products.write_json_atomic(
+                        target / COMPARISON_FILE, payload
+                    )
+                    products.write_json_atomic(target / PARAMS_FILE, params)
+                except OSError as error:
+                    return ToolResult(
+                        output=f"写比较结果失败：{error}", failed=True
+                    )
+            entry = ledger.add(
+                "artifact",
+                path=target,
+                summary=(
+                    f"计算比较 · {len(sources)} 路 · {focus} · "
+                    f"{len(relations)} 对"
+                ),
+                fingerprint=fingerprint,
+                parents=[source.handle for source in sources],
+                meta={
+                    "kind": "computation_comparison",
+                    "tool": "compare_computations",
+                    "sources": [source.handle for source in sources],
+                    "focus": focus,
+                    "relations": [
+                        {
+                            "left": item["left"],
+                            "right": item["right"],
+                            "primary": item["primary"],
+                        }
+                        for item in relations
+                    ],
+                    "quality": quality,
+                    "file": COMPARISON_FILE,
+                },
+            )
+            handle = str(entry.handle)
+
+        return ToolResult(
+            output=_render_comparison(
+                focus=focus,
+                question=question,
+                sources=sources,
+                relations=relations,
+                pairs=pairs,
+                quality=quality,
+                gaps=gaps,
+                top=top,
+            ),
+            meta={
+                "handle": handle,
+                "artifact": handle,
+                "kind": "computation_comparison",
+                "sources": [source.handle for source in sources],
+                "relations": [
+                    {
+                        "left": item["left"],
+                        "right": item["right"],
+                        "primary": item["primary"],
+                    }
+                    for item in relations
+                ],
+                "reused": reused,
+                "focus": focus,
             },
         )
 
@@ -4644,10 +6007,13 @@ def _paired_rmsd(
 def domain_tools() -> list[Tool]:
     return [
         RankCandidatesTool(),
+        AnnotateCandidatesTool(),
+        ParetoFrontTool(),
         PoseTool(),
         EfficiencyProfileTool(),
         ValidateDockingTool(),
         ComparePosesTool(),
+        CompareComputationsTool(),
         InteractionKnowledgeTool(),
     ]
 

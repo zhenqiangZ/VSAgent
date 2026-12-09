@@ -42,7 +42,7 @@ from ..tools import (
     release_pipes,
     terminate_tree,
 )
-from . import products
+from . import computation_quality, products
 from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
@@ -899,6 +899,9 @@ def _render_docked(
         )
     for note in (manifest.get("scientific") or {}).get("warnings") or ():
         lines.append(f"科学复核提示：{note}")
+    quality_block = manifest.get("quality") or {}
+    if quality_block and computation_quality.overall_status(quality_block) != "ok":
+        lines.append(computation_quality.summary(quality_block))
     unusable_ids = manifest.get("unusable_ids") or []
     if unusable_ids:
         sample = "、".join(str(item) for item in unusable_ids[:8])
@@ -940,7 +943,7 @@ def _render_no_docked(
 
 
 def _docking_meta(manifest: dict[str, Any]) -> dict[str, Any]:
-    return {
+    meta = {
         "kind": "docking",
         "stage": "docking",
         "tool": "dock",
@@ -955,6 +958,9 @@ def _docking_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "manifest": MANIFEST_FILE,
         "pose_dir": POSE_DIR,
     }
+    if manifest.get("quality"):
+        meta["quality"] = computation_quality.meta(manifest["quality"])
+    return meta
 
 
 def _docking_entry_complete(entry: Any) -> bool:
@@ -1746,6 +1752,74 @@ class DockTool(Tool):
                 failed=True,
             )
 
+        hard_failures = [
+            item for item in failures
+            if str(item.get("reason") or "") != "no_pdb"
+        ]
+        input_issues: list[str] = []
+        if not str(receptor_entry.fingerprint or ""):
+            input_issues.append("受体指纹未记录。")
+        if not str(ligand_entry.fingerprint or ""):
+            input_issues.append("配体集指纹未记录。")
+        if degraded:
+            input_issues.append(f"{degraded} 个配体在准备时有降级。")
+        if not_usable:
+            input_issues.append(f"{len(not_usable)} 个配体没有可用 PDBQT。")
+        if not str(box.source or ""):
+            input_issues.append("盒子来源未记录。")
+        execution_issues: list[str] = []
+        if hard_failures:
+            execution_issues.append(f"{len(hard_failures)} 个配体执行失败。")
+        if remaining:
+            execution_issues.append(f"{remaining} 个配体未处理。")
+        no_pdb = len(results) - pdb_count
+        result_issues: list[str] = []
+        if no_pdb:
+            result_issues.append(f"{no_pdb} 个最佳位姿转不出 PDB。")
+        quality_block = computation_quality.block(
+            input_status="warn" if input_issues else "ok",
+            input_issues=input_issues,
+            execution_status="warn" if execution_issues else "ok",
+            execution_issues=execution_issues,
+            result_status="warn" if result_issues else "ok",
+            result_issues=result_issues,
+            scope=(
+                f"{FORCEFIELD_LABELS.get(params.scoring, params.scoring)} 力场下的对接结果；"
+                "同一受体与盒子内可比"
+            ),
+            limits=computation_quality.scope_limits(
+                "docking", configuration=("rigid_receptor", "single_conformation")
+            ),
+        )
+        diagnostics = {
+            "score_min": scientific["score_min"],
+            "score_median": scientific["score_median"],
+            "score_max": scientific["score_max"],
+            "zero_scores": scientific["zero_score_count"],
+            "pose_pdb_exportable_rate": counts["pose_pdb_exportable_rate"],
+        }
+        protocol = computation_quality.protocol_signature(
+            method="docking",
+            engine="vina",
+            engine_version=version,
+            receptor_fingerprint=str(receptor_entry.fingerprint or ""),
+            pocket_or_box={
+                "center": list(box.center),
+                "size": list(box.size),
+                "source": box.source,
+            },
+            scoring_function=params.scoring,
+            parameter_fingerprint=fingerprint_parts(cache_params, length=16),
+        )
+        provenance = computation_quality.provenance(
+            parent_handles=[str(receptor_entry.handle), str(ligand_entry.handle)],
+            input_fingerprints=[
+                str(receptor_entry.fingerprint or ""),
+                str(ligand_entry.fingerprint or ""),
+            ],
+            shared_receptor_refs=[str(receptor_entry.fingerprint or "")],
+        )
+
         manifest = {
             "schema_version": 1,
             "kind": "docking",
@@ -1785,6 +1859,10 @@ class DockTool(Tool):
             "params_fingerprint": fingerprint_parts(cache_params, length=16),
             "counts": counts,
             "scientific": scientific,
+            "protocol": protocol,
+            "provenance": provenance,
+            "quality": quality_block,
+            "diagnostics": diagnostics,
             "results": results,
             "failures": failures,
         }
@@ -1834,7 +1912,7 @@ def _docking_meta_result(
 ) -> dict[str, Any]:
     counts = manifest.get("counts") or {}
     engine = manifest.get("engine") or {}
-    return {
+    meta = {
         "handle": handle,
         "fingerprint": fingerprint,
         "input_key": manifest.get("input_key") or "",
@@ -1848,6 +1926,9 @@ def _docking_meta_result(
         "remaining": counts.get("remaining", 0),
         "reused": reused,
     }
+    if manifest.get("quality"):
+        meta["quality"] = computation_quality.meta(manifest["quality"])
+    return meta
 
 
 def domain_tools() -> list[Tool]:

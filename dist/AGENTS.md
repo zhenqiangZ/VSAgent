@@ -33,10 +33,10 @@ VSAgent 是面向计算药物发现与虚拟筛选的多智能体科研系统。
 | `docking` | 分子对接、构象搜索及对接质量检查 | DockingResult、位姿和评分产物 | 不修改原始受体或配体集；失败不等于无活性 |
 | `affinity` | 亲和力模型拟合、微调和预测 | AffinityResult、模型及预测表 | 预测值与对接分数、实验值分开报告 |
 | `analysis` | 多路结果整合、候选评价、类药性及 ADMET 分析 | CandidateAssessment、ScoringReport | 分析已有结果，不重新执行对接；不比较不可比数据 |
-| `mechanism` | 结合模式、关键残基、构效关系、药效团、配体叠合及假设状态审查 | MechanismReport、HypothesisReview | 不篡改计算结果；不重新检索配体；推断不能单独证明机制 |
+| `mechanism` | 结合模式、关键残基、构效关系、药效团、配体叠合、假设提案及假设状态审查 | MechanismReport（带提案）、HypothesisReview | 不篡改计算结果；不重新检索配体；不改正式假设，提案由主控导入；推断不能单独证明机制 |
 | `visualization` | 展示已登记的结构、口袋、位姿和接触信息 | 视图页面、artifact_refs | 只展示已有产物，不自行取数或计算 |
 
-`hypothesis` 是科研对象和相关工作，不是独立运行角色；假设解释和状态审查由 `mechanism` 承担，主控在最终交付中整合。状态文件里的角色名必须是当前名字：改名前的旧会话不再恢复，兼容映射表已删除。
+`hypothesis` 是科研对象和相关工作，不是独立运行角色；假设解释和状态审查由 `mechanism` 承担。机制提出的新假设以提案形式随 `MechanismReport` 交回，主控审阅后用 `adopt_hypothesis` 导入正式假设；导入只建立待检验的假设，不等于接受结论。主控在最终交付中整合假设状态。状态文件里的角色名必须是当前名字：改名前的旧会话不再恢复，兼容映射表已删除。
 
 ## 3. 任务入口与规格化
 
@@ -103,7 +103,7 @@ VSAgent 是面向计算药物发现与虚拟筛选的多智能体科研系统。
 
 科研对象通过 ID 和引用关联，不依赖会话间隐式记忆。当前对象类型包括 `target`、`structure`、`pocket`、`ligand`、`pose`、`score`、`evidence`、`hypothesis` 和 `report`。登记表包括 `receptor`、`ligandset` 和 `artifact`，产物通过 `parents` 记录来源关系。
 
-写入归属如下：`research` 负责靶点对象、证据支持的口袋对象、`pocket_intel` artifact、已知活性与类似物配体集、`research_dossier` 与 `ligand_dossier` artifact 及 report 对象；`pocket` 负责结构条目、口袋定义及当前受体选择记录；`prepare` 负责准备后的受体和配体集；`docking` 负责位姿和对接结果；`affinity` 负责模型及亲和力预测；`analysis` 负责候选评价报告；`mechanism` 负责机制报告和假设状态；`visualization` 负责视图页面；`principal` 负责任务规格、计划、状态和最终汇总。主控不得代替专业角色写入领域产物。
+写入归属如下：`research` 负责靶点对象、证据支持的口袋对象、`pocket_intel` artifact、已知活性与类似物配体集、`research_dossier` 与 `ligand_dossier` artifact 及 report 对象；`pocket` 负责结构条目、口袋定义及当前受体选择记录；`prepare` 负责准备后的受体和配体集；`docking` 负责位姿和对接结果；`affinity` 负责模型及亲和力预测；`analysis` 负责候选评价报告；`mechanism` 负责机制报告与假设提案；`principal` 负责从机制报告导入正式假设，以及任务规格、计划、状态和最终汇总；`visualization` 负责视图页面。主控不得代替专业角色写入领域产物。
 
 共享读取不代表任意写入。新产物应保留来源对象、关键参数、工具或模型版本及质量检查信息（适用时）。切换受体、口袋或配体集合后，必须检查下游产物是否仍然适用。任何 Agent 不得猜测或手写工具要求的 handle、结构编号、任务标识或路径。
 

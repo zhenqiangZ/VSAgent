@@ -10,9 +10,9 @@
 
 | 项 | 现值 | 取法 |
 | --- | --- | --- |
-| 领域工具 | 54 个，分 23 个模块 | `domain/all_tools.MODULES` |
-| 常驻核心工具 | 17 个 | `coretools.build_core_tools()` |
-| 常驻工具开销 | 主会话 6,996（上限 8,000），子会话 4,869（上限 5,300） | `tools/check_toolset.py` |
+| 领域工具 | 47 个，分 27 个模块 | `domain/all_tools.MODULES` |
+| 常驻核心工具 | 21 个 | `coretools.build_core_tools()` |
+| 常驻工具开销 | 主会话 8,505（上限 8,600），子会话 4,873（上限 5,300） | `tools/check_toolset.py` |
 | 角色 | 9 个：`principal` 加 8 个专业角色 | `roles/catalog.ROLES` |
 | 操作 | 8 项，就是八个子 Agent 名 | `roles/catalog.AGENTS` |
 | 合同对象 | `IntentSpec`、`TaskSpec`、`AgentPlan`、`AgentTask`、`AgentReport` | `roles/contracts/` |
@@ -20,6 +20,17 @@
 | 证据类别 | 7 类；另有 4 种论断性质 | `research/evidence_registry` |
 | 多角色执行状态 | 13 个，从「理解需求」到「交付」 | `execution/campaign_state.STATES` |
 | 登记表条目 | 三类：`receptor` `ligandset` `artifact`，带 `parents` 来源关系 | `state/ledger.py` |
+
+本轮新增能力的状态按四档标注，不把计划写成现状：
+
+| 能力 | 状态 | 判据 |
+| --- | --- | --- |
+| 跨角色产物传递与复用 | 已实现 | `flow-artifacts` |
+| 机制提案由主控导入 | 已实现 | `flow-hypothesis` |
+| 研究方向记录与任务修改分开 | 已实现 | `flow-research-decision` |
+| 产物复用与决策链追溯 | 已实现 | `flow-artifacts`、`flow-research-decision` |
+| 子会话取消与重启恢复 | 待验证 | 尚无 |
+| 真实模型的科研判断质量 | 规划中，独立评测，不进 `check_all.py` | 尚无 |
 
 一个职责单元对应一个运行角色，一共九个：主控加八个专业角色。
 
@@ -56,7 +67,8 @@ Research 的两条检索线、Pocket 的发现与画像，都在同一个会话�
 | 等待与验收 | 按依赖与并行调度，收集 `AgentReport`，核对任务目标是否已经实现；验收条件只作主控参考 |
 | 汇总 | 合成交付；报告里标的局限与未答问题必须原样带到用户面前 |
 | 确认 | 结构选择、准备策略、计算参数在动手前问用户 |
-| 改路 | 结果不符合预期时改计划，把战役推回 `replanning` |
+| 改路 | 结果不符合预期时先比较后续选项，必要时用 `record_research_decision` 登记方向与理由，再改计划把战役推回 `replanning` |
+| 记研究方向 | `record_research_decision` 只登记为什么转向或停止，不改假设状态；任务规格的修改与它各自独立 |
 
 ### 1.3 不做的事
 
@@ -292,11 +304,17 @@ flowchart TD
 
 ### 8.5 候选评价
 
-现行实现是平均秩加分档，另有门禁：重对接 RMSD 或性质不过关的分子降到 `below_cutoff`，不参与名次。Pareto 前沿没有做，多目标加权也没有做。报告里写「本次按平均秩排序」，不写「综合最优」。
+`rank_candidates` 用平均秩加分档，另有门禁：重对接 RMSD 或性质不过关的分子降到 `below_cutoff`，不参与名次。多目标非支配筛选由 `pareto_front` 做，它不给权重，只保留没有被其他候选全面超过的集合；缺目标值的分子单独列出，不补零。不同模型、受体或协议的结果不拼综合分。
+
+多份结果需要合成研究判断时，`submit_candidate_evaluation` 写 `CandidateEvaluationReport`。报告逐候选记录六类维度（结构匹配、相互作用、对接与亲和力、性质、多目标、研究价值），每个维度分开记 `available`、`usable` 与质量状态。某一维度质量 fail 只让该维度不可用，不自动排除候选；缺少维度写信息缺口，不当成负面证据。
+
+用途、证据档位、建议动作与建议顺序四个字段正交：`purpose` 说明候选拿来做什么，`tier` 只描述当前证据强度，`recommended_decisions` 是分析侧建议，`priority` 是建议观察顺序。建议排除必须写理由，建议探针必须带假设与预期读出，建议对照必须写对照类型。最终研究决定由主控作出。
+
+来源关系优先读 `compare_computations` 的产物；没有时从 manifest 的协议与来源字段推导。派生与共享输入不提供独立证据，无法判断记 unknown，不当作独立来源。
 
 ### 8.6 CandidateAssessment
 
-每个候选带：结构、实测活性（有则写来源）、对接分数与力场、亲和力预测与模型版本、规则层性质、构效关系证据、名次与并列组、局限、建议的验证方式。
+每个候选带：结构、实测活性（有则写来源）、对接分数与力场、亲和力预测与模型版本、规则层性质、构效关系证据、名次与并列组、维度可用性与质量状态、局限、建议动作与验证方式。
 
 ## 9 Mechanism：构效关系与作用机制
 
@@ -314,11 +332,32 @@ flowchart TD
 
 一条假设带七项：主张、机制、现有结构证据、验证实验、定量预期、否证条件、与竞争假设的区分标准。
 
-写进 `hypothesis` 对象，由同一个角色用 `review_hypothesis` 做评审：核对证据等级，只有实验级证据能改状态。模型推断只能提假设，不能把假设推成结论。
+机制角色不直接写 `hypothesis`，而是用 `submit_mechanism_report` 把主张写成提案，随报告交回。提案与正式假设同形：同样要可检验的预期、验证实验与区分标准；有竞争提案时要写清什么结果支持谁。主控审阅报告后用 `adopt_hypothesis` 只导入选中的提案，导入时把提案编号换成 `hyp#N`，并记下报告 handle 与提案编号作为来源。导入只建立待检验的假设，不等于接受结论。
+
+已有假设需要实质性修订时，提案写 `revision_of` 指向原假设。导入后新增一条假设，`revision_of` 指回原假设；原假设的主张、状态与证据保持不变。重复提案与指向不存在目标的提案会被拒绝。
+
+评估已有假设仍用 `review_hypothesis`：核对证据等级，只有实验级证据能改状态。模型推断只能提假设，不能把假设推成结论。
 
 ### 9.4 MechanismReport
 
-`report` 对象：位姿比较、关键残基、相互作用网络、机制解释、竞争假设、可验证的突变或生化实验建议、未答问题。
+`submit_mechanism_report` 产出内容寻址的 artifact（`meta.kind=mechanism_report`），同时登记一个 `report` 对象。报告是组织视图，不是第二份假设库，字段分四块：
+
+- 问题与范围：`question`、`claim_scope`（binding / functional）、`mechanism_level`（site / pose / interaction / functional）。只有计算与推断时 `claim_scope` 只能是 binding；functional 结论要有实验或文献观察。
+- 对象与观察：`subjects` 写分析对象（可多条），来源是 `ligandset#N`、`artifact#N` 或 `ligand:对象 ID`；`observations` 逐条写观察，标 `evidence_class`（literature / experimental / computed / inference），除 inference 外都要带证据引用。
+- 提案与解释：`proposed_hypotheses` 是要不要导入的新假设；`competing_explanations` 引用正式假设或本报告提案，保留替代解释；`selectivity` 写反靶点、选择性与风险。
+- 验证计划：`validation_plan` 只写实验组织、读出与对照，指向正式假设或提案，不重复写预期与否证条件。有提案时验证计划不能为空；没有提案时要写清 `unexplained`。
+
+报告本身不改正式假设状态。子会话与主会话共享 `family_id` 的登记表与工作区，主控能读到报告 handle，再用 `adopt_hypothesis` 导入提案。
+
+### 9.5 计算结果的比较与可信度
+
+每个计算产物带三层质量：`input`、`execution`、`result`，每层为 `ok|warn|fail`；另有 `conclusion.scope/limits`、`protocol`、`provenance` 与 `diagnostics`。总体状态取三层里最严重的一层。`warn` 不阻断，`fail` 对应的结论不交付；旧产物没有质量字段按信息缺口处理，不算低质量。
+
+来源关系不压成一个独立性布尔值：比较两份产物的协议签名与来源字段，得到派生、同一输入、同一协议、部分共享输入、独立方法、来源不明六种关系，可同时存在，主关系按「派生 > 同一输入 > 同一协议 > 部分共享输入 > 独立方法 > 来源不明」取。指纹缺失只能记来源不明，不能判成独立。
+
+`compare_computations` 只比较、不重算，也不产出统一置信分：报候选身份、覆盖、方向、名次相关与质量摘要。名次相关只在共有候选上算，少于 3 个不给系数；同一协议才并列原始数值；不同受体只保留各自口袋内的排序作为选择性线索。
+
+看到结果后按四种决策处理：没有阻断就接受；缺区分信息才补充；方法与前提不匹配就更换；没有合理补充路径就保留不确定性。单路结果可以交付，派生与共享输入的结果不增加独立证据。
 
 ## 10 Visualization：交互与展示
 
@@ -511,6 +550,10 @@ flowchart LR
 | 假设无法由现有结构解释 | `research` 补文献与其它结构 |
 
 主控把战役推回 `replanning`，改计划后重新派发；改的是计划与任务号，旧结果留在工作区不覆盖。
+
+改计划之前先登记研究方向时，用 `record_research_decision` 记下问题、迭代类型（`deepen` / `expand` / `revise` / `branch` / `terminate`）、至少两个候选动作与被放弃的选项、瓶颈、理由与下一步。`terminate` 要给 `stop_reason`；`blocked` 与 `low_value` 要给 `revisit_if`，`blocked` 不能写 `bottleneck=none`。同一会话家族、同一问题的记录自动接上 `previous`，`supersedes` 指向被替换的旧记录。记录只建立产物，不改假设状态，终止分支不等于否证假设。任务规格也可以不带决策单独修改，两者职责分开。
+
+`record_research_decision` 只装在 `orchestrator` 档，专业角色的名单里没有它；方向由主控决定，子会话只交报告与证据。
 
 ## 14 十条规则的检查位置
 
@@ -786,7 +829,7 @@ flowchart LR
 | `docking` | §6.2、§6.3 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
 | `affinity` | §7.1 | `fit_affinity`、`score_affinity` | 2 | 模型、预测表 |
 | `analysis` | §8.2、§8.3、§8.4 | `rank_candidates`、`pose`、`efficiency_profile`、`predict_admet`、`screen` | 5 | 候选表 |
-| `mechanism` | §4.2、§9.2、§9.3 | `hypothesis`、`review_hypothesis`、`pose`、`compare_poses`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 8 | 报告、假设对象、叠合后的配体集、实验回填记录 |
+| `mechanism` | §4.2、§9.2、§9.3 | `submit_mechanism_report`、`review_hypothesis`、`pose`、`compare_poses`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 8 | 报告、提案、叠合后的配体集、实验回填记录 |
 | `visualization` | §10.2 | `open_viewer` | 1 | 视图页 |
 
 「能写」这一列照 §12.2 写，用来核对清单：写登记表的工具只给一个角色，共用的一律是只读工具；常驻工具另算。

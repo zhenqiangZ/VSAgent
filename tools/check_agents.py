@@ -155,7 +155,7 @@ def main() -> int:
             continue
         names = [name for name in listed if name != "*"]
         total = sum(costs.get(name, 0) for name in names)
-        limit = 8_000 if tier == "orchestrator" else 5_300
+        limit = 8_600 if tier == "orchestrator" else 5_300
         print(f"  {tier:14s}{len(names):3d} 件　{total:6d} / {limit} token")
         if total > limit:
             problems.append(f"{tier} 基础档 {total} token，超过 {limit}")

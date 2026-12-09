@@ -28,7 +28,12 @@ CORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("会话历史", ("read_turn", "search_history", "close_topic", "recall_event")),
     ("开工盘点", ("survey_structures",)),
     ("呈现与交付", ("write_run", "open_viewer")),
-    ("多 agent", ("dispatch_campaign",)),
+    ("派发与假设采纳", (
+        "dispatch_campaign",
+        "record_screening_plan",
+        "adopt_hypothesis",
+        "record_research_decision",
+    )),
 )
 
 MODULE_TITLES: dict[str, str] = {
@@ -52,11 +57,14 @@ MODULE_TITLES: dict[str, str] = {
     "finetune": "微调亲和力模型",
     "affinity": "亲和力预测",
     "analysis": "结果分析",
+    "screening": "筛选策略",
     "admet": "类药性",
     "sar": "构效关系",
     "pharmacophore": "药效团",
     "research": "研究对象与证据",
     "dossier": "调研档案",
+    "mechanism_report": "机制报告",
+    "candidate_evaluation": "候选决策报告",
 }
 
 READING = """## 0. 怎么读这份清单
@@ -83,10 +91,15 @@ BY_TASK = """### 3.2 按任务找工具
 | 准备受体与配体 | `prepare_receptor`、`import_ligandset`、`prepare_ligands`、`curate_ligands` |
 | 从库里挑一批候选 | `chembl`、`pubchem`、`screen`、`build_reference_set` |
 | 对接与打分 | `dock`、`validate_docking`、`rank_candidates`、`rank_candidates(with_controls=true)` |
+| 比较两路计算 | `compare_computations` |
+| 候选用途与非支配筛选 | `annotate_candidates`、`pareto_front` |
+| 记录筛选策略 | `record_screening_plan` |
+| 记录研究方向变化或终止 | `record_research_decision` |
 | 看位姿对不对 | `pose`（action=contacts / alternatives / coverage / hydrophobic）、`compare_poses` |
 | 亲和力 | `fit_affinity`（先微调）、`score_affinity`（再打分） |
 | 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
+| 机制报告与提案 | `submit_mechanism_report`、`adopt_hypothesis` |
 | 画图与交付 | `write_run`、`open_viewer` |
 
 ### 3.3 参数里的常见约定

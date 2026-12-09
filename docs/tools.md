@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **60 个**：常驻 18 个，领域 42 个（25 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **68 个**：常驻 21 个，领域 47 个（27 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 1. 常驻工具（18 个）
+## 1. 常驻工具（21 个）
 
 常驻工具的顺序就是请求体里的顺序。子会话看不到 `dispatch_campaign`。
 
@@ -137,6 +137,7 @@
 | `mechanism` | string | 否 | 机制：你认为它为什么成立 |
 | `evidence` | string | 否 | 为什么这些引用支持判断；引用写到 evidence_refs |
 | `evidence_refs` | array[string] | 否 | 创建时依据的已登记证据：artifact#N、receptor#N、ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。机制假设至少一项；创建后不能改，后来的结果走 add_evidence |
+| `revision_of` | string | 否 | propose 时修订已有假设：填 hyp#N。主张、机制、检验或预期有实质变化才新建一条，原假设保留原状态；只改措辞用 update |
 | `test` | string | 否 | 怎么检验：做什么实验或算什么 |
 | `expected` | string | 否 | 预期结果，要含数值、阈值或对照，例如「IC50 < 100 nM」 |
 | `rivals` | array[string] | 否 | 与之竞争的假设编号（如 hyp#2）。只在两条假设给出不同预期时填，且要写 discriminator 说明哪个结果能区分它们 |
@@ -256,7 +257,7 @@
 | `molecule` | string | 否 | 分子 id，例如 mol-7；给了就打开该分子的详情与作用线 |
 | `view` | string | 否 | 可选值：`local` / `whole`。pocket 的取景，默认 local（局部）；whole 是整份结构 |
 
-### 1.6 多 agent
+### 1.6 派发与假设采纳
 
 #### dispatch_campaign
 
@@ -284,16 +285,64 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 |---|---|---|---|
 | `confirm` | boolean | 是 | false=只预览计划（推荐）；true=真正启动并等全部结束。必填，无默认值。示例：{"confirm": false} |
 | `roles` | array[string] | 否 | 只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。计划外的角色会被拒绝，加角色用 task_patch 补子目标。不给则整份计划都派 |
-| `task_patch` | object | 否 | 补进任务规格的增量，只增不减；换目标走 modify。 |
+| `task_patch` | object | 否 | 补进任务规格的增量。子目标、约束、排除项与输入只增不减；set_screening_plan 替换当前筛选策略。换目标走 modify。 |
 | `preview_id` | string | 否 | confirm=false 返回的预览编号（pv_ 开头）。确认时带上它；不带编号时 confirm=true 直接按当前计划启动 |
 | `constraints` | object | 否 | 每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），值是字符串数组。confirm=true 时必填，没有就传 {} |
 | `task` | string | 否 | 自定义任务书，只给 roles 指定的那一个角色用；不给则按子目标自动拼。同一个角色不要再写 plans.goals |
 | `plans` | object | 否 | 按角色补写的计划。键是这次要派的角色名；每格写 goals。acceptance_criteria 可留作主控核对，不下发子 agent。只影响这次投影，不写回规格 |
 | `timeout` | number | 否 | 整场最多等多少分钟（1–720）。留空按每个角色说明书里的时限；到点未完成记失败，不再等 |
 
+#### record_screening_plan
+
+这一轮定了什么筛选策略？把任务规格里的 screening_plan 登记成产物，让后续候选与报告能追溯到当时的策略版本。
+
+**输入：** 无；读取当前任务规格，要求 screening_plan 非空。
+
+**输出：** 一版 screening_plan artifact，带任务号、版本号、策略、配体来源与候选目的。
+
+**边界：** 只记录，不修改任务规格；策略为空时失败，先去 task_patch 写清策略。
+
+无参数。
+
+#### adopt_hypothesis
+
+机制报告里的提案，要导入哪几条成为正式假设？
+
+**输入：** report 是机制报告 handle，proposals 是提案 ID 数组。
+
+**输出：** 新建的 hyp#N 与来源。
+
+**边界：** 只导入选中的提案；重复主张、未知提案或证据失效时整批不写。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `report` | string | 是 | 机制报告 handle |
+| `proposals` | array[string] | 是 | 要导入的提案 ID |
+
+#### record_research_decision
+
+研究方向为什么调整或停下？登记 iteration、被放弃的选项、瓶颈与下一步，后续轮次能看出路线为什么变。terminate 还要 stop_reason。产物不改假设状态；终止分支不等于否证假设；同一内容不重复写盘。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `question` | string | 是 |  |
+| `iteration` | string | 是 | deepen / expand / revise / branch / terminate |
+| `options` | array[object] | 是 |  |
+| `selected_action` | string | 是 |  |
+| `bottleneck` | string | 是 | none / knowledge / data / method / compute / decision |
+| `rationale` | string | 是 |  |
+| `next_step` | string | 是 |  |
+| `stop_reason` | string | 否 | terminate 时 answered / blocked / low_value |
+| `revisit_if` | string | 否 |  |
+| `evidence_refs` | array[string] | 否 |  |
+| `hypothesis_refs` | array[string] | 否 |  |
+| `relations` | array[object] | 否 |  |
+| `previous` | string | 否 |  |
+| `supersedes` | string | 否 |  |
+
 ---
 
-## 2. 领域工具（25 个模块，42 个）
+## 2. 领域工具（27 个模块，47 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -893,7 +942,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。推理设备，默认 auto（有 GPU 用 GPU，否则 CPU） |
 | `model` | string | 是 | 必填：fit_affinity 产出的模型 artifact（kind=model）。用它自己的权重与口袋打分。先微调再推理，零样本不进入流程 |
 
-### 2.20 `analysis` 结果分析（6 个）
+### 2.20 `analysis` 结果分析（9 个）
 
 #### rank_candidates
 
@@ -914,6 +963,39 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `pocket` | string | 否 | with_controls 时用：这批对照对应哪处口袋；可选 |
 | `hypothesis` | string | 否 | with_controls 时用：这批对照检验哪条假设，如 hyp#1；可选 |
 | `limit` | integer | 否 | with_controls 时每类最多挑几个（默认 1，最多 3） |
+| `name` | string | 否 | 显示名，只影响产物目录名 |
+
+#### annotate_candidates
+
+候选表里的分子各自是什么用途？
+
+**输入：** source 是候选表 handle；annotations 是 {分子 id: {purpose, hypothesis_refs, expected_readout}}；purpose 取 hit_discovery、mechanism_probe、negative_control、reference。
+
+**输出：** 一份新的候选表 artifact，原有分数、排名与分档不变，只多用途字段。
+
+**边界：** mechanism_probe 必须给 hypothesis_refs 与 expected_readout；没有假设的分子不要标成探针；同一分子可以有多用途。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `source` | string | 是 | 候选表 handle，例如 artifact#7 |
+| `annotations` | object | 是 | 键是候选表里的分子 id，值是该分子的用途标注 |
+| `name` | string | 否 | 显示名，只影响产物目录名 |
+
+#### pareto_front
+
+按多个评价目标哪些候选没有被别的候选全面超过？
+
+**输入：** source 是候选表 handle；objectives 可选，写成 dock:min,affinity:max；不写时按各来源的方向判断。
+
+**输出：** 非支配集合、被谁支配与因缺值跳过的分子，登记成 artifact。
+
+**边界：** 只做非支配筛选，不合成单一排名，也不代替可获得性、合成难度与实验成本判断；缺目标的分子不补 0，单独列出。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `source` | string | 是 | 候选表 handle |
+| `objectives` | string | 否 | 可选，例如 dock:min,affinity:max；不写按来源方向 |
+| `top` | integer | 否 | 输出里列几条被支配关系，默认 20 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
 #### pose
@@ -991,6 +1073,23 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `molecule_b` | string | 是 | 第二份里的分子 id |
 | `cutoff` | number | 否 | 接触判据（埃），默认 4，范围 2.5–6 |
 | `top` | integer | 否 | 每类差异最多列几条，默认 20 |
+
+#### compare_computations
+
+这两份计算结果能不能互相印证，还是只是同一来源换了说法？
+
+**输入：** sources 必填，填两个及以上计算产物 handle，逗号分隔；focus 选 ranking、binding_mode、affinity、interaction 或 protocol。
+
+**输出：** 来源关系、候选覆盖、名次一致性与质量摘要，登记成 artifact。
+
+**边界：** 只比较、不合并分数；不同受体或不同协议的原始分数不并列；名次一致不等于机制证据；单路结果也可以交付。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `sources` | string | 是 | 两个及以上计算产物 handle，逗号分隔，例如 artifact#4,artifact#5 |
+| `focus` | string | 否 | 可选值：`binding_mode` / `ranking` / `affinity` / `interaction` / `protocol`。这次比较最关心的问题，默认 ranking |
+| `question` | string | 否 | 要回答的具体问题，可选，最多 500 字符 |
+| `top` | integer | 否 | 每类最多列几条，默认 20，上限 50 |
 
 #### interaction_knowledge
 
@@ -1161,7 +1260,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 调研做完了，把结论、靶点、口袋、配体与证据整理成一份结构化档案？
 
-**输入：** question、targets 必填；pocket_overview 在涉及口袋时填写；pockets 的 ref 必须是工作区里的证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集。
+**输入：** question、targets 必填；pocket_overview 在涉及口袋时填写；pockets 的 ref 必须是工作区里的证据支持口袋，prior_pockets 只能记模型推断，ligands 的 ref 必须是登记表里的配体集；ligand_space 可选，写配体空间假设与建议。
 
 **输出：** 内容寻址的 research_dossier artifact，并挂到靶点、口袋与报告对象上。
 
@@ -1177,11 +1276,64 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `pockets` | array[object] | 是 | 只收已登记的 pocket 对象，没有就传空数组；research 不登记正式口袋。每条 {ref, artifact_ref, evidence_class, note}，evidence_class 不能是 inference |
 | `prior_pockets` | array[object] | 是 | 模型推断的口袋，每条必填 name、confidence（high/medium/low）、evidence_class=inference、artifact_ref（pocket_intel 产物）、key_residues（数组，至多 20 条，可照抄口袋情报）；其余字段可选 |
 | `ligands` | array[object] | 是 | 已知活性配体集。每条 {ref, pocket_ref, evidence_class, note}：ref 是 ligandset，evidence_class 必填，pocket_ref 可选且必须是已登记 pocket |
+| `ligand_space` | object | 否 | 可选：配体空间假设。candidate_space 写候选空间，rationale 写依据，evidence_refs 收 handle 或对象 ID，limitations 写局限，suggested_strategy 只是建议，不决定最终策略 |
 | `binding_notes` | array[object] | 否 | 可选：已知配体的结合记录。每条含 pocket_ref、ligand_ref、evidence_class、note、refs；refs 收 handle、对象 ID 或命名空间编号 |
 | `conclusions` | array[string] | 是 | 结论，一条一句 |
 | `evidence_refs` | array[string] | 是 | 证据引用：handle、工作区对象 ID 或文献编号 |
 | `limitations` | array[string] | 是 | 这次调研的局限 |
 | `unresolved_questions` | array[string] | 是 | 还没解决的问题 |
+
+### 2.26 `mechanism_report` 机制报告（1 个）
+
+#### submit_mechanism_report
+
+机制分析做完了，结合模式、相互作用、功能解释与选择性要怎样整理成一份可追溯的报告？
+
+**输入：** question、claim_scope、mechanism_level、subjects、observations、proposed_hypotheses、selectivity、conclusions、unexplained、evidence_refs、limitations；验证计划只写实验组织与读出，预期与否证条件留给假设。
+
+**输出：** 内容寻址的 mechanism_report artifact，带正式假设引用与提案清单。
+
+**边界：** 不修改正式假设状态；提案不是结论，必须由主控用 adopt_hypothesis 导入；functional 结论要有实验或文献观察；computed 与 experimental 分开写；字段缺失或证据失效时整份不写。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `schema_version` | integer | 是 | 可选值：`1`。 |
+| `question` | string | 是 | 这份报告回答的问题 |
+| `claim_scope` | string | 是 | 可选值：`binding` / `functional`。binding 只解释结合，functional 要解释功能后果 |
+| `mechanism_level` | string | 是 | 可选值：`site` / `pose` / `interaction` / `functional`。site 位点 / pose 构象 / interaction 相互作用 / functional 功能 |
+| `subjects` | array[object] | 是 | 分析对象；molecule.source 写 ligandset#N、artifact#N 或 ligand:对象 ID |
+| `observations` | array[object] | 是 | 逐条观察；除 inference 外都要有 evidence_refs |
+| `proposed_hypotheses` | array[object] | 是 | 新假设提案；expected 要有数值、阈值或对照，写 rivals 就要写 discriminator；修订已有假设时用 revision_of 指向原编号，原假设保留 |
+| `competing_explanations` | array[object] | 是 | 竞争解释；hypothesis_refs 指正式假设，proposal_refs 指本报告提案 |
+| `selectivity` | object | 是 |  |
+| `validation_plan` | array[object] | 是 | 实验组织与读出；指向正式假设或待导入提案，不重复写预期 |
+| `conclusions` | array[string] | 是 | 结论，一条一句 |
+| `unexplained` | array[string] | 是 | 现有证据解释不了的问题 |
+| `evidence_refs` | array[string] | 是 | 整份报告的证据引用 |
+| `limitations` | array[string] | 是 | 方法与数据局限 |
+
+### 2.27 `candidate_evaluation` 候选决策报告（1 个）
+
+#### submit_candidate_evaluation
+
+已有候选结果怎么整理成一份能支持研究决策的报告？
+
+**输入：** candidates_source 填候选表 handle；criteria 写评价维度与方向；evaluations 逐候选写用途、档位、各维度评价与建议动作。sources 可选，分别填 ADMET、相互作用、比较、Pareto 与机制报告产物。
+
+**输出：** candidate_evaluation 产物，完整记录写入 artifact，返回摘要。
+
+**边界：** 只读取并校验已有产物，不重新计算评分，不生成综合分。某一维度质量 fail 只让该维度不可用，不自动排除候选；缺少维度写信息缺口，不当成负面证据，也不补零。建议排除必须写理由；建议探针必须带假设与预期读出。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `candidates_source` | string | 是 | 候选表 artifact handle，例如 artifact#7 |
+| `question` | string | 是 | 这批候选要回答的研究问题 |
+| `criteria` | array[object] | 是 | 评价维度与方向；direction 默认 qualitative |
+| `evaluations` | array[object] | 是 |  |
+| `sources` | object | 否 | 可选的补充产物 handle |
+| `next_steps` | array[string] | 否 | 下一步实验或计算建议 |
+| `limitations` | array[string] | 否 | 方法与数据局限 |
+| `name` | string | 否 | 显示名，只影响产物目录名 |
 
 ---
 
@@ -1210,14 +1362,16 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `docking` | 1 | `dock` |
 | `finetune` | 1 | `fit_affinity` |
 | `affinity` | 1 | `score_affinity` |
-| `analysis` | 6 | `rank_candidates`、`pose`、`efficiency_profile`、`validate_docking`、`compare_poses`、`interaction_knowledge` |
+| `analysis` | 9 | `rank_candidates`、`annotate_candidates`、`pareto_front`、`pose`、`efficiency_profile`、`validate_docking`、`compare_poses`、`compare_computations`、`interaction_knowledge` |
 | `admet` | 1 | `predict_admet` |
 | `sar` | 2 | `sar`、`record_assay` |
 | `pharmacophore` | 1 | `build_pharmacophore` |
 | `research` | 3 | `workspace`、`add_evidence`、`review_hypothesis` |
 | `dossier` | 1 | `submit_dossier` |
+| `mechanism_report` | 1 | `submit_mechanism_report` |
+| `candidate_evaluation` | 1 | `submit_candidate_evaluation` |
 
-常驻 18 个，领域 42 个，合计 60 个。
+常驻 21 个，领域 47 个，合计 68 个。
 
 ### 3.2 按任务找工具
 
@@ -1228,10 +1382,15 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | 准备受体与配体 | `prepare_receptor`、`import_ligandset`、`prepare_ligands`、`curate_ligands` |
 | 从库里挑一批候选 | `chembl`、`pubchem`、`screen`、`build_reference_set` |
 | 对接与打分 | `dock`、`validate_docking`、`rank_candidates`、`rank_candidates(with_controls=true)` |
+| 比较两路计算 | `compare_computations` |
+| 候选用途与非支配筛选 | `annotate_candidates`、`pareto_front` |
+| 记录筛选策略 | `record_screening_plan` |
+| 记录研究方向变化或终止 | `record_research_decision` |
 | 看位姿对不对 | `pose`（action=contacts / alternatives / coverage / hydrophobic）、`compare_poses` |
 | 亲和力 | `fit_affinity`（先微调）、`score_affinity`（再打分） |
 | 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
+| 机制报告与提案 | `submit_mechanism_report`、`adopt_hypothesis` |
 | 画图与交付 | `write_run`、`open_viewer` |
 
 ### 3.3 参数里的常见约定

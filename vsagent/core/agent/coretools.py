@@ -13,7 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from .domain.export import OpenViewerTool, WriteRunTool
+from .domain.research_decision import RecordResearchDecisionTool
+from .domain.screening import RecordScreeningPlanTool
 from .domain.survey import SurveyStructuresTool
+from vsagent.core.agent.state.adopt import AdoptHypothesisTool
 from vsagent.core.agent.state.event_log import domain_tools as event_tools
 from vsagent.core.agent.state.history import SearchHistoryTool
 from vsagent.core.agent.state.hypothesis import HypothesisTool
@@ -60,4 +63,10 @@ def build_core_tools(
         # 每轮第一步的意图工具：只在根会话的注册表里，且只在路由开启时出现。
         tools.append(RouteIntentTool())
         tools.append(DispatchCampaignTool())
+        # 筛选策略产物由主控在派发确认后登记；子会话没有任务规格，不该看见它。
+        tools.append(RecordScreeningPlanTool())
+        # 机制报告里的提案只有主控能导入正式假设；子会话不能自己把提案升级。
+        tools.append(AdoptHypothesisTool())
+        # 研究方向与终止只由主控记录；子会话只交报告，不替主控改路线。
+        tools.append(RecordResearchDecisionTool())
     return tools

@@ -7,7 +7,7 @@
 档位名单来自 `roles/agents.toml`（见 `roles/agents.py`）。内置两档
 `orchestrator` 与 `worker`，其余名字由配置自己定义。判据只管五件事：
 
-1. 根会话档 `orchestrator` 在 8,000 之内；
+1. 根会话档 `orchestrator` 在 8,600 之内；
 2. 子会话档 `worker` 在 5,300 之内；
 3. 自定义档按 5,300 判（它是基础档的收窄，不该比 `worker` 更宽）；
 4. 每一档里的名字都真的装得出来；
@@ -33,10 +33,11 @@ from vsagent.core.agent.domain.all_tools import domain_tools  # noqa: E402
 from vsagent.core.agent.roles import agents  # noqa: E402
 from vsagent.core.agent.roles.prompt import estimate_tokens  # noqa: E402
 
-# 预算。主会话 8,000、子会话 5,300：都是「压到不能再压之后 + 余量」的数。
-# 超了就说明这一步的固定开销又涨了一截，先看是谁涨的。自定义档没有单列预算，
-# 一律按子会话那一档判：它本来就是基础档的收窄。
-LIMITS: dict[str, int] = {"orchestrator": 8_000, "worker": 5_300}
+# 预算。主会话 8,600、子会话 5,300：都是「压到不能再压之后 + 余量」的数。
+# 主会话多出的 600 给研究方向决策：它要带选项、瓶颈与停止原因，压到四百多
+# 已经只剩字段名与枚举值。超了就说明这一步的固定开销又涨了一截，先看是谁涨的。
+# 自定义档没有单列预算，一律按子会话那一档判：它本来就是基础档的收窄。
+LIMITS: dict[str, int] = {"orchestrator": 8_600, "worker": 5_300}
 DEFAULT_LIMIT = LIMITS["worker"]
 
 

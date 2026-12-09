@@ -80,14 +80,13 @@ TAIL = """四条硬规则：
 
 怎么选角色：
 - 按角色目录的何时选与边界选；不要为凑齐流水线把下游角色一起选上。
-- 「继续」「再加一步」也按新要求重选角色与子目标；`continue` 只表示目标没变，做过的角色可再选。
+- 「继续」「再加一步」也按新要求重选角色与子目标；`continue` 只表示目标没变。
 - 用户只要计划、方案或路线、没要求马上执行：写 chat，operations 留空，先给方案与待确认项。
 - 已有准备好的受体与配体：inputs 写 prepared_receptor、prepared_ligand_set，不选 prepare。
 - 有对接结果时 inputs 写 docking_result；有亲和力结果时写 affinity_scores。
 - 已有口袋 handle 只表示不必补 pocket；仍要叠合、比较或重新识别时照常选 pocket。
-- 只查结构或定义单个口袋不写 stage=pocket_analysis；清点全部候选口袋、交 PocketAtlas 才写。
+- 只清点全部候选口袋、交 PocketAtlas 时才写 stage=pocket_analysis。
 - 只问靶点身份用 `target_lookup`；检索活性配体或类似物写 `stage=ligand_analysis`。
-- 亲和力训练与预测分开写阶段；训练交模型、预测交预测表。
 
 缺什么、问什么：
 - missing_information 记信息缺口：还缺哪些输入。

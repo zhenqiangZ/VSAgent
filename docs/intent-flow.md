@@ -1,6 +1,6 @@
 # 意图识别与任务接线
 
-日期：2026-11-17
+日期：2026-11-17；研究方向记录补于 2026-12-08
 
 这份文档说明一件事：用户的一句话怎样变成任务规格、角色计划与一次具体派发。
 
@@ -158,6 +158,18 @@
 生成 `AgentTask`。交付物认领、约束分发、子目标归属、验收条件裁剪都在这一处，
 `coordinator.build_tasks()` 只是它的两元组包装。模板本身在 `roles/templates.py`，
 是冻结数据类，字段名与 `TaskSpec` 对齐。
+
+### 6.1 任务修改与研究方向记录分开
+
+`TaskSpec` 回答“下一步做什么”，`record_research_decision` 回答“为什么这样走、放弃了什么”。两件事各自独立（已实现，判据组 `flow-research-decision`）：
+
+- 用户改目标、对象或范围时走 `task_relation=modify` 与 `task_patch`，只改任务规格；
+- 主控发现结果与当前方向不一致，或准备停止时，先比较至少两个候选动作，选中一个，再调用 `record_research_decision`；
+- 有决策时，任务规格可以引用决策里的证据与产物；没有决策时，任务规格照样可以修改。
+
+决策记录必填 `question`、`iteration`、`options`、`selected_action`、`bottleneck`、`rationale` 与 `next_step`。`iteration` 取 `deepen` / `expand` / `revise` / `branch` / `terminate`。`terminate` 必须给 `stop_reason`；`blocked` 与 `low_value` 必须给 `revisit_if`，`blocked` 不能写 `bottleneck=none`。
+
+同一会话家族、同一问题的记录自动把 `previous` 接到上一条；`supersedes` 指向被替换的旧记录，且不能与 `previous` 相同。记录只建立 artifact，不改假设状态，终止分支不等于否证假设。`record_research_decision` 只装在 `orchestrator` 档，专业角色看不到它。
 
 ## 七、哪些东西进入模型上下文
 

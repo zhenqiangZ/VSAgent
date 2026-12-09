@@ -23,6 +23,7 @@ from . import (
     affinity,
     finetune,
     analysis,
+    candidate_evaluation,
     chembl,
     corpus,
     docking,
@@ -30,6 +31,7 @@ from . import (
     ligand,
     listing,
     literature,
+    mechanism_report,
     opentargets,
     pharmacophore,
     pocket_intel,
@@ -75,6 +77,8 @@ MODULES: tuple[ModuleType, ...] = (
     pharmacophore,
     research,
     dossier,
+    mechanism_report,
+    candidate_evaluation,
 )
 
 def domain_tools() -> list[Tool]:

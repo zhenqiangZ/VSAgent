@@ -66,7 +66,7 @@ from vsagent.core.agent.planning.context import EvidenceStore
 from vsagent.core.agent.research.research_workspace import ResearchWorkspace
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, argument_error
-from vsagent.core.models import TaskState
+from vsagent.core.models import Session, TaskState
 from vsagent.env import load_env
 
 # 全跑时依次调用的每一个工具：**顺序与参数都写在这里，一次一行**。
@@ -111,6 +111,53 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "evidence_refs": [],
         "limitations": ["调试档案只验证最小形状，口袋与配体留空。"],
         "unresolved_questions": [],
+    }),
+    # 机制报告：最小成功形状。观察用 computed 引用现有产物，
+    # 提案只作演示，导入正式假设由主控另做。
+    ("submit_mechanism_report", {
+        "schema_version": 1,
+        "question": "现有计算产物能否支持一个初步结合模式提案？",
+        "claim_scope": "binding",
+        "mechanism_level": "interaction",
+        "subjects": [{
+            "subject_id": "S1",
+            "molecule": {"id": "probe", "source": "{artifact}"},
+            "role": "probe",
+        }],
+        "observations": [{
+            "observation_id": "obs_1",
+            "subject_refs": ["S1"],
+            "text": "现有产物显示该探针落在同一类口袋接触上。",
+            "evidence_class": "computed",
+            "evidence_refs": ["{artifact}"],
+        }],
+        "proposed_hypotheses": [{
+            "proposal_id": "proposal_pose",
+            "claim": "该探针的结合模式主要由疏水接触决定。",
+            "mechanism": "疏水基团填入口袋的疏水亚位点。",
+            "evidence": "当前计算产物中的接触统计支持这一方向。",
+            "test": "合成去掉疏水基团的类似物并测活性。",
+            "expected": "活性下降 ≥10 倍",
+            "evidence_refs": ["{artifact}"],
+        }],
+        "competing_explanations": [],
+        "selectivity": {
+            "off_targets": [],
+            "assessment": "未评估选择性：当前只有单一靶点的计算产物。",
+            "evidence_refs": [],
+            "risks": ["没有反靶点数据"],
+        },
+        "validation_plan": [{
+            "experiment": "合成疏水基团缺失的类似物并测 IC50。",
+            "readout": "IC50",
+            "proposal_refs": ["proposal_pose"],
+            "controls": [],
+            "priority": "medium",
+        }],
+        "conclusions": ["现有产物只能支持初步结合模式提案。"],
+        "unexplained": ["功能后果还没有实验数据。"],
+        "evidence_refs": ["{artifact}"],
+        "limitations": ["调试报告只验证字段形状。"],
     }),
     # 取一份远端结构（1M17，EGFR 激酶域），登记成 raw 的受体
     ("load_structure", {"source": "pdb", "pdb_id": "1M17"}),
@@ -182,6 +229,17 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "top": 5,
         "with_controls": True,
     }),
+    # 给候选打分用途；aspirin 在夹具的前三条里，作为参考化合物标 reference。
+    ("annotate_candidates", {
+        "source": "{artifact}",
+        "annotations": {"aspirin": {"purpose": ["reference"]}},
+    }),
+    # 两路分数两个方向：dock 越低越好、affinity 越高越好。缺一路的分子会被跳过。
+    ("pareto_front", {
+        "source": "{artifact}",
+        "objectives": "dock:min,affinity:max",
+        "top": 5,
+    }),
     # 看某一条的接触依据：只读，不登记。分子用 id（夹具里的名字，不是序号）。
     # interactions 打开 PLIP 指纹：本机没装 plip 时这一段变成一句安装说明，
     # 调用本身照样成功（可选依赖不拖垮主结果）。
@@ -214,6 +272,32 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("pose", {"action": "coverage", "docking": "{artifact:docking}", "top": 10}),
     # 整批的相互作用汇总：哪些残基以什么方式反复参与，登记成 interaction_knowledge 产物。
     ("interaction_knowledge", {"docking": "{artifact:docking}", "top": 10}),
+    # 两路计算的来源关系与名次一致性：同一批分子上对接与亲和力是否互相印证。
+    ("compare_computations", {
+        "sources": "{artifact:docking},{artifact:affinity}",
+        "focus": "ranking",
+        "top": 10,
+    }),
+    # 把候选表与两路比较整理成候选决策报告：档位、建议动作与下一步分开写。
+    ("submit_candidate_evaluation", {
+        "candidates_source": "{artifact:candidates}",
+        "question": "这一批候选里哪些值得继续，下一步做什么实验？",
+        "criteria": [
+            {"dimension": "docking_affinity", "direction": "lower_better"},
+            {"dimension": "properties", "direction": "qualitative"},
+        ],
+        "evaluations": [
+            {
+                "id": "aspirin",
+                "tier": "high",
+                "decisions": [
+                    {"action": "advance", "reason": "两路排序都靠前，作为参考化合物保留"}
+                ],
+            }
+        ],
+        "sources": {"comparison": "{artifact}", "pareto": "{artifact:analysis}"},
+        "next_steps": ["先测参考化合物的活性，确认这批排序是否有区分度"],
+    }),
     # 整批的效率体检：每颗重原子换来多少分、有没有靠亲脂性堆出来的「大而油」。
     ("efficiency_profile", {"docking": "{artifact:docking}", "top": 5}),
     # 参考活性集：导一份带 pChEMBL 的 CSV（第三个收路径的动作），按活性下限筛一遍。
@@ -731,6 +815,7 @@ def _execute(
                 evidence=EvidenceStore(),
                 viewer=_ViewerStub(),
                 workspace=_debug_workspace(),
+                session=Session(id="debug", title="调试"),
             )
         )
     except ToolError as error:

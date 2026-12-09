@@ -53,7 +53,10 @@
 | `pocket_intel.py` | 靶点口袋情报：模型先验与口袋表、`pocket_intel` 产物（1 个工具） |
 | `pocketcmp.py` | `compare_pockets` 一个入口：mode=anti 同家族两个受体逐残基比差异、mode=similar 按口袋窗口的局部序列相似性找可借配体的邻近受体（1 个工具） |
 | `survey.py` | 全部实验结构的全景 `survey_structures`：按配体分组、每组套数与最佳分辨率，产物进页面。**常驻** |
-| `analysis.py` | 候选表合成（平均秩、分档与并列组）、`pose` 一个入口（action=contacts / alternatives / coverage / hydrophobic）、效率体检（LE/LELP/LLE）、重对接验证、两个位姿逐原子比较、整批相互作用汇总（`interaction_knowledge`）；6 个工具 |
+| `analysis.py` | 候选表合成（平均秩、分档与并列组）、候选用途标注、Pareto 非支配筛选、`pose` 一个入口（action=contacts / alternatives / coverage / hydrophobic）、效率体检（LE/LELP/LLE）、重对接验证、两个位姿逐原子比较、整批相互作用汇总（`interaction_knowledge`）、两份计算结果的来源关系与名次比较（`compare_computations`）；9 个工具 |
+| `computation_quality.py` | 计算结果的质量分层、协议签名与来源字段（不登记工具，对接、亲和力与相互作用共用） |
+| `screening.py` | 把当前任务规格里的筛选策略登记成 artifact（`record_screening_plan`，常驻，由 `coretools` 装配） |
+| `research_decision.py` | 把研究方向调整与终止登记成 artifact（`record_research_decision`，常驻，由 `coretools` 装配；不改假设状态） |
 | `interactions.py` | 位姿的相互作用：接触 / 几何氢键 / 冲突 + PLIP 指纹，整理成 Mol* 能画的三维端点（不登记工具，`pose(action=contacts)` 与 `write_run` 共用） |
 | `screen.py` | 不看靶点的通道：`screen` 一个入口，action=rank 用 2D 指纹或 3D 形状排序，action=pick 按位姿去重与骨架配额挑一批交给实验（1 个工具） |
 | `admet.py` | 类药性规则层：ESOL / Veber / BBB / CYP 警示（1 个工具） |
@@ -72,6 +75,8 @@
 | `listing.py` | 浏览登记表与切换当前受体（`registry` / `switch_receptor`，2 个） |
 | `research.py` | 科研工作区与证据：`workspace`、`add_evidence`、`review_hypothesis`（3 个） |
 | `dossier.py` | 结构化调研档案：`submit_dossier` 校验对象与证据，写 `research_dossier` 产物（1 个） |
+| `mechanism_report.py` | 机制报告：`submit_mechanism_report` 组织观察、竞争解释、提案与验证计划，写 `mechanism_report` 产物（1 个） |
+| `candidate_evaluation.py` | 候选决策报告：`submit_candidate_evaluation` 读取候选表与可选产物，记录各维度评价、建议动作与来源关系，写 `candidate_evaluation` 产物（1 个） |
 | `all_tools.py` | 把上面各模块的工具合成一份，供应用一次装完 |
 
 调试入口在**仓库根目录**的 `debug_tools.py`（不在包内，也不登记工具）：它被各模块
@@ -85,9 +90,11 @@ __all__ = [
     "affinity",
     "align",
     "analysis",
+    "candidate_evaluation",
     "chembl",
     "chemistry",
     "complexes",
+    "computation_quality",
     "corpus",
     "docking",
     "dossier",
@@ -98,6 +105,7 @@ __all__ = [
     "ligand",
     "listing",
     "literature",
+    "mechanism_report",
     "opentargets",
     "pdbtext",
     "pharmacophore",

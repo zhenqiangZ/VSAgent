@@ -256,6 +256,9 @@ from vsagent.core.agent.domain import pockets as pockets_module  # noqa: E402
 from vsagent.core.agent.domain import align as align_module  # noqa: E402
 from vsagent.core.agent.domain import products as products_module  # noqa: E402
 from vsagent.core.agent.domain import analysis as analysis_module  # noqa: E402
+from vsagent.core.agent.domain import candidate_evaluation as candidate_evaluation_module  # noqa: E402
+from vsagent.core.agent.domain import research_decision as research_decision_module  # noqa: E402
+from vsagent.core.agent.domain import computation_quality  # noqa: E402
 from vsagent.core.agent.domain import screen as screen_module  # noqa: E402
 from vsagent.core.agent.domain import admet as admet_module  # noqa: E402
 from vsagent.core.agent.domain import sar as sar_module  # noqa: E402
@@ -11015,6 +11018,238 @@ async def check_rank_candidates() -> None:
         analysis_module.candidates_dir = original_dir
 
 
+async def check_candidate_screening() -> None:
+    """候选用途、Pareto 与筛选策略产物：标注不改变排名，策略按版本留档。"""
+    import types
+
+    from vsagent.core.agent.domain import screening as screening_module
+    from vsagent.core.agent.validators.output_contract import verify
+
+    work = PROBE / "candidate_screening"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    originals = (analysis_module.candidates_dir, screening_module.screening_plan_dir)
+    analysis_module.candidates_dir = lambda: work / "candidates"
+    screening_module.screening_plan_dir = lambda: work / "plans"
+    try:
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        directory = work / "table"
+        directory.mkdir()
+        rows = [
+            {"id": "A", "name": "alpha", "smiles": "CCO", "scores": {"dock": -9.0, "affinity": 6.0},
+             "ranks": {"dock": 1.5, "affinity": 4.0}, "gates": {}, "consensus_rank": 2.75,
+             "tier": "high", "tie": "", "sources": []},
+            {"id": "B", "name": "beta", "smiles": "CCC", "scores": {"dock": -8.0, "affinity": 8.0},
+             "ranks": {"dock": 3.0, "affinity": 2.0}, "gates": {}, "consensus_rank": 2.5,
+             "tier": "medium", "tie": "", "sources": []},
+            {"id": "C", "name": "gamma", "smiles": "CCN", "scores": {"dock": -7.0, "affinity": 7.0},
+             "ranks": {"dock": 4.0, "affinity": 3.0}, "gates": {}, "consensus_rank": 3.5,
+             "tier": "low", "tie": "", "sources": []},
+            {"id": "D", "name": "delta", "smiles": "CCCl", "scores": {"dock": -9.0, "affinity": 9.0},
+             "ranks": {"dock": 1.5, "affinity": 1.0}, "gates": {}, "consensus_rank": 1.25,
+             "tier": "high", "tie": "", "sources": []},
+            {"id": "E", "name": "epsilon", "smiles": "CCBr", "scores": {"dock": -6.0},
+             "ranks": {"dock": 5.0}, "gates": {}, "consensus_rank": 5.0,
+             "tier": "low", "tie": "", "sources": []},
+        ]
+        payload = {
+            "kind": "candidates",
+            "sources": [],
+            "directions": {"dock": "min", "affinity": "max"},
+            "counts": {"high": 2, "medium": 1, "low": 2, "below_cutoff": 0},
+            "summary": {"total": 5, "analyzed": 5, "excluded": 0, "sources": 2},
+            "quantiles": {
+                "dock": {"q25": -8.5, "q50": -8.0, "q75": -7.0, "n": 5},
+                "affinity": {"q25": 6.5, "q50": 7.5, "q75": 8.5, "n": 4},
+            },
+            "rows": rows,
+        }
+        products_module.write_json_atomic(directory / analysis_module.CANDIDATES_FILE, payload)
+        products_module.write_text_atomic(
+            directory / analysis_module.CANDIDATES_CSV,
+            "id,name,smiles\n" + "\n".join(row["id"] for row in rows),
+        )
+        products_module.write_json_atomic(directory / analysis_module.PARAMS_FILE, {})
+        entry = ledger.add(
+            "artifact",
+            path=directory,
+            summary="候选表",
+            fingerprint=fingerprint_path(directory),
+            meta={"kind": "candidates", "stage": "candidates"},
+        )
+        check(
+            verify("ScoringReport", ledger=ledger) is None,
+            "旧候选表没有用途字段仍然通过交付校验",
+        )
+
+        annotate = await analysis_module.AnnotateCandidatesTool().execute(
+            {
+                "source": str(entry.handle),
+                "annotations": {
+                    "D": {
+                        "purpose": ["mechanism_probe"],
+                        "hypothesis_refs": ["hyp#1"],
+                        "expected_readout": "D 与 A 的接触差异应改变激酶活性",
+                    },
+                    "A": {"purpose": ["hit_discovery"]},
+                },
+            },
+            context=ledger,
+        )
+        check(not annotate.failed, f"候选可以标用途：{annotate.output}")
+        annotated_path = Path(ledger.get(annotate.meta["handle"]).path)
+        annotated = products_module.read_json(annotated_path / analysis_module.CANDIDATES_FILE)
+        by_id = {row["id"]: row for row in annotated["rows"]}
+        check(
+            by_id["D"]["purpose"] == ["mechanism_probe"]
+            and by_id["D"]["hypothesis_refs"] == ["hyp#1"]
+            and by_id["D"]["expected_readout"]
+            and by_id["A"]["purpose"] == ["hit_discovery"],
+            f"用途写回候选行：{by_id['D']} / {by_id['A']}",
+        )
+        check(
+            by_id["D"]["consensus_rank"] == 1.25
+            and by_id["D"]["tier"] == "high",
+            "标注不改变分数、排名与分档",
+        )
+        check(
+            annotated["purpose_counts"]["mechanism_probe"] == 1,
+            f"用途计数写进产物：{annotated.get('purpose_counts')}",
+        )
+        csv_header = (
+            annotated_path / analysis_module.CANDIDATES_CSV
+        ).read_text(encoding="utf-8").splitlines()[0]
+        check(
+            csv_header.endswith("sources,purpose,hypothesis_refs,expected_readout"),
+            f"CSV 末尾带用途列：{csv_header}",
+        )
+
+        missing_readout = await analysis_module.AnnotateCandidatesTool().execute(
+            {
+                "source": str(entry.handle),
+                "annotations": {"D": {"purpose": ["mechanism_probe"], "hypothesis_refs": ["hyp#1"]}},
+            },
+            context=ledger,
+        )
+        check(
+            missing_readout.failed and "expected_readout" in missing_readout.output,
+            f"机制探针缺预期读出要拒绝：{missing_readout.output}",
+        )
+        bad_purpose = await analysis_module.AnnotateCandidatesTool().execute(
+            {"source": str(entry.handle), "annotations": {"A": {"purpose": ["top_hit"]}}},
+            context=ledger,
+        )
+        check(
+            bad_purpose.failed and "不认识的用途" in bad_purpose.output,
+            f"未知用途要拒绝：{bad_purpose.output}",
+        )
+
+        pareto = await analysis_module.ParetoFrontTool().execute(
+            {
+                "source": str(annotate.meta["handle"]),
+                "objectives": "dock:min,affinity:max",
+            },
+            context=ledger,
+        )
+        check(not pareto.failed, f"Pareto 能算：{pareto.output}")
+        check(
+            pareto.meta.get("front") == ["D"] and pareto.meta.get("skipped") == ["E"],
+            f"D 同时占优，E 缺目标被跳过：{pareto.meta}",
+        )
+        report = products_module.read_json(
+            Path(ledger.get(pareto.meta["handle"]).path) / analysis_module.PARETO_FILE
+        )
+        check(
+            report["front"] == ["D"]
+            and report["objectives"] == [
+                {"label": "dock", "direction": "min"},
+                {"label": "affinity", "direction": "max"},
+            ],
+            f"Pareto 产物记录目标方向：{report}",
+        )
+
+        bad_table_dir = work / "bad-table"
+        bad_table_dir.mkdir()
+        bad_payload = {**payload, "rows": [{**rows[0], "purpose": ["top_hit"]}]}
+        bad_payload["summary"] = {"total": 1, "analyzed": 1, "excluded": 0, "sources": 0}
+        bad_payload["quantiles"] = {
+            "dock": {"q25": -9.0, "q50": -9.0, "q75": -9.0, "n": 1}
+        }
+        bad_payload["counts"] = {"high": 1, "medium": 0, "low": 0, "below_cutoff": 0}
+        products_module.write_json_atomic(
+            bad_table_dir / analysis_module.CANDIDATES_FILE, bad_payload
+        )
+        products_module.write_json_atomic(bad_table_dir / analysis_module.PARAMS_FILE, {})
+        ledger.add(
+            "artifact",
+            path=bad_table_dir,
+            summary="坏用途表",
+            fingerprint=fingerprint_path(bad_table_dir),
+            meta={"kind": "candidates", "stage": "candidates"},
+        )
+        finding = verify("ScoringReport", ledger=ledger)
+        check(
+            finding is not None and finding.code == "table_purpose",
+            f"未知用途不能通过交付校验：{finding}",
+        )
+
+        plan = {
+            "primary_strategy": "structure_based",
+            "supporting_strategies": ["similarity_based"],
+            "ligand_sources": [
+                {"source": "known_ligands", "rationale": "靶点已有活性配体"}
+            ],
+            "candidate_objectives": ["hit_discovery", "mechanism_probe"],
+            "strategy_rationale": "先按结构做，再用相似性扩展",
+        }
+        spec = TaskSpec(task_id="task_plan", objective="筛选候选", screening_plan=plan)
+        session = types.SimpleNamespace(task_spec=spec.to_dict())
+        recorded = await screening_module.RecordScreeningPlanTool().execute(
+            {}, context=ledger, session=session
+        )
+        check(not recorded.failed, f"策略能登记成产物：{recorded.output}")
+        plan_payload = products_module.read_json(
+            Path(ledger.get(recorded.meta["handle"]).path) / screening_module.PLAN_FILE
+        )
+        check(
+            plan_payload["task_id"] == "task_plan"
+            and plan_payload["screening_plan"]["primary_strategy"] == "structure_based"
+            and plan_payload["previous"] == "",
+            f"策略产物保留任务号、版本与内容：{plan_payload}",
+        )
+        again = await screening_module.RecordScreeningPlanTool().execute(
+            {}, context=ledger, session=session
+        )
+        check(
+            again.meta.get("reused") is True
+            and again.meta.get("handle") == recorded.meta.get("handle"),
+            "同一版策略重复登记时复用",
+        )
+
+        raw = spec.to_dict()
+        raw["revision"] = spec.revision + 1
+        raw["screening_plan"] = {**plan, "revision_note": "结构来源不足，加入相似性扩展"}
+        second = TaskSpec.from_dict(raw)
+        recorded_again = await screening_module.RecordScreeningPlanTool().execute(
+            {}, context=ledger, session=types.SimpleNamespace(task_spec=second.to_dict())
+        )
+        check(
+            recorded_again.meta.get("previous") == recorded.meta.get("handle"),
+            f"新版本指向上一个策略产物：{recorded_again.meta}",
+        )
+
+        empty = await screening_module.RecordScreeningPlanTool().execute(
+            {}, context=ledger,
+            session=types.SimpleNamespace(task_spec=TaskSpec(task_id="task_bare", objective="x").to_dict()),
+        )
+        check(
+            empty.failed and "screening_plan" in empty.output,
+            f"没有策略时拒绝登记：{empty.output}",
+        )
+    finally:
+        analysis_module.candidates_dir, screening_module.screening_plan_dir = originals
+
+
 async def check_contact_map() -> None:
     """接触频次表：分母只算得出位姿的分子、按出现次数排、截断写清还剩多少。
 
@@ -11656,6 +11891,543 @@ async def check_interaction_knowledge() -> None:
         not hypothesis.failed and state.find_hypothesis("hyp#1").evidence_refs == [handle],
         f"新建假设可以引用相互作用知识产物：{hypothesis.output}",
     )
+
+
+async def check_computation_comparison() -> None:
+    """计算比较：来源关系、候选覆盖、名次、旧产物与质量阻断。"""
+    work = PROBE / "computation_comparison"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = analysis_module.computations_dir
+    analysis_module.computations_dir = lambda: work / "computations"
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    def dock_protocol(
+        receptor: str = "rec1", params: str = "p1", version: str = "1.2.5"
+    ) -> dict[str, Any]:
+        return computation_quality.protocol_signature(
+            method="docking",
+            engine="vina",
+            engine_version=version,
+            receptor_fingerprint=receptor,
+            pocket_or_box={"center": [0, 0, 0], "size": [20, 20, 20]},
+            scoring_function="vina",
+            parameter_fingerprint=params,
+        )
+
+    def aff_protocol(
+        receptor: str = "rec1", model: str = "model1", params: str = "a1"
+    ) -> dict[str, Any]:
+        return computation_quality.protocol_signature(
+            method="affinity",
+            engine="vcrossformer",
+            receptor_fingerprint=receptor,
+            pocket_or_box={"center": [0, 0, 0], "radius": 10},
+            model_fingerprint=model,
+            parameter_fingerprint=params,
+        )
+
+    def source_provenance(
+        receptor: str = "rec1",
+        inputs: tuple[str, ...] = ("rec1", "lig1"),
+        parents: tuple[str, ...] = ("receptor#1", "ligandset#1"),
+        derived: tuple[str, ...] = (),
+        poses: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        return computation_quality.provenance(
+            parent_handles=parents,
+            input_fingerprints=inputs,
+            shared_pose_refs=poses,
+            shared_receptor_refs=[receptor],
+            derived_from=derived,
+        )
+
+    def add_artifact(kind: str, name: str, manifest: dict[str, Any], filename: str = "manifest.json"):
+        directory = work / name
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / filename).write_text(
+            json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+        )
+        return ledger.add(
+            "artifact",
+            path=directory,
+            summary=name,
+            fingerprint=fingerprint_path(directory),
+            meta={"kind": kind},
+        )
+
+    def dock_manifest(
+        protocol: dict[str, Any],
+        provenance: dict[str, Any],
+        quality: dict[str, Any],
+        rows: list[tuple[str, str, float]],
+    ) -> dict[str, Any]:
+        return {
+            "engine": {"name": "vina", "scoring": "vina", "version": "1.2.5"},
+            "protocol": protocol,
+            "provenance": provenance,
+            "quality": quality,
+            "results": [
+                {"id": identifier, "name": identifier.lower(), "smiles": smiles, "score": score}
+                for identifier, smiles, score in rows
+            ],
+        }
+
+    def affinity_manifest(
+        protocol: dict[str, Any],
+        provenance: dict[str, Any],
+        quality: dict[str, Any],
+        rows: list[tuple[str, str, float]],
+    ) -> dict[str, Any]:
+        return {
+            "engine": {"name": "vcrossformer"},
+            "protocol": protocol,
+            "provenance": provenance,
+            "quality": quality,
+            "results": [
+                {"id": identifier, "smiles": smiles, "pk": pk}
+                for identifier, smiles, pk in rows
+            ],
+        }
+
+    def ok_quality() -> dict[str, Any]:
+        return computation_quality.block()
+
+    try:
+        rows = [
+            ("A", "CCO", -8.0),
+            ("B", "CCN", -7.0),
+            ("C", "CCC", -6.0),
+            ("D", "CCCl", -5.0),
+        ]
+        dock_a = add_artifact(
+            "docking",
+            "dock_a",
+            dock_manifest(
+                dock_protocol(), source_provenance(), ok_quality(), rows
+            ),
+        )
+        dock_b = add_artifact(
+            "docking",
+            "dock_b",
+            dock_manifest(
+                dock_protocol(), source_provenance(), ok_quality(), rows
+            ),
+        )
+        tool = analysis_module.CompareComputationsTool()
+
+        # ---- 一、同一协议重复运行：同一输入、同一协议，可并列原始数值 ----
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{dock_b.handle}", "focus": "protocol"},
+            context=ledger,
+        )
+        check(not result.failed, f"同一协议比较成功：{result.output}")
+        entry = ledger.get(result.meta["handle"])
+        check(entry.meta.get("kind") == "computation_comparison", "登记成计算比较产物")
+        check(
+            {str(item) for item in entry.parents}
+            == {str(dock_a.handle), str(dock_b.handle)},
+            "父项挂两份来源",
+        )
+        payload = json.loads(
+            (Path(str(entry.path)) / "comparison.json").read_text(encoding="utf-8")
+        )
+        relation = payload["relations"][0]
+        check(
+            "same_input" in relation["relations"]
+            and "same_protocol" in relation["relations"],
+            f"同一输入与同一协议同时记录：{relation}",
+        )
+        check(relation["primary"] == "same_input", f"主关系按优先级取：{relation}")
+        pair = payload["pairs"][0]
+        check(
+            pair["coverage"]["shared"] == 4
+            and pair["coverage"]["left_fraction"] == 1.0
+            and pair["coverage"]["right_fraction"] == 1.0,
+            f"候选覆盖 100%：{pair['coverage']}",
+        )
+        check(pair["raw_comparable"] is True, "同协议并列原始分数")
+        check(pair["receptor_match"] is True, "同一受体")
+        check(pair["ranks"]["divergent"] == [], "完全一致的名次不报背离")
+
+        # ---- 二、复用同一份参数不重复登记 ----
+        again = await tool.execute(
+            {"sources": f"{dock_a.handle},{dock_b.handle}", "focus": "protocol"},
+            context=ledger,
+        )
+        check(
+            again.meta.get("handle") == result.meta["handle"]
+            and again.meta.get("reused") is True,
+            f"同参数复用：{again.meta}",
+        )
+
+        # ---- 三、亲和力派生自对接：不能算独立方法 ----
+        aff = add_artifact(
+            "affinity",
+            "aff_derived",
+            affinity_manifest(
+                aff_protocol(params="a1"),
+                source_provenance(
+                    inputs=("rec1", "lig1", "model1"),
+                    parents=("receptor#1", str(dock_a.handle), "model#1"),
+                    derived=(str(dock_a.handle),),
+                    poses=(str(dock_a.handle),),
+                ),
+                computation_quality.block(
+                    input_status="ok",
+                    execution_status="ok",
+                    result_status="warn",
+                    result_issues=["可用配体只有 4 个。"],
+                ),
+                [("A", "CCO", 8.0), ("B", "CCN", 6.0), ("C", "CCC", 7.0), ("E", "CCBr", 5.0)],
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{aff.handle}", "focus": "ranking"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        relation = payload["relations"][0]
+        check(
+            relation["primary"] == "derived_from",
+            f"派生关系优先：{relation}",
+        )
+        check(
+            "independent_method" not in relation["relations"],
+            f"派生结果不能算独立方法：{relation}",
+        )
+        check(
+            "shared_input" in relation["relations"],
+            f"派生结果仍共享输入：{relation}",
+        )
+        check(payload["pairs"][0]["raw_comparable"] is False, "派生结果不并列原始分")
+        check(
+            payload["sources"][1]["provenance"]["shared_pose_refs"]
+            == [str(dock_a.handle)],
+            "亲和力记录共享位姿",
+        )
+        check(
+            payload["sources"][1]["quality"]["status"] == "warn"
+            and payload["sources"][1]["quality"]["blocking"] is False,
+            "warn 不阻断",
+        )
+        check("阻断：" not in result.output, "有告警但没有阻断提示")
+
+        # ---- 四、不同模型、共享输入：独立方法，原始分不并列 ----
+        aff2 = add_artifact(
+            "affinity",
+            "aff_model2",
+            affinity_manifest(
+                aff_protocol(model="model2", params="a2"),
+                source_provenance(
+                    inputs=("rec1", "lig1", "model2"),
+                    parents=("receptor#1", "ligandset#1", "model#2"),
+                ),
+                ok_quality(),
+                [("A", "CCO", 5.0), ("B", "CCN", 7.0), ("C", "CCC", 6.0)],
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{aff.handle},{aff2.handle}", "focus": "affinity"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        relation = payload["relations"][0]
+        check(
+            "shared_input" in relation["relations"]
+            and "independent_method" in relation["relations"],
+            f"共享输入不同模型：{relation}",
+        )
+        check(payload["pairs"][0]["raw_comparable"] is False, "不同模型不并列 pK")
+        check(
+            payload["pairs"][0]["directions"]
+            == {str(aff.handle): "max", str(aff2.handle): "max"},
+            "pK 方向为越高越好",
+        )
+
+        # ---- 五、候选覆盖不足：先报覆盖，不给名次相关 ----
+        aff_partial = add_artifact(
+            "affinity",
+            "aff_partial",
+            affinity_manifest(
+                aff_protocol(model="model3", params="a3"),
+                source_provenance(
+                    inputs=("rec1", "lig1", "model3"),
+                    parents=("receptor#1", "ligandset#1", "model#3"),
+                ),
+                ok_quality(),
+                [("A", "CCO", 8.0), ("E", "CCBr", 5.0), ("F", "CCF", 4.0), ("G", "CCI", 3.0)],
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{aff_partial.handle}", "focus": "ranking"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pair = payload["pairs"][0]
+        check(
+            pair["coverage"]["shared"] == 1
+            and pair["coverage"]["left_only"] == 3
+            and pair["coverage"]["right_only"] == 3,
+            f"不同候选集先报覆盖：{pair['coverage']}",
+        )
+        check(pair["ranks"] is None, "共有候选少于 3 个不给名次相关")
+        check(
+            any("共有候选只占较小一方" in gap for gap in payload["information_gaps"]),
+            f"覆盖率不足写进信息缺口：{payload['information_gaps']}",
+        )
+
+        # ---- 六、不同受体：原始分不并列，保留选择性线索 ----
+        dock_other = add_artifact(
+            "docking",
+            "dock_other",
+            dock_manifest(
+                dock_protocol(receptor="rec2", params="p2"),
+                source_provenance(
+                    receptor="rec2",
+                    inputs=("rec2", "lig2"),
+                    parents=("receptor#2", "ligandset#2"),
+                ),
+                ok_quality(),
+                rows,
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{dock_other.handle}", "focus": "ranking"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pair = payload["pairs"][0]
+        check(pair["receptor_match"] is False, "不同受体被识别")
+        check(pair["raw_comparable"] is False, "不同受体不并列原始分")
+        check(
+            "independent_method" in payload["relations"][0]["relations"],
+            f"不同受体算独立计算：{payload['relations'][0]}",
+        )
+        check("受体不同" in result.output, "输出说明受体不同")
+
+        # ---- 七、旧产物没有质量与协议：unknown，不判独立 ----
+        old_dock = add_artifact(
+            "docking",
+            "dock_old",
+            {
+                "engine": {"name": "vina", "scoring": "vina", "version": "1.2.5"},
+                "results": [{"id": "A", "smiles": "CCO", "score": -9.0}],
+            },
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{old_dock.handle}", "focus": "protocol"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        relation = payload["relations"][0]
+        check(relation["relations"] == ["unknown"], f"旧产物关系不明：{relation}")
+        check(
+            relation["primary"] == "unknown", "旧产物不能判成独立来源"
+        )
+        old_quality = {
+            item["handle"]: item["quality"] for item in payload["sources"]
+        }[str(old_dock.handle)]
+        check(old_quality["status"] == "unknown", f"缺质量记 unknown：{old_quality}")
+        check(
+            any("没有质量记录" in gap for gap in payload["information_gaps"]),
+            f"缺质量写进信息缺口：{payload['information_gaps']}",
+        )
+
+        # ---- 八、只缺来源指纹：协议齐也不能判独立 ----
+        no_provenance = add_artifact(
+            "docking",
+            "dock_no_prov",
+            dock_manifest(
+                dock_protocol(receptor="rec3", params="p3"),
+                computation_quality.provenance(),
+                ok_quality(),
+                rows,
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{no_provenance.handle}", "focus": "protocol"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        relation = payload["relations"][0]
+        check(
+            relation["relations"] == ["unknown"],
+            f"来源指纹缺失不判独立：{relation}",
+        )
+
+        # ---- 九、单路打分记录：另一路没有分子表，只比关系与质量 ----
+        interaction = add_artifact(
+            "interaction_knowledge",
+            "interaction",
+            {
+                "protocol": computation_quality.protocol_signature(
+                    method="interaction",
+                    engine="geometry+plip",
+                    engine_version="2",
+                    receptor_fingerprint="rec1",
+                    pocket_or_box={"cutoff": 4.0},
+                    parameter_fingerprint="i1",
+                ),
+                "provenance": source_provenance(
+                    derived=(str(dock_a.handle),),
+                    poses=(str(dock_a.handle),),
+                ),
+                "quality": computation_quality.block(
+                    execution_status="warn",
+                    execution_issues=["PLIP 有 1 个对象没算成。"],
+                ),
+                "groups": [],
+            },
+            filename="knowledge.json",
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{interaction.handle}", "focus": "binding_mode"},
+            context=ledger,
+        )
+        check(not result.failed, f"带相互作用产物的比较成功：{result.output}")
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        pair = payload["pairs"][0]
+        check(pair["coverage"] is None, "没有分子表的一路不给覆盖")
+        check(
+            payload["relations"][0]["primary"] == "derived_from",
+            f"相互作用与对接的派生关系：{payload['relations'][0]}",
+        )
+        check(
+            payload["sources"][1]["higher_is_better"] is None,
+            "相互作用没有分数方向",
+        )
+
+        # ---- 十、质量 fail：标记阻断，warn 不阻断 ----
+        bad = add_artifact(
+            "docking",
+            "dock_bad",
+            dock_manifest(
+                dock_protocol(receptor="rec4", params="p4"),
+                source_provenance(
+                    receptor="rec4",
+                    inputs=("rec4", "lig4"),
+                    parents=("receptor#4", "ligandset#4"),
+                ),
+                computation_quality.block(
+                    execution_status="fail",
+                    execution_issues=["没有产生可用的对接结果。"],
+                    result_status="fail",
+                    result_issues=["没有可用的位姿。"],
+                ),
+                rows,
+            ),
+        )
+        result = await tool.execute(
+            {"sources": f"{dock_a.handle},{bad.handle}", "focus": "ranking"},
+            context=ledger,
+        )
+        payload = json.loads(
+            (Path(str(ledger.get(result.meta["handle"]).path)) / "comparison.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check(
+            payload["sources"][1]["quality"]["blocking"] is True,
+            "fail 层标记阻断",
+        )
+        check("阻断：" in result.output, "输出说明阻断来源")
+        check("warn 不阻断" in result.output, "输出保留 warn 不阻断的边界")
+
+        # ---- 十一、参数错误：少于两路、重复、未知 focus ----
+        too_few = await tool.execute(
+            {"sources": str(dock_a.handle)}, context=ledger
+        )
+        check(too_few.failed and "至少要有两个" in too_few.output, "少于两路被拒")
+        duplicated = await tool.execute(
+            {"sources": f"{dock_a.handle},{dock_a.handle}"}, context=ledger
+        )
+        check(duplicated.failed and "重复" in duplicated.output, "重复 handle 被拒")
+        unknown_focus = await tool.execute(
+            {
+                "sources": f"{dock_a.handle},{dock_b.handle}",
+                "focus": "mechanism",
+            },
+            context=ledger,
+        )
+        check(unknown_focus.failed and "不认识的 focus" in unknown_focus.output, "未知 focus 被拒")
+
+        # ---- 十二、输出与上限 ----
+        check(
+            "名次一致只说明排序相似" in result.output,
+            "输出保留名次不等于机制的边界",
+        )
+        check(
+            analysis_module.COMPARISON_ALGORITHM_VERSION == 1,
+            "比较算法版本随产物记录",
+        )
+
+        # ---- 十三、规则里四层质量、六种关系与四种决策都在 ----
+        rule_fragments = {
+            "global/scientific_integrity.md": (
+                "输入、执行、结果各为 ok / warn / fail",
+                "派生、同一输入、同一协议、部分共享输入、独立方法、来源不明",
+                "质量告警不阻断交付",
+            ),
+            "agents/principal.md": (
+                "### 5.5 Method selection and result credibility",
+                "| 接受 |",
+                "| 保留不确定性 |",
+            ),
+            "agents/docking.md": (
+                "受体按刚性处理",
+                "重复运行只算同一协议下的复现",
+            ),
+            "agents/affinity.md": (
+                "不算独立证据",
+                "不把两者合成一个分数",
+            ),
+            "agents/analysis.md": (
+                "compare_computations",
+                "名次一致只说明排序相似",
+            ),
+            "agents/mechanism.md": (
+                "不是独立机制证据",
+            ),
+            "stages/evaluation.md": (
+                "三层质量",
+                "来源不明",
+            ),
+        }
+        for relative, fragments in rule_fragments.items():
+            text = (RULES_ROOT / "rules" / relative).read_text(encoding="utf-8")
+            for fragment in fragments:
+                check(fragment in text, f"{relative} 记录「{fragment}」")
+    finally:
+        analysis_module.computations_dir = original_dir
 
 
 async def check_align_structures() -> None:
@@ -20400,6 +21172,44 @@ async def check_research_intelligence() -> None:
             and saved["prior_pockets"][0]["other_information"],
             f"档案留存先验口袋的结构依据与其他信息：{saved['prior_pockets']}",
         )
+
+        space = {
+            "candidate_space": "以 4-苯胺基喹唑啉为骨架的 ATP 竞争性抑制剂",
+            "evidence_refs": [handle],
+            "rationale": "已知活性配体与共晶结构都落在这一骨架附近",
+            "limitations": ["没有覆盖共价抑制剂"],
+            "suggested_strategy": "先用已知配体扩展，再按骨架去重",
+        }
+        space_result = await dossier_tool.execute(
+            {**dossier, "ligand_space": space}, context=ledger, workspace=workspace
+        )
+        check(not space_result.failed, f"配体空间假设能进档案：{space_result.output[:200]}")
+        saved_space = json.loads(
+            (Path(space_result.meta["file"]) / "dossier.json").read_text(encoding="utf-8")
+        )
+        check(
+            saved_space["ligand_space"] == space
+            and space_result.meta.get("ligand_space") == space,
+            f"配体空间字段原样落盘：{saved_space.get('ligand_space')}",
+        )
+        missing_rationale = await dossier_tool.execute(
+            {**dossier, "ligand_space": {"candidate_space": "某个空间"}},
+            context=ledger,
+            workspace=workspace,
+        )
+        check(
+            missing_rationale.failed and "rationale" in missing_rationale.output,
+            f"配体空间缺依据要拒绝：{missing_rationale.output[:200]}",
+        )
+        unknown_space_field = await dossier_tool.execute(
+            {**dossier, "ligand_space": {**space, "next_round": "扩大库"}},
+            context=ledger,
+            workspace=workspace,
+        )
+        check(
+            unknown_space_field.failed and "不认识的字段" in unknown_space_field.output,
+            f"配体空间未知字段要拒绝：{unknown_space_field.output[:200]}",
+        )
         reports = [item for item in workspace.find("report") if item.source == "submit_dossier"]
         check(
             len(reports) == 1 and str(submitted.meta["handle"]) in reports[0].refs,
@@ -26262,14 +27072,13 @@ async def check_delivery() -> None:
     check(not missing, f"每个交付物都有合同：缺 {missing}")
 
     manual = unverifiable(["MechanismReport", "CandidateSet"])
-    check(manual == ["MechanismReport"], f"报告类标成无法机械验证：{manual}")
-    check(verify("MechanismReport") is None, "manual 不算失败")
+    check(manual == [], f"报告也按登记条目机械验证：{manual}")
 
-    # 结构全景、口袋集、配体集都能按登记条目机械验了（P-83）。
+    # 结构全景、口袋集、配体集、机制报告都能按登记条目机械验了（P-83）。
     remaining = sorted(set(unverifiable(outputs)))
     check(
-        remaining == ["MechanismReport", "TaskReport"],
-        f"只剩这两个确实只能评审：{remaining}",
+        remaining == ["TaskReport"],
+        f"只剩这一个确实只能评审：{remaining}",
     )
 
     class _Entry:
@@ -26296,6 +27105,26 @@ async def check_delivery() -> None:
     check(
         verify("CandidateSet", ledger=_Ledger([_Entry("ligandset")])) is None,
         "有配体集时验过",
+    )
+    check(
+        verify("MechanismReport", ledger=_Ledger([])) is not None,
+        "没有机制报告时验不过",
+    )
+    check(
+        verify(
+            "MechanismReport",
+            ledger=_Ledger([_Entry("artifact", {"kind": "mechanism_report"})]),
+        )
+        is None,
+        "有机制报告就验过",
+    )
+    check(
+        verify(
+            "MechanismReport",
+            ledger=_Ledger([_Entry("artifact", {"kind": "hypothesis_review"})]),
+        ).code
+        == "missing_handle",
+        "假设评审不能当机制报告",
     )
     check(verify("StructureCatalog", ledger=_Ledger([])) is not None, "没有结构全景时验不过")
     check(
@@ -26525,7 +27354,11 @@ async def check_delivery() -> None:
     ).task
     loop._check_delivery(Session(id="ses_delivery"))
     check(len(seen) == 1, "轮末写一条交付验收事件")
-    check("MechanismReport" in seen[0]["manual"], "事件里说明哪个交付物没有机械验证")
+    check(seen[0]["manual"] == [], "机制报告已能机械验证，不再算没法验")
+    check(
+        any("MechanismReport" in item["message"] for item in seen[0]["findings"]),
+        f"事件里记下机制报告这次没交：{seen[0]['findings']}",
+    )
 
 
 async def check_coverage() -> None:
@@ -26759,8 +27592,13 @@ def check_acceptance() -> None:
         "评分报告按候选表验收",
     )
     check(
-        default_criterion("MechanismReport")["kind"] == "review_required",
-        "机制报告交给评审",
+        default_criterion("MechanismReport")
+        == {
+            "kind": "handle_registered",
+            "target": "artifact:mechanism_report",
+            "output": "MechanismReport",
+        },
+        "机制报告按 artifact:mechanism_report 验收",
     )
 
     class _Entry:
@@ -28172,14 +29010,23 @@ async def check_core_tools_profile() -> None:
         for tool in tools
     }
     check(len(names) == len(set(names)), "常驻工具没有重名")
-    check(len(names) == 18, f"常驻工具按清单装配：{len(names)} 个")
+    check(len(names) == 21, f"常驻工具按清单装配：{len(names)} 个")
     check(names[0] == "bash", "装配顺序从 bash 开始（顺序就是请求体里的顺序）")
-    check(names[-1] == "dispatch_campaign", "派发那一组排在最后")
+    check(
+        names[-3:] == [
+            "record_screening_plan",
+            "adopt_hypothesis",
+            "record_research_decision",
+        ],
+        "派发与采纳那一组排在最后",
+    )
 
     orchestrator = set(agents.core_tools("orchestrator", ROOT))
     worker = set(agents.core_tools("worker", ROOT))
     check("dispatch_campaign" in orchestrator, "主会话有派发工具")
     check("dispatch_campaign" not in worker, "子会话没有派发工具")
+    check("adopt_hypothesis" in orchestrator, "主会话能把机制提案导入正式假设")
+    check("adopt_hypothesis" not in worker, "子会话不能自己导入提案")
     check({"registry", "add_evidence", "workspace"} <= worker, "共享设施在子会话基础档里")
     worker_ro = set(agents.core_tools("worker_ro", ROOT))
     check(worker_ro <= worker, "只读子会话档是子会话基础档的子集")
@@ -28229,14 +29076,15 @@ async def check_core_tools_profile() -> None:
 
     main_total = sum(costs[name] for name in orchestrator if name in costs)
     worker_total = sum(costs[name] for name in worker if name in costs)
-    check(main_total <= 8_000, f"主会话核心工具不超过 8,000：{main_total}")
+    check(main_total <= 8_600, f"主会话核心工具不超过 8,600：{main_total}")
     check(worker_total <= 5_300, f"子会话核心工具不超过 5,300：{worker_total}")
 
     # 角色名单在基础档之上叠加：对接角色多两件，假设角色多一件。
     docking = agents.role_tools("docking", ROOT)
     check("dock" in docking and "validate_docking" in docking, "对接角色的名单")
     mechanism = agents.role_tools("mechanism", ROOT)
-    check("hypothesis" in mechanism, "机制角色要 hypothesis")
+    check("submit_mechanism_report" in mechanism, "机制角色交结构化报告")
+    check("hypothesis" not in mechanism, "机制角色不直接改正式假设")
     check("hypothesis" not in agents.role_tools("research", ROOT), "别的角色不多拿 hypothesis")
 
     # VSA_TOOLSET=full：不裁剪，调试与回滚用。
@@ -32634,6 +33482,308 @@ async def check_hypothesis_evidence() -> None:
         raise AssertionError("机制带 pocket_analysis 阶段应当被拒")
 
 
+async def check_mechanism_report() -> None:
+    """机制报告：结构化提案交给主控导入，报告本身不写正式假设。"""
+    from vsagent.core.agent.domain import mechanism_report as mechanism_module
+    from vsagent.core.agent.domain.mechanism_report import SubmitMechanismReportTool
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.adopt import AdoptHypothesisTool
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "mechanism_report"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = mechanism_module.mechanism_report_dir
+    mechanism_module.mechanism_report_dir = lambda: work / "reports"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_mech", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_mech", path=work / "objects.json"
+        )
+        docking = ledger.add(
+            "artifact",
+            path=work / "docking",
+            summary="对接产物",
+            meta={"kind": "docking"},
+        )
+        session = Session(id="ses_mech")
+        state = TaskState()
+
+        def base() -> dict[str, Any]:
+            return {
+                "schema_version": 1,
+                "question": "为什么这一系列分子活性更高？",
+                "claim_scope": "binding",
+                "mechanism_level": "interaction",
+                "subjects": [
+                    {
+                        "subject_id": "S1",
+                        "molecule": {
+                            "id": "mol1",
+                            "source": str(docking.handle),
+                        },
+                        "role": "candidate",
+                    }
+                ],
+                "observations": [
+                    {
+                        "observation_id": "obs_1",
+                        "subject_refs": ["S1"],
+                        "text": "位姿显示疏水基团进入亚位点。",
+                        "evidence_class": "computed",
+                        "evidence_refs": [str(docking.handle)],
+                    }
+                ],
+                "proposed_hypotheses": [
+                    {
+                        "proposal_id": "proposal_a",
+                        "claim": "疏水锚定决定活性。",
+                        "mechanism": "疏水基团填满亚位点。",
+                        "evidence": "对接位姿支持。",
+                        "test": "合成去疏水基团类似物测 IC50。",
+                        "expected": "活性下降 ≥10 倍",
+                        "rivals": ["proposal_b"],
+                        "discriminator": "proposal_a 预期下降，proposal_b 预期不变。",
+                        "evidence_refs": [str(docking.handle)],
+                    },
+                    {
+                        "proposal_id": "proposal_b",
+                        "claim": "氢键决定活性。",
+                        "mechanism": "关键残基氢键固定构象。",
+                        "evidence": "位姿里有一条氢键。",
+                        "test": "替换氢键受体测 IC50。",
+                        "expected": "活性下降 ≥5 倍",
+                        "rivals": ["proposal_a"],
+                        "discriminator": "proposal_a 看疏水基团，proposal_b 看氢键受体。",
+                        "evidence_refs": [str(docking.handle)],
+                    },
+                ],
+                "competing_explanations": [
+                    {
+                        "explanation": "溶解性差异也能解释活性。",
+                        "assessment": "当前没有溶解度数据，保留为替代解释。",
+                    }
+                ],
+                "selectivity": {
+                    "off_targets": [],
+                    "assessment": "未评估反靶点。",
+                    "evidence_refs": [],
+                    "risks": ["缺少选择性数据"],
+                },
+                "validation_plan": [
+                    {
+                        "experiment": "合成两条提案各自的关键类似物并测 IC50。",
+                        "readout": "IC50",
+                        "proposal_refs": ["proposal_a", "proposal_b"],
+                        "controls": ["母体分子"],
+                        "priority": "high",
+                    }
+                ],
+                "conclusions": ["现有计算支持疏水与氢键两种解释。"],
+                "unexplained": ["功能后果还没有实验数据。"],
+                "evidence_refs": [str(docking.handle)],
+                "limitations": ["只有对接结果。"],
+            }
+
+        async def submit(
+            payload: dict[str, Any], *, task_state: TaskState | None = None
+        ) -> ToolResult:
+            return await SubmitMechanismReportTool().execute(
+                payload,
+                context=ledger,
+                task_state=task_state if task_state is not None else state,
+                session=session,
+                workspace=workspace,
+            )
+
+        # functional 结论要有实验或文献观察。
+        functional = await submit(
+            {
+                **base(),
+                "claim_scope": "functional",
+                "mechanism_level": "functional",
+            }
+        )
+        check(
+            functional.failed and "functional 结论需要" in functional.output,
+            f"只有计算时不能下功能结论：{functional.output}",
+        )
+
+        # computed 观察没有引用就拒绝。
+        no_refs = base()
+        no_refs["observations"][0]["evidence_refs"] = []
+        missing_refs = await submit(no_refs)
+        check(
+            missing_refs.failed and "evidence_refs" in missing_refs.output,
+            f"观察缺证据引用要拒绝：{missing_refs.output}",
+        )
+
+        # 观察引用了不存在的对象编号。
+        unknown_subject = base()
+        unknown_subject["observations"][0]["subject_refs"] = ["S9"]
+        bad_subject = await submit(unknown_subject)
+        check(
+            bad_subject.failed and "不认识的编号" in bad_subject.output,
+            f"观察引用了不存在的对象要拒绝：{bad_subject.output}",
+        )
+
+        # 预期太含糊，实验数据回来没法判真假。
+        vague = base()
+        vague["proposed_hypotheses"][0]["expected"] = "活性可能下降"
+        bad_expected = await submit(vague)
+        check(
+            bad_expected.failed and "太含糊" in bad_expected.output,
+            f"含糊的预期要拒绝：{bad_expected.output}",
+        )
+
+        # 有对手却没写怎么区分。
+        no_discriminator = base()
+        no_discriminator["proposed_hypotheses"][0]["discriminator"] = ""
+        bad_discriminator = await submit(no_discriminator)
+        check(
+            bad_discriminator.failed and "rivals" in bad_discriminator.output,
+            f"有对手没区分要拒绝：{bad_discriminator.output}",
+        )
+
+        # 提案主张已经是正式假设，报告不能再把它当新提案。
+        grown = TaskState()
+        grown.hypotheses.append(
+            Hypothesis(
+                id="hyp#1",
+                claim="疏水锚定决定活性。",
+                test="测一批",
+                expected="< 100 nM",
+            )
+        )
+        duplicate = await submit(base(), task_state=grown)
+        check(
+            duplicate.failed and "已经是正式假设" in duplicate.output,
+            f"重复主张要拒绝：{duplicate.output}",
+        )
+
+        # 正常提交：报告只登记产物，不改正式假设。
+        result = await submit(base())
+        check(not result.failed, f"机制报告能登记：{result.output}")
+        handle = str(result.meta.get("handle") or "")
+        check(handle.startswith("artifact#"), f"报告落成 artifact：{handle}")
+        check(
+            (Path(str(result.meta.get("file"))) / "mechanism_report.json").is_file(),
+            f"报告文件写进内容目录：{result.meta.get('file')}",
+        )
+        check(
+            result.meta.get("proposal_ids") == ["proposal_a", "proposal_b"],
+            f"报告带回提案编号：{result.meta.get('proposal_ids')}",
+        )
+        check(state.hypotheses == [], "交报告不改正式假设")
+
+        # 导入前先挡住未知提案与非机制报告。
+        adopt = AdoptHypothesisTool()
+
+        async def adopt_report(report: str, proposals: list[str]) -> ToolResult:
+            try:
+                return await adopt.execute(
+                    {"report": report, "proposals": proposals},
+                    context=ledger,
+                    task_state=state,
+                    workspace=workspace,
+                )
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+
+        not_report = await adopt_report(str(docking.handle), ["proposal_a"])
+        check(
+            not_report.failed and "不是机制报告" in not_report.output,
+            f"别的产物不能当报告：{not_report.output}",
+        )
+        unknown_proposal = await adopt_report(handle, ["proposal_z"])
+        check(
+            unknown_proposal.failed and "proposal_z" in unknown_proposal.output,
+            f"报告里没有的提案要拒绝：{unknown_proposal.output}",
+        )
+        check(state.hypotheses == [], "导入失败时一条也不写")
+
+        # 主控选定提案后导入正式假设。
+        adopted = await adopt_report(handle, ["proposal_a", "proposal_b"])
+        check(not adopted.failed, f"提案能导入正式假设：{adopted.output}")
+        check(
+            [item.id for item in state.hypotheses] == ["hyp#1", "hyp#2"],
+            f"导入后编号连续：{[item.id for item in state.hypotheses]}",
+        )
+        check(
+            state.hypotheses[0].origin_refs == [handle, "proposal_a"],
+            f"来源记报告与提案编号：{state.hypotheses[0].origin_refs}",
+        )
+        check(
+            state.hypotheses[0].rivals == ["hyp#2"],
+            f"对手改写成正式编号：{state.hypotheses[0].rivals}",
+        )
+        check(
+            "hyp#2" in state.hypotheses[0].discriminator,
+            f"区分说明也改写成正式编号：{state.hypotheses[0].discriminator}",
+        )
+        check(state.version == 1, "导入记一次状态版本")
+
+        # 同一份报告不能再导一次。
+        again = await adopt_report(handle, ["proposal_a"])
+        check(
+            again.failed and "已经是正式假设" in again.output,
+            f"重复导入要拒绝：{again.output}",
+        )
+
+        roundtrip = Hypothesis.from_dict(state.hypotheses[0].to_dict())
+        check(
+            roundtrip.origin_refs == [handle, "proposal_a"],
+            "来源引用随假设存盘并读回",
+        )
+
+        # 报告里的提案也能修订已有假设：新建一条，原假设状态不动。
+        unknown_revision = base()
+        unknown_revision["proposed_hypotheses"] = [
+            {
+                "proposal_id": "proposal_rev",
+                "claim": "疏水锚定与构象受限共同决定活性。",
+                "mechanism": "疏水锚定之外，构象受限也影响结合。",
+                "evidence": "位姿与系列比对支持。",
+                "test": "合成刚性类似物测 IC50。",
+                "expected": "活性下降 ≥5 倍",
+                "evidence_refs": [str(docking.handle)],
+                "revision_of": "hyp#9",
+            }
+        ]
+        bad_revision = await submit(unknown_revision)
+        check(
+            bad_revision.failed and "revision_of" in bad_revision.output,
+            f"修订指向不存在的假设要拒绝：{bad_revision.output}",
+        )
+
+        revised_report = unknown_revision
+        revised_report["proposed_hypotheses"][0]["revision_of"] = "hyp#1"
+        revised_report["competing_explanations"] = []
+        revised_report["validation_plan"] = [
+            {
+                "experiment": "合成刚性类似物并测 IC50。",
+                "readout": "IC50",
+                "proposal_refs": ["proposal_rev"],
+                "controls": ["母体分子"],
+                "priority": "high",
+            }
+        ]
+        revised = await submit(revised_report)
+        check(not revised.failed, f"修订提案能进报告：{revised.output}")
+        revised_handle = str(revised.meta.get("handle") or "")
+        adopted_revision = await adopt_report(revised_handle, ["proposal_rev"])
+        check(not adopted_revision.failed, f"修订提案能导入：{adopted_revision.output}")
+        check(
+            state.hypotheses[-1].revision_of == "hyp#1",
+            f"导入后保留修订来源：{state.hypotheses[-1].revision_of}",
+        )
+        check(state.hypotheses[0].status == "open", "导入修订不改原假设状态")
+    finally:
+        mechanism_module.mechanism_report_dir = original_dir
+
+
 async def check_research_tools() -> None:
     """科研工作区工具：登记、证据分级、索引、假设评审，以及内核接线。"""
     from vsagent.core.agent.domain import research as research_module
@@ -34109,6 +35259,1579 @@ def check_state_cache() -> None:
 
 # 检查组：名字给 `--only` 过滤用，函数一律零参数（同步与异步混着，调用处看返回值）。
 # 名字取函数名里有意义的那一段，`--only permission` 能直接命中。
+def check_screening_plan() -> None:
+    """筛选策略：合同、补丁、版本保留与上下文渲染。"""
+    from vsagent.core.agent.execution.projection import project
+    from vsagent.core.agent.planning.intent_summary import render_intent
+    from vsagent.core.agent.planning.task_compiler import TaskCompiler, TaskPatch
+    from vsagent.core.agent.planning.task_context import context_line
+    from vsagent.core.agent.roles.contracts import AgentPlan, IntentSpec, TaskSpec
+    from vsagent.core.agent.roles.contracts.base import ContractError
+    from vsagent.core.agent.roles.contracts.task import screening_plan_line
+
+    plan = {
+        "primary_strategy": "structure_based",
+        "supporting_strategies": ["similarity_based"],
+        "ligand_sources": [
+            {
+                "source": "known_ligands",
+                "label": "已知配体",
+                "rationale": "同源受体配体提供可迁移骨架",
+                "evidence_refs": ["doc#1"],
+            }
+        ],
+        "candidate_objectives": ["hit_discovery", "mechanism_probe"],
+        "strategy_rationale": "先利用已知配体收窄化学空间，再做结构驱动筛选",
+    }
+    task = TaskSpec(
+        task_id="task_screen",
+        objective="寻找 EGFR 候选分子",
+        roles=("analysis",),
+        screening_plan=plan,
+        subgoals=[{"agent": "analysis", "goal": "评价候选"}],
+    )
+    check(task.screening_plan == plan, f"策略往返不变：{task.screening_plan}")
+    check(
+        TaskSpec.from_dict(task.to_dict()).screening_plan == plan,
+        "写入磁盘再读回，策略不丢",
+    )
+    old = task.to_dict()
+    old.pop("screening_plan")
+    check(TaskSpec.from_dict(old).screening_plan == {}, "旧任务没有策略时按空对象读")
+
+    for broken in (
+        {**plan, "primary_strategy": "random"},
+        {**plan, "supporting_strategies": ["structure_based"]},
+        {**plan, "strategy_rationale": ""},
+        {**plan, "ligand_sources": [{"source": "known_ligands"}]},
+        {**plan, "candidate_objectives": ["unknown"]},
+    ):
+        try:
+            TaskSpec(task_id="task_bad", objective="坏策略", screening_plan=broken)
+        except ContractError:
+            pass
+        else:
+            raise AssertionError(f"坏策略没有拒绝：{broken}")
+
+    check(
+        "structure_based" in screening_plan_line(plan)
+        and "已知配体" in screening_plan_line(plan),
+        f"策略摘要带主策略与来源：{screening_plan_line(plan)}",
+    )
+
+    patch = TaskPatch.from_dict({"set_screening_plan": plan})
+    same = TaskCompiler().apply_patch(task, patch)
+    check(same.task.revision == task.revision, "同一策略重复写入不涨版本")
+    check(same.task.screening_plan == plan, "同一策略不被清空")
+
+    changed = {
+        **plan,
+        "primary_strategy": "similarity_based",
+        "supporting_strategies": ["structure_based"],
+        "revision_note": "结构驱动候选覆盖不足，改用已知配体扩展",
+    }
+    updated = TaskCompiler().apply_patch(
+        task, TaskPatch.from_dict({"set_screening_plan": changed})
+    )
+    check(updated.task.revision == task.revision + 1, "策略变化加一版")
+    check(
+        updated.task.screening_plan["primary_strategy"] == "similarity_based",
+        f"策略替换生效：{updated.task.screening_plan}",
+    )
+    try:
+        TaskCompiler().apply_patch(
+            task,
+            TaskPatch.from_dict(
+                {
+                    "set_screening_plan": {
+                        **changed,
+                        "revision_note": "",
+                    }
+                }
+            ),
+        )
+    except ContractError:
+        pass
+    else:
+        raise AssertionError("策略变化没有 revision_note 时应当拒绝")
+
+    continue_intent = IntentSpec(
+        goal="继续评价候选",
+        task_relation="continue",
+        conversation_action="execute",
+        operations=("analysis",),
+    )
+    continued = TaskCompiler().compile(continue_intent, current=task).task
+    check(continued.screening_plan == plan, "延续任务保留当前策略")
+    modify_intent = IntentSpec(
+        goal="改看另一个靶点",
+        task_relation="modify",
+        conversation_action="execute",
+        operations=("analysis",),
+    )
+    modified = TaskCompiler().compile(modify_intent, current=task).task
+    check(modified.screening_plan == {}, "修改目标时清空旧策略，要求重新写")
+
+    check("策略：" in context_line(task), "任务上下文带策略")
+    summary = render_intent(
+        continue_intent,
+        task,
+        AgentPlan(task_id="task_screen", selected_agents=("analysis",)),
+    )
+    check("策略：" in summary, f"意图摘要带策略：{summary}")
+    projected = project(
+        AgentPlan(task_id="task_screen", selected_agents=("analysis",)), task
+    )
+    check(
+        "筛选策略" in projected.slice_for("analysis").input_refs,
+        f"子 agent 看到当前策略：{projected.slice_for('analysis').input_refs}",
+    )
+
+    from vsagent.core.agent.execution.spawn import DispatchCampaignTool
+
+    patch_schema = DispatchCampaignTool.spec.parameters["properties"]["task_patch"]
+    check(
+        "set_screening_plan" in patch_schema["properties"],
+        "派发工具接受 set_screening_plan",
+    )
+
+
+async def check_candidate_evaluation() -> None:
+    """候选决策报告：维度与建议分开、质量 fail 不排除、缺来源也能交报告。"""
+    from vsagent.core.agent.domain.candidate_evaluation import (
+        SubmitCandidateEvaluationTool,
+    )
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "candidate_evaluation"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = candidate_evaluation_module.candidate_evaluations_dir
+    candidate_evaluation_module.candidate_evaluations_dir = lambda: work / "reports"
+    try:
+        ledger = SessionLedger(session_id="ses_eval", snapshot_path=work / "ledger.json")
+        workspace = ResearchWorkspace(
+            session_id="ses_eval", path=work / "objects.json"
+        )
+        session = Session(id="ses_eval")
+        state = TaskState()
+        state.hypotheses.append(
+            Hypothesis(
+                id="hyp#1",
+                claim="疏水锚定决定活性。",
+                test="合成类似物测 IC50。",
+                expected="活性下降 10 倍。",
+            )
+        )
+
+        def add_artifact(
+            kind: str,
+            name: str,
+            filename: str,
+            payload: dict[str, Any] | None = None,
+            *,
+            stage: str = "",
+            text: str = "",
+            ledger_kind: str = "artifact",
+        ):
+            directory = work / name
+            directory.mkdir(parents=True, exist_ok=True)
+            if filename:
+                (directory / filename).write_text(
+                    text or json.dumps(payload or {}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            meta: dict[str, Any] = {"kind": kind}
+            if stage:
+                meta["stage"] = stage
+            return ledger.add(
+                ledger_kind,
+                path=directory,
+                summary=name,
+                fingerprint=fingerprint_path(directory),
+                meta=meta,
+            )
+
+        dock_protocol = computation_quality.protocol_signature(
+            method="docking",
+            engine="vina",
+            engine_version="1.2.5",
+            receptor_fingerprint="rec1",
+            pocket_or_box={"center": [0, 0, 0], "size": [20, 20, 20]},
+            scoring_function="vina",
+            parameter_fingerprint="dock-p",
+        )
+        aff_protocol = computation_quality.protocol_signature(
+            method="affinity",
+            engine="vcrossformer",
+            receptor_fingerprint="rec2",
+            pocket_or_box={"center": [0, 0, 0], "radius": 10},
+            model_fingerprint="model1",
+            parameter_fingerprint="aff-p",
+        )
+        dock = add_artifact(
+            "docking",
+            "dock",
+            "manifest.json",
+            {
+                "protocol": dock_protocol,
+                "provenance": computation_quality.provenance(
+                    parent_handles=["receptor#1", "ligandset#77"],
+                    input_fingerprints=["rec1", "ligA"],
+                    shared_receptor_refs=["rec1"],
+                ),
+                "quality": computation_quality.block(),
+                "results": [
+                    {"id": "A", "name": "a", "smiles": "CCO", "score": -8.0},
+                    {"id": "B", "name": "b", "smiles": "CCN", "score": -7.0},
+                    {"id": "C", "name": "c", "smiles": "CCC", "score": -6.0},
+                ],
+            },
+        )
+        affinity = add_artifact(
+            "affinity",
+            "affinity",
+            "manifest.json",
+            {
+                "protocol": aff_protocol,
+                "provenance": computation_quality.provenance(
+                    parent_handles=["receptor#2", "ligandset#78"],
+                    input_fingerprints=["rec2", "ligB"],
+                    shared_receptor_refs=["rec2"],
+                ),
+                "quality": computation_quality.block(
+                    execution_status="fail",
+                    execution_issues=["亲和力模型没有跑完。"],
+                ),
+                "results": [
+                    {"id": "A", "smiles": "CCO", "pk": 8.5},
+                    {"id": "B", "smiles": "CCN", "pk": 7.0},
+                    {"id": "C", "smiles": "CCC", "pk": 6.0},
+                ],
+            },
+        )
+
+        def row(
+            identifier: str,
+            smiles: str,
+            dock_score: float,
+            pk: float,
+            tier: str,
+            purpose: list[str] | None = None,
+        ) -> dict[str, Any]:
+            return {
+                "id": identifier,
+                "name": identifier.lower(),
+                "smiles": smiles,
+                "scores": {"dock": dock_score, "affinity": pk},
+                "ranks": {"dock": 1.0, "affinity": 1.0},
+                "consensus_rank": 1.0,
+                "tier": tier,
+                "tie": "",
+                "gates": {},
+                "sources": [],
+                "purpose": purpose or ["hit_discovery"],
+                "hypothesis_refs": [],
+                "expected_readout": "",
+            }
+
+        candidates = add_artifact(
+            "candidates",
+            "candidates",
+            "candidates.json",
+            {
+                "kind": "candidates",
+                "sources": [str(dock.handle), str(affinity.handle)],
+                "directions": {"dock": "min", "affinity": "max"},
+                "rows": [
+                    row("A", "CCO", -8.0, 8.5, "high", ["hit_discovery"]),
+                    row("B", "CCN", -7.0, 7.0, "low"),
+                    row("C", "CCC", -6.0, 6.0, "below_cutoff", ["negative_control"]),
+                ],
+            },
+            stage="candidates",
+        )
+
+        admet_csv = "\n".join(
+            [
+                "id,name,smiles,esol_logs",
+                "A,a,CCO,-1.2",
+                "B,b,CCN,-2.0",
+                "B,b,CCN,-2.1",
+            ]
+        )
+        admet = add_artifact(
+            "ligandset",
+            "admet",
+            "manifest.json",
+            {
+                "kind": "ligandset",
+                "stage": "admet",
+                "endpoints": ["solubility"],
+                "columns": {"esol_logs": "ESOL"},
+                "file": "ligands.csv",
+                "count": 3,
+            },
+            stage="admet",
+            ledger_kind="ligandset",
+        )
+        (work / "admet" / "ligands.csv").write_text(admet_csv, encoding="utf-8")
+        interaction = add_artifact(
+            "interaction_knowledge",
+            "interaction",
+            "knowledge.json",
+            {
+                "quality": computation_quality.block(),
+                "evidence_classes": ["docking"],
+                "sources": {
+                    "docking": [{"handle": str(dock.handle), "fingerprint": ""}],
+                    "cocrystal": [],
+                },
+                "groups": [],
+            },
+        )
+        pareto = add_artifact(
+            "pareto_front",
+            "pareto",
+            "pareto.json",
+            {
+                "kind": "pareto_front",
+                "front": ["A"],
+                "front_count": 1,
+                "evaluated": 2,
+                "skipped": ["C"],
+                "dominated": [{"id": "B", "dominated_by": ["A"]}],
+                "objectives": [
+                    {"label": "dock", "direction": "min"},
+                    {"label": "affinity", "direction": "max"},
+                ],
+            },
+        )
+        mechanism = add_artifact(
+            "mechanism_report",
+            "mechanism",
+            "mechanism_report.json",
+            {
+                "subjects": [
+                    {
+                        "subject_id": "S1",
+                        "molecule": {"id": "A", "source": str(dock.handle)},
+                        "role": "candidate",
+                        "note": "",
+                    }
+                ],
+                "proposed_hypotheses": [{"proposal_id": "proposal_a"}],
+                "competing_explanations": [],
+            },
+        )
+
+        tool = SubmitCandidateEvaluationTool()
+
+        def base(*, comparison: bool = False) -> dict[str, Any]:
+            sources = {
+                "admet": str(admet.handle),
+                "interaction": str(interaction.handle),
+                "pareto": str(pareto.handle),
+                "mechanism": str(mechanism.handle),
+            }
+            if comparison:
+                sources["comparison"] = str(comparison_artifact.handle)
+            return {
+                "candidates_source": str(candidates.handle),
+                "question": "这一批候选里哪些值得继续，下一步做什么实验？",
+                "criteria": [
+                    {"dimension": "docking_affinity", "direction": "lower_better"},
+                    {"dimension": "properties", "direction": "qualitative"},
+                ],
+                "evaluations": [
+                    {
+                        "id": "A",
+                        "purpose": ["hit_discovery", "mechanism_probe"],
+                        "tier": "high",
+                        "priority": 1,
+                        "decisions": [
+                            {
+                                "action": "hold",
+                                "reason": "排序靠前，但亲和力质量不可用，先补证据。",
+                            },
+                            {
+                                "action": "probe",
+                                "reason": "区分疏水锚定与其他解释。",
+                                "hypothesis_refs": ["hyp#1"],
+                                "expected_readout": "IC50 下降 10 倍。",
+                            },
+                            {
+                                "action": "select_control",
+                                "reason": "作为正向对照。",
+                                "control_type": "positive",
+                            },
+                        ],
+                    },
+                    {
+                        "id": "B",
+                        "purpose": ["hit_discovery"],
+                        "tier": "low",
+                        "priority": 2,
+                        "decisions": [
+                            {
+                                "action": "advance",
+                                "reason": "档位低但结构匹配可用，先测活性。",
+                            }
+                        ],
+                    },
+                    {
+                        "id": "C",
+                        "purpose": ["negative_control"],
+                        "tier": "below_cutoff",
+                        "priority": 3,
+                        "decisions": [
+                            {
+                                "action": "exclude",
+                                "reason": "没有结构匹配，也不在亲和力产物里。",
+                            }
+                        ],
+                    },
+                ],
+                "sources": sources,
+                "next_steps": ["先补亲和力质量，再测 A、B 的活性。"],
+                "limitations": ["ADMET 只覆盖规则层。"],
+            }
+
+        comparison_artifact = add_artifact(
+            "computation_comparison",
+            "comparison",
+            "comparison.json",
+            {
+                "relations": [
+                    {
+                        "left": str(dock.handle),
+                        "right": str(affinity.handle),
+                        "left_kind": "docking",
+                        "right_kind": "affinity",
+                        "relations": ["same_input"],
+                        "primary": "same_input",
+                    }
+                ],
+                "information_gaps": ["两份计算的亲和力质量不同。"],
+            },
+        )
+
+        result = await tool.execute(
+            base(),
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not result.failed, f"候选决策报告能登记：{result.output}")
+        handle = str(result.meta.get("handle") or "")
+        check(handle.startswith("artifact#"), f"报告登记为 artifact：{handle}")
+        entry = ledger.get(handle)
+        check(entry.meta.get("kind") == "candidate_evaluation", "登记 kind 正确")
+        report = json.loads(
+            (Path(str(entry.path)) / "candidate_evaluation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check(len(report["evaluations"]) == 3, "完整记录含三个候选")
+        check("excluded" not in report, "不另存一份排除名单")
+        check(
+            "excluded" not in report["evaluations"][0],
+            "排除信息只从建议动作派生",
+        )
+        by_id = {item["id"]: item for item in report["evaluations"]}
+        check(
+            set(by_id["A"]["dimensions"]) == set(candidate_evaluation_module.DIMENSIONS),
+            "每个候选都有六个维度",
+        )
+        dock_dimension = by_id["A"]["dimensions"]["docking_affinity"]
+        check(
+            dock_dimension["status"] == "fail"
+            and dock_dimension["usable"] is False,
+            f"来源质量 fail 只让该维度不可用：{dock_dimension}",
+        )
+        check(
+            [item["action"] for item in by_id["A"]["recommended_decisions"]]
+            == ["hold", "probe", "select_control"],
+            "维度 fail 没有自动排除候选，建议动作原样保留",
+        )
+        check(
+            by_id["A"]["tier"] == "high"
+            and by_id["A"]["recommended_decisions"][0]["action"] == "hold",
+            "档位与建议动作分开：高档也可以暂缓",
+        )
+        check(
+            by_id["B"]["tier"] == "low"
+            and by_id["B"]["recommended_decisions"][0]["action"] == "advance",
+            "档位与建议动作分开：低档也可以推进",
+        )
+        properties_b = by_id["B"]["dimensions"]["properties"]
+        check(
+            properties_b["available"] is True and properties_b["usable"] is False,
+            f"ADMET 多行匹配不自动选择：{properties_b}",
+        )
+        properties_c = by_id["C"]["dimensions"]["properties"]
+        check(
+            properties_c["available"] is False
+            and properties_c["usable"] is False
+            and properties_c["data"] == {},
+            f"缺少维度写信息缺口，不补零：{properties_c}",
+        )
+        check(
+            by_id["C"]["dimensions"]["multi_objective"]["available"] is True
+            and by_id["C"]["dimensions"]["multi_objective"]["usable"] is False,
+            "Pareto 缺目标值只让该维度不可用",
+        )
+        check(
+            by_id["A"]["dimensions"]["research_value"]["available"] is True,
+            "机制报告覆盖 A",
+        )
+        check(
+            by_id["A"]["dimensions"]["interaction"]["available"] is True,
+            "相互作用产物覆盖 A",
+        )
+        check(
+            report["source_relations"]["origin"] == "manifest",
+            "没有比较产物时从 manifest 推导来源关系",
+        )
+        independent = [
+            item
+            for item in report["source_relations"]["pairs"]
+            if item["independent"]
+        ]
+        check(
+            any(
+                item["left"] == str(dock.handle)
+                and item["right"] == str(affinity.handle)
+                for item in independent
+            ),
+            "输入不同、协议完整的两路记为独立方法",
+        )
+        unknown = [
+            item for item in report["source_relations"]["pairs"] if item["primary"] == "unknown"
+        ]
+        check(unknown and all(item["independent"] is False for item in unknown), "unknown 不当作独立来源")
+        check("下一步" in result.output, f"输出回答下一步：{result.output}")
+
+        # ---- 比较产物优先：关系来源改用 compare_computations ----
+        compared = await tool.execute(
+            base(comparison=True),
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not compared.failed, f"带比较产物也能提交：{compared.output}")
+        compared_entry = ledger.get(compared.meta["handle"])
+        compared_report = json.loads(
+            (Path(str(compared_entry.path)) / "candidate_evaluation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check(
+            compared_report["source_relations"]["origin"] == "compare_computations",
+            "有比较产物时直接使用它的关系",
+        )
+        check(
+            all(
+                item["independent"] is False
+                for item in compared_report["source_relations"]["pairs"]
+            ),
+            "same_input 不当作独立来源",
+        )
+
+        async def invalid(arguments: dict[str, Any], label: str, expected: str) -> None:
+            outcome = await tool.execute(
+                arguments,
+                context=ledger,
+                task_state=state,
+                workspace=workspace,
+                session=session,
+            )
+            check(
+                outcome.failed and expected in outcome.output,
+                f"{label}：{outcome.output}",
+            )
+
+        no_reason = base()
+        no_reason["evaluations"][2]["decisions"][0]["reason"] = ""
+        await invalid(no_reason, "排除没有理由要拒绝", "reason")
+
+        no_readout = base()
+        no_readout["evaluations"][0]["decisions"][1]["expected_readout"] = ""
+        await invalid(no_readout, "探针没有预期读出要拒绝", "probe")
+
+        no_control = base()
+        del no_control["evaluations"][0]["decisions"][2]["control_type"]
+        await invalid(no_control, "对照没有类型要拒绝", "select_control")
+
+        bad_status = base()
+        bad_status["evaluations"][0]["dimensions"] = {
+            "properties": {
+                "available": True,
+                "usable": True,
+                "status": "maybe",
+                "summary": "看起来还行",
+            }
+        }
+        await invalid(bad_status, "维度质量状态只能是三档", "status")
+
+        stranger = base()
+        stranger["evaluations"][0]["id"] = "Z"
+        await invalid(stranger, "候选不在表里要拒绝", "不在候选表里")
+
+        missing_hypothesis = base()
+        missing_hypothesis["evaluations"][0]["decisions"][1]["hypothesis_refs"] = [
+            "hyp#99"
+        ]
+        await invalid(missing_hypothesis, "找不到的假设要拒绝", "找不到")
+
+        # ---- 完整产物不受输出截断影响 ----
+        many_rows = [
+            {
+                "id": f"M{index}",
+                "name": f"m{index}",
+                "smiles": "CC",
+                "scores": {},
+                "ranks": {},
+                "consensus_rank": float(index),
+                "tier": "low",
+                "tie": "",
+                "gates": {},
+                "sources": [],
+                "purpose": [],
+                "hypothesis_refs": [],
+                "expected_readout": "",
+            }
+            for index in range(25)
+        ]
+        many = add_artifact(
+            "candidates",
+            "many",
+            "candidates.json",
+            {
+                "kind": "candidates",
+                "sources": [],
+                "directions": {},
+                "rows": many_rows,
+            },
+            stage="candidates",
+        )
+        many_arguments = {
+            "candidates_source": str(many.handle),
+            "question": "这批候选怎么排序？",
+            "criteria": [{"dimension": "docking_affinity", "direction": "lower_better"}],
+            "evaluations": [
+                {
+                    "id": item["id"],
+                    "tier": "low",
+                    "decisions": [
+                        {"action": "hold", "reason": "等待后续计算。"}
+                    ],
+                }
+                for item in many_rows
+            ],
+            "next_steps": ["补对接结果后再评价。"],
+        }
+        many_result = await tool.execute(
+            many_arguments,
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not many_result.failed, f"大候选表能提交：{many_result.output}")
+        check("还有 5 个候选没列出来" in many_result.output, f"输出截断并说明：{many_result.output}")
+        many_entry = ledger.get(many_result.meta["handle"])
+        many_report = json.loads(
+            (Path(str(many_entry.path)) / "candidate_evaluation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check(len(many_report["evaluations"]) == 25, "artifact 保存全部候选")
+        check(
+            many_report["evaluations"][0]["dimensions"]["docking_affinity"]["available"]
+            is False,
+            "没有分数时维度记为不可用，不补零",
+        )
+    finally:
+        candidate_evaluation_module.candidate_evaluations_dir = original_dir
+
+
+async def check_hypothesis_revision() -> None:
+    """实质修订新建假设，原假设保留状态；revision_of 不能用于 update。"""
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.hypothesis import HypothesisTool
+    from vsagent.core.models import Hypothesis
+
+    work = PROBE / "hypothesis_revision"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(
+        session_id="ses_revision", snapshot_path=work / "ledger.json"
+    )
+    workspace = ResearchWorkspace(
+        session_id="ses_revision", path=work / "objects.json"
+    )
+    evidence_dir = work / "docking"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    (evidence_dir / "manifest.json").write_text("{}", encoding="utf-8")
+    evidence = ledger.add(
+        "artifact",
+        path=evidence_dir,
+        summary="对接产物",
+        fingerprint=fingerprint_path(evidence_dir),
+        meta={"kind": "docking"},
+    )
+    state = TaskState()
+    state.hypotheses.append(
+        Hypothesis(
+            id="hyp#1",
+            kind="mechanism",
+            claim="疏水锚定决定活性。",
+            mechanism="疏水基团填满亚位点。",
+            evidence="对接位姿支持。",
+            test="合成去疏水基团类似物测 IC50。",
+            expected="活性下降 ≥10 倍",
+            evidence_refs=[str(evidence.handle)],
+        )
+    )
+
+    async def call(payload: dict[str, Any]) -> ToolResult:
+        try:
+            return await HypothesisTool().execute(
+                payload,
+                context=ledger,
+                task_state=state,
+                workspace=workspace,
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+    base = {
+        "action": "propose",
+        "kind": "mechanism",
+        "claim": "疏水锚定决定活性。",
+        "mechanism": "疏水锚定与构象受限共同决定活性。",
+        "evidence": "对接位姿与系列比对支持。",
+        "test": "合成去疏水基团类似物测 IC50。",
+        "expected": "活性下降 ≥5 倍",
+        "evidence_refs": [str(evidence.handle)],
+        "revision_of": "hyp#1",
+    }
+    revised = await call(base)
+    check(not revised.failed, f"实质修订能新建假设：{revised.output}")
+    check(len(state.hypotheses) == 2, "修订后保留原假设并新增一条")
+    old, new = state.hypotheses
+    check(old.id == "hyp#1" and new.id == "hyp#2", "修订新建连续编号")
+    check(new.revision_of == "hyp#1", f"新假设记修订来源：{new.revision_of}")
+    check(old.status == "open", "原假设状态不被修订改变")
+    check(old.claim == "疏水锚定决定活性。", "原假设主张保留")
+    check(state.version == 1, "修订只记一次状态版本")
+    roundtrip = Hypothesis.from_dict(new.to_dict())
+    check(roundtrip.revision_of == "hyp#1", "修订来源随假设存盘并读回")
+
+    update = await call(
+        {
+            "action": "update",
+            "id": "hyp#1",
+            "expected": "活性下降 ≥3 倍",
+            "revision_of": "hyp#2",
+        }
+    )
+    check(
+        update.failed and "只用于 propose" in update.output,
+        f"update 不能借 revision_of 改写历史：{update.output}",
+    )
+    unknown = await call({**base, "revision_of": "hyp#9"})
+    check(
+        unknown.failed and "不存在" in unknown.output,
+        f"修订指向不存在的假设要拒绝：{unknown.output}",
+    )
+    same = await call(
+        {
+            **base,
+            "mechanism": old.mechanism,
+            "evidence": old.evidence,
+            "test": old.test,
+            "expected": old.expected,
+        }
+    )
+    check(
+        same.failed and "没有实质变化" in same.output,
+        f"没有实质变化不新建：{same.output}",
+    )
+    check(len(state.hypotheses) == 2, "失败修订不写半条")
+
+
+async def check_research_decision() -> None:
+    """研究方向决策：选项一致、停止语义、链式 previous 与不改假设状态。"""
+    from vsagent.core.agent.domain.research_decision import (
+        RecordResearchDecisionTool,
+    )
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.models import Hypothesis
+
+    work = PROBE / "research_decision"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = research_decision_module.research_decisions_dir
+    research_decision_module.research_decisions_dir = lambda: work / "decisions"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_decision", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_decision", path=work / "objects.json"
+        )
+        evidence_dir = work / "docking"
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        (evidence_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        evidence = ledger.add(
+            "artifact",
+            path=evidence_dir,
+            summary="对接产物",
+            fingerprint=fingerprint_path(evidence_dir),
+            meta={"kind": "docking"},
+        )
+        session = Session(
+            id="ses_decision",
+            task_spec={"task_id": "task-1", "revision": 1},
+        )
+        state = TaskState()
+        state.hypotheses.extend(
+            [
+                Hypothesis(
+                    id="hyp#1",
+                    claim="疏水锚定决定活性。",
+                    test="测 IC50。",
+                    expected="下降 ≥10 倍",
+                ),
+                Hypothesis(
+                    id="hyp#2",
+                    claim="氢键决定活性。",
+                    test="替换受体测 IC50。",
+                    expected="下降 ≥5 倍",
+                ),
+            ]
+        )
+
+        async def call(payload: dict[str, Any]) -> ToolResult:
+            try:
+                return await RecordResearchDecisionTool().execute(
+                    payload,
+                    context=ledger,
+                    task_state=state,
+                    workspace=workspace,
+                    session=session,
+                )
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+
+        base = {
+            "question": "继续加深还是扩大候选范围？",
+            "iteration": "deepen",
+            "options": [
+                {
+                    "action": "deepen",
+                    "reason": "少数候选两路排序靠前",
+                    "expected_value": "能区分参考化合物与陪跑候选",
+                },
+                {
+                    "action": "expand",
+                    "reason": "当前化学空间偏窄",
+                    "rejected_because": "先确认现有候选是否成立",
+                },
+            ],
+            "selected_action": "deepen",
+            "bottleneck": "data",
+            "rationale": "现有证据集中在少数候选，补计算更能改变判断。",
+            "next_step": "补相互作用与效率体检。",
+            "evidence_refs": [str(evidence.handle)],
+            "hypothesis_refs": ["hyp#1", "hyp#2"],
+            "relations": [
+                {"kind": "competing", "target": "hyp#2", "note": "两条预期不同"}
+            ],
+        }
+
+        first = await call(base)
+        check(not first.failed, f"研究方向能登记：{first.output}")
+        handle1 = str(first.meta.get("handle") or "")
+        check(handle1.startswith("artifact#"), f"决策登记为 artifact：{handle1}")
+        check(first.meta.get("family_id") == "ses_decision", "家族编号由内核取")
+        check(first.meta.get("task_id") == "task-1", "任务号由内核取")
+        entry1 = ledger.get(handle1)
+        payload1 = json.loads(
+            (Path(str(entry1.path)) / "research_decision.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        check("created_at" not in payload1, "决策内容不写创建时间")
+        check(payload1.get("previous") == "", "第一份决策没有上一份")
+        check(
+            payload1.get("hypothesis_snapshot")
+            == [
+                {"id": "hyp#1", "status": "open"},
+                {"id": "hyp#2", "status": "open"},
+            ],
+            f"假设快照由内核取：{payload1.get('hypothesis_snapshot')}",
+        )
+
+        replay = await call(base)
+        check(replay.meta.get("reused") is True, "同一内容不重复写盘")
+        check(replay.meta.get("handle") == handle1, "重复登记返回原 handle")
+        decisions = [
+            item
+            for item in ledger.find(kind="artifact", include_archived=True)
+            if str((item.meta or {}).get("kind") or "") == "research_decision"
+        ]
+        check(len(decisions) == 1, "重复登记后仍只有一份决策")
+
+        mismatch = await call({**base, "selected_action": "expand"})
+        check(
+            mismatch.failed and "selected_action" in mismatch.output,
+            f"选中动作要与选项一致：{mismatch.output}",
+        )
+        no_reject = {
+            **base,
+            "options": [
+                {"action": "deepen", "reason": "继续"},
+                {"action": "expand", "reason": "扩库"},
+            ],
+        }
+        rejected = await call(no_reject)
+        check(
+            rejected.failed and "恰好一条" in rejected.output,
+            f"被放弃的选项要写理由：{rejected.output}",
+        )
+        missing_stop = {
+            **base,
+            "iteration": "terminate",
+            "selected_action": "terminate",
+            "options": [
+                {"action": "terminate", "reason": "问题已回答"},
+                {
+                    "action": "deepen",
+                    "reason": "继续补算",
+                    "rejected_because": "继续投入不会改变判断",
+                },
+            ],
+            "bottleneck": "none",
+        }
+        no_reason = await call(missing_stop)
+        check(
+            no_reason.failed and "stop_reason" in no_reason.output,
+            f"终止要写停止原因：{no_reason.output}",
+        )
+        blocked = await call(
+            {
+                **missing_stop,
+                "stop_reason": "blocked",
+                "bottleneck": "none",
+            }
+        )
+        check(
+            blocked.failed and "bottleneck" in blocked.output,
+            f"阻塞终止要写瓶颈：{blocked.output}",
+        )
+        non_stop = await call({**base, "stop_reason": "answered"})
+        check(
+            non_stop.failed and "只用于 terminate" in non_stop.output,
+            f"非终止决策不能写停止原因：{non_stop.output}",
+        )
+        bad_relation = await call(
+            {
+                **base,
+                "relations": [
+                    {"kind": "supports", "target": "hyp#1", "note": "支持"}
+                ],
+            }
+        )
+        check(
+            bad_relation.failed and "kind" in bad_relation.output,
+            f"关系类型只收 competing：{bad_relation.output}",
+        )
+        bad_previous = await call({**base, "previous": "artifact#999"})
+        check(
+            bad_previous.failed and "previous" in bad_previous.output,
+            f"上一份决策要能查到：{bad_previous.output}",
+        )
+
+        terminate = {
+            **base,
+            "iteration": "terminate",
+            "selected_action": "terminate",
+            "options": [
+                {
+                    "action": "terminate",
+                    "reason": "当前问题已有足够证据",
+                },
+                {
+                    "action": "deepen",
+                    "reason": "继续补算",
+                    "rejected_because": "继续投入不会改变判断",
+                },
+            ],
+            "bottleneck": "none",
+            "stop_reason": "answered",
+            "next_step": "交付当前结果并写清局限。",
+        }
+        second = await call(terminate)
+        check(not second.failed, f"终止决策能登记：{second.output}")
+        handle2 = str(second.meta.get("handle") or "")
+        check(second.meta.get("previous") == handle1, "第二份自动接上一份")
+        check(
+            [item.status for item in state.hypotheses] == ["open", "open"],
+            "终止分支不改假设状态",
+        )
+
+        third = await call(
+            {
+                **base,
+                "iteration": "revise",
+                "selected_action": "revise",
+                "options": [
+                    {
+                        "action": "revise",
+                        "reason": "当前标准分不出候选",
+                    },
+                    {
+                        "action": "expand",
+                        "reason": "扩大来源",
+                        "rejected_because": "先换判断标准，扩库会放大噪声",
+                    },
+                ],
+                "rationale": "现有标准把不同用途的候选混在一起。",
+                "next_step": "按用途拆开排序并重看分档。",
+                "supersedes": handle1,
+            }
+        )
+        check(not third.failed, f"修订路线能登记：{third.output}")
+        check(third.meta.get("previous") == handle2, "修订接在终止之后")
+        check(third.meta.get("supersedes") == handle1, "替换关系记下旧决策")
+        check(
+            [item.status for item in state.hypotheses] == ["open", "open"],
+            "方向调整不改假设状态",
+        )
+        check(
+            state.hypotheses[0].render().startswith("hyp#1"),
+            "假设仍按原编号渲染",
+        )
+    finally:
+        research_decision_module.research_decisions_dir = original_dir
+
+
+async def check_flow_artifacts() -> None:
+    """跨角色产物传递：打分产物进候选表，候选表进候选评价，handle 与来源都保留。"""
+    from vsagent.core.agent.domain.analysis import RankCandidatesTool
+    from vsagent.core.agent.domain.candidate_evaluation import (
+        SubmitCandidateEvaluationTool,
+    )
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.models import TaskState
+
+    work = PROBE / "flow_artifacts"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_candidates = analysis_module.candidates_dir
+    original_evaluations = candidate_evaluation_module.candidate_evaluations_dir
+    analysis_module.candidates_dir = lambda: work / "candidates"
+    candidate_evaluation_module.candidate_evaluations_dir = lambda: work / "evaluations"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_flow_artifacts", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_flow_artifacts", path=work / "objects.json"
+        )
+        session = Session(id="ses_flow_artifacts")
+        state = TaskState()
+
+        def add_source(kind: str, name: str, rows: list[dict[str, Any]]) -> Any:
+            directory = work / name
+            directory.mkdir(parents=True, exist_ok=True)
+            products_module.write_json_atomic(
+                directory / "manifest.json",
+                {"kind": kind, "stage": kind, "results": rows},
+            )
+            products_module.write_json_atomic(directory / "params.json", {})
+            return ledger.add(
+                "artifact",
+                path=directory,
+                summary=name,
+                fingerprint=fingerprint_path(directory),
+                meta={"kind": kind, "stage": kind},
+            )
+
+        docking = add_source(
+            "docking",
+            "docking",
+            [
+                {"id": "A", "name": "a", "smiles": "CCO", "score": -9.0},
+                {"id": "B", "name": "b", "smiles": "CCN", "score": -8.0},
+            ],
+        )
+        affinity = add_source(
+            "affinity",
+            "affinity",
+            [
+                {"id": "A", "smiles": "CCO", "pk": 8.0},
+                {"id": "B", "smiles": "CCN", "pk": 7.0},
+            ],
+        )
+
+        rank = RankCandidatesTool()
+        candidates = await rank.execute(
+            {"sources": f"{docking.handle},{affinity.handle}", "top": 10},
+            context=ledger,
+            task_state=state,
+        )
+        check(not candidates.failed, f"候选表能合成：{candidates.output}")
+        candidate_handle = str(candidates.meta.get("handle") or "")
+        check(candidate_handle.startswith("artifact#"), f"候选表登记为 artifact：{candidate_handle}")
+        candidate_entry = ledger.get(candidate_handle)
+        candidate_payload = products_module.read_json(
+            Path(str(candidate_entry.path)) / analysis_module.CANDIDATES_FILE
+        )
+        check(
+            set(candidate_payload.get("sources") or [])
+            == {str(docking.handle), str(affinity.handle)},
+            f"候选表记住两路上游：{candidate_payload.get('sources')}",
+        )
+
+        again = await rank.execute(
+            {"sources": f"{docking.handle},{affinity.handle}", "top": 10},
+            context=ledger,
+            task_state=state,
+        )
+        check(again.meta.get("reused") is True, "同一输入复用候选表")
+        check(again.meta.get("handle") == candidate_handle, "复用返回原 handle")
+
+        rows = candidate_payload.get("rows") or []
+        check(len(rows) >= 2, f"候选表至少两行：{rows}")
+        evaluator = SubmitCandidateEvaluationTool()
+        result = await evaluator.execute(
+            {
+                "candidates_source": candidate_handle,
+                "question": "两路打分后，哪些候选值得继续？",
+                "criteria": [
+                    {"dimension": "docking_affinity", "direction": "lower_better"}
+                ],
+                "evaluations": [
+                    {
+                        "id": rows[0]["id"],
+                        "tier": rows[0]["tier"],
+                        "decisions": [
+                            {"action": "advance", "reason": "两路排序靠前。"}
+                        ],
+                    },
+                    {
+                        "id": rows[1]["id"],
+                        "tier": rows[1]["tier"],
+                        "decisions": [
+                            {"action": "hold", "reason": "先补实验证据。"}
+                        ],
+                    },
+                ],
+                "next_steps": ["先补实验证据。"],
+            },
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not result.failed, f"候选评价能读候选表：{result.output}")
+        report_handle = str(result.meta.get("handle") or "")
+        report_entry = ledger.get(report_handle)
+        report = json.loads(
+            (
+                Path(str(report_entry.path))
+                / candidate_evaluation_module.REPORT_FILE
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            report.get("candidates_source") == candidate_handle,
+            f"评价报告保留候选表 handle：{report.get('candidates_source')}",
+        )
+        check(
+            [item["id"] for item in report.get("evaluations") or []]
+            == [rows[0]["id"], rows[1]["id"]],
+            "评价报告只写选中的候选",
+        )
+        pairs = (report.get("source_relations") or {}).get("pairs") or []
+        check(
+            any(
+                {str(item.get("left") or ""), str(item.get("right") or "")}
+                == {str(docking.handle), str(affinity.handle)}
+                for item in pairs
+            ),
+            f"评价报告能追到两路上游：{pairs}",
+        )
+
+        missing = await evaluator.execute(
+            {
+                "candidates_source": "artifact#999",
+                "question": "不存在的候选表",
+                "criteria": [
+                    {"dimension": "docking_affinity", "direction": "lower_better"}
+                ],
+                "evaluations": [
+                    {
+                        "id": "A",
+                        "tier": "high",
+                        "decisions": [{"action": "hold", "reason": "等待来源。"}],
+                    }
+                ],
+                "next_steps": ["先补候选表。"],
+            },
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(
+            missing.failed and "artifact#999" in missing.output,
+            f"缺失的 handle 要当场拒绝：{missing.output}",
+        )
+    finally:
+        analysis_module.candidates_dir = original_candidates
+        candidate_evaluation_module.candidate_evaluations_dir = original_evaluations
+
+
+async def check_flow_hypothesis() -> None:
+    """子会话只提案，主控导入；报告不写父会话假设，修订保留原假设。"""
+    from vsagent.core.agent.domain import mechanism_report as mechanism_module
+    from vsagent.core.agent.domain.mechanism_report import SubmitMechanismReportTool
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.adopt import AdoptHypothesisTool
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "flow_hypothesis"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = mechanism_module.mechanism_report_dir
+    mechanism_module.mechanism_report_dir = lambda: work / "reports"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_flow_hypothesis", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_flow_hypothesis", path=work / "objects.json"
+        )
+        docking_dir = work / "docking"
+        docking_dir.mkdir(parents=True, exist_ok=True)
+        (docking_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        docking = ledger.add(
+            "artifact",
+            path=docking_dir,
+            summary="对接产物",
+            fingerprint=fingerprint_path(docking_dir),
+            meta={"kind": "docking"},
+        )
+        parent_state = TaskState()
+        parent_state.hypotheses.append(
+            Hypothesis(
+                id="hyp#1",
+                kind="mechanism",
+                claim="疏水锚定决定活性。",
+                mechanism="疏水基团填满亚位点。",
+                evidence="对接位姿支持。",
+                test="合成去疏水基团类似物测 IC50。",
+                expected="活性下降 ≥10 倍",
+                evidence_refs=[str(docking.handle)],
+            )
+        )
+        child = Session(
+            id="ses_flow_child",
+            parent_id="ses_flow_root",
+            root_id="ses_flow_root",
+            depth=1,
+            agent_role="mechanism",
+        )
+
+        report = {
+            "schema_version": 1,
+            "question": "疏水锚定是否足以解释活性？",
+            "claim_scope": "binding",
+            "mechanism_level": "interaction",
+            "subjects": [
+                {
+                    "subject_id": "S1",
+                    "molecule": {"id": "A", "source": str(docking.handle)},
+                    "role": "candidate",
+                }
+            ],
+            "observations": [
+                {
+                    "observation_id": "obs_1",
+                    "subject_refs": ["S1"],
+                    "text": "位姿显示疏水基团进入亚位点。",
+                    "evidence_class": "computed",
+                    "evidence_refs": [str(docking.handle)],
+                }
+            ],
+            "proposed_hypotheses": [
+                {
+                    "proposal_id": "proposal_new",
+                    "claim": "构象受限决定活性。",
+                    "mechanism": "刚性构象减少熵损失。",
+                    "evidence": "系列比对支持。",
+                    "test": "合成刚性类似物测 IC50。",
+                    "expected": "活性下降 ≥10 倍",
+                    "evidence_refs": [str(docking.handle)],
+                },
+                {
+                    "proposal_id": "proposal_rev",
+                    "claim": "疏水锚定与构象受限共同决定活性。",
+                    "mechanism": "疏水锚定之外，构象受限也影响结合。",
+                    "evidence": "位姿与系列比对支持。",
+                    "test": "合成刚性类似物测 IC50。",
+                    "expected": "活性下降 ≥5 倍",
+                    "evidence_refs": [str(docking.handle)],
+                    "revision_of": "hyp#1",
+                },
+            ],
+            "competing_explanations": [],
+            "selectivity": {
+                "off_targets": [],
+                "assessment": "未评估反靶点。",
+                "evidence_refs": [],
+                "risks": [],
+            },
+            "validation_plan": [
+                {
+                    "experiment": "合成两条提案各自的关键类似物并测 IC50。",
+                    "readout": "IC50",
+                    "proposal_refs": ["proposal_new", "proposal_rev"],
+                    "controls": ["母体分子"],
+                    "priority": "high",
+                }
+            ],
+            "conclusions": ["现有计算支持两种解释。"],
+            "unexplained": ["功能后果还没有实验数据。"],
+            "evidence_refs": [str(docking.handle)],
+            "limitations": ["只有对接结果。"],
+        }
+        submitted = await SubmitMechanismReportTool().execute(
+            report,
+            context=ledger,
+            task_state=parent_state,
+            session=child,
+            workspace=workspace,
+        )
+        check(not submitted.failed, f"机制子会话能提交报告：{submitted.output}")
+        report_handle = str(submitted.meta.get("handle") or "")
+        check(report_handle.startswith("artifact#"), f"报告登记为 artifact：{report_handle}")
+        check(
+            [item.id for item in parent_state.hypotheses] == ["hyp#1"],
+            "报告不写父会话假设",
+        )
+        check(
+            "adopt_hypothesis" not in set(agents.role_tools("mechanism", ROOT)),
+            "机制角色没有导入工具",
+        )
+        check(
+            "adopt_hypothesis" not in set(agents.core_tools("worker", ROOT)),
+            "子会话核心档没有导入工具",
+        )
+
+        adopted = await AdoptHypothesisTool().execute(
+            {"report": report_handle, "proposals": ["proposal_new", "proposal_rev"]},
+            context=ledger,
+            task_state=parent_state,
+            workspace=workspace,
+        )
+        check(not adopted.failed, f"主控能导入两条提案：{adopted.output}")
+        check(
+            [item.id for item in parent_state.hypotheses]
+            == ["hyp#1", "hyp#2", "hyp#3"],
+            "导入后编号连续",
+        )
+        old, new, revised = parent_state.hypotheses
+        check(old.claim == "疏水锚定决定活性。", "原假设主张保留")
+        check(old.status == "open", "导入不改原假设状态")
+        check(new.revision_of == "", "新提案没有修订来源")
+        check(revised.revision_of == "hyp#1", f"修订提案保留来源：{revised.revision_of}")
+        check(revised.origin_refs == [report_handle, "proposal_rev"], "导入记报告与提案")
+        check(
+            [item.status for item in parent_state.hypotheses] == ["open", "open", "open"],
+            "导入只建立假设，不改状态",
+        )
+
+        try:
+            repeat = await AdoptHypothesisTool().execute(
+                {"report": report_handle, "proposals": ["proposal_new"]},
+                context=ledger,
+                task_state=parent_state,
+                workspace=workspace,
+            )
+        except ToolError as error:
+            repeat = ToolResult(output=str(error), failed=True)
+        check(
+            repeat.failed and "已经是正式假设" in repeat.output,
+            f"同一提案不能重复导入：{repeat.output}",
+        )
+    finally:
+        mechanism_module.mechanism_report_dir = original_dir
+
+
+async def check_flow_research_decision() -> None:
+    """方向变化记录与任务规格修改分开：前后两轮都能追到同一条证据链。"""
+    from vsagent.core.agent.domain.research_decision import (
+        RecordResearchDecisionTool,
+    )
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.roles.contracts import TaskSpec
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "flow_research_decision"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = research_decision_module.research_decisions_dir
+    research_decision_module.research_decisions_dir = lambda: work / "decisions"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_flow_decision", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_flow_decision", path=work / "objects.json"
+        )
+        docking_dir = work / "docking"
+        docking_dir.mkdir(parents=True, exist_ok=True)
+        (docking_dir / "manifest.json").write_text("{}", encoding="utf-8")
+        docking = ledger.add(
+            "artifact",
+            path=docking_dir,
+            summary="对接产物",
+            fingerprint=fingerprint_path(docking_dir),
+            meta={"kind": "docking"},
+        )
+        first_spec = TaskSpec(
+            task_id="task-flow",
+            objective="先按现有计算收窄候选。",
+            revision=1,
+        )
+        session = Session(
+            id="ses_flow_decision", task_spec=first_spec.to_dict()
+        )
+        state = TaskState()
+        state.hypotheses.append(
+            Hypothesis(
+                id="hyp#1",
+                claim="疏水锚定决定活性。",
+                test="测 IC50。",
+                expected="下降 ≥10 倍",
+            )
+        )
+
+        async def call(payload: dict[str, Any]) -> ToolResult:
+            try:
+                return await RecordResearchDecisionTool().execute(
+                    payload,
+                    context=ledger,
+                    task_state=state,
+                    workspace=workspace,
+                    session=session,
+                )
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+
+        base = {
+            "question": "继续加深还是扩大候选范围？",
+            "iteration": "deepen",
+            "options": [
+                {
+                    "action": "deepen",
+                    "reason": "少数候选两路排序靠前",
+                    "expected_value": "能区分参考化合物与陪跑候选",
+                },
+                {
+                    "action": "expand",
+                    "reason": "当前化学空间偏窄",
+                    "rejected_because": "先确认现有候选是否成立",
+                },
+            ],
+            "selected_action": "deepen",
+            "bottleneck": "data",
+            "rationale": "现有证据集中在少数候选，补计算更能改变判断。",
+            "next_step": "补相互作用与效率体检。",
+            "evidence_refs": [str(docking.handle)],
+            "hypothesis_refs": ["hyp#1"],
+        }
+        first = await call(base)
+        check(not first.failed, f"第一轮方向决策能登记：{first.output}")
+        first_handle = str(first.meta.get("handle") or "")
+        check(first.meta.get("task_id") == "task-flow", "任务号取自任务规格")
+        check(
+            first.meta.get("family_id") == "ses_flow_decision",
+            "家族编号取自会话",
+        )
+
+        second_spec = first_spec.with_updates(
+            revision=2,
+            constraints=("沿用已有对接结果",),
+            available_inputs={"docking": str(docking.handle)},
+        )
+        session.task_spec = second_spec.to_dict()
+        check(session.task_spec["revision"] == 2, "任务规格改版")
+        check(
+            session.task_spec["available_inputs"]["docking"] == str(docking.handle),
+            "新任务能引用已有证据",
+        )
+
+        second = await call(
+            {
+                **base,
+                "iteration": "revise",
+                "selected_action": "revise",
+                "options": [
+                    {
+                        "action": "revise",
+                        "reason": "当前标准分不出候选",
+                    },
+                    {
+                        "action": "expand",
+                        "reason": "扩大来源",
+                        "rejected_because": "先换判断标准，扩库会放大噪声",
+                    },
+                ],
+                "bottleneck": "method",
+                "rationale": "现有标准把不同用途的候选混在一起。",
+                "next_step": "按用途分开排序并重看分档。",
+            }
+        )
+        check(not second.failed, f"第二轮方向决策能登记：{second.output}")
+        check(second.meta.get("previous") == first_handle, "第二轮接在第一轮之后")
+        check(second.meta.get("task_id") == "task-flow", "任务号仍取自任务规格")
+
+        replay = await call(base)
+        check(replay.meta.get("reused") is True, "同一决策不重复写盘")
+        check(replay.meta.get("handle") == first_handle, "重复登记返回原 handle")
+        decisions = [
+            item
+            for item in ledger.find(kind="artifact", include_archived=True)
+            if str((item.meta or {}).get("kind") or "") == "research_decision"
+        ]
+        check(len(decisions) == 2, "两轮方向留下两份决策")
+        first_payload = json.loads(
+            (
+                Path(str(ledger.get(first_handle).path))
+                / research_decision_module.DECISION_FILE
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            first_payload.get("evidence_refs") == [str(docking.handle)],
+            "决策保留上游证据引用",
+        )
+        check(
+            [item.status for item in state.hypotheses] == ["open"],
+            "方向调整不改假设状态",
+        )
+    finally:
+        research_decision_module.research_decisions_dir = original_dir
+
+
 GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("types", check_agent_types),
     ("arguments", check_arguments),
@@ -34147,10 +36870,13 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("lipid-screen", check_lipid_screen),
     ("pocket-profile", check_pocket_profile),
     ("rank-candidates", check_rank_candidates),
+    ("candidate-screening", check_candidate_screening),
     ("analyze-pose", check_analyze_pose),
     ("alternative-poses", check_alternative_poses),
     ("contact-map", check_contact_map),
     ("interaction-knowledge", check_interaction_knowledge),
+    ("computation-comparison", check_computation_comparison),
+    ("candidate-evaluation", check_candidate_evaluation),
     ("align-structures", check_align_structures),
     ("hydrophobic", check_hydrophobic),
     ("efficiency", check_efficiency),
@@ -34166,6 +36892,11 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("admet", check_admet),
     ("sar", check_sar),
     ("hypothesis", check_hypothesis),
+    ("hypothesis-revision", check_hypothesis_revision),
+    ("research-decision", check_research_decision),
+    ("flow-artifacts", check_flow_artifacts),
+    ("flow-hypothesis", check_flow_hypothesis),
+    ("flow-research-decision", check_flow_research_decision),
     ("pharmacophore", check_pharmacophore),
     ("identity", check_identity_floor),
     ("align-prior", check_align_and_prior),
@@ -34236,6 +36967,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("research-workspace", check_research_workspace),
     ("hypothesis-review", check_hypothesis_review),
     ("hypothesis-evidence", check_hypothesis_evidence),
+    ("mechanism-report", check_mechanism_report),
     ("research-tools", check_research_tools),
     ("delivery", check_delivery),
     ("structured-acceptance", check_delivery),
@@ -34245,6 +36977,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("prepare-scope", check_prepare_scope),
     ("route", check_route),
     ("task-compiler", check_task_compiler),
+    ("screening-plan", check_screening_plan),
     ("templates-typed", check_templates_typed),
     ("projection", check_projection_single_source),
     ("task-context", check_task_context),

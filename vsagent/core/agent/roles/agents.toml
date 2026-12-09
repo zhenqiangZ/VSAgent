@@ -10,9 +10,10 @@
 
 [core.orchestrator]
 tools = ["read", "write", "patch", "grep", "remember", "recall",
-         "task", "hypothesis", "read_turn", "search_history", "close_topic",
-         "recall_event", "write_run", "registry", "open_viewer",
-         "dispatch_campaign"]
+         "task", "hypothesis", "adopt_hypothesis", "read_turn",
+         "search_history", "close_topic", "recall_event", "registry",
+         "dispatch_campaign", "record_screening_plan", "open_viewer",
+         "record_research_decision"]
 
 [core.worker]
 tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
@@ -54,14 +55,15 @@ tools = ["fit_affinity", "score_affinity"]
 
 [agents.analysis]
 core = "worker_ro"
-tools = ["rank_candidates", "pose", "efficiency_profile", "predict_admet",
-         "screen"]
+tools = ["rank_candidates", "annotate_candidates", "pareto_front", "pose",
+         "efficiency_profile", "predict_admet", "screen",
+         "compare_computations", "submit_candidate_evaluation"]
 
 [agents.mechanism]
 core = "worker_ro"
-tools = ["hypothesis", "review_hypothesis", "pose", "compare_poses",
-         "interaction_knowledge", "sar", "build_pharmacophore",
-         "align_ligands", "record_assay"]
+tools = ["submit_mechanism_report", "review_hypothesis", "pose",
+         "compare_poses", "interaction_knowledge", "sar",
+         "build_pharmacophore", "align_ligands", "record_assay"]
 
 [agents.visualization]
 core = "worker_ro"

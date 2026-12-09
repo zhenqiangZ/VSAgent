@@ -415,6 +415,12 @@ class Hypothesis:
     # 创建这条假设时引用的证据对象（handle 或科研对象 ID）。只在创建时写：
     # 后来跑出的对接、亲和力结果走 `add_evidence` 挂到假设上，不能回填成创建依据。
     evidence_refs: list[str] = field(default_factory=list)
+    # 这条假设从哪里来。主控从机制报告导入时写报告 handle 与提案编号；
+    # 直接提出时为空。只作追溯，不参与证据强度判断。
+    origin_refs: list[str] = field(default_factory=list)
+    # 这条假设修订自哪一条。实质性修订要新建假设，原假设保留原状态；
+    # 这里只记来源编号，方便把新旧两条放在一起读。
+    revision_of: str = ""
     # 创建时间。用于主控核对「假设形成于对接之前」还是之后；旧会话没有这个键时为 0。
     created_at: float = 0.0
     # 与哪几条假设在竞争。**两条假设给出不同预期时才填**：没有竞争关系的假设
@@ -440,6 +446,8 @@ class Hypothesis:
     def render(self) -> str:
         """压成一行。进 TASK 层的那一份，所以要短。"""
         parts = [f"{self.id} [{self.label()}] {one_line(self.claim, 70)}"]
+        if self.revision_of:
+            parts.append(f"修订自 {self.revision_of}")
         if self.test:
             parts.append(f"检验：{one_line(self.test, 40)}")
         if self.expected:
@@ -466,6 +474,8 @@ class Hypothesis:
             "status": self.status,
             "result_ref": self.result_ref,
             "evidence_refs": list(self.evidence_refs),
+            "origin_refs": list(self.origin_refs),
+            "revision_of": self.revision_of,
             "created_at": self.created_at,
             "rivals": list(self.rivals),
             "discriminator": self.discriminator,
@@ -493,6 +503,13 @@ class Hypothesis:
                 for item in (data.get("evidence_refs") or [])
                 if str(item).strip()
             ],
+            # 旧会话没有这个键：导入来源只作追溯，不必迁移。
+            origin_refs=[
+                str(item).strip()
+                for item in (data.get("origin_refs") or [])
+                if str(item).strip()
+            ],
+            revision_of=str(data.get("revision_of") or "").strip(),
             created_at=float(data.get("created_at") or 0.0),
             # 旧会话没有这个键：空表就是「没有登记竞争关系」，不需要迁移。
             rivals=[

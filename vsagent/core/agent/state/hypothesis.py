@@ -35,10 +35,11 @@ from vsagent.core.models import (
     TaskState,
 )
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
-
-# 预期里必须能看出「怎么算达标」：一个数、一个比较号，或者一个对照。
-# 只写「会更好」「应该有效」的，回填实验数据时没法判真假，也就没法闭环。
-_EXPECTED_SIGNAL = re.compile(r"[<>≤≥~=]|\d|对照|不低于|不高于|以上|以下")
+from .hypothesis_rules import (
+    discriminator_problem,
+    expected_problem,
+    rivals_problem,
+)
 
 # `update` 能改的字段。`status` / `result_ref` 不在里面：那两样只能由 `close`
 # 或实验回填写，见模块说明。
@@ -56,43 +57,17 @@ def _rivals(
     raw = arguments.get("rivals")
     if raw is None:
         return None
-    if not isinstance(raw, list):
-        raise ToolError('rivals 要写成数组，例如 ["hyp#2"]。')
-    values: list[str] = []
-    for item in raw:
-        value = str(item or "").strip()
-        if value and value not in values:
-            values.append(value)
-    known = {other.id for other in state.hypotheses if other.id and other.id != self_id}
-    unknown = [value for value in values if value not in known]
-    if unknown:
-        raise ToolError(
-            f"rivals 里这些编号不存在：{'、'.join(unknown)}。"
-            f"现有的：{'、'.join(sorted(known)) or '（还没有）'}。"
-        )
+    known = {other.id for other in state.hypotheses}
+    values, problem = rivals_problem(raw, known, self_id=self_id)
+    if problem:
+        raise ToolError(problem)
     return values
 
 
 def _check_discriminator(discriminator: str, rivals: list[str], test: str) -> None:
-    """有对手时必须写清「什么结果支持谁」。
-
-    优先读独立的 `discriminator`；为了兼容旧调用，`test` 里字面提到对手
-    仍然算数。要求提到每一个对手，否则两句话都对得上，等于没区分。
-    """
-    if discriminator:
-        missing = [value for value in rivals if value not in discriminator]
-        if missing:
-            raise ToolError(
-                "discriminator 要提到每个对手：缺少 "
-                + "、".join(missing)
-                + "。写清什么结果支持本条、什么结果支持对手。"
-            )
-        return
-    if not any(value in test for value in rivals):
-        raise ToolError(
-            "写了 rivals 就要写 discriminator（或至少在 test 里说清哪个结果能区分它们）："
-            f"现在两者都没有提到 {'、'.join(rivals)}。"
-        )
+    problem = discriminator_problem(discriminator, rivals, test)
+    if problem:
+        raise ToolError(problem)
 
 
 class HypothesisTool(Tool):
@@ -147,6 +122,13 @@ class HypothesisTool(Tool):
                         "创建时依据的已登记证据：artifact#N、receptor#N、"
                         "ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。"
                         "机制假设至少一项；创建后不能改，后来的结果走 add_evidence"
+                    ),
+                },
+                "revision_of": {
+                    "type": "string",
+                    "description": (
+                        "propose 时修订已有假设：填 hyp#N。主张、机制、检验或预期"
+                        "有实质变化才新建一条，原假设保留原状态；只改措辞用 update"
                     ),
                 },
                 "test": {"type": "string", "description": "怎么检验：做什么实验或算什么"},
@@ -235,6 +217,11 @@ class HypothesisTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         state: TaskState = arguments["state"]
         action = str(arguments.get("action") or "").strip()
+        if action != "propose" and str(arguments.get("revision_of") or "").strip():
+            raise ToolError(
+                "revision_of 只用于 propose：实质性修订要新建一条假设，"
+                "原假设保留原状态；只改措辞用 update。"
+            )
         if action == "propose":
             return self._propose(state, arguments)
         if action == "group":
@@ -270,15 +257,31 @@ class HypothesisTool(Tool):
         claim = str(arguments.get("claim") or "").strip()
         if not claim:
             raise ToolError("propose 需要 claim：一句话说清你主张什么。")
-        # 同一条主张重复提交时不再新建：编号一变，之前引用了旧编号的实验数据就断了。
-        for item in state.hypotheses:
-            if item.claim == claim:
-                return ToolResult(
-                    output=(
-                        f"这条主张已经有了：{item.id}（{item.label()}，状态 {item.status}）。"
-                        "要改内容用 hypothesis(action=\"update\", id=...)。"
-                    )
+        revision_of = str(arguments.get("revision_of") or "").strip()
+        target: Hypothesis | None = None
+        if revision_of:
+            target = state.find_hypothesis(revision_of)
+            if target is None:
+                raise ToolError(
+                    f"revision_of 指向的假设不存在：{revision_of}。"
+                    "先用 hypothesis(action=\"list\") 看现有编号。"
                 )
+            if target.kind != kind:
+                raise ToolError(
+                    f"修订假设的 kind 要与原假设一致：{revision_of} 是 {target.kind}。"
+                )
+        # 同一条主张重复提交时不再新建：编号一变，之前引用了旧编号的实验数据就断了。
+        # 修订允许主张不变，由后面的实质变化检查兜住。
+        if not revision_of:
+            for item in state.hypotheses:
+                if item.claim == claim:
+                    return ToolResult(
+                        output=(
+                            f"这条主张已经有了：{item.id}（{item.label()}，状态 {item.status}）。"
+                            "要改内容用 hypothesis(action=\"update\", id=...)；"
+                            "实质变化用 propose 加 revision_of 新建一条。"
+                        )
+                    )
 
         test = str(arguments.get("test") or "").strip()
         if not test:
@@ -287,17 +290,9 @@ class HypothesisTool(Tool):
                 "「跑一遍对接看看」不算——要写出做什么、看哪个量。"
             )
         expected = str(arguments.get("expected") or "").strip()
-        if not expected:
-            raise ToolError(
-                "propose 需要 expected：预期结果。"
-                "写不出预期，说明这条主张还没到可以检验的程度。"
-            )
-        if not _EXPECTED_SIGNAL.search(expected):
-            raise ToolError(
-                f"expected 太含糊（{expected!r}）：要含数值、阈值或对照，"
-                "例如「IC50 < 100 nM」「前 10 名里至少 3 个落在同一骨架」「对照组无活性」。"
-                "没有可判真假的预期，实验数据回来也没法结案。"
-            )
+        problem = expected_problem(expected)
+        if problem:
+            raise ToolError("propose 需要 expected：" + problem)
 
         rivals = _rivals(state, arguments) or []
         discriminator = str(arguments.get("discriminator") or "").strip()
@@ -317,14 +312,34 @@ class HypothesisTool(Tool):
                 + references.available(arguments["ledger"], arguments["workspace"])
             )
 
+        mechanism = str(arguments.get("mechanism") or "").strip()
+        evidence = str(arguments.get("evidence") or "").strip()
+        if target is not None:
+            unchanged = (
+                target.claim == claim
+                and target.mechanism == mechanism
+                and target.evidence == evidence
+                and target.test == test
+                and target.expected == expected
+                and target.mode == mode
+                and target.discriminator == discriminator
+                and target.rivals == rivals
+            )
+            if unchanged:
+                raise ToolError(
+                    f"这次修订与 {revision_of} 没有实质变化。"
+                    "只改措辞用 update；要新建修订，至少改主张、机制、检验或预期中的一项。"
+                )
+
         item = Hypothesis(
             id=state.next_hypothesis_id(),
             kind=kind,
             mode=mode,
             claim=claim,
-            mechanism=str(arguments.get("mechanism") or "").strip(),
-            evidence=str(arguments.get("evidence") or "").strip(),
+            mechanism=mechanism,
+            evidence=evidence,
             evidence_refs=[entry.ref for entry in resolved],
+            revision_of=revision_of,
             created_at=time.time(),
             test=test,
             expected=expected,
@@ -334,13 +349,14 @@ class HypothesisTool(Tool):
         state.hypotheses.append(item)
         state.version += 1
         opened = sum(1 for other in state.hypotheses if other.is_open())
+        revised = f"修订自 {revision_of}，原假设保留；" if revision_of else ""
         return ToolResult(
             output=(
                 f"已记录 {item.id}（{item.label()}）：{item.claim}\n"
-                f"检验：{item.test}；预期：{item.expected}\n"
+                f"{revised}检验：{item.test}；预期：{item.expected}\n"
                 f"当前有 {opened} 条未结假设。拿到证据后 close，或用 record_assay(hypothesis=...) 回填。"
             ),
-            meta={"id": item.id, "open": opened},
+            meta={"id": item.id, "open": opened, "revision_of": revision_of},
         )
 
     # ------------------------------------------------------------------
@@ -396,12 +412,9 @@ class HypothesisTool(Tool):
             if not test:
                 raise ToolError(f"{key} 需要 test：说清怎么检验。")
             expected = str(entry.get("expected") or "").strip()
-            if not expected:
-                raise ToolError(f"{key} 需要 expected：预期结果。")
-            if not _EXPECTED_SIGNAL.search(expected):
-                raise ToolError(
-                    f"{key} 的 expected 太含糊（{expected!r}）：要含数值、阈值或对照。"
-                )
+            problem = expected_problem(expected, label=f"{key} 的 expected")
+            if problem:
+                raise ToolError(problem)
 
             problems, resolved = references.check(
                 entry.get("evidence_refs"),
@@ -541,10 +554,10 @@ class HypothesisTool(Tool):
                     raise ToolError("mode 只用于策略假设。")
                 if value not in HYPOTHESIS_MODES:
                     raise ToolError("mode 只能是 expand 或 narrow。")
-            if name == "expected" and value and not _EXPECTED_SIGNAL.search(value):
-                raise ToolError(
-                    f"expected 太含糊（{value!r}）：要含数值、阈值或对照。"
-                )
+            if name == "expected":
+                problem = expected_problem(value)
+                if problem:
+                    raise ToolError(problem)
             if getattr(item, name) != value:
                 setattr(item, name, value)
                 changed.append(name)

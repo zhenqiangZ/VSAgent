@@ -98,7 +98,14 @@ a = Analysis(
     pathex=[str(root)],
     binaries=binaries,
     datas=datas,
-    hiddenimports=[],
+    # worker 由 exe 的隐藏入口 `--compute-worker` 拉起，jobs 又在 worker 里按任务名
+    # 动态导入；不显式列出时，冻结产物里可能没有这两个模块，表现是子进程一启动就
+    # `ModuleNotFoundError`，父进程重试几次后报计算进程连续没有进展。
+    hiddenimports=[
+        "vsagent.core.agent.compute.worker",
+        "vsagent.core.agent.compute.jobs.prepare",
+        "vsagent.core.agent.compute.jobs.conformers",
+    ],
     hookspath=[],
     runtime_hooks=[],
     excludes=[],

@@ -29,6 +29,10 @@ def tolerate_invalid_input() -> None:
 
 def main() -> None:
     """启动 VSAgent。模型接口参数由应用内 `/model` 填写并存在 `connection.toml`。"""
+    if len(sys.argv) > 1 and sys.argv[1] == "--compute-worker":
+        from vsagent.core.agent.compute.worker import main as worker_main
+
+        raise SystemExit(worker_main(sys.argv[2:]))
     tolerate_invalid_input()
     VSAgentApp().run()
 

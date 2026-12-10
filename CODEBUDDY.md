@@ -103,6 +103,7 @@ python -m vsagent            # 或 python __main__.py
 # 测试：都是独立脚本
 python tests/test_smoke.py        # 界面 + 内核的超集，末尾会重跑 test_agent 的全部检查
 python tests/test_agent.py        # 只跑内核检查，打印「通过 N 项检查」
+python tests/test_compute.py      # 计算进程：不阻塞事件循环、单条超时、失败隔离、取消后续跑
 python tests/test_agent.py --list                 # 列出检查组名
 python tests/test_agent.py --only permission      # 只跑名字含该子串的组（秒级）
 python tests/test_agent.py --only hooks-in-loop
@@ -270,6 +271,16 @@ graph TD
   `event_argument`（事件运行时），
   `Tool.execute` 在 `on_arguments` 记下模型原始参数之后注入它们；声明了却收到 `None`
   直接返回「内核装配问题」，不抛出。
+- `compute/` — 把 CPU 密集的配体准备与构象生成放进独立进程，父进程只读进度、登记产物。
+  预览性质统计（最多 32 条）在主进程；直接文件清洗、筛库与叠合也留在主进程，但走
+  `asyncio.to_thread`，别在事件循环里逐分子遍历大库。
+  `manager.run` 写 `job.json` 后拉起 worker，轮询 `progress.json`；`current` 超过该分子的
+  预算就 `terminate_tree` 整个进程组、补一条 `timeout` 记录，再从下一条重启。
+  `records.jsonl` 每行 fsync，已终态的分子不再重跑，取消或崩溃后按同一工作目录续跑。
+  超时是硬终止，`asyncio.wait_for` 拦不住同步循环，所以不能用它替代这一层。
+  打包后 `sys.executable` 是 exe，worker 走隐藏入口 `--compute-worker`（`__main__.py`）；
+  源码运行走 `python -m vsagent.core.agent.compute.worker`。父进程与 worker 都只通过
+  文件通信，不共享 RDKit 对象。
 - `context.py` — `ContextAssembler.build` 按
   `PREFIX → PROFILE_MEMORY → PROJECT_MEMORY → TASK → EVENT → RECENT → EVIDENCE → HISTORY`
   分层装配。`PREFIX`、`PROFILE_MEMORY` 与 `TASK` 是 `pinned`，压缩时永不驱逐

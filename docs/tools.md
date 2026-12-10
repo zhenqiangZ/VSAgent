@@ -773,6 +773,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `offset` | integer | 否 | 从第几条开始取（去重后的序号），默认 0；大库分批用 |
 | `seed` | integer | 否 | ETKDGv3 的随机种子，默认 42；0 表示随机。换 seed 会生成另一组构象 |
 | `confirm` | boolean | 否 | true 才真正写盘与登记；默认 false 只预演 |
+| `include_oversized` | boolean | 否 | 是否处理重原子超过 200 的超大分子。默认 false，先处理其余分子；传 true 会把整批重新算一遍，包括已经成功的普通分子 |
 
 #### curate_ligands
 
@@ -874,7 +875,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 已准备的受体和一组配体，对出来哪个位姿最可信？
 
-**输入：** receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，only_ids 或 exclude_ids 收窄到指定编号。
+**输入：** receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制同时运行的 Vina 数，only_ids 或 exclude_ids 收窄到指定编号。
 
 **输出：** 对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact。
 
@@ -888,7 +889,8 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `exhaustiveness` | integer | 否 | Vina 搜索强度，默认 8，范围 1–64 |
 | `num_modes` | integer | 否 | 每个配体最多保留多少个位姿，默认 9，范围 1–20 |
 | `seed` | integer | 否 | Vina 随机种子，默认 42；0 表示随机 |
-| `cpu` | integer | 否 | CPU 线程数，默认 0（Vina 用全部），范围 0–256 |
+| `cpu` | integer | 否 | 每个 Vina 任务的 CPU 线程数，默认 0：jobs=1 时交给 Vina 用全部，jobs>1 时按 VSA_DOCK_CPU_BUDGET 的预算均分；范围 0–256 |
+| `jobs` | integer | 否 | 同时运行几个 Vina，默认 1，范围 1–64。jobs × cpu 不能超过 VSA_DOCK_CPU_BUDGET 的预算；limit 是批大小，不控制并发 |
 | `energy_range` | number | 否 | 保留位姿的能量窗口（kcal/mol），默认 3，范围 0.1–100 |
 | `limit` | integer | 否 | 本次最多对接多少个配体，默认 50，上限 500 |
 | `offset` | integer | 否 | 从第几个配体开始对接（按配体集顺序），默认 0；大库分批用 |

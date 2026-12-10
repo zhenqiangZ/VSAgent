@@ -49,6 +49,8 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from ..compute import manager as compute_manager
+from ..compute import protocol as compute_protocol
 from ..tools import (
     FailureKind,
     Tool,
@@ -132,9 +134,6 @@ def embed_conformers(
     except (OSError, json.JSONDecodeError):
         manifest = {}
 
-    from rdkit import Chem
-    from rdkit.Chem import AllChem
-
     paths: dict[str, Path] = {}
     failed: list[str] = []
     for record in records:
@@ -146,33 +145,51 @@ def embed_conformers(
             paths[cid] = target
             continue
 
-        mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
+        written = embed_conformer_one(record, directory, seed=seed)
+        if written is None:
             failed.append(cid)
             continue
-        mol = Chem.AddHs(mol)
-        params = AllChem.ETKDGv3()
-        params.randomSeed = seed
-        if AllChem.EmbedMolecule(mol, params) != 0:
-            params.useRandomCoords = True
-            if AllChem.EmbedMolecule(mol, params) != 0:
-                failed.append(cid)
-                continue
-        try:
-            AllChem.MMFFOptimizeMolecule(mol, maxIters=200)
-        except Exception:  # 没有 MMFF 参数：退 UFF，再不行保留嵌入构象
-            try:
-                AllChem.UFFOptimizeMolecule(mol, maxIters=200)
-            except Exception:
-                pass
-        writer = Chem.SDWriter(str(target))
-        writer.write(mol)
-        writer.close()
-        manifest[cid] = {"smiles": smiles, "file": target.name}
-        paths[cid] = target
+        manifest[cid] = {"smiles": smiles, "file": written.name}
+        paths[cid] = written
 
     products.write_json_atomic(manifest_path, manifest)
     return paths, failed
+
+
+def embed_conformer_one(
+    record: dict[str, Any], directory: Path, *, seed: int = CONFORMER_SEED
+) -> Path | None:
+    """给一条记录生成一个构象并返回落盘路径；失败返回 None。"""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    cid = str(record["id"])
+    smiles = str(record["smiles"])
+    target = directory / f"{_safe_name(cid)}.sdf"
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    mol = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = seed
+    if AllChem.EmbedMolecule(mol, params) != 0:
+        params.useRandomCoords = True
+        if AllChem.EmbedMolecule(mol, params) != 0:
+            return None
+    try:
+        AllChem.MMFFOptimizeMolecule(mol, maxIters=200)
+    except Exception:  # 没有 MMFF 参数：退 UFF，再不行保留嵌入构象
+        try:
+            AllChem.UFFOptimizeMolecule(mol, maxIters=200)
+        except Exception:
+            pass
+    writer = Chem.SDWriter(str(target))
+    writer.write(mol)
+    writer.close()
+    return target
 
 
 def _safe_name(text: str) -> str:
@@ -529,6 +546,10 @@ class FitAffinityTool(Tool):
         seed: int,
     ) -> ToolResult:
         try:
+            ligand.require_chem()
+        except ToolError as error:
+            return error.as_result()
+        try:
             python = affinity.dta_python()
             dta = affinity.dta_root()
         except Exception as error:
@@ -582,14 +603,36 @@ class FitAffinityTool(Tool):
         pocket_path.write_text(pocket_text, encoding="utf-8")
 
         # 2) 构象（切分在预演那一步已经算过，train/val 传进来）
+        conformer_items = [
+            {"id": str(item["id"]), "smiles": str(item["smiles"])}
+            for item in train + val
+        ]
         try:
-            paths, failed = embed_conformers(train + val, work / "conformers", seed=CONFORMER_SEED)
-        except ImportError as error:
-            return ToolResult(
-                output=f"生成构象需要化学栈（{error}）。pip install -r requirements-chem.txt",
-                failed=True,
-                failure_kind=FailureKind.DEPENDENCY,
+            conformers = await compute_manager.run(
+                "conformers",
+                work / "conformers",
+                {"seed": CONFORMER_SEED, "stage": "fit_affinity"},
+                conformer_items,
+                policy={
+                    **compute_protocol.DEFAULT_POLICY,
+                    "include_oversized": True,
+                },
+                seed=CONFORMER_SEED,
             )
+        except compute_manager.ComputeError as error:
+            return ToolResult(
+                output=f"生成构象的计算进程没能完成：{error}", failed=True
+            )
+        paths = {
+            str(row["id"]): Path(str(row["sdf"]))
+            for row in conformers.records
+            if row.get("status") == "ok" and row.get("sdf")
+        }
+        failed = [
+            str(row["id"])
+            for row in conformers.records
+            if row.get("status") != "ok"
+        ]
         usable = [item for item in train + val if item["id"] in paths]
         train_ids = [item["id"] for item in train if item["id"] in paths]
         val_ids = [item["id"] for item in val if item["id"] in paths]

@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # 是纯 Python，跟内核判据一样随手能跑，放在这里。
 JUDGES: tuple[tuple[str, str], ...] = (
     ("agent", "tests/test_agent.py"),
+    ("compute", "tests/test_compute.py"),
     ("smoke", "tests/test_smoke.py"),
     ("agents", "tools/check_agents.py"),
     ("toolset", "tools/check_toolset.py"),

@@ -7,7 +7,7 @@
 ## 2. Responsibilities
 
 1. 核对准备产物与搜索区域，缺什么如实说明。
-2. 选择评分函数与搜索参数：`scoring`、`exhaustiveness`、`num_modes`、`seed`、`cpu`、`energy_range`。
+2. 选择评分函数与搜索参数：`scoring`、`exhaustiveness`、`num_modes`、`seed`、`cpu`、`jobs`、`energy_range`。
 3. 执行对接；配体多时用 `limit` 与 `offset` 分批，并记录每批范围。
 4. 提取评分与位姿，登记产物、参数与搜索盒子。
 5. 按需做重对接验证 `validate_docking`，并说明能做与不能做的条件。
@@ -33,6 +33,10 @@
 
 - `scoring` 选 vina（默认）、vinardo 或 ad4；同一次任务不混用多种评分后合并排序。
 - `exhaustiveness` 与 `num_modes` 按问题与算力定；固定 `seed` 才可复现。
+- `jobs` 是同时运行的 Vina 进程数，`cpu` 是每个 Vina 的线程数；两者相乘不得超过 CPU 预算（`VSA_DOCK_CPU_BUDGET`，默认逻辑核数）。超了工具直接拒绝，并给出可调的数字，照它改，不自行绕过。
+- `jobs` 只影响并发，不改变单个配体的结果；切换 `jobs` 后已完成的配体继续复用。`limit` 是每批选多少配体，与并发无关。
+- 配体大小差异明显时按重原子数从大到小排，大配体先跑；不靠单纯加大 `jobs` 压满机器。
+- `ad4` 先补齐 AutoGrid 栅格；栅格按受体、盒子、配体类型与间距复用，调 `jobs` 不触发重算。
 - 分批时写清 `limit` 与 `offset`，避免重复或漏配。
 - 当前版本把受体按刚性处理；没有柔性受体协议时，不写「考虑了受体柔性」。
 - 实际配置写进产物：引擎与版本、力场、盒子、受体与配体指纹、参数指纹。重复运行只算同一协议下的复现，不构成独立证据。

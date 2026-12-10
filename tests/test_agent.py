@@ -7426,24 +7426,11 @@ async def check_ligand_prepare() -> None:
     work.mkdir(parents=True, exist_ok=True)
 
     original_dir = ligand_module.ligands_dir
-    original_prepare = ligand_module.prepare_molecule
     original_probe = chemistry_module._probe_deps
-    calls: list[tuple[str, int]] = []
 
-    def fake_prepare(cleaned: ligand_module.Cleaned, *, seed: int) -> ligand_module.PreparedMolecule:
-        calls.append((cleaned.smiles, seed))
-        if cleaned.smiles == "CCN":
-            raise ligand_module.MeekoError("Meeko 没有生成任何 setup")
-        if cleaned.smiles == "CCCl":
-            raise ligand_module.EmbedError("3D 构象生成失败（ETKDGv3 两次都没嵌进去）")
-        return ligand_module.PreparedMolecule(
-            pdbqt=f"REMARK SMILES {cleaned.smiles}\nTORSDOF 0\n",
-            heavy_atoms=cleaned.heavy_atoms,
-            forcefield="MMFF94",
-            setups=1,
-        )
-
-    def make_raw(name: str, rows: list[tuple[str, str]]) -> Path:
+    def make_raw(
+        name: str, rows: list[tuple[str, str]], *, heavy_atoms: int = 3
+    ) -> Path:
         directory = work / "raw" / name
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "manifest.json").write_text(
@@ -7452,7 +7439,7 @@ async def check_ligand_prepare() -> None:
         lines = [
             "id,name,smiles,input_smiles,heavy_atoms,pchembl_value,source_index",
             *[
-                f"{identifier},{identifier},{smiles},{smiles},3,5.0,{index}"
+                f"{identifier},{identifier},{smiles},{smiles},{heavy_atoms},5.0,{index}"
                 for index, (identifier, smiles) in enumerate(rows, start=1)
             ],
         ]
@@ -7461,7 +7448,6 @@ async def check_ligand_prepare() -> None:
 
     try:
         ligand_module.ligands_dir = lambda: work / "ligands"
-        ligand_module.prepare_molecule = fake_prepare
         chemistry_module._probe_deps = lambda: ()
 
         tool = ligand_module.PrepareLigandsTool()
@@ -7471,7 +7457,7 @@ async def check_ligand_prepare() -> None:
             "library-abc",
             [
                 ("A", "CCO"),
-                ("B", "CCN"),
+                ("B", "CC[Hg]C"),
                 ("C", "CCO"),
                 ("D", "CCC"),
             ],
@@ -7496,7 +7482,6 @@ async def check_ligand_prepare() -> None:
             "预演" in preview.output and "confirm=true" in preview.output,
             f"预演说清下一步：{preview.output}",
         )
-        check(calls == [], "预演不跑 3D/Meeko")
         check(
             not (work / "ligands" / "prepared").exists(),
             "预演不建产物目录",
@@ -7547,12 +7532,12 @@ async def check_ligand_prepare() -> None:
             f"逐条记下成功与失败原因：{statuses}",
         )
         check(
-            calls == [("CCO", 42), ("CCN", 42), ("CCC", 42)],
-            f"按源顺序准备、重复的跳过：{calls}",
+            "TORSDOF"
+            in (entry.path / "ligands" / "A.pdbqt").read_text(encoding="utf-8"),
+            "成功产物的 PDBQT 来自真实 3D 与 Meeko",
         )
 
         # ---- 三、同参数复用：不重跑 3D/Meeko ----
-        before_calls = len(calls)
         again = await tool.execute(
             {"ligands": str(source.handle), "confirm": True}, context=ledger
         )
@@ -7560,7 +7545,6 @@ async def check_ligand_prepare() -> None:
             not again.failed and again.meta["handle"] == handle,
             f"同参数回到同一个 handle：{again.meta}",
         )
-        check(len(calls) == before_calls, "同参数复用不重跑 3D/Meeko")
         check("未重复准备" in again.output, f"输出说明复用：{again.output}")
 
         # ---- 四、换 seed：新目录、旧产物还在 ----
@@ -7571,9 +7555,12 @@ async def check_ligand_prepare() -> None:
             not seeded.failed and seeded.meta["handle"] != handle,
             f"换 seed 生成另一份准备产物：{seeded.meta}",
         )
+        seeded_entry = ledger.get(seeded.meta["handle"])
         check(
-            len(calls) > before_calls and all(seed == 7 for _, seed in calls[before_calls:]),
-            f"新 seed 真的传下去了：{calls[before_calls:]}",
+            seeded_entry.path is not None
+            and seeded_entry.path != entry.path
+            and (seeded_entry.path / "ligands" / "A.pdbqt").is_file(),
+            f"新 seed 生成另一份完整产物：{seeded_entry.path}",
         )
         check(entry.path.is_dir(), "换 seed 不覆盖旧产物")
 
@@ -7595,6 +7582,71 @@ async def check_ligand_prepare() -> None:
             f"截断说清还剩 2 个：{limited_manifest['counts']}",
         )
 
+        # ---- 五之二、源清单缺重原子数：worker 按结构重算 ----
+        missing_dir = make_raw("missing-heavy", [("M", "CCO")], heavy_atoms=0)
+        missing_source = ledger.add(
+            "ligandset",
+            path=missing_dir,
+            summary="缺重原子数",
+            fingerprint=fingerprint_path(missing_dir),
+            meta={"stage": "raw"},
+            link_current_receptor=False,
+        )
+        missing_preview = await tool.execute(
+            {"ligands": str(missing_source.handle)}, context=ledger
+        )
+        check(
+            "缺重原子数" in missing_preview.output,
+            f"预演不把缺失的重原子数当成 0：{missing_preview.output}",
+        )
+        missing_result = await tool.execute(
+            {"ligands": str(missing_source.handle), "confirm": True}, context=ledger
+        )
+        check(not missing_result.failed, f"缺重原子数仍能准备：{missing_result.output}")
+        missing_entry = ledger.get(missing_result.meta["handle"])
+        missing_manifest = json.loads(
+            (missing_entry.path / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            missing_manifest["records"][0]["heavy_atoms"] == 3,
+            f"worker 按结构补上重原子数：{missing_manifest['records'][0]}",
+        )
+
+        # ---- 五之三、超大分子：默认推迟，不占成功数 ----
+        big_dir = make_raw("oversized", [("BIG", "C" * 201)], heavy_atoms=201)
+        big_source = ledger.add(
+            "ligandset",
+            path=big_dir,
+            summary="超大分子",
+            fingerprint=fingerprint_path(big_dir),
+            meta={"stage": "raw"},
+            link_current_receptor=False,
+        )
+        big_preview = await tool.execute(
+            {"ligands": str(big_source.handle)}, context=ledger
+        )
+        check(
+            "oversized 1 个" in big_preview.output,
+            f"预演标出超大分子：{big_preview.output}",
+        )
+        before_big = len(ledger)
+        big_result = await tool.execute(
+            {"ligands": str(big_source.handle), "confirm": True}, context=ledger
+        )
+        check(
+            big_result.failed and "超大分子推迟了 1 个" in big_result.output,
+            f"超大分子默认推迟：{big_result.output}",
+        )
+        check(len(ledger) == before_big, "全部推迟时不登记")
+        big_preview_all = await tool.execute(
+            {"ligands": str(big_source.handle), "include_oversized": True},
+            context=ledger,
+        )
+        check(
+            "默认不处理 oversized" not in big_preview_all.output,
+            f"显式要求处理时不再提示推迟：{big_preview_all.output}",
+        )
+
         # ---- 六、已经 prepared 的 handle 拒绝重复准备 ----
         reject = await tool.execute({"ligands": handle}, context=ledger)
         check(
@@ -7603,7 +7655,7 @@ async def check_ligand_prepare() -> None:
         )
 
         # ---- 七、全部失败：不登记 ----
-        fail_dir = make_raw("only-bad", [("E", "CCCl")])
+        fail_dir = make_raw("only-bad", [("E", "CC[Hg]C")])
         fail_source = ledger.add(
             "ligandset",
             path=fail_dir,
@@ -7675,6 +7727,14 @@ async def check_ligand_prepare() -> None:
             bad_confirm.failed and "true 或 false" in bad_confirm.output,
             f"confirm 不是布尔时拒绝：{bad_confirm.output}",
         )
+        bad_oversized = await tool.execute(
+            {"ligands": str(source.handle), "include_oversized": "yes"},
+            context=ledger,
+        )
+        check(
+            bad_oversized.failed and "true 或 false" in bad_oversized.output,
+            f"include_oversized 不是布尔时拒绝：{bad_oversized.output}",
+        )
 
         # ---- 十、缺化学依赖：失败且不写盘 ----
         chemistry_module._probe_deps = lambda: ("rdkit",)
@@ -7689,7 +7749,6 @@ async def check_ligand_prepare() -> None:
         check(len(ledger) == before, "缺依赖时不登记")
     finally:
         ligand_module.ligands_dir = original_dir
-        ligand_module.prepare_molecule = original_prepare
         chemistry_module._probe_deps = original_probe
         shutil.rmtree(work, ignore_errors=True)
 
@@ -8353,6 +8412,157 @@ async def check_docking() -> None:
         )
         check(docking_module.parse_vina_results("nothing") == [], "没有结果行时返回空表")
 
+        # ---- 七之五、jobs：有界并发、CPU 预算、进度与取消 ----
+        original_budget = docking_module.cpu_budget
+        scheduler_dir = make_ligandset("scheduler", ["S1", "S2", "S3", "S4"])
+        scheduler_set = ledger.add(
+            "ligandset",
+            path=scheduler_dir,
+            summary="scheduler ligands",
+            fingerprint=fingerprint_path(scheduler_dir),
+            meta={"stage": "prepared"},
+            link_current_receptor=False,
+        )
+        scheduler_active = 0
+        scheduler_max = 0
+        scheduler_cpu: list[str] = []
+
+        async def scheduler_run(argv, *, cwd, timeout, log_path):  # type: ignore[no-untyped-def]
+            nonlocal scheduler_active, scheduler_max
+            scheduler_active += 1
+            scheduler_max = max(scheduler_max, scheduler_active)
+            scheduler_cpu.append(argv[argv.index("--cpu") + 1])
+            try:
+                await asyncio.sleep(0.05)
+                return await fake_run_vina(argv, cwd=cwd, timeout=timeout, log_path=log_path)
+            finally:
+                scheduler_active -= 1
+
+        try:
+            docking_module.run_vina = scheduler_run
+            docking_module.cpu_budget = lambda: 8
+            parallel = await tool.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "ligands": str(scheduler_set.handle),
+                    "jobs": 4,
+                    "cpu": 0,
+                    "limit": 4,
+                },
+                context=ledger,
+            )
+            check(not parallel.failed, f"jobs=4 能跑通：{parallel.output}")
+            check(scheduler_max == 4, f"四个 Vina 确实同时在跑：{scheduler_max}")
+            check(
+                scheduler_cpu == ["2", "2", "2", "2"],
+                f"预算 8、jobs 4 时每个任务分到 2 核：{scheduler_cpu}",
+            )
+            check(
+                "并发：4 个 Vina，每个 2 核，预算 8 核" in parallel.output,
+                f"返回里写明并发与预算：{parallel.output}",
+            )
+            parallel_dir = Path(
+                parallel.output.split("产物目录：")[1].splitlines()[0]
+            )
+            progress = json.loads(
+                (parallel_dir / docking_module.PROGRESS_FILE).read_text(encoding="utf-8")
+            )
+            check(
+                progress["done"] == 4 and progress["total"] == 4 and progress["current"] == [],
+                f"进度写到完成且没有当前任务：{progress}",
+            )
+
+            before_reuse = len(runs)
+            reused = await tool.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "ligands": str(scheduler_set.handle),
+                    "jobs": 1,
+                    "limit": 4,
+                },
+                context=ledger,
+            )
+            check(
+                reused.meta.get("reused") is True and len(runs) == before_reuse,
+                f"jobs 不进复用指纹：{reused.meta} / {len(runs) - before_reuse}",
+            )
+
+            over = await tool.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "ligands": str(scheduler_set.handle),
+                    "jobs": 4,
+                    "cpu": 4,
+                    "limit": 4,
+                    "force": True,
+                },
+                context=ledger,
+            )
+            check(
+                over.failed
+                and "超过 CPU 预算" in over.output
+                and "16" in over.output
+                and "8" in over.output,
+                f"jobs × cpu 超过预算要拒绝并给出数字：{over.output}",
+            )
+
+            scheduler_max = 0
+            scheduler_cpu.clear()
+            sequential = await tool.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "ligands": str(scheduler_set.handle),
+                    "jobs": 1,
+                    "limit": 4,
+                    "force": True,
+                },
+                context=ledger,
+            )
+            check(not sequential.failed, f"jobs=1 仍能跑通：{sequential.output}")
+            check(scheduler_max == 1, f"jobs=1 时只有一个 Vina 在跑：{scheduler_max}")
+            check(
+                scheduler_cpu == ["0", "0", "0", "0"],
+                f"jobs=1、cpu=0 时继续交给 Vina 用全部：{scheduler_cpu}",
+            )
+
+            cancel_started = asyncio.Event()
+            cancel_active = 0
+
+            async def blocking_run(argv, *, cwd, timeout, log_path):  # type: ignore[no-untyped-def]
+                nonlocal cancel_active
+                cancel_active += 1
+                cancel_started.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    cancel_active -= 1
+
+            docking_module.run_vina = blocking_run
+            task = asyncio.create_task(
+                tool.execute(
+                    {
+                        "receptor": str(receptor.handle),
+                        "ligands": str(scheduler_set.handle),
+                        "jobs": 2,
+                        "cpu": 2,
+                        "limit": 4,
+                        "force": True,
+                    },
+                    context=ledger,
+                )
+            )
+            await asyncio.wait_for(cancel_started.wait(), timeout=5)
+            await asyncio.sleep(0.05)
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            check(cancel_active == 0, f"取消后没有留下运行中的 Vina：{cancel_active}")
+        finally:
+            docking_module.run_vina = fake_run_vina
+            docking_module.cpu_budget = original_budget
+
         # ---- 八、真实子进程：超时与进程树终止 ----
         timeout_run = await original_run(
             [sys.executable, "-c", "import time; time.sleep(5)"],
@@ -8401,6 +8611,7 @@ async def check_docking() -> None:
             ("num_modes", 0, "1 到 20"),
             ("limit", 0, "1 到 500"),
             ("timeout", 1, "10 到 3600"),
+            ("jobs", 0, "1 到 64"),
         ):
             bad = await tool.execute(
                 {

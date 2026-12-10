@@ -20,7 +20,7 @@ import shutil
 import sys
 import time
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -48,9 +48,11 @@ from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 MANIFEST_FILE = "manifest.json"
 PARAMS_FILE = products.PARAMS_FILE
+PROGRESS_FILE = "progress.json"
 POSE_DIR = "poses"
 LOG_DIR = "logs"
 VINA_ENV = "VSA_VINA_BIN"
+CPU_BUDGET_ENV = "VSA_DOCK_CPU_BUDGET"
 
 VINA_INSTALL_HINT = (
     "本机没有找到 AutoDock Vina。装一个 1.2.x 的 vina 可执行文件并放进 PATH，"
@@ -113,6 +115,8 @@ MAX_NUM_MODES = 20
 DEFAULT_SEED = 42
 DEFAULT_CPU = 0
 MAX_CPU = 256
+DEFAULT_JOBS = 1
+MAX_JOBS = 64
 DEFAULT_ENERGY_RANGE = 3.0
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 500
@@ -161,6 +165,7 @@ class DockParams:
     num_modes: int = DEFAULT_NUM_MODES
     seed: int = DEFAULT_SEED
     cpu: int = DEFAULT_CPU
+    jobs: int = DEFAULT_JOBS
     energy_range: float = DEFAULT_ENERGY_RANGE
     limit: int = DEFAULT_LIMIT
     offset: int = 0
@@ -176,11 +181,56 @@ class DockParams:
             "num_modes": self.num_modes,
             "seed": self.seed,
             "cpu": self.cpu,
+            "jobs": self.jobs,
             "energy_range": self.energy_range,
             "limit": self.limit,
             "offset": self.offset,
             "timeout": self.timeout,
         }
+
+    def cache_dict(self) -> dict[str, Any]:
+        """并发数不改变每个配体的结果，不能进入复用指纹；切 jobs 应继续复用。"""
+        values = self.as_dict()
+        values.pop("jobs")
+        return values
+
+
+@dataclass(frozen=True, slots=True)
+class Scheduling:
+    jobs: int
+    effective_jobs: int
+    cpu_per_job: int
+    cpu_budget: int
+    order: str = "heavy_atoms_desc"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "jobs": self.jobs,
+            "effective_jobs": self.effective_jobs,
+            "cpu_per_job": self.cpu_per_job,
+            "cpu_budget": self.cpu_budget,
+            "order": self.order,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class DockPlan:
+    index: int
+    record: dict[str, Any]
+    out_pdbqt: Path
+    pose_pdb: Path
+    log_path: Path
+    log_relative: str
+    pose_pdbqt_relative: str
+    pose_pdb_relative: str
+    argv: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DockOutcome:
+    index: int
+    result: dict[str, Any] | None = None
+    failure: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -850,6 +900,115 @@ def _failure_digest(failures: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+async def _dock_one(plan: DockPlan, *, target: Path, timeout: float) -> DockOutcome:
+    try:
+        run = await run_vina(
+            plan.argv, cwd=target, timeout=timeout, log_path=plan.log_path
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="engine_error",
+                detail=f"起 Vina 失败（{type(error).__name__}：{error}）",
+                log_relative=plan.log_relative,
+                log_text="",
+            ),
+        )
+
+    if run.timed_out:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="timeout",
+                detail=f"超过 {timeout:g} 秒，进程树已终止",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    if run.returncode != 0:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason=f"vina_exit_{run.returncode}",
+                detail=f"Vina 非零退出（{run.returncode}）",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    if not plan.out_pdbqt.is_file():
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_output",
+                detail=f"Vina 退出 0，但没有写出 {plan.out_pdbqt.name}",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    try:
+        text = plan.out_pdbqt.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_output",
+                detail=f"读 Vina 输出失败（{type(error).__name__}：{error}）",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+
+    modes = parse_vina_results(text)
+    if not modes or not math.isfinite(modes[0].score):
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_result",
+                detail="Vina 输出里没有可解析的 REMARK VINA RESULT",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+
+    best = modes[0]
+    converted = best_pose_to_pdb(plan.out_pdbqt, plan.pose_pdb)
+    result = {
+        "id": plan.record["id"],
+        "name": plan.record["name"],
+        "smiles": plan.record["smiles"],
+        "heavy_atoms": plan.record["heavy_atoms"],
+        "score": best.score,
+        "rmsd_lb": best.rmsd_lb,
+        "rmsd_ub": best.rmsd_ub,
+        "ligand_efficiency": ligand_efficiency(best.score, plan.record["heavy_atoms"]),
+        "modes": len(modes),
+        "pose_pdbqt": plan.pose_pdbqt_relative,
+        "pose_pdb": plan.pose_pdb_relative if converted else "",
+        "log": plan.log_relative,
+        "status": "ok" if converted else "no_pdb",
+        "error": "" if converted else "最佳 pose 转不成 PDB",
+    }
+    failure = None
+    if not converted:
+        failure = _failure(
+            plan.record,
+            reason="no_pdb",
+            detail="Vina 有分数，但最佳 pose 转不成 PDB（通常缺 REMARK SMILES）",
+            log_relative=plan.log_relative,
+            log_text=run.output,
+        )
+    return DockOutcome(plan.index, result=result, failure=failure)
+
+
 def _render_docked(
     *,
     handle: str,
@@ -882,6 +1041,15 @@ def _render_docked(
         f"盒子中心 ({center[0]:g}, {center[1]:g}, {center[2]:g})，"
         f"边长 ({size[0]:g}, {size[1]:g}, {size[2]:g})。"
     )
+    scheduling = manifest.get("scheduling") or {}
+    if int(scheduling.get("jobs") or 1) > 1:
+        cpu_text = (
+            "全部" if not scheduling.get("cpu_per_job") else str(scheduling.get("cpu_per_job"))
+        )
+        lines.append(
+            f"并发：{scheduling.get('jobs')} 个 Vina，每个 {cpu_text} 核，"
+            f"预算 {scheduling.get('cpu_budget')} 核。"
+        )
     lines.append(
         f"分数是 {forcefield} 的，**不能**和另外两种力场的分数比较；换力场等于换一套数，"
         "要整批重跑再比。"
@@ -952,6 +1120,7 @@ def _docking_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "execution_index": manifest.get("execution_index", 1),
         "selected_ids": list(manifest.get("selected_ids") or []),
         "engine": manifest.get("engine") or {},
+        "scheduling": manifest.get("scheduling") or {},
         "receptor": (manifest.get("receptor") or {}).get("handle") or "",
         "ligands": (manifest.get("ligands") or {}).get("handle") or "",
         "counts": manifest.get("counts") or {},
@@ -1036,6 +1205,50 @@ def _float_argument(
     return number
 
 
+def cpu_budget() -> int:
+    """本机给对接用的 CPU 预算；其他程序占用的核心用环境变量扣掉。"""
+    raw = os.environ.get(CPU_BUDGET_ENV)
+    if raw is None or not raw.strip():
+        return max(1, os.cpu_count() or 1)
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        raise ToolError(f"{CPU_BUDGET_ENV} 应当是正整数（现在是 {raw!r}）") from None
+    if value < 1:
+        raise ToolError(f"{CPU_BUDGET_ENV} 应当是正整数（现在是 {value}）")
+    return value
+
+
+def _resolve_scheduling(params: DockParams, selected_count: int) -> Scheduling:
+    budget = cpu_budget()
+    requested = params.jobs
+    if params.cpu > 0:
+        cpu_per_job = params.cpu
+    elif requested == 1:
+        cpu_per_job = 0
+    else:
+        cpu_per_job = budget // requested
+        if cpu_per_job < 1:
+            raise ToolError(
+                f"jobs={requested} 超过 CPU 预算 {budget}。降低 jobs，"
+                f"或用 {CPU_BUDGET_ENV} 调高预算。"
+            )
+    if cpu_per_job > 0 and requested * cpu_per_job > budget:
+        max_jobs = max(1, budget // cpu_per_job)
+        max_cpu = max(1, budget // requested)
+        raise ToolError(
+            f"jobs × cpu = {requested} × {cpu_per_job} = {requested * cpu_per_job}，"
+            f"超过 CPU 预算 {budget}。把 jobs 调到 {max_jobs} 以下，"
+            f"或把 cpu 调到 {max_cpu} 以下，或用 {CPU_BUDGET_ENV} 调高预算。"
+        )
+    return Scheduling(
+        jobs=requested,
+        effective_jobs=min(requested, max(selected_count, 1)),
+        cpu_per_job=cpu_per_job,
+        cpu_budget=budget,
+    )
+
+
 def _scoring_argument(arguments: dict[str, Any]) -> str:
     """力场。写错**不回落**：三个力场的分数互不可比，猜错一个得到的是另一套数，
     而产物里看不出区别。"""
@@ -1083,6 +1296,7 @@ def _dock_params(arguments: dict[str, Any]) -> DockParams:
         num_modes=_int_argument(arguments, "num_modes", DEFAULT_NUM_MODES, 1, MAX_NUM_MODES),
         seed=_int_argument(arguments, "seed", DEFAULT_SEED, 0, 2_147_483_647),
         cpu=_int_argument(arguments, "cpu", DEFAULT_CPU, 0, MAX_CPU),
+        jobs=_int_argument(arguments, "jobs", DEFAULT_JOBS, 1, MAX_JOBS),
         energy_range=_float_argument(
             arguments, "energy_range", DEFAULT_ENERGY_RANGE, 0.1, 100.0
         ),
@@ -1168,7 +1382,7 @@ def _lock_key(arguments: dict[str, Any]) -> str | None:
     payload = {
         "receptor": str(arguments.get("receptor") or "").strip(),
         "ligands": str(arguments.get("ligands") or "").strip(),
-        "params": params.as_dict(),
+        "params": params.cache_dict(),
         "only_ids": list(params.only_ids),
         "exclude_ids": list(params.exclude_ids),
         "force": params.force,
@@ -1232,7 +1446,7 @@ class DockTool(Tool):
         name="dock",
         description=(
             "已准备的受体和一组配体，对出来哪个位姿最可信？\n"
-            "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，only_ids 或 exclude_ids 收窄到指定编号。\n"
+            "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制同时运行的 Vina 数，only_ids 或 exclude_ids 收窄到指定编号。\n"
             "输出：对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact。\n"
             "边界：三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改。"
         ),
@@ -1269,7 +1483,18 @@ class DockTool(Tool):
                 },
                 "cpu": {
                     "type": "integer",
-                    "description": f"CPU 线程数，默认 {DEFAULT_CPU}（Vina 用全部），范围 0–{MAX_CPU}",
+                    "description": (
+                        f"每个 Vina 任务的 CPU 线程数，默认 {DEFAULT_CPU}：jobs=1 时交给 Vina 用全部，"
+                        f"jobs>1 时按 {CPU_BUDGET_ENV} 的预算均分；范围 0–{MAX_CPU}"
+                    ),
+                },
+                "jobs": {
+                    "type": "integer",
+                    "description": (
+                        f"同时运行几个 Vina，默认 {DEFAULT_JOBS}，范围 1–{MAX_JOBS}。"
+                        f"jobs × cpu 不能超过 {CPU_BUDGET_ENV} 的预算；"
+                        "limit 是批大小，不控制并发"
+                    ),
                 },
                 "energy_range": {
                     "type": "number",
@@ -1464,6 +1689,12 @@ class DockTool(Tool):
                 failed=True,
             )
 
+        try:
+            scheduling = _resolve_scheduling(params, len(selected))
+        except ToolError as error:
+            return error.as_result()
+        effective_params = replace(params, cpu=scheduling.cpu_per_job)
+
         # AD4 要先有亲和力图。放在这里而不是 run 的开头：图只依赖「受体 + 盒子 + 这一批
         # 配体的原子类型」，所以要先知道 selected 才谈得上复用。
         grid_prefix: Path | None = None
@@ -1528,7 +1759,7 @@ class DockTool(Tool):
             },
             "engine": {"name": "vina", "version": version, "scoring": params.scoring},
             "selected_ids": [record["id"] for record in selected],
-            **params.as_dict(),
+            **params.cache_dict(),
         }
         input_key = "sha256:" + fingerprint_parts(cache_params, length=64)
         stem = products.safe_stem(
@@ -1586,135 +1817,106 @@ class DockTool(Tool):
         (target / POSE_DIR).mkdir(parents=True, exist_ok=True)
         (target / LOG_DIR).mkdir(parents=True, exist_ok=True)
         used_names: set[str] = set()
-        results: list[dict[str, Any]] = []
-        failures: list[dict[str, Any]] = []
-
-        for record in selected:
+        plans: list[DockPlan] = []
+        for index, record in enumerate(selected):
             safe_name = _safe_name(record["id"], used_names)
             out_pdbqt = target / POSE_DIR / f"{safe_name}_out.pdbqt"
             pose_pdb = target / POSE_DIR / f"{safe_name}.pdb"
             log_path = target / LOG_DIR / f"{safe_name}.log"
-            log_relative = _relative(target, log_path)
             argv = build_command(
                 binary.path,
                 receptor_pdbqt,
                 record["source"],
                 out_pdbqt,
                 box,
-                params,
+                effective_params,
                 maps=str(grid_prefix) if grid_prefix is not None else "",
             )
+            plans.append(
+                DockPlan(
+                    index=index,
+                    record=record,
+                    out_pdbqt=out_pdbqt,
+                    pose_pdb=pose_pdb,
+                    log_path=log_path,
+                    log_relative=_relative(target, log_path),
+                    pose_pdbqt_relative=_relative(target, out_pdbqt),
+                    pose_pdb_relative=_relative(target, pose_pdb),
+                    argv=tuple(argv),
+                )
+            )
 
-            try:
-                run = await run_vina(
-                    argv, cwd=target, timeout=params.timeout, log_path=log_path
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:
-                # 起进程失败、管道异常这类都算这一条的环境问题；不中断整批。
-                failures.append(
-                    _failure(
-                        record,
-                        reason="engine_error",
-                        detail=f"起 Vina 失败（{type(error).__name__}：{error}）",
-                        log_relative=log_relative,
-                        log_text="",
-                    )
-                )
-                continue
+        outcomes: list[DockOutcome] = []
+        progress = {"done": 0, "docked": 0, "failed": 0, "current": set()}
+        progress_path = target / PROGRESS_FILE
 
-            if run.timed_out:
-                failures.append(
-                    _failure(
-                        record,
-                        reason="timeout",
-                        detail=f"超过 {params.timeout:g} 秒，进程树已终止",
-                        log_relative=log_relative,
-                        log_text=run.output,
-                    )
-                )
-                continue
-            if run.returncode != 0:
-                failures.append(
-                    _failure(
-                        record,
-                        reason=f"vina_exit_{run.returncode}",
-                        detail=f"Vina 非零退出（{run.returncode}）",
-                        log_relative=log_relative,
-                        log_text=run.output,
-                    )
-                )
-                continue
-            if not out_pdbqt.is_file():
-                failures.append(
-                    _failure(
-                        record,
-                        reason="no_output",
-                        detail=f"Vina 退出 0，但没有写出 {out_pdbqt.name}",
-                        log_relative=log_relative,
-                        log_text=run.output,
-                    )
-                )
-                continue
-            try:
-                text = out_pdbqt.read_text(encoding="utf-8", errors="replace")
-            except OSError as error:
-                failures.append(
-                    _failure(
-                        record,
-                        reason="no_output",
-                        detail=f"读 Vina 输出失败（{type(error).__name__}：{error}）",
-                        log_relative=log_relative,
-                        log_text=run.output,
-                    )
-                )
-                continue
-
-            modes = parse_vina_results(text)
-            if not modes or not math.isfinite(modes[0].score):
-                failures.append(
-                    _failure(
-                        record,
-                        reason="no_result",
-                        detail="Vina 输出里没有可解析的 REMARK VINA RESULT",
-                        log_relative=log_relative,
-                        log_text=run.output,
-                    )
-                )
-                continue
-
-            best = modes[0]
-            converted = best_pose_to_pdb(out_pdbqt, pose_pdb)
-            result = {
-                "id": record["id"],
-                "name": record["name"],
-                "smiles": record["smiles"],
-                "heavy_atoms": record["heavy_atoms"],
-                "score": best.score,
-                "rmsd_lb": best.rmsd_lb,
-                "rmsd_ub": best.rmsd_ub,
-                "ligand_efficiency": ligand_efficiency(
-                    best.score, record["heavy_atoms"]
-                ),
-                "modes": len(modes),
-                "pose_pdbqt": _relative(target, out_pdbqt),
-                "pose_pdb": _relative(target, pose_pdb) if converted else "",
-                "log": log_relative,
-                "status": "ok" if converted else "no_pdb",
-                "error": "" if converted else "最佳 pose 转不成 PDB",
+        def write_progress() -> None:
+            payload = {
+                "total": len(plans),
+                "done": progress["done"],
+                "docked": progress["docked"],
+                "failed": progress["failed"],
+                "current": sorted(progress["current"]),
+                "updated_at": time.time(),
             }
-            results.append(result)
-            if not converted:
-                failures.append(
-                    _failure(
-                        record,
-                        reason="no_pdb",
-                        detail="Vina 有分数，但最佳 pose 转不成 PDB（通常缺 REMARK SMILES）",
-                        log_relative=log_relative,
-                        log_text=run.output,
+            try:
+                products.write_json_atomic(progress_path, payload)
+            except OSError:
+                # 进度是旁路信息；写不下不该把已经跑完的对接整批丢掉。
+                pass
+
+        write_progress()
+        queue: asyncio.Queue[DockPlan] = asyncio.Queue()
+        for plan in sorted(
+            plans,
+            key=lambda item: (-int(item.record.get("heavy_atoms") or 0), item.index),
+        ):
+            queue.put_nowait(plan)
+
+        async def worker() -> None:
+            while True:
+                try:
+                    plan = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                progress["current"].add(plan.record["id"])
+                write_progress()
+                try:
+                    outcome = await _dock_one(
+                        plan, target=target, timeout=params.timeout
                     )
-                )
+                finally:
+                    progress["current"].discard(plan.record["id"])
+                outcomes.append(outcome)
+                progress["done"] += 1
+                if outcome.result is not None:
+                    progress["docked"] += 1
+                if outcome.failure is not None:
+                    progress["failed"] += 1
+                write_progress()
+
+        workers = [
+            asyncio.create_task(worker())
+            for _ in range(min(scheduling.effective_jobs, len(plans)))
+        ]
+        try:
+            await asyncio.gather(*workers)
+        except asyncio.CancelledError:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+        except Exception:
+            for task in workers:
+                task.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            raise
+        progress["current"].clear()
+        write_progress()
+
+        outcomes.sort(key=lambda item: item.index)
+        results = [item.result for item in outcomes if item.result is not None]
+        failures = [item.failure for item in outcomes if item.failure is not None]
 
         results.sort(key=lambda item: (item["score"], item["id"]))
         for index, item in enumerate(results, start=1):
@@ -1856,6 +2058,7 @@ class DockTool(Tool):
                 "used": len(selected),
             },
             "params": params.as_dict(),
+            "scheduling": scheduling.as_dict(),
             "params_fingerprint": fingerprint_parts(cache_params, length=16),
             "counts": counts,
             "scientific": scientific,

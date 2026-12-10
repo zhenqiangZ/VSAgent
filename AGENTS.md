@@ -27,8 +27,9 @@ This file provides guidance to the AI agent when working with code in this repos
 
 Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，测试是直接跑的脚本。
 
-- 全量判据：`python tools/check_all.py`，按固定顺序跑十项判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。网页界面那条（`check_web_ui.js`）要 playwright，仍单独跑。
+- 全量判据：`python tools/check_all.py`，按固定顺序跑完全部判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。网页界面那条（`check_web_ui.js`）要 playwright，仍单独跑。
 - 内核判据：`python tests/test_agent.py`；`--list` 看组名，`--only permission`、`--only hooks-in-loop` 只跑匹配组。`python tests/test_smoke.py` 是界面加内核的超集，改内核后跑它一个就够。
+- 计算判据：`python tests/test_compute.py` 验事件循环不被阻塞、单条超时、失败隔离与取消后续跑；改 `core/agent/compute/` 后单独跑它，`test_smoke.py` 不含这一组。
 - 新增判据：函数写进 `tests/test_agent.py` 后，还要到文件末尾的 `GROUPS` 元组登记一行；漏登记时全量与 `--only` 都跑不到它，看起来照样通过。
 - 测试依赖要装两份：`requirements.txt` 与 `requirements-chem.txt`。部分断言需要 gemmi，缺依赖会当场抛错；用「缺依赖就跳过」掩盖过去等于让出覆盖。
 - 测试全程离线：`test_agent.py` 默认设 `VSA_ROUTE=off`、`VSA_VALIDATE=off`、`VSA_SAR=off`，模型走 `FakeModelServer`；只有 `python debug_tools.py` 打真实网络。
@@ -41,12 +42,13 @@ Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，�
 - 没有必填环境变量，应用可直接启动。`.env` 在仓库根、已 gitignore、没有示例文件；`vsagent/env.py:load_env()` 用 `override=False`，真实环境变量优先。打包产物留在仓库里时（`dist/VSAgent`）读仓库根这一份，被挪出仓库后读 exe 旁边那一份，`vsagent.spec` 打包时会把仓库根 `.env` 复制过去。
 - 模型接口不读 `.env`：应用内 `/model` 写入 `~/.vsagent/connection.toml`（权限 0600）。
 - 可选依赖：`requirements-chem.txt`（缺失时准备受体、准备配体等少数工具返回安装指令）；`requirements-embed.txt` 加显式下载 `python -m vsagent.core.embed download`（约 255MB，不自动下载）；亲和力打分用 `models/DTA/.venv`（Python 3.10，独立环境，不并进主仓 `.venv`）。
-- 外部程序用 `VSA_VINA_BIN`、`VSA_AUTOGRID_BIN`、`VSA_DTA_*` 指定；缺失时对应工具返回安装指引。网页端口用 `VSA_WEB_PORT`。
+- 外部程序用 `VSA_VINA_BIN`、`VSA_AUTOGRID_BIN`、`VSA_DTA_*` 指定；缺失时对应工具返回安装指引。网页端口用 `VSA_WEB_PORT`。对接总 CPU 预算用 `VSA_DOCK_CPU_BUDGET`（默认逻辑核数），`jobs × cpu` 不得超过它。
 
 ## 架构红线
 
 - `core/` 不 import textual；`core/agent/` 不认识界面，只通过 `EventBus` 发事件，界面翻译在 `ChatScreen`。
 - 领域层可选依赖（rdkit / meeko / gemmi / fastembed / torch）不在顶层 import；`domain/chemistry.py` 是守门人，`tests/test_agent.py` 用 AST 断言这一条。DTA 只在 `models/DTA/.venv` 里通过子进程调用，主仓不 import torch。
+- CPU 密集的配体准备与构象生成走 `core/agent/compute/`：具体计算在 worker 进程里，父进程只读进度与登记产物；预览性质统计（最多 32 条）在主进程，直接文件清洗、筛库与叠合走 `asyncio.to_thread`。同步循环里不要直接 `await`；单条超时靠看门狗终止进程组，`asyncio.wait_for` 拦不住。打包后 worker 走隐藏入口 `--compute-worker`。
 - `domain/http.py` 是领域工具的唯一网络出口，测试整体替换它；新增领域请求走这里。
 - `core/paths.py:project_root()`：源码运行是仓库根，打包后是启动目录，不能按 `__file__` 算；`corpus/`、`runs/`、`logs/` 都以它为根。
 - 状态真相是 `~/.vsagent/state.toml`，写入走原子替换；网页端每个请求重新读磁盘，没有 websocket。

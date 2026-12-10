@@ -199,8 +199,13 @@ flowchart TD
 `prepare_receptor`：选链、去水、去杂原子、留共晶配体、按口袋或残基给盒子、出 PDBQT。
 
 `prepare_ligands`：解析、去重、加氢、生成三维构象、能量优化、出 PDBQT，失败分子单独列出。
+三维构象、能量优化与 PDBQT 在独立计算进程里跑，主进程只读进度、超时就终止进程并补记
+`timeout`；预览只抽样统计性质，直接文件清洗仍在主进程但放进线程。每个分子写一条记录，取消、崩溃
+或超时之后从下一条续跑；超过 200 个重原子的分子默认 `deferred`，要跑得显式给
+`include_oversized=true`。微调时的构象生成走同一层。
 
-`curate_ligands`：PAINS 与 Brenk 过滤、理化性质过滤、去重、非法结构清理。
+`curate_ligands`：PAINS 与 Brenk 过滤、理化性质过滤、去重、非法结构清理。读库与逐分子过滤
+都在独立线程里跑，事件循环不被大库阻塞。
 
 `build_reference_set`：把 `chembl(action=actives)` 的产物整理成参考活性集，供后续比较与微调。
 
@@ -247,13 +252,21 @@ flowchart TD
 - 三种力场的分数不能互相比较，也不能与实测结合自由能比较。
 - vina 的标准误差约 2.5 kcal/mol，1 kcal/mol 以内的先后读不出活性高低。
 
-### 6.3 质量检查
+### 6.3 并发与 CPU 预算
+
+`jobs` 控制同时运行几个 Vina，`cpu` 控制每个 Vina 用几个线程；两者相乘不得超过 CPU 预算 `VSA_DOCK_CPU_BUDGET`（默认逻辑核数），超了 `dock` 直接拒绝并给出可调的数字。`cpu=0` 仍表示交给 Vina 使用全部，只在 `jobs=1` 时保留；多任务并行时按预算均分。
+
+`limit` 是每批选多少配体，与并发无关。`jobs` 不改变单个配体的结果，也不进入复用指纹，切并发后已完成的配体继续复用。配体大小差异明显时按重原子数从大到小排，大配体先跑，避免最后只剩一个大任务拖住整批。
+
+`ad4` 的 AutoGrid 栅格按受体、盒子、配体类型与间距复用；调 `jobs` 不触发栅格重算。
+
+### 6.4 质量检查
 
 `validate_docking` 把这次对接里共晶配体的位姿与晶体参照比 RMSD：受体要是准备产物且保存了共晶配体，被验证的那次对接里也要含这个分子。它输出的 RMSD 作为门禁，与分数并列看。
 
 失败要分类记账：配体准备失败、盒子不覆盖、对接超时、引擎报错。报告里的成功率按条数写，不写「大部分成功」。
 
-### 6.4 DockingResult
+### 6.5 DockingResult
 
 `artifact` 条目加一份 `report`：结果表、位姿文件、力场与参数、失败清单、质量评估、与受体和配体集的 `parents` 关联。
 
@@ -826,7 +839,7 @@ flowchart LR
 | `research` | §2.1、§4.1 | `target_lookup`、`target_profile`、`search_pocket_information`、`chembl`、`pubchem`、`literature`、`corpus`、`web`、`submit_dossier` | 9 | 靶点、证据、报告、已知配体集 |
 | `pocket` | §3.1 | `survey_structures`、`search_pdb`、`load_structure`、`assess_structure`、`detect_pockets`、`define_pocket`、`compare_pockets`、`align_structures`、`switch_receptor` | 9 | 结构、口袋、当前受体、报告 |
 | `prepare` | §5.2 | `prepare_receptor`、`prepare_ligands`、`curate_ligands`、`import_ligandset`、`build_reference_set` | 5 | 新受体、新配体集 |
-| `docking` | §6.2、§6.3 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
+| `docking` | §6.2、§6.3、§6.4 | `dock`、`validate_docking` | 2 | 位姿、结果表 |
 | `affinity` | §7.1 | `fit_affinity`、`score_affinity` | 2 | 模型、预测表 |
 | `analysis` | §8.2、§8.3、§8.4 | `rank_candidates`、`pose`、`efficiency_profile`、`predict_admet`、`screen` | 5 | 候选表 |
 | `mechanism` | §4.2、§9.2、§9.3 | `submit_mechanism_report`、`review_hypothesis`、`pose`、`compare_poses`、`sar`、`build_pharmacophore`、`align_ligands`、`record_assay` | 8 | 报告、提案、叠合后的配体集、实验回填记录 |

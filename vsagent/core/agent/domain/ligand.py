@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
 import io
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -30,6 +32,8 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from ..compute import manager as compute_manager
+from ..compute import protocol as compute_protocol
 from ..tools import DependencyError, Tool, ToolError, ToolResult, ToolSpec
 from ...file_log import record as log_read
 from . import products
@@ -74,6 +78,10 @@ MAX_PREPARE_LIMIT = 2_000
 MAX_OFFSET = MAX_IMPORT_LIMIT
 DEFAULT_SEED = 42
 MAX_SEED = 2_147_483_647
+
+PREVIEW_SAMPLE = 32
+COMPLEX_HEAVY_ATOMS = int(compute_protocol.DEFAULT_POLICY["normal_max_heavy_atoms"])
+OVERSIZED_HEAVY_ATOMS = int(compute_protocol.DEFAULT_POLICY["complex_max_heavy_atoms"])
 
 OBABEL_ENV = "VSA_OBABEL_BIN"
 OBABEL_INSTALL_HINT = (
@@ -233,6 +241,11 @@ def raw_ligandset_dir() -> Path:
 
 def prepared_ligandset_dir() -> Path:
     return ligands_dir() / PREPARED_DIR
+
+
+def compute_jobs_dir() -> Path:
+    """计算任务的工作目录；断点续跑靠它，不靠最终产物目录。"""
+    return ligands_dir().parent / "compute" / "jobs"
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +742,29 @@ def _source_cleaned(entry: Any) -> tuple[list[PrepItem], str]:
     raise LigandError(f"配体集的产物不在：{path}")
 
 
+def _claim_dir(
+    root: Path,
+    stem: str,
+    params: dict[str, Any],
+    required: Sequence[str],
+) -> tuple[Path, bool]:
+    """在内容目录上抢占一个空目录；被别的调用先占了就顺延到 `-2`。
+
+    `content_dir` 只检查、不占位，两个调用可能同时拿到同一个空路径。提交之前
+    用 `mkdir(exist_ok=False)` 占住，抢不到就重新问一次。
+    """
+    for _ in range(32):
+        target, reused = products.content_dir(root, stem, params, required)
+        if reused:
+            return target, True
+        try:
+            target.mkdir(parents=True, exist_ok=False)
+        except FileExistsError:
+            continue
+        return target, False
+    raise OSError(f"同参数产物目录争用过多（{root}），稍后重试")
+
+
 def _unique_items(
     items: Sequence[PrepItem], *, limit: int, offset: int = 0
 ) -> tuple[list[PrepItem], dict[str, int]]:
@@ -893,7 +929,8 @@ def _preview_text(
 ) -> str:
     lines = [
         f"预演：源配体集 {counts['input']} 条，去重后 {counts['unique']} 个，"
-        f"本次取 {len(kept)} 个（重复 {counts['duplicate']} 个已跳过）。"
+        f"本次取 {len(kept)} 个（重复 {counts['duplicate']} 个已跳过；"
+        f"性质统计抽样 {len(descriptions)} 个）。"
     ]
     if descriptions:
         heavy = [item["heavy_atoms"] for item in descriptions]
@@ -1083,7 +1120,7 @@ def _render_no_prepared(
         lines.append(digest)
     if counts["remaining"]:
         lines.append(f"另有 {counts['remaining']} 个有效分子没有处理（limit 截断）。")
-    lines.append(f"产物目录（未登记）：{target}")
+    lines.append(f"计算工作目录（未登记）：{target}；同参数重跑会从这里续跑。")
     return "\n".join(lines)
 
 
@@ -2196,6 +2233,13 @@ class PrepareLigandsTool(Tool):
                     "type": "boolean",
                     "description": "true 才真正写盘与登记；默认 false 只预演",
                 },
+                "include_oversized": {
+                    "type": "boolean",
+                    "description": (
+                        "是否处理重原子超过 200 的超大分子。默认 false，先处理其余分子；"
+                        "传 true 会把整批重新算一遍，包括已经成功的普通分子"
+                    ),
+                },
             },
             "required": ["ligands"],
             "additionalProperties": False,
@@ -2270,8 +2314,17 @@ class PrepareLigandsTool(Tool):
         if not isinstance(confirm, bool):
             return ToolResult(output="参数 confirm 应当是 true 或 false", failed=True)
 
+        include_oversized = arguments.get("include_oversized", False)
+        if not isinstance(include_oversized, bool):
+            return ToolResult(
+                output="参数 include_oversized 应当是 true 或 false", failed=True
+            )
+        if seed == 0:
+            seed = secrets.randbelow(MAX_SEED) + 1
+
         try:
-            items, source_format = _source_cleaned(entry)
+            # 直接文件入口要清洗最多五万条，放进线程里跑，事件循环仍能处理别的调用。
+            items, source_format = await asyncio.to_thread(_source_cleaned, entry)
         except LigandError as error:
             return ToolResult(output=str(error), failed=True)
         except OSError as error:
@@ -2302,18 +2355,47 @@ class PrepareLigandsTool(Tool):
 
         if not confirm:
             descriptions: list[dict[str, Any]] = []
-            for item in kept:
+            for item in kept[:PREVIEW_SAMPLE]:
                 described = _describe(item)
                 if described:
                     descriptions.append(described)
+            buckets = {"normal": 0, "complex": 0, "oversized": 0, "unknown": 0}
+            for item in kept:
+                heavy = int(item.cleaned.heavy_atoms or 0)
+                if heavy <= 0:
+                    buckets["unknown"] += 1
+                elif heavy > OVERSIZED_HEAVY_ATOMS:
+                    buckets["oversized"] += 1
+                elif heavy > COMPLEX_HEAVY_ATOMS:
+                    buckets["complex"] += 1
+                else:
+                    buckets["normal"] += 1
+            extra = (
+                f"\n重原子分桶：normal {buckets['normal']} 个，"
+                f"complex {buckets['complex']} 个，oversized {buckets['oversized']} 个。"
+            )
+            if buckets["unknown"]:
+                extra += (
+                    f" 另有 {buckets['unknown']} 个缺重原子数，"
+                    "准备时按结构重算后再分桶。"
+                )
+            if buckets["oversized"] and not include_oversized:
+                extra += (
+                    " 默认不处理 oversized；要处理就在确认时传 include_oversized=true，"
+                    "会按另一组参数把整批重算。"
+                )
             return ToolResult(
-                output=_preview_text(counts=counts, kept=kept, descriptions=descriptions),
+                output=_preview_text(
+                    counts=counts, kept=kept, descriptions=descriptions
+                )
+                + extra,
                 meta={
                     "preview": True,
                     "count": len(kept),
                     "unique": counts["unique"],
                     "remaining": counts["remaining"],
                     "source": source_format,
+                    "buckets": buckets,
                 },
             )
 
@@ -2335,6 +2417,8 @@ class PrepareLigandsTool(Tool):
             "etkdg": "ETKDGv3",
             "rdkit": _rdkit_version(),
             "meeko": _meeko_version(),
+            "include_oversized": include_oversized,
+            "max_heavy_atoms": OVERSIZED_HEAVY_ATOMS,
         }
         try:
             target, content_reused = products.content_dir(
@@ -2349,7 +2433,7 @@ class PrepareLigandsTool(Tool):
                 failed=True,
             )
 
-        if content_reused:
+        def _reuse_result(target: Path, base_counts: dict[str, Any]) -> ToolResult:
             try:
                 manifest = products.read_json(target / MANIFEST_FILE)
             except (OSError, json.JSONDecodeError) as error:
@@ -2357,14 +2441,14 @@ class PrepareLigandsTool(Tool):
                     output=f"复用旧产物时读 {MANIFEST_FILE} 失败（{type(error).__name__}：{error}）",
                     failed=True,
                 )
-            counts = {**counts, **(manifest.get("counts") or {})}
+            merged = {**base_counts, **(manifest.get("counts") or {})}
             records = list(manifest.get("records") or [])
             fingerprint = fingerprint_path(target)
             handle, ledger_reused = _register_prepared(
                 ledger,
                 target=target,
                 fingerprint=fingerprint,
-                summary=f"准备后的配体集 · {source_stem} · {counts.get('prepared', 0)} 个 PDBQT",
+                summary=f"准备后的配体集 · {source_stem} · {merged.get('prepared', 0)} 个 PDBQT",
                 manifest=manifest,
             )
             return ToolResult(
@@ -2372,125 +2456,122 @@ class PrepareLigandsTool(Tool):
                     handle=handle,
                     reused=ledger_reused,
                     target=target,
-                    counts=counts,
+                    counts=merged,
                     records=records,
                 ),
                 meta={
                     "handle": handle,
                     "fingerprint": fingerprint,
-                    "count": counts.get("prepared", 0),
+                    "count": merged.get("prepared", 0),
                     "failed": (
-                        counts.get("embed_failed", 0)
-                        + counts.get("meeko_failed", 0)
-                        + counts.get("invalid", 0)
+                        merged.get("embed_failed", 0)
+                        + merged.get("meeko_failed", 0)
+                        + merged.get("invalid", 0)
+                        + merged.get("timeout", 0)
+                        + merged.get("internal_error", 0)
                     ),
-                    "degraded": counts.get("degraded", 0),
-                    "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
-                    "remaining": counts.get("remaining", 0),
+                    "deferred": merged.get("deferred", 0),
+                    "degraded": merged.get("degraded", 0),
+                    "pdbqt_usable_rate": merged.get("pdbqt_usable_rate", 0.0),
+                    "remaining": merged.get("remaining", 0),
                     "reused": True,
                 },
             )
 
-        target.mkdir(parents=True, exist_ok=True)
-        records: list[dict[str, Any]] = []
-        used_names: set[str] = set()
-        prepared_count = 0
-        embed_failed = 0
-        meeko_failed = 0
-        invalid = 0
+        if content_reused:
+            return _reuse_result(target, counts)
 
-        def failed_record(
-            item: PrepItem, status: str, error: str, kind: str = ERROR_MOLECULE
-        ) -> dict[str, Any]:
-            return {
+        policy = {
+            **compute_protocol.DEFAULT_POLICY,
+            "include_oversized": include_oversized,
+        }
+        job_items = [
+            {
                 "id": item.id,
                 "name": item.name,
                 "smiles": item.cleaned.smiles,
-                "heavy_atoms": item.cleaned.heavy_atoms,
-                "source_index": item.source_index,
-                "status": status,
-                "route": "",
-                "conversion_status": "failed",
-                "pdbqt_usable": False,
-                "pose_pdb_exportable": "unknown",
-                "quality_status": QUALITY_FAILED,
-                "error_kind": kind,
-                "pdbqt": "",
-                "forcefield": "",
-                "setups": 0,
-                "error": error,
-                "warnings": [],
+                "heavy_atoms": int(item.cleaned.heavy_atoms or 0),
+                "source_index": int(item.source_index or 0),
             }
-
-        for item in kept:
-            try:
-                prepared = prepare_molecule(item.cleaned, seed=seed)
-            except EmbedError as error:
-                embed_failed += 1
-                records.append(
-                    failed_record(item, "embed_failed", str(error), ERROR_MOLECULE)
-                )
-                continue
-            except MeekoError as error:
-                meeko_failed += 1
-                records.append(
-                    failed_record(item, "meeko_failed", str(error), ERROR_TOOL)
-                )
-                continue
-            except LigandError as error:
-                invalid += 1
-                records.append(
-                    failed_record(item, "invalid", str(error), ERROR_FORMAT)
-                )
-                continue
-
-            filename = f"{_unique_filename(item, used_names)}.pdbqt"
-            try:
-                products.write_text_atomic(
-                    target / PDBQT_DIR / filename, prepared.pdbqt
-                )
-            except OSError as error:
-                return ToolResult(
-                    output=f"写 PDBQT 失败（{type(error).__name__}：{error}）",
-                    failed=True,
-                )
-            prepared_count += 1
-            records.append(
-                {
-                    "id": item.id,
-                    "name": item.name,
-                    "smiles": item.cleaned.smiles,
-                    "heavy_atoms": item.cleaned.heavy_atoms,
-                    "source_index": item.source_index,
-                    "status": "ok",
-                    "route": "meeko",
-                    "conversion_status": "success",
-                    "pdbqt_usable": True,
-                    "pose_pdb_exportable": "unknown",
-                    "quality_status": QUALITY_OK,
-                    "error_kind": "",
-                    "pdbqt": f"{PDBQT_DIR}/{filename}",
-                    "forcefield": prepared.forcefield,
-                    "setups": prepared.setups,
-                    "error": "",
-                    "warnings": list(prepared.warnings),
-                }
+            for item in kept
+        ]
+        job_fingerprint = fingerprint_parts(
+            {
+                "kind": "prepare_ligands",
+                "params": params,
+                "items": [f"{item['source_index']}:{item['id']}" for item in job_items],
+            },
+            length=16,
+        )
+        work_dir = compute_jobs_dir() / job_fingerprint
+        try:
+            outcome = await compute_manager.run(
+                "prepare_ligands",
+                work_dir,
+                params,
+                job_items,
+                policy=policy,
+                seed=seed,
+            )
+        except compute_manager.ComputeError as error:
+            return ToolResult(
+                output=f"配体准备的计算进程没能完成：{error}", failed=True
             )
 
+        records = list(outcome.records)
+        prepared_count = sum(1 for row in records if row.get("status") == "ok")
+        deferred = sum(1 for row in records if row.get("status") == "deferred")
+        embed_failed = sum(1 for row in records if row.get("status") == "embed_failed")
+        meeko_failed = sum(1 for row in records if row.get("status") == "meeko_failed")
+        invalid = sum(1 for row in records if row.get("status") == "invalid")
+        timed_out = sum(1 for row in records if row.get("status") == "timeout")
+        internal = sum(1 for row in records if row.get("status") == "internal_error")
         counts.update(
             {
                 "prepared": prepared_count,
+                "deferred": deferred,
                 "invalid": invalid,
                 "embed_failed": embed_failed,
                 "meeko_failed": meeko_failed,
+                "timeout": timed_out,
+                "internal_error": internal,
                 **_quality_counts(records, selected=len(kept)),
             }
         )
         if prepared_count == 0:
             return ToolResult(
                 output=_render_no_prepared(
-                    target=target, counts=counts, records=records
+                    target=work_dir, counts=counts, records=records
+                )
+                + (
+                    f"\n超大分子推迟了 {deferred} 个；要处理就在确认时传 include_oversized=true，"
+                    "会按另一组参数把整批重算。"
+                    if deferred
+                    else ""
                 ),
+                failed=True,
+            )
+
+        try:
+            target, content_reused = _claim_dir(
+                prepared_ligandset_dir(),
+                f"{source_stem}-prepared",
+                params,
+                (MANIFEST_FILE, PARAMS_FILE),
+            )
+            if content_reused:
+                return _reuse_result(target, counts)
+            for record in records:
+                relative = str(record.get("pdbqt") or "")
+                if not relative:
+                    continue
+                source_file = outcome.work_dir / relative
+                destination = target / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source_file, destination)
+        except OSError as error:
+            return ToolResult(
+                output=f"提交 PDBQT 失败（{type(error).__name__}：{error}）",
                 failed=True,
             )
 
@@ -2524,19 +2605,28 @@ class PrepareLigandsTool(Tool):
             summary=f"准备后的配体集 · {source_stem} · {prepared_count} 个 PDBQT",
             manifest=manifest,
         )
+        output = _render_prepared(
+            handle=handle,
+            reused=ledger_reused,
+            target=target,
+            counts=counts,
+            records=records,
+        )
+        if deferred:
+            output += (
+                f"\n超大分子推迟了 {deferred} 个；要处理就在确认时传 include_oversized=true，"
+                "会按另一组参数把整批重算。"
+            )
+        if timed_out or internal:
+            output += f"\n另有 {timed_out} 个超时、{internal} 个内部错误，详见 {MANIFEST_FILE}。"
         return ToolResult(
-            output=_render_prepared(
-                handle=handle,
-                reused=ledger_reused,
-                target=target,
-                counts=counts,
-                records=records,
-            ),
+            output=output,
             meta={
                 "handle": handle,
                 "fingerprint": fingerprint,
                 "count": prepared_count,
-                "failed": embed_failed + meeko_failed + invalid,
+                "failed": embed_failed + meeko_failed + invalid + timed_out + internal,
+                "deferred": deferred,
                 "degraded": counts.get("degraded", 0),
                 "pdbqt_usable_rate": counts.get("pdbqt_usable_rate", 0.0),
                 "remaining": counts["remaining"],
@@ -2655,6 +2745,70 @@ def _curated_csv_text(records: Sequence[dict[str, Any]]) -> str:
         row["flags"] = ";".join(record.get("flags") or [])
         writer.writerow(row)
     return buffer.getvalue()
+
+
+def _curate_records(
+    items: Sequence[PrepItem],
+    *,
+    pains: bool,
+    brenk: bool,
+    windows: dict[str, tuple[float | None, float | None]],
+    dedupe: str,
+    mode: str,
+) -> tuple[list[dict[str, Any]], dict[str, int], list[dict[str, Any]]]:
+    from rdkit import Chem, rdBase
+
+    catalogs = []
+    if pains:
+        catalogs.append(("PAINS", _filter_catalog(["PAINS_A", "PAINS_B", "PAINS_C"])))
+    if brenk:
+        catalogs.append(("Brenk", _filter_catalog(["BRENK"])))
+
+    records: list[dict[str, Any]] = []
+    dropped: dict[str, int] = {}
+    examples: list[dict[str, Any]] = []
+    seen: dict[str, str] = {}
+
+    with rdBase.BlockLogs():
+        for item in items:
+            mol = Chem.MolFromSmiles(item.cleaned.smiles)
+            if mol is None:
+                dropped["无法解析"] = dropped.get("无法解析", 0) + 1
+                examples.append({"id": item.id, "smiles": item.cleaned.smiles,
+                                 "flags": ["无法解析"]})
+                continue
+            flags: list[str] = []
+            for label, catalog in catalogs:
+                matches = catalog.GetMatches(mol)
+                for match in matches:
+                    flags.append(f"{label}:{match.GetDescription()}")
+            properties = _properties(mol)
+            flags.extend(_window_hits(properties, windows))
+            if dedupe != "none":
+                key = _dedupe_key(mol, item.cleaned.smiles, dedupe)
+                first = seen.get(key)
+                if first is not None:
+                    flags.append(f"重复:{first}")
+                else:
+                    seen[key] = item.id
+            if flags:
+                rule = flags[0].split(":", 1)[0].split(">", 1)[0].split("<", 1)[0]
+                dropped[rule] = dropped.get(rule, 0) + 1
+                examples.append({"id": item.id, "smiles": item.cleaned.smiles, "flags": flags})
+                if mode == "drop":
+                    continue
+            records.append(
+                {
+                    "id": item.id,
+                    "name": item.name,
+                    "smiles": item.cleaned.smiles,
+                    "input_smiles": item.cleaned.input_smiles,
+                    "heavy_atoms": item.cleaned.heavy_atoms,
+                    "source_index": item.source_index,
+                    "flags": flags,
+                }
+            )
+    return records, dropped, examples
 
 
 def _render_curated(
@@ -2828,19 +2982,11 @@ class CurateLigandsTool(Tool):
             return error.as_result()
 
         try:
-            items, source_kind = _source_cleaned(entry)
+            items, source_kind = await asyncio.to_thread(_source_cleaned, entry)
         except LigandError as error:
             return ToolResult(output=str(error), failed=True)
         if not items:
             return ToolResult(output=f"{entry.handle} 里没有可筛的分子。", failed=True)
-
-        from rdkit import Chem, rdBase
-
-        catalogs = []
-        if want_pains is not False:
-            catalogs.append(("PAINS", _filter_catalog(["PAINS_A", "PAINS_B", "PAINS_C"])))
-        if want_brenk is not False:
-            catalogs.append(("Brenk", _filter_catalog(["BRENK"])))
 
         params = {
             "source": str(entry.handle),
@@ -2883,50 +3029,15 @@ class CurateLigandsTool(Tool):
                               "kept": counts.get("kept", 0)},
                     )
 
-        records: list[dict[str, Any]] = []
-        dropped: dict[str, int] = {}
-        examples: list[dict[str, Any]] = []
-        seen: dict[str, str] = {}
-
-        with rdBase.BlockLogs():
-            for item in items:
-                mol = Chem.MolFromSmiles(item.cleaned.smiles)
-                if mol is None:
-                    dropped["无法解析"] = dropped.get("无法解析", 0) + 1
-                    examples.append({"id": item.id, "smiles": item.cleaned.smiles,
-                                     "flags": ["无法解析"]})
-                    continue
-                flags: list[str] = []
-                for label, catalog in catalogs:
-                    matches = catalog.GetMatches(mol)
-                    for match in matches:
-                        flags.append(f"{label}:{match.GetDescription()}")
-                properties = _properties(mol)
-                flags.extend(_window_hits(properties, windows))
-                if dedupe != "none":
-                    key = _dedupe_key(mol, item.cleaned.smiles, dedupe)
-                    first = seen.get(key)
-                    if first is not None:
-                        flags.append(f"重复:{first}")
-                    else:
-                        seen[key] = item.id
-                if flags:
-                    rule = flags[0].split(":", 1)[0].split(">", 1)[0].split("<", 1)[0]
-                    dropped[rule] = dropped.get(rule, 0) + 1
-                    examples.append({"id": item.id, "smiles": item.cleaned.smiles, "flags": flags})
-                    if mode == "drop":
-                        continue
-                records.append(
-                    {
-                        "id": item.id,
-                        "name": item.name,
-                        "smiles": item.cleaned.smiles,
-                        "input_smiles": item.cleaned.input_smiles,
-                        "heavy_atoms": item.cleaned.heavy_atoms,
-                        "source_index": item.source_index,
-                        "flags": flags,
-                    }
-                )
+        records, dropped, examples = await asyncio.to_thread(
+            _curate_records,
+            items,
+            pains=want_pains is not False,
+            brenk=want_brenk is not False,
+            windows=windows,
+            dedupe=dedupe,
+            mode=mode,
+        )
 
         if not records:
             detail = "、".join(f"{name} {count} 条" for name, count in dropped.items() if count)
@@ -3420,6 +3531,44 @@ def align_to_reference(
     return mol, rmsd, ""
 
 
+def _align_items(
+    rows: Sequence[PrepItem],
+    reference: Any,
+    *,
+    min_atoms: int,
+    cutoff: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[float]]:
+    aligned: list[dict[str, Any]] = []
+    dropped: list[dict[str, str]] = []
+    rmsds: list[float] = []
+    for item in rows:
+        mol, reason = embed_smiles(item.cleaned.smiles)
+        if mol is None:
+            dropped.append({"id": item.id, "reason": reason})
+            continue
+        if reference is None:
+            reference = mol
+            aligned.append({"id": item.id, "name": item.name, "mol": mol, "rmsd": 0.0,
+                            "smiles": item.cleaned.smiles,
+                            "input_smiles": item.cleaned.input_smiles,
+                            "heavy_atoms": item.cleaned.heavy_atoms,
+                            "source_index": item.source_index})
+            continue
+        mol, rmsd, why = align_to_reference(
+            reference, mol, min_atoms=min_atoms, max_rmsd=float(cutoff)
+        )
+        if why:
+            dropped.append({"id": item.id, "reason": why})
+            continue
+        rmsds.append(rmsd)
+        aligned.append({"id": item.id, "name": item.name, "mol": mol, "rmsd": rmsd,
+                        "smiles": item.cleaned.smiles,
+                        "input_smiles": item.cleaned.input_smiles,
+                        "heavy_atoms": item.cleaned.heavy_atoms,
+                        "source_index": item.source_index})
+    return aligned, dropped, rmsds
+
+
 def _render_aligned(
     *, handle: str, kept: int, dropped: Sequence[dict[str, str]], mean_rmsd: float | None,
     target: Path,
@@ -3502,7 +3651,7 @@ class AlignLigandsTool(Tool):
         except ToolError as error:
             return error.as_result()
         try:
-            rows = _source_cleaned(entry)[0]
+            rows = (await asyncio.to_thread(_source_cleaned, entry))[0]
         except LigandError as error:
             return ToolResult(output=str(error), failed=True)
         if len(rows) < 2:
@@ -3514,45 +3663,22 @@ class AlignLigandsTool(Tool):
             try:
                 reference_entry = ledger.get(raw_reference)
                 expect_handle(reference_entry, LigandSetHandle, "reference")
-                reference_rows = _source_cleaned(reference_entry)[0]
+                reference_rows = (await asyncio.to_thread(_source_cleaned, reference_entry))[0]
             except Exception as error:
                 return ToolResult(output=str(error), failed=True)
             if not reference_rows:
                 return ToolResult(output="参考配体集里没有分子。", failed=True)
-            reference_mol, reason = embed_smiles(reference_rows[0].cleaned.smiles)
+            reference_mol, reason = await asyncio.to_thread(
+                embed_smiles, reference_rows[0].cleaned.smiles
+            )
             if reference_mol is None:
                 return ToolResult(output=f"参考分子生成 3D 失败：{reason}", failed=True)
 
         from rdkit import Chem
 
-        aligned: list[dict[str, Any]] = []
-        dropped: list[dict[str, str]] = []
-        rmsds: list[float] = []
-        for item in rows:
-            mol, reason = embed_smiles(item.cleaned.smiles)
-            if mol is None:
-                dropped.append({"id": item.id, "reason": reason})
-                continue
-            if reference_mol is None:
-                reference_mol = mol
-                aligned.append({"id": item.id, "name": item.name, "mol": mol, "rmsd": 0.0,
-                                "smiles": item.cleaned.smiles,
-                                "input_smiles": item.cleaned.input_smiles,
-                                "heavy_atoms": item.cleaned.heavy_atoms,
-                                "source_index": item.source_index})
-                continue
-            mol, rmsd, why = align_to_reference(
-                reference_mol, mol, min_atoms=min_atoms, max_rmsd=float(cutoff)
-            )
-            if why:
-                dropped.append({"id": item.id, "reason": why})
-                continue
-            rmsds.append(rmsd)
-            aligned.append({"id": item.id, "name": item.name, "mol": mol, "rmsd": rmsd,
-                            "smiles": item.cleaned.smiles,
-                            "input_smiles": item.cleaned.input_smiles,
-                            "heavy_atoms": item.cleaned.heavy_atoms,
-                            "source_index": item.source_index})
+        aligned, dropped, rmsds = await asyncio.to_thread(
+            _align_items, rows, reference_mol, min_atoms=min_atoms, cutoff=float(cutoff)
+        )
         if len(aligned) < 2:
             return ToolResult(
                 output=(

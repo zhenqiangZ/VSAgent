@@ -41,6 +41,9 @@
 - 用户要多少就覆盖多少，`limit` 只是上限；大库用 `offset` 分批，报清起点、数量与剩余。
 - 按 `TaskSpec.screening_plan` 的来源与目的构建库；来源与策略不一致时说明，不自行改回旧策略。
 - `seed` 默认即可；单条失败不中断，逐条列原因；整批全失败不登记。
+- 重原子超过 200 的分子默认记为 `deferred`，不占本次成功数；用户坚持要跑再给 `include_oversized=true`，并说明整批（包括已成功的普通分子）会按另一组参数重算，以及每个分子的超时预算。
+- 每个分子在主进程之外的计算进程里跑；超时会被终止并记 `timeout`，其余分子继续。同一参数重跑会从已完成的分子接着做，不要手工清理工作目录。
+- 大批量按 `limit` 与 `offset` 分批，交付时报清 `prepared`、`deferred`、`timeout`、失败数与下一批起点。
 - `curate` 是独立动作：小批明确分子直接 prepare；要筛库、去 PAINS、按性质过滤才先 curate。用户没说删还是标注时，`drop` 会真删，交付时说明删留数与命中规则。
 - 外部 PDB 目录直接用 `ingest_ligand_directory`，不要手工调用 obabel 或写转换脚本；分批结束报清准备数、直转数、失败数与下一批 `offset`。
 - `build_reference_set` 只给 `screen(rank)` 用；少于 10 条标 `too_small`。

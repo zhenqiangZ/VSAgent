@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import functools
 import json
 import math
 import os
 import statistics
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,15 +39,15 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from ..compute import device as compute_device
+from ..compute import lease as compute_lease
+from ..compute import manager as compute_manager
 from ..tools import (
     DependencyError,
     Tool,
     ToolError,
     ToolResult,
     ToolSpec,
-    decode_output,
-    release_pipes,
-    terminate_tree,
 )
 from . import computation_quality, products
 from .docking import read_box
@@ -64,6 +66,8 @@ INSTALL_HINT = (
     "  uv pip install --python models/DTA/.venv/bin/python -r models/DTA/requirements.txt\n"
     "torch 必须是 2.2.x：dgl 2.1.0 的 graphbolt 库按 torch 次版本号命名，"
     "装 2.3 会报 libgraphbolt_pytorch_2.3.0.so 找不到。\n"
+    "GPU：Blackwell（sm_120）需要 torch 2.7 以上 + cu128，而 DGL 2.1 的 graphbolt "
+    "与 torch 2.7 不兼容；换 GPU 环境前先用 tools/check_gpu.py 确认。\n"
     f"装好后默认就用仓根的 models/DTA 与它里面的 .venv；放在别处时用 {PYTHON_ENV} "
     f"指向解释器、{ROOT_ENV} 指向 DTA 目录。"
 )
@@ -179,6 +183,44 @@ def dta_readiness() -> tuple[bool, str]:
     return True, f"{root}（{python}，权重 {weights}）"
 
 
+@functools.lru_cache(maxsize=4)
+def cuda_probe(python: str) -> tuple[bool, str]:
+    """问 DTA 解释器自己的 torch 能不能用 CUDA。
+
+    主仓不能加载 torch；这层子进程是唯一能知道 DTA 环境的办法。
+    """
+    code = (
+        "import json, torch;"
+        "print(json.dumps({'version': torch.__version__,"
+        " 'cuda': torch.version.cuda,"
+        " 'available': bool(torch.cuda.is_available()),"
+        " 'count': torch.cuda.device_count() if torch.cuda.is_available() else 0}))"
+    )
+    try:
+        completed = subprocess.run(
+            [python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, f"{type(error).__name__}: {error}"
+    if completed.returncode != 0:
+        tail = "\n".join((completed.stderr or completed.stdout).splitlines()[-5:])
+        return False, tail
+    try:
+        payload = json.loads((completed.stdout or "").strip().splitlines()[-1])
+    except (IndexError, json.JSONDecodeError) as error:
+        return False, f"读不出 torch 探测结果：{error}"
+    available = bool(payload.get("available"))
+    detail = (
+        f"torch {payload.get('version')} / CUDA {payload.get('cuda') or '—'}"
+        f" / device_count {payload.get('count', 0)}"
+    )
+    return available, detail
+
+
 def scorings_dir() -> Path:
     """打分产物的根。测试替换它，避免写用户家目录。"""
     return Path.home() / ".vsagent" / "affinity"
@@ -199,49 +241,18 @@ class BatchRun:
 
 
 async def run_batch(argv: Sequence[str], *, cwd: Path, timeout: float,
-                    log_path: Path) -> BatchRun:
+                    log_path: Path, env: dict[str, str] | None = None) -> BatchRun:
     """跑一次 virtual_screen.py。超时/取消都终止整棵进程树。"""
-    extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-        cwd=str(cwd),
-        **extra,
+    outcome = await compute_manager.run_command(
+        argv, cwd=cwd, timeout=timeout, log_path=log_path, env=env
     )
-    collect = asyncio.ensure_future(process.communicate())
-    timed_out = False
-    try:
-        raw, _ = await asyncio.wait_for(asyncio.shield(collect), timeout)
-    except asyncio.TimeoutError:
-        timed_out = True
-        terminate_tree(process)
-        raw, _ = await collect
-    except asyncio.CancelledError:
-        terminate_tree(process)
-        await collect
-        raise
-    finally:
-        release_pipes(process)
-
-    output = decode_output(raw or b"")
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        products.write_text_atomic(log_path, _truncate_log(output))
-    except OSError:
-        # 日志写不下不该把已经跑完的整批丢掉；manifest 里还有计数与失败摘要。
-        pass
-    code = process.returncode if process.returncode is not None else -1
-    return BatchRun(argv=tuple(argv), returncode=code, output=output,
-                    timed_out=timed_out, log_path=log_path)
-
-
-def _truncate_log(text: str) -> str:
-    """日志只留尾部：模型加载的进度条会把前面冲掉。"""
-    lines = text.splitlines()
-    if len(lines) <= 400:
-        return text
-    return "\n".join(["…（日志前部已截断）", *lines[-400:]]) + "\n"
+    return BatchRun(
+        argv=outcome.argv,
+        returncode=outcome.returncode,
+        output=outcome.output,
+        timed_out=outcome.timed_out,
+        log_path=outcome.log_path,
+    )
 
 
 def _log_excerpt(text: str, limit: int = LOG_EXCERPT_LINES) -> str:
@@ -261,6 +272,7 @@ class ScoreParams:
     limit: int = DEFAULT_LIMIT
     timeout: float = DEFAULT_TIMEOUT
     device: str = "auto"
+    gpu_id: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -312,6 +324,7 @@ def _params(arguments: dict[str, Any]) -> ScoreParams:
         timeout=_number_argument(arguments, "timeout", DEFAULT_TIMEOUT,
                                  MIN_TIMEOUT, MAX_TIMEOUT),
         device=device,
+        gpu_id=_int_argument(arguments, "gpu_id", 0, 0, 15),
     )
 
 
@@ -688,6 +701,10 @@ class ScoreAffinityTool(Tool):
                     "enum": ["auto", "cpu", "cuda"],
                     "description": "推理设备，默认 auto（有 GPU 用 GPU，否则 CPU）",
                 },
+                "gpu_id": {
+                    "type": "integer",
+                    "description": "cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务",
+                },
                 "model": {
                     "type": "string",
                     "description": (
@@ -756,6 +773,31 @@ class ScoreAffinityTool(Tool):
         except Exception as error:          # LedgerError / OSError
             return ToolResult(output=str(error), failed=True)
 
+        device_note = ""
+        try:
+            resolved_device = compute_device.resolve_device(
+                params.device, params.gpu_id
+            )
+        except compute_device.DeviceError as error:
+            return ToolResult(output=str(error), failed=True)
+        if resolved_device == "cuda":
+            ready, detail = cuda_probe(python)
+            if not ready:
+                if params.device == "cuda":
+                    return ToolResult(
+                        output=(
+                            f"DTA 解释器的 torch 不能用 CUDA（{detail}）。"
+                            "显式指定 cuda 时不退回 CPU；换一个带 CUDA 的 DTA 环境，"
+                            "或把 device 改成 auto / cpu。"
+                        ),
+                        failed=True,
+                    )
+                resolved_device = "cpu"
+                device_note = (
+                    f"nvidia-smi 看得到 GPU，但 DTA 的 torch 不能用 CUDA（{detail}），"
+                    "本次按 CPU 跑。\n"
+                )
+
         model_meta = dict(model_entry.meta or {})
         train_receptor = str(
             (model_meta.get("receptor") or {}).get("fingerprint") or ""
@@ -812,8 +854,8 @@ class ScoreAffinityTool(Tool):
             "model_fingerprint": str(model_entry.fingerprint or "") if model_entry else "",
             "pocket": {"center": [round(value, 3) for value in center],
                        "radius": params.pocket_radius},
-            "engine": {"name": "vcrossformer", "device": params.device},
-            **params.as_dict(),
+            "engine": {"name": "vcrossformer", "device": resolved_device},
+            **{**params.as_dict(), "device": resolved_device},
         }
         stem = products.safe_stem(
             f"{Path(receptor_entry.path).name}-{Path(ligand_entry.path).name}-affinity")
@@ -869,17 +911,34 @@ class ScoreAffinityTool(Tool):
             "--tasks", str(tasks_path),
             "--output", str(target / SCORES_FILE),
             "--aff_unit", params.aff_unit,
-            "--device", params.device,
+            "--device", resolved_device,
         ]
         log_path = target / LOG_DIR / RUN_LOG
+        gpu_lease: compute_lease.GpuLease | None = None
         try:
-            run = await run_batch(argv, cwd=root, timeout=params.timeout, log_path=log_path)
+            if resolved_device == "cuda":
+                try:
+                    gpu_lease = await compute_lease.acquire(
+                        params.gpu_id, purpose="affinity_score"
+                    )
+                except compute_lease.LeaseError as error:
+                    return ToolResult(output=str(error), failed=True)
+            run = await run_batch(
+                argv,
+                cwd=root,
+                timeout=params.timeout,
+                log_path=log_path,
+                env=gpu_lease.env if gpu_lease is not None else None,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as error:
             return ToolResult(
                 output=(f"起打分进程失败（{type(error).__name__}：{error}）。{INSTALL_HINT}"),
                 failed=True)
+        finally:
+            if gpu_lease is not None:
+                gpu_lease.release()
 
         if run.timed_out:
             return ToolResult(
@@ -1008,8 +1067,14 @@ class ScoreAffinityTool(Tool):
             "kind": "affinity",
             "stage": "affinity",
             "tool": "score_affinity",
-            "engine": {"name": "vcrossformer", "device": params.device,
-                       "python": python, "root": str(root)},
+            "engine": {
+                "name": "vcrossformer",
+                "device": resolved_device,
+                "requested_device": params.device,
+                "gpu_id": params.gpu_id if resolved_device == "cuda" else None,
+                "python": python,
+                "root": str(root),
+            },
             "receptor": {
                 "handle": str(receptor_entry.handle),
                 "fingerprint": str(receptor_entry.fingerprint or ""),
@@ -1027,7 +1092,12 @@ class ScoreAffinityTool(Tool):
                 "radius": params.pocket_radius,
                 "residues": _pocket_residues(run.output),
             },
-            "params": params.as_dict(),
+            "params": {
+                **params.as_dict(),
+                "device": resolved_device,
+                "requested_device": params.device,
+                "gpu_id": params.gpu_id if resolved_device == "cuda" else None,
+            },
             "params_fingerprint": fingerprint_parts(cache_params, length=16),
             "model": (
                 {"handle": str(model_entry.handle),
@@ -1071,6 +1141,9 @@ class ScoreAffinityTool(Tool):
 
         rendered = _render_scored(handle=handle, reused=False, target=target,
                                   manifest=manifest)
+        if device_note:
+            head, _, tail = rendered.partition("\n")
+            rendered = f"{head}\n{device_note}{tail}"
         if not results:
             return ToolResult(
                 output=rendered + f"\n日志：{run.log_path}", failed=True,
@@ -1081,15 +1154,15 @@ class ScoreAffinityTool(Tool):
 
 
 def _pocket_residues(output: str) -> int:
-    """从脚本的 `口袋：… 截出 N 个残基` 行取残基数；取不到就是 0。"""
+    """从脚本的口袋行取残基数；取不到就是 0。"""
     for line in output.splitlines():
-        if "截出" not in line or "残基" not in line:
+        if "口袋：" not in line or "残基" not in line:
             continue
         parts = line.replace("（", " ").replace("）", " ").split()
         for index, part in enumerate(parts):
-            if part == "截出" and index + 1 < len(parts):
+            if part == "个残基" and index > 0:
                 try:
-                    return int(parts[index + 1])
+                    return int(parts[index - 1])
                 except ValueError:
                     return 0
     return 0

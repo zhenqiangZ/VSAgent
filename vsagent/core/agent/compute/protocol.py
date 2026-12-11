@@ -141,6 +141,14 @@ def read_records(work_dir: Path) -> list[dict[str, Any]]:
     return records
 
 
+def write_records(work_dir: Path, records: Sequence[dict[str, Any]]) -> None:
+    text = "".join(
+        json.dumps(record, ensure_ascii=False, sort_keys=False) + "\n"
+        for record in records
+    )
+    atomic.write_text(Path(work_dir) / RECORDS_FILE, text, newline="\n")
+
+
 def record_key(record: dict[str, Any]) -> tuple[int, str]:
     return (_as_int(record.get("index")), str(record.get("id") or ""))
 
@@ -177,6 +185,7 @@ def write_progress(
     *,
     current: dict[str, Any] | None,
     effective_seed: int,
+    extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     total = len(job.get("items") or [])
     counts = counts_from_records(records, total)
@@ -190,6 +199,8 @@ def write_progress(
         "current": current,
         "updated_at": time.time(),
     }
+    if extra:
+        payload.update(extra)
     write_json(Path(work_dir) / PROGRESS_FILE, payload)
     return payload
 

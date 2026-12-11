@@ -27,6 +27,7 @@ class WorkerState:
         else:
             self.effective_seed = raw_seed
         self._current: dict[str, Any] | None = None
+        self._current_global: int | None = None
         self._write_progress(None)
 
     def path(self, *parts: str) -> Path:
@@ -39,6 +40,9 @@ class WorkerState:
         return self.key(index, item) in self.done
 
     def set_current(self, index: int, item: dict[str, Any]) -> None:
+        self._current_global = (
+            int(item["global_index"]) if item.get("global_index") is not None else None
+        )
         self._current = {
             "id": str(item.get("id") or ""),
             "index": int(index),
@@ -50,12 +54,15 @@ class WorkerState:
 
     def record(self, record: dict[str, Any]) -> None:
         record.setdefault("index", int(record.get("index") or 0))
+        if self._current_global is not None:
+            record.setdefault("global_index", self._current_global)
         protocol.append_record(self.work_dir, record)
         self.records.append(record)
         status = str(record.get("status") or "")
         if status in protocol.TERMINAL_STATUSES:
             self.done[protocol.record_key(record)] = record
         self._current = None
+        self._current_global = None
         self._write_progress(None)
         self.emit(
             {

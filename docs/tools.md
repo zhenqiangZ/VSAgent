@@ -774,6 +774,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `seed` | integer | 否 | ETKDGv3 的随机种子，默认 42；0 表示随机。换 seed 会生成另一组构象 |
 | `confirm` | boolean | 否 | true 才真正写盘与登记；默认 false 只预演 |
 | `include_oversized` | boolean | 否 | 是否处理重原子超过 200 的超大分子。默认 false，先处理其余分子；传 true 会把整批重新算一遍，包括已经成功的普通分子 |
+| `jobs` | integer | 否 | 并行的工作进程数，默认 4；不得超过 VSA_COMPUTE_CPU_BUDGET（默认 8） |
 
 #### curate_ligands
 
@@ -919,6 +920,11 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `epochs` | integer | 否 | 训练轮数，默认 20；600 个化合物约 20 轮收敛 |
 | `lr` | number | 否 | 学习率，默认 1e-05；再大一点就会把预训练权重冲掉 |
 | `seed` | integer | 否 | 训练种子，默认 444 |
+| `split` | string | 否 | 可选值：`scaffold` / `random`。训练/验证切分方式，默认 scaffold（骨架互斥，指标更可信）；random 只用于与旧实验对齐 |
+| `batch` | integer | 否 | 训练批大小，默认 32 |
+| `conformer_jobs` | integer | 否 | 生成构象时并行的工作进程数，默认 4；不得超过 VSA_COMPUTE_CPU_BUDGET（默认 8） |
+| `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。训练设备，默认 auto（DTA 的 torch 能用 CUDA 就用，否则 CPU）；显式 cuda 不可用时直接失败 |
+| `gpu_id` | integer | 否 | cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务 |
 | `confirm` | boolean | 否 | false（默认）只预演并报告将训练多少条；true 才真跑 |
 
 ### 2.19 `affinity` 亲和力预测（1 个）
@@ -942,6 +948,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `limit` | integer | 否 | 本次最多打多少个配体，默认 50，上限 500 |
 | `timeout` | number | 否 | 整批超时秒数，默认 900，范围 60–7200 |
 | `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。推理设备，默认 auto（有 GPU 用 GPU，否则 CPU） |
+| `gpu_id` | integer | 否 | cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务 |
 | `model` | string | 是 | 必填：fit_affinity 产出的模型 artifact（kind=model）。用它自己的权重与口袋打分。先微调再推理，零样本不进入流程 |
 
 ### 2.20 `analysis` 结果分析（9 个）

@@ -36,7 +36,6 @@ import csv
 import hashlib
 import json
 import shutil
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -49,18 +48,12 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from ..compute import device as compute_device
+from ..compute import lease as compute_lease
+from ..compute import limits as compute_limits
 from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
-from ..tools import (
-    FailureKind,
-    Tool,
-    ToolError,
-    ToolResult,
-    ToolSpec,
-    decode_output,
-    release_pipes,
-    terminate_tree,
-)
+from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
 from . import affinity, ligand, pdbtext, products
 from .docking import read_box
 
@@ -74,12 +67,55 @@ MIN_COMPOUNDS = 40
 DEFAULT_EPOCHS = 20
 DEFAULT_LR = 1e-5
 DEFAULT_BATCH = 32
+DEFAULT_SPLIT = "scaffold"
+DEFAULT_CONFORMER_JOBS = 4
+MAX_CONFORMER_JOBS = 64
 TRAIN_TIMEOUT = 5400.0
 VAL_FRACTION = 0.2
+
 
 def work_root() -> Path:
     """一次微调的全部产物。与 `score_affinity` 的产物同处一个家目录。"""
     return Path.home() / ".vsagent" / "finetune"
+
+
+def conformer_cache_dir(items: Sequence[dict[str, Any]]) -> Path:
+    """同一组配体与种子共用一份构象，不随训练设备/超参重算。
+
+    旧布局把构象放在各次微调的工作目录里；这里按内容找一份已有的，找不到
+    才建新目录。构象只由结构决定，与切分方式和设备无关。
+    """
+    canonical = [
+        {"id": str(item.get("id") or ""), "smiles": str(item.get("smiles") or "")}
+        for item in sorted(items, key=lambda row: str(row.get("id") or ""))
+    ]
+    key = fingerprint_parts(
+        {"seed": CONFORMER_SEED, "stage": "fit_affinity", "items": canonical},
+        length=16,
+    )
+    target = work_root() / "conformers" / key
+    if (target / "result.json").is_file():
+        return target
+    for job_path in sorted(work_root().glob("*/conformers/job.json")):
+        try:
+            job = json.loads(job_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        params = job.get("params") or {}
+        if params.get("stage") != "fit_affinity":
+            continue
+        if int(params.get("seed") or 0) != CONFORMER_SEED:
+            continue
+        existing = [
+            {
+                "id": str(item.get("id") or ""),
+                "smiles": str(item.get("smiles") or ""),
+            }
+            for item in job.get("items") or []
+        ]
+        if sorted(existing, key=lambda row: row["id"]) == canonical:
+            return job_path.parent
+    return target
 
 
 # ---------------------------------------------------------------------------
@@ -293,6 +329,7 @@ def dedupe_actives(records: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
 class SplitInfo:
     scaffolds: int
     degraded: bool
+    method: str = "scaffold"
 
 
 DEGRADED_NOTE = (
@@ -345,6 +382,48 @@ def scaffold_split(
             SplitInfo(scaffolds=info.scaffolds, degraded=True),
         )
     return train, val, info
+
+
+def count_scaffolds(records: Sequence[dict[str, Any]]) -> int:
+    from rdkit import Chem
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    keys: set[str] = set()
+    for record in records:
+        mol = Chem.MolFromSmiles(str(record["smiles"]))
+        if mol is None:
+            keys.add("（无环）")
+            continue
+        try:
+            key = MurckoScaffold.MurckoScaffoldSmiles(
+                mol=mol, includeChirality=False
+            )
+        except Exception:
+            key = ""
+        keys.add(key or "（无环）")
+    return len(keys)
+
+
+def random_split(
+    records: Sequence[dict[str, Any]], *, fraction: float = VAL_FRACTION, seed: int = 42
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], SplitInfo]:
+    """按分子随机切；只用于用户明确要求与旧实验对齐的场景。"""
+    import random
+
+    ordered = sorted(records, key=lambda item: str(item["id"]))
+    random.Random(seed).shuffle(ordered)
+    if len(ordered) < 2:
+        return ordered, [], SplitInfo(
+            scaffolds=count_scaffolds(ordered), degraded=True, method="random"
+        )
+    cut = min(max(1, int(len(ordered) * (1 - fraction))), len(ordered) - 1)
+    return (
+        ordered[:cut],
+        ordered[cut:],
+        SplitInfo(
+            scaffolds=count_scaffolds(ordered), degraded=False, method="random"
+        ),
+    )
 
 
 def write_index(path: Path, records: Sequence[dict[str, Any]]) -> None:
@@ -404,6 +483,37 @@ class FitAffinityTool(Tool):
                     "description": f"学习率，默认 {DEFAULT_LR:g}；再大一点就会把预训练权重冲掉",
                 },
                 "seed": {"type": "integer", "description": "训练种子，默认 444"},
+                "split": {
+                    "type": "string",
+                    "enum": ["scaffold", "random"],
+                    "description": (
+                        "训练/验证切分方式，默认 scaffold（骨架互斥，指标更可信）；"
+                        "random 只用于与旧实验对齐"
+                    ),
+                },
+                "batch": {
+                    "type": "integer",
+                    "description": f"训练批大小，默认 {DEFAULT_BATCH}",
+                },
+                "conformer_jobs": {
+                    "type": "integer",
+                    "description": (
+                        f"生成构象时并行的工作进程数，默认 {DEFAULT_CONFORMER_JOBS}；"
+                        "不得超过 VSA_COMPUTE_CPU_BUDGET（默认 8）"
+                    ),
+                },
+                "device": {
+                    "type": "string",
+                    "enum": ["auto", "cpu", "cuda"],
+                    "description": (
+                        "训练设备，默认 auto（DTA 的 torch 能用 CUDA 就用，否则 CPU）；"
+                        "显式 cuda 不可用时直接失败"
+                    ),
+                },
+                "gpu_id": {
+                    "type": "integer",
+                    "description": "cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务",
+                },
                 "confirm": {
                     "type": "boolean",
                     "description": "false（默认）只预演并报告将训练多少条；true 才真跑",
@@ -438,16 +548,50 @@ class FitAffinityTool(Tool):
         mode = str(arguments.get("mode") or "full").strip().lower()
         if mode not in ("full", "head"):
             return ToolResult(output=f"mode 只能是 full / head，收到 {mode!r}", failed=True)
+        conformer_jobs = arguments.get("conformer_jobs")
+        if conformer_jobs is None:
+            try:
+                conformer_jobs = min(
+                    DEFAULT_CONFORMER_JOBS, compute_limits.cpu_budget()
+                )
+            except ValueError as error:
+                return ToolResult(output=str(error), failed=True)
         try:
             epochs = int(arguments.get("epochs") or DEFAULT_EPOCHS)
             lr = float(arguments.get("lr") or DEFAULT_LR)
             seed = int(arguments.get("seed") or 444)
+            conformer_jobs = int(conformer_jobs)
+            gpu_id = int(arguments.get("gpu_id") or 0)
+            batch = int(arguments.get("batch") or DEFAULT_BATCH)
         except (TypeError, ValueError) as error:
             return ToolResult(output=f"参数不是数字：{error}", failed=True)
+        device = str(arguments.get("device") or "auto").strip().lower()
+        if device not in ("auto", "cpu", "cuda"):
+            return ToolResult(
+                output=f"device 只能是 auto / cpu / cuda，收到 {device!r}", failed=True
+            )
+        if not 0 <= gpu_id <= 15:
+            return ToolResult(output=f"gpu_id 要在 0 到 15 之间（现在是 {gpu_id}）", failed=True)
+        split_name = str(arguments.get("split") or DEFAULT_SPLIT).strip().lower()
+        if split_name not in ("scaffold", "random"):
+            return ToolResult(
+                output=f"split 只能是 scaffold / random，收到 {split_name!r}",
+                failed=True,
+            )
+        if not 1 <= batch <= 512:
+            return ToolResult(output=f"batch 要在 1 到 512 之间（现在是 {batch}）", failed=True)
         if not 1 <= epochs <= 200:
             return ToolResult(output=f"epochs 要在 1–200 之间（现在是 {epochs}）", failed=True)
         if not 1e-6 <= lr <= 1e-2:
             return ToolResult(output=f"lr 要在 1e-6 到 1e-2 之间（现在是 {lr}）", failed=True)
+        if not 1 <= conformer_jobs <= MAX_CONFORMER_JOBS:
+            return ToolResult(
+                output=(
+                    f"conformer_jobs 要在 1 到 {MAX_CONFORMER_JOBS} 之间"
+                    f"（现在是 {conformer_jobs}）"
+                ),
+                failed=True,
+            )
         confirm = bool(arguments.get("confirm"))
 
         try:
@@ -482,7 +626,10 @@ class FitAffinityTool(Tool):
             )
 
         try:
-            train, val, split = scaffold_split(actives, seed=seed)
+            if split_name == "random":
+                train, val, split = random_split(actives, seed=seed)
+            else:
+                train, val, split = scaffold_split(actives, seed=seed)
         except ImportError as error:
             return ToolResult(
                 output=f"切分骨架需要化学库（{error}）。pip install -r requirements-chem.txt",
@@ -492,20 +639,25 @@ class FitAffinityTool(Tool):
 
         if not confirm:
             values = [item["pchembl"] for item in actives]
+            split_label = (
+                "随机切分" if split.method == "random" else "按骨架切开"
+            )
             notes = [
                 f"预演：{ligands.handle} 原始 {len(raw_actives)} 条，去重后 "
                 f"{len(actives)} 个化合物"
                 f"（pK {min(values):.2f}–{max(values):.2f}，中位 "
                 f"{sorted(values)[len(values) // 2]:.2f}），"
                 f"{split.scaffolds} 个 Murcko 骨架，受体 {receptor.handle}。",
-                f"按骨架切开：{len(train)} 训练 / {len(val)} 验证"
+                f"{split_label}：{len(train)} 训练 / {len(val)} 验证"
                 "（构象生成后可能再少几条）。",
             ]
             if split.degraded:
                 notes.append(DEGRADED_NOTE)
+            if split.method == "random":
+                notes.append("随机切分会让同一骨架落在两侧，验证指标会虚高；只用于与旧实验对齐。")
             notes.append(
-                f"模式 {mode}、{epochs} 轮、lr {lr:g}、种子 {seed}；"
-                "CPU 上预计 5–10 分钟。"
+                f"模式 {mode}、{epochs} 轮、lr {lr:g}、batch {batch}、种子 {seed}；"
+                f"构象并行 {conformer_jobs} 个进程，CPU 上预计 5–10 分钟。"
             )
             notes.append("确认无误后用同一个调用加 confirm=true 真跑。")
             return ToolResult(output="\n".join(notes))
@@ -525,6 +677,11 @@ class FitAffinityTool(Tool):
             epochs=epochs,
             lr=lr,
             seed=seed,
+            conformer_jobs=conformer_jobs,
+            device=device,
+            gpu_id=gpu_id,
+            split_name=split_name,
+            batch=batch,
         )
 
     async def _fit(
@@ -544,6 +701,11 @@ class FitAffinityTool(Tool):
         epochs: int,
         lr: float,
         seed: int,
+        conformer_jobs: int,
+        device: str,
+        gpu_id: int,
+        split_name: str,
+        batch: int,
     ) -> ToolResult:
         try:
             ligand.require_chem()
@@ -559,18 +721,47 @@ class FitAffinityTool(Tool):
                 failure_kind=FailureKind.DEPENDENCY,
             )
 
-        fingerprint = fingerprint_parts(
-            {
-                "receptor": str(receptor.fingerprint or ""),
-                "ligands": str(ligands.fingerprint or ""),
-                "mode": mode,
-                "epochs": epochs,
-                "lr": lr,
-                "seed": seed,
-                "pocket_radius": POCKET_RADIUS,
-            },
-            length=16,
-        )
+        device_note = ""
+        try:
+            resolved_device = compute_device.resolve_device(device, gpu_id)
+        except compute_device.DeviceError as error:
+            return ToolResult(output=str(error), failed=True)
+        if resolved_device == "cuda":
+            ready, detail = await asyncio.to_thread(affinity.cuda_probe, python)
+            if not ready:
+                if device == "cuda":
+                    return ToolResult(
+                        output=(
+                            f"DTA 解释器的 torch 不能用 CUDA（{detail}）。"
+                            "显式指定 cuda 时不退回 CPU；换一个带 CUDA 的 DTA 环境，"
+                            "或把 device 改成 auto / cpu。"
+                        ),
+                        failed=True,
+                        failure_kind=FailureKind.DEPENDENCY,
+                    )
+                resolved_device = "cpu"
+                device_note = (
+                    f"nvidia-smi 看得到 GPU，但 DTA 的 torch 不能用 CUDA（{detail}），"
+                    "本次在 CPU 上训练。\n"
+                )
+
+        fingerprint_inputs: dict[str, Any] = {
+            "receptor": str(receptor.fingerprint or ""),
+            "ligands": str(ligands.fingerprint or ""),
+            "mode": mode,
+            "epochs": epochs,
+            "lr": lr,
+            "seed": seed,
+            "pocket_radius": POCKET_RADIUS,
+        }
+        if resolved_device != "cpu":
+            # CPU 训练沿用旧指纹，已有模型还能复用；GPU 是另一条科学条件。
+            fingerprint_inputs["device"] = resolved_device
+        if split_name != DEFAULT_SPLIT:
+            fingerprint_inputs["split"] = split_name
+        if batch != DEFAULT_BATCH:
+            fingerprint_inputs["batch"] = batch
+        fingerprint = fingerprint_parts(fingerprint_inputs, length=16)
         existing = [
             item
             for item in ledger.find(
@@ -607,10 +798,11 @@ class FitAffinityTool(Tool):
             {"id": str(item["id"]), "smiles": str(item["smiles"])}
             for item in train + val
         ]
+        conformer_work = conformer_cache_dir(conformer_items)
         try:
             conformers = await compute_manager.run(
                 "conformers",
-                work / "conformers",
+                conformer_work,
                 {"seed": CONFORMER_SEED, "stage": "fit_affinity"},
                 conformer_items,
                 policy={
@@ -618,6 +810,7 @@ class FitAffinityTool(Tool):
                     "include_oversized": True,
                 },
                 seed=CONFORMER_SEED,
+                jobs=min(conformer_jobs, len(conformer_items)),
             )
         except compute_manager.ComputeError as error:
             return ToolResult(
@@ -666,10 +859,10 @@ class FitAffinityTool(Tool):
             "smiles": {item["id"]: item["smiles"] for item in usable},
             "epochs": epochs,
             "lr": lr,
-            "batch": DEFAULT_BATCH,
+            "batch": batch,
             "seed": seed,
             "head_only": mode == "head",
-            "device": "cpu",
+            "device": resolved_device,
         }
         spec_path = work / "spec.json"
         products.write_json_atomic(spec_path, spec)
@@ -685,46 +878,46 @@ class FitAffinityTool(Tool):
         # 线程里的进程收不到信号，界面显示已中断而训练还在占 CPU、还在写同一
         # 份输出目录；超时上限是 90 分钟，这段时间足够把后面的重跑搅乱。
         script = Path(__file__).with_name("fit_train.py")
-        extra: dict[str, Any] = (
-            {} if sys.platform == "win32" else {"start_new_session": True}
-        )
+        gpu_lease: compute_lease.GpuLease | None = None
+        if resolved_device == "cuda":
+            try:
+                gpu_lease = await compute_lease.acquire(
+                    gpu_id, purpose="affinity_fit"
+                )
+            except compute_lease.LeaseError as error:
+                return ToolResult(output=str(error), failed=True)
+        train_log = work / "logs" / "train.log"
         try:
-            process = await asyncio.create_subprocess_exec(
-                python,
-                str(script),
-                str(spec_path),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                **extra,
+            run = await compute_manager.run_command(
+                [python, str(script), str(spec_path)],
+                cwd=work,
+                timeout=TRAIN_TIMEOUT,
+                log_path=train_log,
+                env=_training_env(dta, gpu_lease.env if gpu_lease is not None else None),
             )
         except OSError as error:
             return ToolResult(output=f"起训练进程失败：{error}", failed=True)
-        collect = asyncio.ensure_future(process.communicate())
-        try:
-            raw, _ = await asyncio.wait_for(asyncio.shield(collect), TRAIN_TIMEOUT)
-        except asyncio.TimeoutError:
-            terminate_tree(process)
-            await collect
+        finally:
+            if gpu_lease is not None:
+                gpu_lease.release()
+
+        output = run.output
+        if run.timed_out:
             return ToolResult(
-                output=f"训练超过 {TRAIN_TIMEOUT:g} 秒仍未结束，已放弃。产物在 {work}。",
+                output=(
+                    f"训练超过 {TRAIN_TIMEOUT:g} 秒仍未结束，已放弃。"
+                    f"产物在 {work}，日志：{run.log_path}。"
+                ),
                 failed=True,
             )
-        except asyncio.CancelledError:
-            terminate_tree(process)
-            await collect
-            raise
-        finally:
-            release_pipes(process)
-
-        output = decode_output(raw or b"")
-        returncode = int(process.returncode if process.returncode is not None else -1)
+        returncode = run.returncode
         result = _parse_fit_result(output)
         if returncode != 0 or result is None or not result.get("checkpoint"):
             tail = "\n".join(output.strip().splitlines()[-8:])
             return ToolResult(
                 output=(
                     f"训练失败（退出码 {returncode}）。日志尾部：\n{tail}\n"
-                    f"完整产物在 {work}"
+                    f"完整产物在 {work}，日志：{run.log_path}"
                 ),
                 failed=True,
             )
@@ -753,8 +946,18 @@ class FitAffinityTool(Tool):
                 "kind": "model",
                 "stage": "finetuned",
                 "tool": "fit_affinity",
-                "engine": {"name": "vcrossformer", "mode": mode, "epochs": epochs,
-                           "lr": lr, "seed": seed},
+                "engine": {
+                    "name": "vcrossformer",
+                    "mode": mode,
+                    "epochs": epochs,
+                    "lr": lr,
+                    "seed": seed,
+                    "batch": batch,
+                    "split": split.method,
+                    "device": resolved_device,
+                    "requested_device": device,
+                    "gpu_id": gpu_id if resolved_device == "cuda" else None,
+                },
                 "checkpoint": str(result["checkpoint"]),
                 "config": str(config),
                 "pocket": str(pocket_path),
@@ -769,6 +972,8 @@ class FitAffinityTool(Tool):
                     "unique": len(actives),
                     "scaffolds": split.scaffolds,
                     "degraded": split.degraded,
+                    "split": split.method,
+                    "batch": batch,
                     "pchembl": [min(pks), max(pks)],
                 },
                 "counts": {"train": len(train_ids), "val": len(val_ids),
@@ -787,7 +992,8 @@ class FitAffinityTool(Tool):
         return ToolResult(
             output=(
                 f"结论：{summary}登记为 {entry.handle}。\n"
-                f"训练规模：去重后 {len(actives)} 个化合物"
+                + device_note
+                + f"训练规模：去重后 {len(actives)} 个化合物"
                 f"（原始 {raw_count} 条，pK {min(pks):.2f}–{max(pks):.2f}），"
                 f"{split.scaffolds} 个骨架。\n"
                 f"用法：score_affinity(receptor=…, ligands=…, model={entry.handle})。\n"
@@ -802,6 +1008,8 @@ class FitAffinityTool(Tool):
                 "train": len(train_ids),
                 "val": len(val_ids),
                 "mode": mode,
+                "device": resolved_device,
+                "gpu_id": gpu_id if resolved_device == "cuda" else None,
                 "training": {
                     "unique": len(actives),
                     "scaffolds": split.scaffolds,
@@ -858,6 +1066,11 @@ def _receptor_inputs(entry: Any) -> tuple[Path, tuple[float, float, float], list
 
     box = read_box(directory, meta)
     return pdb, box.center, coords
+
+
+def _training_env(dta: Path, lease_env: dict[str, str] | None) -> dict[str, str]:
+    """冻结包里 `fit_train.py` 的 `__file__` 在解包目录，按它推算不到源码里的 DTA。"""
+    return {**(lease_env or {}), "VSA_DTA_ROOT": str(dta)}
 
 
 def _parse_fit_result(stdout: str) -> dict[str, Any] | None:

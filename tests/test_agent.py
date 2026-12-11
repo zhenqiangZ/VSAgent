@@ -8675,6 +8675,39 @@ async def check_affinity() -> None:
         split.scaffolds == 1 and split.degraded and train and val,
         f"骨架太少时退化并标记：{split}",
     )
+    random_train, random_val, random_split = finetune_module.random_split(
+        same_scaffold, seed=7
+    )
+    check(
+        random_split.method == "random"
+        and sorted(item["id"] for item in random_train + random_val)
+        == sorted(item["id"] for item in same_scaffold)
+        and not {item["id"] for item in random_train}
+        & {item["id"] for item in random_val},
+        f"随机切分不重不漏并标记方式：{random_split}",
+    )
+    again_train, again_val, _again = finetune_module.random_split(
+        same_scaffold, seed=7
+    )
+    check(
+        [item["id"] for item in again_train] == [item["id"] for item in random_train]
+        and [item["id"] for item in again_val] == [item["id"] for item in random_val],
+        "同一个种子得到同一份随机切分",
+    )
+    fit_properties = finetune_module.FitAffinityTool.spec.parameters.get("properties") or {}
+    check(
+        {"split", "batch", "device", "gpu_id", "conformer_jobs"} <= set(fit_properties),
+        f"fit_affinity 暴露切分、批量与设备参数：{sorted(fit_properties)}",
+    )
+    dta_root = Path("/opt/dta")
+    train_env = finetune_module._training_env(
+        dta_root, {"CUDA_VISIBLE_DEVICES": "1", "VSA_DTA_ROOT": "/stale"}
+    )
+    check(
+        train_env.get("VSA_DTA_ROOT") == str(dta_root)
+        and train_env.get("CUDA_VISIBLE_DEVICES") == "1",
+        f"训练子进程显式带上 DTA 根并保留租约环境：{train_env}",
+    )
 
     original_dir = affinity_module.scorings_dir
     original_python = affinity_module.dta_python
@@ -8683,7 +8716,7 @@ async def check_affinity() -> None:
     runs: list[tuple[str, ...]] = []
     behaviour = {"mode": "ok"}
 
-    async def fake_run_batch(argv, *, cwd, timeout, log_path):
+    async def fake_run_batch(argv, *, cwd, timeout, log_path, env=None):
         runs.append(tuple(argv))
         output_path = Path(argv[argv.index("--output") + 1])
         tasks = json.loads(
@@ -8820,7 +8853,10 @@ async def check_affinity() -> None:
             and result.meta.get("best_id") == "A",
             f"计数与最佳分数正确（pK 取最大）：{result.meta}",
         )
-        check("结论：" in result.output, f"首行以「结论：」开头，压缩后仍进证据：{result.output}")
+        check(
+            result.output.startswith("结论："),
+            f"首行以「结论：」开头，设备说明不能挤到前面：{result.output}",
+        )
         check("越高越好" in result.output, "输出写清方向（与 dock 相反）")
         check(
             "没有记录训练受体" in result.output,
@@ -8860,6 +8896,13 @@ async def check_affinity() -> None:
             manifest["pocket"]["residues"] == 57
             and manifest["pocket"]["radius"] == 10.0,
             f"口袋参数进 manifest：{manifest['pocket']}",
+        )
+        check(
+            affinity_module._pocket_residues(
+                "口袋：/tmp/pocket.pdb 读到 78 个残基（已裁好的口袋）"
+            )
+            == 78,
+            "模型自带口袋的残基数也能取到",
         )
         check(
             manifest["failures"] and manifest["failures"][0]["id"] == "BAD1",

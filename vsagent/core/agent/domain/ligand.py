@@ -32,6 +32,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_parts,
     fingerprint_path,
 )
+from ..compute import limits as compute_limits
 from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
 from ..tools import DependencyError, Tool, ToolError, ToolResult, ToolSpec
@@ -78,6 +79,8 @@ MAX_PREPARE_LIMIT = 2_000
 MAX_OFFSET = MAX_IMPORT_LIMIT
 DEFAULT_SEED = 42
 MAX_SEED = 2_147_483_647
+DEFAULT_PREPARE_JOBS = 4
+MAX_PREPARE_JOBS = 64
 
 PREVIEW_SAMPLE = 32
 COMPLEX_HEAVY_ATOMS = int(compute_protocol.DEFAULT_POLICY["normal_max_heavy_atoms"])
@@ -2240,6 +2243,13 @@ class PrepareLigandsTool(Tool):
                         "传 true 会把整批重新算一遍，包括已经成功的普通分子"
                     ),
                 },
+                "jobs": {
+                    "type": "integer",
+                    "description": (
+                        f"并行的工作进程数，默认 {DEFAULT_PREPARE_JOBS}；"
+                        "不得超过 VSA_COMPUTE_CPU_BUDGET（默认 8）"
+                    ),
+                },
             },
             "required": ["ligands"],
             "additionalProperties": False,
@@ -2318,6 +2328,19 @@ class PrepareLigandsTool(Tool):
         if not isinstance(include_oversized, bool):
             return ToolResult(
                 output="参数 include_oversized 应当是 true 或 false", failed=True
+            )
+        jobs = arguments.get("jobs")
+        if jobs is None:
+            try:
+                jobs = min(DEFAULT_PREPARE_JOBS, compute_limits.cpu_budget())
+            except ValueError as error:
+                return ToolResult(output=str(error), failed=True)
+        if isinstance(jobs, bool) or not isinstance(jobs, int):
+            return ToolResult(output="参数 jobs 应当是整数", failed=True)
+        if not 1 <= jobs <= MAX_PREPARE_JOBS:
+            return ToolResult(
+                output=f"jobs 要在 1 到 {MAX_PREPARE_JOBS} 之间（现在是 {jobs}）",
+                failed=True,
             )
         if seed == 0:
             seed = secrets.randbelow(MAX_SEED) + 1
@@ -2512,6 +2535,7 @@ class PrepareLigandsTool(Tool):
                 job_items,
                 policy=policy,
                 seed=seed,
+                jobs=min(jobs, len(job_items)),
             )
         except compute_manager.ComputeError as error:
             return ToolResult(

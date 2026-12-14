@@ -9277,6 +9277,172 @@ async def check_jobs() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def check_pocket_receptor_compatibility() -> None:
+    """口袋与受体：同结构线、同坐标参照、同来源结构三件事要一起成立。"""
+    from vsagent.core.agent.domain import finetune as finetune_module
+    from vsagent.core.agent.domain.compatibility import check_pocket_receptor
+
+    work = PROBE / "pocket_compat"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    def pocket(
+        handle_parent,
+        summary: str,
+        *,
+        frame: str = "8I5G:A",
+        fingerprint: str = "pocket-fp",
+        status: str = "active",
+        source_fingerprint: str = "",
+    ):
+        meta = {
+            "kind": "pocket",
+            "center": [1.0, 2.0, 3.0],
+            "size": [20.0, 20.0, 20.0],
+            "receptor": str(handle_parent.handle),
+            "frame": frame,
+        }
+        if source_fingerprint:
+            meta["source_structure_fingerprint"] = source_fingerprint
+        return ledger.add(
+            "artifact",
+            path=work / summary,
+            summary=summary,
+            fingerprint=fingerprint,
+            parents=[handle_parent.handle],
+            frame=frame,
+            status=status,
+            meta=meta,
+            link_current_receptor=False,
+        )
+
+    raw = ledger.add(
+        "receptor",
+        path=work / "raw",
+        summary="8I5G",
+        fingerprint="raw-fp",
+        frame="8I5G:A",
+        meta={"stage": "raw", "frame": "8I5G:A"},
+        link_current_receptor=False,
+    )
+    pocket_a = pocket(raw, "a")
+    pocket_b = pocket(raw, "b", fingerprint="pocket-fp-b")
+
+    def prepared(name: str, parent_pocket, fingerprint: str):
+        directory = work / name
+        directory.mkdir()
+        (directory / "receptor.pdb").write_text("ATOM\n", encoding="utf-8")
+        return ledger.add(
+            "receptor",
+            path=directory,
+            summary=name,
+            fingerprint=fingerprint,
+            parents=[raw.handle, parent_pocket.handle],
+            frame="8I5G:A",
+            meta={
+                "stage": "prepared",
+                "prepared_from": str(raw.handle),
+                "pocket": str(parent_pocket.handle),
+                "pdb_file": "receptor.pdb",
+                "frame": "8I5G:A",
+                "params": {"source_fingerprint": "raw-fp"},
+            },
+            link_current_receptor=False,
+        )
+
+    prepared_a = prepared("prepared-a", pocket_a, "prepared-fp-a")
+
+    verdict = check_pocket_receptor(ledger, pocket_a, prepared_a)
+    check(verdict.ok, f"直接父项口袋通过：{verdict}")
+
+    verdict = check_pocket_receptor(ledger, pocket_b, prepared_a)
+    check(verdict.ok, f"兄弟口袋共享同一条结构线，坐标一致时通过：{verdict}")
+
+    foreign_receptor = ledger.add(
+        "receptor",
+        path=work / "foreign",
+        summary="9XYZ",
+        fingerprint="foreign-fp",
+        frame="9XYZ:A",
+        meta={"stage": "raw", "frame": "9XYZ:A"},
+        link_current_receptor=False,
+    )
+    foreign_pocket = pocket(
+        foreign_receptor, "foreign", frame="9XYZ:A", fingerprint="foreign-pocket-fp"
+    )
+    verdict = check_pocket_receptor(ledger, foreign_pocket, prepared_a)
+    check(
+        not verdict.ok and verdict.code == "pocket_lineage_mismatch",
+        f"无共同受体祖先的口袋拒绝：{verdict}",
+    )
+
+    stale_frame = pocket(
+        raw, "stale-frame", frame="9XYZ:A", fingerprint="stale-frame-fp"
+    )
+    verdict = check_pocket_receptor(ledger, stale_frame, prepared_a)
+    check(
+        not verdict.ok
+        and verdict.code == "pocket_frame_mismatch"
+        and "align_structures" in verdict.message,
+        f"坐标系不同时拒绝并指向叠合：{verdict}",
+    )
+
+    other_source = pocket(
+        raw,
+        "other-source",
+        fingerprint="other-source-fp",
+        source_fingerprint="another-structure-fp",
+    )
+    verdict = check_pocket_receptor(ledger, other_source, prepared_a)
+    check(
+        not verdict.ok and verdict.code == "pocket_structure_mismatch",
+        f"来源结构指纹不同时拒绝：{verdict}",
+    )
+
+    superseded = pocket(
+        raw,
+        "superseded",
+        fingerprint="superseded-fp",
+        status="superseded",
+    )
+    verdict = check_pocket_receptor(ledger, superseded, prepared_a)
+    check(
+        not verdict.ok and verdict.code == "pocket_not_usable",
+        f"退场口袋不能作为输入：{verdict}",
+    )
+
+    verdict = check_pocket_receptor(ledger, pocket_a, raw)
+    check(
+        not verdict.ok and verdict.code == "receptor_not_prepared",
+        f"原始结构不能直接进亲和力训练：{verdict}",
+    )
+
+    invalid_report = finetune_module._preflight(
+        ledger, str(prepared_a.handle), "ligandset#999", str(stale_frame.handle)
+    )
+    invalid_texts = [item.text for item in invalid_report.problems]
+    check(
+        invalid_report.pocket_state == "invalid"
+        and any(item.code == "pocket_frame_mismatch" for item in invalid_report.problems)
+        and not any(text.startswith("受体产物") for text in invalid_texts)
+        and not any("ligand.pdb" in text for text in invalid_texts),
+        f"无效口袋只报口袋问题，不再连锁报共晶配体：{invalid_texts}",
+    )
+
+    valid_report = finetune_module._preflight(
+        ledger, str(prepared_a.handle), "ligandset#999", str(pocket_a.handle)
+    )
+    valid_texts = [item.text for item in valid_report.problems]
+    check(
+        valid_report.pocket_state == "valid"
+        and valid_report.pocket is not None
+        and valid_report.receptor_inputs is not None
+        and not any(text.startswith("受体产物") for text in valid_texts),
+        f"有效口袋不要求共晶配体：{valid_texts}",
+    )
+
+
 async def check_affinity() -> None:
     """亲和力打分：环境定位、handle 分档、批量计数、产物与复用、失败分档。"""
     work = PROBE / "affinity_tool"
@@ -9471,10 +9637,16 @@ async def check_affinity() -> None:
             path=receptor_dir,
             summary="prepared receptor",
             fingerprint=fingerprint_path(receptor_dir),
-            meta={"stage": "prepared", "pdb_file": "receptor.pdb", "box_file": "box.txt"},
+            frame="model-1",
+            meta={
+                "stage": "prepared",
+                "pdb_file": "receptor.pdb",
+                "box_file": "box.txt",
+                "frame": "model-1",
+            },
         )
         try:
-            finetune_module._receptor_inputs(receptor)
+            finetune_module._receptor_inputs(ledger, receptor)
         except ToolError as error:
             check(
                 "ligand.pdb" in str(error),
@@ -9482,13 +9654,13 @@ async def check_affinity() -> None:
             )
         else:
             check(False, "缺少 ligand.pdb 的受体不该通过亲和力入口")
-        problems, *_ = finetune_module._preflight(
+        report = finetune_module._preflight(
             ledger, str(receptor.handle), "ligandset#999"
         )
         check(
-            any(item.startswith("受体产物") for item in problems)
-            and any(item.startswith("配体集") for item in problems),
-            f"预检一次列出受体与配体的问题：{problems}",
+            any(item.text.startswith("受体产物") for item in report.problems)
+            and any(item.text.startswith("配体集") for item in report.problems),
+            f"预检一次列出受体与配体的问题：{[item.text for item in report.problems]}",
         )
         pocket = ledger.add(
             "artifact",
@@ -9508,7 +9680,7 @@ async def check_affinity() -> None:
                 "frame": "model-1",
             },
         )
-        boxed = finetune_module._receptor_inputs(receptor, pocket)
+        boxed = finetune_module._receptor_inputs(ledger, receptor, pocket)
         check(
             boxed.size == (20.0, 20.0, 20.0)
             and boxed.site == "A:site-1"
@@ -9516,18 +9688,17 @@ async def check_affinity() -> None:
             and not boxed.ligand_coords,
             f"给了口袋就不要求共晶配体：{boxed}",
         )
-        (
-            problems,
-            *_rest,
-            pocket_seen,
-        ) = finetune_module._preflight(
+        report = finetune_module._preflight(
             ledger, str(receptor.handle), "ligandset#999", str(pocket.handle)
         )
         check(
-            pocket_seen is not None
-            and any(item.startswith("配体集") for item in problems)
-            and not any(item.startswith("受体产物") for item in problems),
-            f"指定口袋时受体产物这一项通过：{problems}",
+            report.pocket is not None
+            and report.pocket_state == "valid"
+            and any(item.text.startswith("配体集") for item in report.problems)
+            and not any(
+                item.text.startswith("受体产物") for item in report.problems
+            ),
+            f"指定口袋时受体产物这一项通过：{[item.text for item in report.problems]}",
         )
         foreign = ledger.add(
             "artifact",
@@ -9541,12 +9712,13 @@ async def check_affinity() -> None:
                 "size": [10.0, 10.0, 10.0],
                 "receptor": "receptor#999",
             },
+            link_current_receptor=False,
         )
         try:
             finetune_module._pocket_inputs(ledger, str(foreign.handle), receptor)
         except ToolError as error:
             check(
-                "同一份结构" in str(error),
+                "不属于" in str(error) and "同一条结构线" in str(error),
                 f"口袋指回别的受体时拒绝：{error}",
             )
         else:
@@ -11003,7 +11175,7 @@ async def check_consistency() -> None:
             },
         )
         try:
-            finetune_module._receptor_inputs(prepared, stale_pocket)
+            finetune_module._receptor_inputs(ledger, prepared, stale_pocket)
             check(False, "坐标系不同的口袋不该进入亲和力训练")
         except ToolError as error:
             check(
@@ -27357,24 +27529,52 @@ def check_input_binding() -> None:
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)
     ledger = SessionLedger(session_id="", snapshot_path=root / "binding.json")
-    receptor = ledger.add("receptor", summary="当前受体")
-    other = ledger.add("receptor", summary="另一个受体")
+    receptor = ledger.add(
+        "receptor",
+        summary="当前受体",
+        fingerprint="receptor-a",
+        frame="1ABC:A",
+        meta={"frame": "1ABC:A"},
+    )
+    other = ledger.add(
+        "receptor",
+        summary="另一个受体",
+        fingerprint="receptor-b",
+        frame="2XYZ:A",
+        meta={"frame": "2XYZ:A"},
+    )
     pocket = ledger.add(
         "artifact",
         summary="A 口袋",
-        meta={"kind": "pocket", "receptor": str(receptor.handle)},
+        frame="1ABC:A",
+        meta={
+            "kind": "pocket",
+            "receptor": str(receptor.handle),
+            "frame": "1ABC:A",
+        },
         site="A",
     )
     pocket_b = ledger.add(
         "artifact",
         summary="同一受体的另一个口袋",
-        meta={"kind": "pocket", "receptor": str(receptor.handle)},
+        frame="1ABC:A",
+        meta={
+            "kind": "pocket",
+            "receptor": str(receptor.handle),
+            "frame": "1ABC:A",
+        },
         site="B",
     )
     foreign = ledger.add(
         "artifact",
         summary="别的受体的口袋",
-        meta={"kind": "pocket", "receptor": str(other.handle)},
+        frame="2XYZ:A",
+        meta={
+            "kind": "pocket",
+            "receptor": str(other.handle),
+            "frame": "2XYZ:A",
+        },
+        link_current_receptor=False,
     )
     ligandset = ledger.add("ligandset", summary="候选配体集")
     provisional = ledger.add("ligandset", summary="临时配体集", status=STATUS_PROVISIONAL)
@@ -39598,6 +39798,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("jobs", check_jobs),
     ("dock-subset", check_dock_subset),
     ("registry-detail", check_registry_detail),
+    ("pocket-receptor-compat", check_pocket_receptor_compatibility),
     ("affinity", check_affinity),
     ("viewpage", check_viewpage),
     ("listing", check_listing_tools),

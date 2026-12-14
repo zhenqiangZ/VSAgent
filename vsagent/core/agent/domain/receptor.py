@@ -43,6 +43,7 @@ from typing import Any
 
 from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_parts, fingerprint_path
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
+from .compatibility import check_pocket_receptor
 from ...file_log import record as log_read
 from . import pdbtext
 from . import docking_setup
@@ -1003,19 +1004,6 @@ def _render_done(situation: Situation) -> str:
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------
-def _same_lineage(ledger: SessionLedger, left: Any, right: Any) -> bool:
-    """两条条目是不是同一条受体线上的（自己、或互为祖先）。
-
-    只比 handle 相等会挡掉一个常见动作：口袋是从 **prepared** 受体上定义的，
-    而准备要回到 **raw** 那一条重做。两者在血缘上是一条线，盒子仍然有效。
-    """
-    if str(left.handle) == str(right.handle):
-        return True
-    left_lineage = {str(item.handle) for item in ledger.lineage(left.handle)}
-    right_lineage = {str(item.handle) for item in ledger.lineage(right.handle)}
-    return str(right.handle) in left_lineage or str(left.handle) in right_lineage
-
-
 def _read_pocket_box(
     path: Path, label: str
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
@@ -1271,15 +1259,11 @@ class PrepareReceptorTool(Tool):
                     ),
                     failed=True,
                 )
-            if not _same_lineage(ledger, pocket_entry, entry):
-                return ToolResult(
-                    output=(
-                        f"口袋 {pocket_entry.handle} 不属于这条受体（{entry.handle}）："
-                        "两者既不是同一条，也不在同一条血缘上。"
-                        "换一个从这条受体算出来的口袋"
-                    ),
-                    failed=True,
-                )
+            verdict = check_pocket_receptor(
+                ledger, pocket_entry, entry, require_prepared=False
+            )
+            if not verdict.ok:
+                return ToolResult(output=verdict.message, failed=True)
             if pocket_entry.path is None or not Path(pocket_entry.path).is_dir():
                 return ToolResult(
                     output=(

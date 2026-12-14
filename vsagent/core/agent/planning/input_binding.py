@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
+from vsagent.core.agent.domain.compatibility import check_pocket_receptor
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts.task import TaskSpec
 from vsagent.core.agent.state.ledger import (
@@ -211,16 +212,16 @@ def _bind_one(
     if entry.status not in (STATUS_ACTIVE, STATUS_PROVISIONAL):
         return None, f"状态为 {entry.status}，不能作为当前输入"
     receptor_ref = str(entry.meta.get("receptor") or "")
-    if key == "pocket" and receptor_key and receptor_ref and receptor_ref != receptor_key:
-        return None, f"口袋属于 {receptor_ref}，不是当前受体 {receptor_key}"
-    if key == "pocket":
-        pocket_frame = str(entry.frame or entry.meta.get("frame") or "")
-        receptor_frame = _frame_of_receptor(ledger, receptor_key)
-        if pocket_frame and receptor_frame and pocket_frame != receptor_frame:
-            return None, (
-                f"口袋的坐标系是 {pocket_frame}，当前受体是 {receptor_frame}："
-                "两套结构没叠合过，中心不能直接套用；先 align_structures 对齐"
-            )
+    if key == "pocket" and receptor_key:
+        verdict = check_pocket_receptor(
+            ledger,
+            entry,
+            receptor_key,
+            require_prepared=False,
+            require_box=False,
+        )
+        if not verdict.ok:
+            return None, verdict.message
     return (
         BoundInput(
             key=key,
@@ -236,16 +237,6 @@ def _bind_one(
         ),
         "",
     )
-
-
-def _frame_of_receptor(ledger: SessionLedger, receptor_key: str) -> str:
-    if not receptor_key or not handle_like(receptor_key):
-        return ""
-    try:
-        entry = ledger.get(receptor_key)
-    except LedgerError:
-        return ""
-    return str(entry.frame or entry.meta.get("frame") or "")
 
 
 def _kind_matches(key: str, entry: Entry, kind: str) -> bool:

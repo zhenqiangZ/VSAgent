@@ -56,6 +56,7 @@ from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
 from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
 from . import affinity, ligand, pdbtext, products
+from .compatibility import box_of, check_pocket_receptor, frame_of
 from .docking import read_box
 
 CONFORMER_SEED = 42
@@ -495,7 +496,7 @@ class FitAffinityTool(Tool):
             "这个靶点的实测活性够不够微调一个亲和力模型？\n"
             "输入：receptor 填已准备的受体，ligands 填带 pchembl 的活性配体集，pocket 填定义好的口袋；confirm=true 才真训。\n"
             "输出：kind=model 的 artifact，之后交给 score_affinity 推理。\n"
-            "边界：至少要 40 个去重后的化合物，重复测定先取中位数合并；不给 pocket 时受体必须留了共晶配体，给了就按口袋中心与盒子边长截；只对训练时的受体与口袋有效，训练单位固定 Ki，换受体、换口袋或换单位都要重训；40–100 个活性时排序力有限，结论要报样本量。"
+            "边界：至少要 40 个去重后的化合物，重复测定先取中位数合并；不给 pocket 时受体必须留了共晶配体；给了 pocket 时按它的中心与盒子边长截，要求口袋与受体在同一条结构线上、坐标参照一致、来源结构指纹相同，不兼容直接报错，不改用共晶配体，也不自动换口袋；只对训练时的受体与口袋有效，训练单位固定 Ki，换受体、换口袋或换单位都要重训；40–100 个活性时排序力有限，结论要报样本量。"
         ),
         parameters={
             "type": "object",
@@ -649,26 +650,31 @@ class FitAffinityTool(Tool):
             )
         confirm = bool(arguments.get("confirm"))
 
-        (
-            problems,
-            receptor,
-            ligands,
-            receptor_inputs,
-            actives,
-            raw_count,
-            pocket,
-        ) = _preflight(ledger, raw_receptor, raw_ligands, raw_pocket)
-        if problems:
+        report = _preflight(ledger, raw_receptor, raw_ligands, raw_pocket)
+        if report.problems:
             head = "还不能开始训练：" if not confirm else "confirm=true 被拒绝，训练没有启动："
             tail = (
                 "补齐后再加 confirm=true 真跑。"
                 if not confirm
                 else "补齐后重新调用；这一轮没有写盘、没有占用 GPU。"
             )
+            lines = [item.text for item in report.problems]
+            if report.pocket_state == "invalid":
+                lines.append(
+                    "这次调用已经给了 pocket，训练不会改用共晶配体，也不会自动寻找其他口袋。"
+                )
             return ToolResult(
-                output=head + "\n- " + "\n- ".join(problems) + "\n" + tail,
+                output=head + "\n- " + "\n- ".join(lines) + "\n" + tail,
                 failed=confirm,
+                meta={"problem_codes": [item.code for item in report.problems]},
             )
+
+        receptor = report.receptor
+        ligands = report.ligands
+        receptor_inputs = report.receptor_inputs
+        actives = report.actives
+        raw_count = report.raw_count
+        pocket = report.pocket
         try:
             if split_name == "random":
                 train, val, split = random_split(actives, seed=seed)
@@ -1102,78 +1108,145 @@ class FitAffinityTool(Tool):
 # ---------------------------------------------------------------------------
 # 输入
 # ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class PreflightIssue:
+    code: str
+    text: str
+
+
+@dataclass
+class PreflightReport:
+    problems: list[PreflightIssue]
+    receptor: Any
+    ligands: Any
+    receptor_inputs: ReceptorInputs | None
+    actives: list[dict[str, Any]]
+    raw_count: int
+    pocket: Any
+    pocket_state: str
+
+
+@dataclass(frozen=True)
+class _PreparedInputs:
+    pdb: Path
+    directory: Path
+    meta: dict[str, Any]
+    frame: str
+
+
 def _preflight(
     ledger: SessionLedger,
     raw_receptor: str,
     raw_ligands: str,
     raw_pocket: str = "",
-) -> tuple[
-    list[str],
-    Any,
-    Any,
-    ReceptorInputs | None,
-    list[dict[str, Any]],
-    int,
-    Any,
-]:
+) -> PreflightReport:
     """一次核对全部前置条件，不遇错就返回。
 
     逐个检查会让用户补一项、再撞下一项；训练贵在构象生成与训练本身，
     把能提前看出来的缺口一次列完。
     """
-    problems: list[str] = []
+    problems: list[PreflightIssue] = []
     receptor = ligands = pocket = None
     receptor_inputs = None
     actives: list[dict[str, Any]] = []
     raw_count = 0
+    pocket_state = "absent"
     try:
         receptor = ledger.get(raw_receptor)
         expect_handle(receptor, ReceptorHandle, "receptor")
     except (LedgerError, ToolError) as error:
-        problems.append(f"受体：{error}")
+        problems.append(PreflightIssue("receptor_input", f"受体：{error}"))
         receptor = None
     try:
         ligands = ledger.get(raw_ligands)
         expect_handle(ligands, LigandSetHandle, "ligandset")
     except (LedgerError, ToolError) as error:
-        problems.append(f"配体集：{error}")
+        problems.append(PreflightIssue("ligandset_input", f"配体集：{error}"))
         ligands = None
-    if raw_pocket:
-        try:
-            pocket = _pocket_inputs(ledger, raw_pocket, receptor)
-        except (LedgerError, ToolError) as error:
-            problems.append(f"口袋：{error}")
 
+    if raw_pocket and receptor is not None:
+        verdict = check_pocket_receptor(ledger, raw_pocket, receptor)
+        if verdict.ok:
+            pocket = ledger.get(raw_pocket)
+            pocket_state = "valid"
+        else:
+            problems.append(
+                PreflightIssue(verdict.code, f"口袋：{verdict.message}")
+            )
+            pocket_state = "invalid"
+    elif raw_pocket:
+        pocket_state = "invalid"
+
+    prepared = None
     if receptor is not None:
         try:
-            receptor_inputs = _receptor_inputs(receptor, pocket)
+            prepared = _prepared_inputs(receptor)
         except (ToolError, OSError) as error:
-            problems.append(f"受体产物：{error}")
+            problems.append(PreflightIssue("receptor_artifact", f"受体产物：{error}"))
+
+    if prepared is not None:
+        if pocket_state == "valid":
+            try:
+                receptor_inputs = _with_pocket(prepared, pocket)
+            except ToolError as error:
+                problems.append(
+                    PreflightIssue("pocket_artifact", f"口袋产物：{error}")
+                )
+        elif pocket_state == "absent":
+            try:
+                receptor_inputs = _with_ligand(prepared, receptor)
+            except (ToolError, OSError) as error:
+                problems.append(
+                    PreflightIssue("receptor_ligand", f"受体产物：{error}")
+                )
 
     if ligands is not None:
         try:
             raw_actives = read_actives(Path(ligands.path))
         except (ToolError, OSError, ValueError) as error:
-            problems.append(f"配体集读数：{error}")
+            problems.append(PreflightIssue("ligandset_read", f"配体集读数：{error}"))
             raw_actives = []
         raw_count = len(raw_actives)
         actives = dedupe_actives(raw_actives)
-        if not raw_actives and not any(item.startswith("配体集读数") for item in problems):
+        if (
+            not raw_actives
+            and not any(item.code == "ligandset_read" for item in problems)
+        ):
             problems.append(
-                f"{ligands.handle} 里没有可用的实测活性"
-                "（pchembl_value 列缺失，或整列为空）。"
-                "用 chembl(action=actives) 取已知活性；chembl(action=analogs) 与 "
-                "import_ligandset 的产物只有结构、没有活性值，训不了。"
+                PreflightIssue(
+                    "ligandset_empty",
+                    f"{ligands.handle} 里没有可用的实测活性"
+                    "（pchembl_value 列缺失，或整列为空）。"
+                    "用 chembl(action=actives) 取已知活性；chembl(action=analogs) 与 "
+                    "import_ligandset 的产物只有结构、没有活性值，训不了。",
+                )
             )
         elif raw_actives and not actives:
-            problems.append(f"{ligands.handle} 的活性记录去重后没有剩下可用化合物。")
+            problems.append(
+                PreflightIssue(
+                    "ligandset_empty",
+                    f"{ligands.handle} 的活性记录去重后没有剩下可用化合物。",
+                )
+            )
         elif actives and len(actives) < MIN_COMPOUNDS:
             problems.append(
-                f"{ligands.handle} 去重后只有 {len(actives)} 个带活性的化合物"
-                f"（原始 {len(raw_actives)} 条），少于 {MIN_COMPOUNDS} 个不做微调。"
-                "实验里 100 个训练点才到 ρ≈0.04，更少的量只会过拟合。"
+                PreflightIssue(
+                    "ligandset_too_small",
+                    f"{ligands.handle} 去重后只有 {len(actives)} 个带活性的化合物"
+                    f"（原始 {len(raw_actives)} 条），少于 {MIN_COMPOUNDS} 个不做微调。"
+                    "实验里 100 个训练点才到 ρ≈0.04，更少的量只会过拟合。",
+                )
             )
-    return problems, receptor, ligands, receptor_inputs, actives, raw_count, pocket
+    return PreflightReport(
+        problems=problems,
+        receptor=receptor,
+        ligands=ligands,
+        receptor_inputs=receptor_inputs,
+        actives=actives,
+        raw_count=raw_count,
+        pocket=pocket,
+        pocket_state=pocket_state,
+    )
 
 
 def _prepared_dir(entry: Any, meta: dict[str, Any]) -> Path:
@@ -1187,38 +1260,7 @@ def _prepared_dir(entry: Any, meta: dict[str, Any]) -> Path:
     return directory
 
 
-def _triple(value: Any, label: str) -> tuple[float, float, float]:
-    if not isinstance(value, (list, tuple)) or len(value) != 3:
-        raise ToolError(f"口袋的 {label} 不是三个数：{value!r}")
-    try:
-        return (float(value[0]), float(value[1]), float(value[2]))
-    except (TypeError, ValueError):
-        raise ToolError(f"口袋的 {label} 里有非数字：{value!r}") from None
-
-
-def _pocket_inputs(ledger: SessionLedger, raw: str, receptor: Any) -> Any:
-    """核对口袋 artifact：必须是 pocket，指回同一个受体，且有中心与边长。"""
-    entry = ledger.get(raw)
-    if str(entry.meta.get("kind") or "") != "pocket":
-        raise ToolError(f"{entry.handle} 不是口袋 artifact。")
-    if receptor is not None and str(entry.meta.get("receptor") or "") != str(receptor.handle):
-        raise ToolError(
-            f"口袋 {entry.handle} 属于 {entry.meta.get('receptor') or '别的受体'}，"
-            f"与受体 {receptor.handle} 不是同一份结构；换一个口袋或换受体。"
-        )
-    center = _triple(entry.meta.get("center"), "center")
-    size = _triple(entry.meta.get("size"), "size")
-    if any(item <= 0 for item in size):
-        raise ToolError(f"口袋 {entry.handle} 的盒子边长不是正数：{size}")
-    return entry
-
-
-def _receptor_inputs(entry: Any, pocket: Any = None) -> ReceptorInputs:
-    """从 prepared 受体取 PDB，并决定按口袋盒子还是共晶配体截。
-
-    给了口袋就用口袋自己的中心与边长；没给时 `prepare_receptor` 必须留下了
-    `ligand.pdb`——以盒子中心为球心那种截法与训练分布对不上，不退回那条路。
-    """
+def _prepared_inputs(entry: Any) -> _PreparedInputs:
     meta = dict(entry.meta or {})
     directory = _prepared_dir(entry, meta)
 
@@ -1228,25 +1270,25 @@ def _receptor_inputs(entry: Any, pocket: Any = None) -> ReceptorInputs:
     pdb = directory / name
     if not pdb.is_file():
         raise ToolError(f"受体的 PDB 不在：{pdb}；重新跑 prepare_receptor。")
+    return _PreparedInputs(
+        pdb=pdb, directory=directory, meta=meta, frame=frame_of(entry)
+    )
 
-    if pocket is not None:
-        pocket_meta = dict(pocket.meta or {})
-        pocket_frame = str(pocket_meta.get("frame") or "")
-        receptor_frame = str(meta.get("frame") or "")
-        if pocket_frame and receptor_frame and pocket_frame != receptor_frame:
-            raise ToolError(
-                f"口袋 {pocket.handle} 的坐标系是 {pocket_frame}，受体是 "
-                f"{receptor_frame}：两者没叠合过，中心不能直接套用；"
-                "先 align_structures 对齐两套结构。"
-            )
-        return ReceptorInputs(
-            pdb=pdb,
-            center=_triple(pocket_meta.get("center"), "center"),
-            size=_triple(pocket_meta.get("size"), "size"),
-            site=str(pocket_meta.get("site") or ""),
-            frame=pocket_frame,
-        )
 
+def _with_pocket(prepared: _PreparedInputs, pocket: Any) -> ReceptorInputs:
+    pocket_meta = dict(pocket.meta or {})
+    center, size = box_of(pocket)
+    return ReceptorInputs(
+        pdb=prepared.pdb,
+        center=center,
+        size=size,
+        site=str(pocket_meta.get("site") or ""),
+        frame=frame_of(pocket) or prepared.frame,
+    )
+
+
+def _with_ligand(prepared: _PreparedInputs, entry: Any) -> ReceptorInputs:
+    meta = prepared.meta
     ligand_name = str(meta.get("ligand_file") or "")
     if not ligand_name or Path(ligand_name).name != ligand_name:
         raise ToolError(
@@ -1254,7 +1296,7 @@ def _receptor_inputs(entry: Any, pocket: Any = None) -> ReceptorInputs:
             "重新跑 prepare_receptor，它在有共晶配体时会一并写出 ligand.pdb；"
             "或者先用 define_pocket 定义口袋，再把 pocket 传进来。"
         )
-    ligand_pdb = directory / ligand_name
+    ligand_pdb = prepared.directory / ligand_name
     if not ligand_pdb.is_file():
         raise ToolError(f"受体目录里的 {ligand_name} 不见了；重新跑 prepare_receptor。")
 
@@ -1267,8 +1309,33 @@ def _receptor_inputs(entry: Any, pocket: Any = None) -> ReceptorInputs:
     if not coords:
         raise ToolError(f"{ligand_name} 里没有重原子，截不出口袋。")
 
-    box = read_box(directory, meta)
-    return ReceptorInputs(pdb=pdb, center=box.center, ligand_coords=coords)
+    box = read_box(prepared.directory, meta)
+    return ReceptorInputs(pdb=prepared.pdb, center=box.center, ligand_coords=coords)
+
+
+def _pocket_inputs(ledger: SessionLedger, raw: str, receptor: Any) -> Any:
+    """核对口袋 artifact：同一条结构线、同一坐标参照、同一来源结构。"""
+    verdict = check_pocket_receptor(ledger, raw, receptor)
+    if not verdict.ok:
+        raise ToolError(verdict.message)
+    return ledger.get(raw)
+
+
+def _receptor_inputs(
+    ledger: SessionLedger, entry: Any, pocket: Any = None
+) -> ReceptorInputs:
+    """从 prepared 受体取 PDB，并决定按口袋盒子还是共晶配体截。
+
+    给了口袋就用口袋自己的中心与边长；没给时 `prepare_receptor` 必须留下了
+    `ligand.pdb`——以盒子中心为球心那种截法与训练分布对不上，不退回那条路。
+    """
+    prepared = _prepared_inputs(entry)
+    if pocket is None:
+        return _with_ligand(prepared, entry)
+    verdict = check_pocket_receptor(ledger, pocket, entry)
+    if not verdict.ok:
+        raise ToolError(verdict.message)
+    return _with_pocket(prepared, pocket)
 
 
 def _training_env(dta: Path, lease_env: dict[str, str] | None) -> dict[str, str]:

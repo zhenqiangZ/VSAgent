@@ -148,6 +148,7 @@ def missing_prerequisites(
     roles: Iterable[str] | None = None,
     *,
     task: TaskSpec | None = None,
+    bindings: Any = None,
 ) -> list[str]:
     """这些角色缺哪些前置角色。
 
@@ -165,7 +166,10 @@ def missing_prerequisites(
         if role not in chosen:
             continue
         keys = task.required_inputs_for(role) if task is not None else ()
-        given = set(task.available_inputs) if task is not None else set()
+        if bindings is not None:
+            given = set(bindings.supplied_keys())
+        else:
+            given = set(task.available_inputs) if task is not None else set()
         produced = (
             {item: task.produced_inputs_for(item) for item in catalog.AGENTS}
             if task is not None
@@ -267,6 +271,7 @@ class AgentRouter:
         *,
         active_roles: Iterable[str] | None = None,
         satisfied_roles: Iterable[str] = (),
+        bindings: Any = None,
     ) -> Routing:
         """路由一份任务规格。
 
@@ -280,7 +285,23 @@ class AgentRouter:
         的角色：它们不派发，但算作已有上游，前置检查与输入生产都按已给出处理。
         """
         warnings: list[Note] = []
-        inputs = {**dict(provided or {}), **dict(task.available_inputs)}
+        if bindings is None:
+            inputs = {**dict(provided or {}), **dict(task.available_inputs)}
+            supplied = {str(key) for key in inputs}
+        else:
+            inputs = {
+                key: [item.handle for item in values]
+                for key, values in bindings.bound.items()
+            }
+            supplied = set(bindings.supplied_keys())
+            warnings.extend(
+                Note(
+                    "input_unbound",
+                    "available_inputs",
+                    f"未绑定的输入：{item.key}（{item.reason}）",
+                )
+                for item in bindings.unbound
+            )
         agents, unknown = self._agents(task, active_roles)
         if unknown:
             warnings.append(
@@ -304,7 +325,7 @@ class AgentRouter:
             role: task.produced_inputs_for(role) for role in catalog.AGENTS
         }
         agents, auto, skipped = self._close(
-            agents, ready, set(inputs), required, produced
+            agents, ready, supplied, required, produced
         )
         if auto:
             warnings.append(
@@ -324,7 +345,7 @@ class AgentRouter:
             task.revision,
             agents,
             ready,
-            set(inputs),
+            supplied,
             required,
             produced,
         )

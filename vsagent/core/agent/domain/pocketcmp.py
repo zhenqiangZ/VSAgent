@@ -272,7 +272,9 @@ class ComparePocketsTool(Tool):
             anti_entry, anti_path = _coordinate(ledger, str(arguments.get("anti") or ""), "anti")
             target_doc = pdbtext.parse(target_path.read_text(encoding="utf-8", errors="replace"))
             anti_doc = pdbtext.parse(anti_path.read_text(encoding="utf-8", errors="replace"))
-            keys, center, source = self._pocket_side(ledger, arguments, target_doc)
+            keys, center, source = self._pocket_side(
+                ledger, arguments, target_doc, target_entry
+            )
         except (ToolError, OSError, ValueError) as error:
             return ToolResult(output=str(error), failed=True)
         except LedgerError as error:
@@ -397,6 +399,7 @@ class ComparePocketsTool(Tool):
         ledger: SessionLedger,
         arguments: dict[str, Any],
         doc: pdbtext.PdbDocument,
+        target: Any,
     ) -> tuple[list[pdbtext.ResidueKey], tuple[float, float, float] | None, str]:
         """口袋这一侧：从 handle 读，或者从残基清单算。"""
         raw_pocket = str(arguments.get("pocket") or "").strip()
@@ -406,6 +409,20 @@ class ComparePocketsTool(Tool):
         if raw_pocket:
             entry = ledger.get(raw_pocket)
             expect_handle(entry, ArtifactHandle, "pocket")
+            owner = str(entry.meta.get("receptor") or "")
+            if owner and owner != str(target.handle):
+                raise ToolError(
+                    f"口袋 {entry.handle} 定义在 {owner} 上，这次比较的本靶是 "
+                    f"{target.handle}。两套结构各自有坐标系，中心直接搬过去会圈错残基；"
+                    "先 align_structures 把结构叠合（或换成定义在本靶上的口袋）。"
+                )
+            pocket_frame = str(entry.frame or entry.meta.get("frame") or "")
+            target_frame = str(target.frame or target.meta.get("frame") or "")
+            if pocket_frame and target_frame and pocket_frame != target_frame:
+                raise ToolError(
+                    f"口袋 {entry.handle} 的坐标系是 {pocket_frame}，本靶是 {target_frame}："
+                    "两者没叠合过，中心不能直接比较；先 align_structures 对齐两套结构。"
+                )
             path = Path(str(entry.path or "")) / pockets.POCKET_FILE
             if not path.is_file():
                 raise ToolError(

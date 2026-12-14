@@ -7,7 +7,7 @@ from typing import Any, Iterable
 from vsagent.core.agent.roles.contracts import AgentReport, AgentTask
 from vsagent.core.agent.roles.templates import APPROVAL_TOOLS
 from vsagent.core.models import PartType, Session, ToolStatus
-from . import coverage
+from . import coverage, inputs
 from .base import Finding
 from .output_contract import (
     contract_for,
@@ -88,6 +88,8 @@ def _artifact(
     *,
     ledger: Any,
     workspace: Path | None,
+    site: str = "",
+    frame: str = "",
 ) -> Finding | None:
     scheme, value = parse_target(target)
     if scheme == "path":
@@ -112,6 +114,8 @@ def _handle(
     target: str,
     *,
     ledger: Any,
+    site: str = "",
+    frame: str = "",
 ) -> Finding | None:
     contract = contract_for(label)
     kind = contract.target if contract.kind == "handle" else ""
@@ -139,6 +143,8 @@ def _handle(
         kind=kind,
         meta_kind=meta_kind,
         exact=exact,
+        site=site,
+        frame=frame,
     )
 
 
@@ -179,6 +185,108 @@ def _approval(label: str, target: str, approvals: Iterable[str]) -> Finding | No
     )
 
 
+def _bindings_findings(
+    bindings: Any,
+    *,
+    ledger: Any,
+    already: set[str],
+) -> list[Finding]:
+    """绑定输入在验收时再核一遍：状态、文件、位点与坐标系。
+
+    调度前绑定过不等于跑完还可用：子会话跑的过程中上游可能被失效或替代。
+    """
+    if bindings is None or ledger is None:
+        return []
+    found: list[Finding] = []
+    frames: list[str] = []
+    for key, values in (getattr(bindings, "bound", None) or {}).items():
+        sites: list[str] = []
+        for item in values:
+            handle = str(getattr(item, "handle", "") or "")
+            if handle and handle not in already:
+                try:
+                    entry = ledger.get(handle)
+                except Exception:
+                    found.append(
+                        Finding(
+                            validator=NAME,
+                            code="stale_input",
+                            message=f"输入 {key} 的 {handle} 在登记表里找不到了",
+                            severity="deny",
+                        )
+                    )
+                    continue
+                status = str(getattr(entry, "status", "active"))
+                if status not in ("active", "provisional"):
+                    found.append(
+                        Finding(
+                            validator=NAME,
+                            code="stale_input",
+                            message=f"输入 {key} 的 {handle} 状态为 {status}，不能继续使用",
+                            severity="deny",
+                        )
+                    )
+                    continue
+                if str(getattr(entry, "file_state", "ok")) != "ok":
+                    found.append(
+                        Finding(
+                            validator=NAME,
+                            code="file_missing",
+                            message=(
+                                f"输入 {key} 的 {handle} 文件状态为 "
+                                f"{getattr(entry, 'file_state', '')}"
+                            ),
+                            severity="deny",
+                        )
+                    )
+                    continue
+            frame = str(getattr(item, "frame", "") or "").strip()
+            if frame:
+                frames.append(frame)
+            site = str(getattr(item, "site", "") or "").strip()
+            if site:
+                sites.append(site)
+        if len(set(sites)) > 1:
+            found.append(
+                Finding(
+                    validator=NAME,
+                    code="site_mismatch",
+                    message=f"输入 {key} 同时给了不同位点：{'、'.join(sorted(set(sites)))}",
+                    severity="deny",
+                )
+            )
+    if len(set(frames)) > 1:
+        found.append(
+            Finding(
+                validator=NAME,
+                code="frame_mismatch",
+                message=(
+                    "输入来自不同坐标参照："
+                    + "、".join(sorted(set(frames)))
+                    + "；先叠合到同一参照再继续"
+                ),
+                severity="deny",
+            )
+        )
+    return found
+
+
+def _reference(bindings: Any) -> tuple[str, str]:
+    """这次任务的参照位点与坐标参照；多个坐标系冲突时留空，交给 frame 检查报。"""
+    if bindings is None:
+        return "", ""
+    site = ""
+    frames: set[str] = set()
+    for key, values in (getattr(bindings, "bound", None) or {}).items():
+        for item in values:
+            frame = str(getattr(item, "frame", "") or "").strip()
+            if frame:
+                frames.add(frame)
+            if key == "pocket" and not site:
+                site = str(getattr(item, "site", "") or "").strip()
+    return site, (next(iter(frames)) if len(frames) == 1 else "")
+
+
 def check(
     task: AgentTask | None,
     *,
@@ -187,11 +295,13 @@ def check(
     workspace: Path | None = None,
     approvals: Iterable[str] | None = None,
     session: Session | None = None,
+    bindings: Any = None,
 ) -> Acceptance:
     """按任务合同逐条验收。不调用模型，不改状态。"""
     if task is None:
         return Acceptance()
     recorded = tuple(approvals) if approvals is not None else recorded_approvals(session)
+    site_ref, frame_ref = _reference(bindings)
     findings: list[Finding] = []
     checked: list[str] = []
     review: list[str] = []
@@ -211,10 +321,21 @@ def check(
             continue
         if kind == "artifact_exists":
             finding = _artifact(
-                label, target, ledger=ledger, workspace=workspace
+                label,
+                target,
+                ledger=ledger,
+                workspace=workspace,
+                site=site_ref,
+                frame=frame_ref,
             )
         elif kind == "handle_registered":
-            finding = _handle(label, target, ledger=ledger)
+            finding = _handle(
+                label,
+                target,
+                ledger=ledger,
+                site=site_ref,
+                frame=frame_ref,
+            )
         elif kind == "evidence_ref":
             finding = _evidence(label, report)
         elif kind == "approval_recorded":
@@ -233,6 +354,27 @@ def check(
                 # 因为任务书里没看见的要求被判 partial。
                 finding = replace(finding, severity="deny")
             findings.append(finding)
+    broken = inputs.unusable(task.input_refs.values(), ledger)
+    if broken:
+        findings.append(
+            Finding(
+                validator=NAME,
+                code="input_unavailable",
+                message=(
+                    "这一段的输入已经不能用了："
+                    + inputs.message(broken)
+                    + "。先让上游重新产出或恢复可用，再验收这一段。"
+                ),
+                severity="deny",
+            )
+        )
+    findings.extend(
+        _bindings_findings(
+            bindings,
+            ledger=ledger,
+            already={handle for handle, _reason in broken},
+        )
+    )
     return Acceptance(
         findings=tuple(findings),
         checked=tuple(checked),

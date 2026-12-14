@@ -256,6 +256,31 @@ INPUT_PRODUCERS: dict[str, tuple[str, ...]] = {
 SUBGOAL_INPUT_KEYS: tuple[str, ...] = tuple(INPUT_PRODUCERS)
 """子目标 `inputs` 能写的键。这些键都有生产角色，写了才知道该补谁。"""
 
+INPUT_KINDS: dict[str, str] = {
+    "pocket": "pocket",
+    "ligand_set": "ligand_set",
+    "prepared_receptor": "prepared_receptor",
+    "prepared_ligand_set": "prepared_ligand_set",
+    "docking_result": "docking_result",
+    "affinity_scores": "affinity_scores",
+}
+"""每个输入键期望的科研对象类型。绑定输入时按它核对句柄指向的对象。"""
+
+MULTI_INPUT_KEYS: tuple[str, ...] = ("pocket", "docking_result")
+"""允许一次绑定多个对象的输入键。其余键只取第一个可用句柄。"""
+
+ROLE_ACCEPTS_PROVISIONAL: dict[str, bool] = {
+    "research": True,
+    "pocket": True,
+    "prepare": False,
+    "docking": False,
+    "affinity": False,
+    "analysis": False,
+    "mechanism": False,
+    "visualization": True,
+}
+"""角色能否把临时产物当输入。能看与能据此下结论是两件事。"""
+
 
 def validate() -> list[str]:
     """核对目录自身。返回问题清单，空列表表示通过。"""

@@ -18,9 +18,11 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from vsagent.core.agent.planning.input_binding import handle_like
 from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.roles.catalog import (
     AGENTS,
+    INPUT_KINDS,
     OPERATIONS,
     PREPARE_DEFAULT_SCOPE,
     ROLE_STAGES,
@@ -174,6 +176,47 @@ def default_task_id(intent: IntentSpec) -> str:
     return f"task_{digest[:MINIMAL_TASK_ID_LENGTH]}"
 
 
+def _separate_descriptive_inputs(
+    available_inputs: dict[str, Any],
+    constraints: list[str],
+    warnings: list[Note],
+) -> dict[str, Any]:
+    """描述性文字留在任务书里，`available_inputs` 只放句柄。
+
+    前置检查按「键在不在」判定输入齐没齐；描述性文字留在表里，会让一个还没
+    取到的口袋看起来已经给出。文字挪进限制，模型照样读得到，但不参与绑定。
+    """
+    cleaned = dict(available_inputs)
+    for key in sorted(INPUT_KINDS):
+        if key not in cleaned:
+            continue
+        raw = cleaned[key]
+        values = list(raw) if isinstance(raw, (list, tuple, set)) else [raw]
+        dropped = [value for value in values if not handle_like(value)]
+        if not dropped:
+            continue
+        kept = [value for value in values if handle_like(value)]
+        if kept:
+            cleaned[key] = kept if isinstance(raw, (list, tuple, set)) else kept[0]
+        else:
+            cleaned.pop(key)
+        body = "、".join(_short(value) for value in dropped)
+        constraints.append(f"用户给出的 {key} 说明：{body}")
+        warnings.append(
+            Note(
+                "input_not_handle",
+                "available_inputs",
+                f"{key} 的描述不算已提供：{body}",
+            )
+        )
+    return cleaned
+
+
+def _short(value: Any) -> str:
+    text = " ".join(str(value).split())
+    return text if len(text) <= 80 else text[:79] + "…"
+
+
 class TaskCompiler:
     """把意图编译成任务合同。无状态，可重复调用。"""
 
@@ -245,6 +288,10 @@ class TaskCompiler:
             scope = {**current.research_scope, **scope}
             if intent.task_relation in ("continue", "resume"):
                 plan = current.screening_plan
+
+        available_inputs = _separate_descriptive_inputs(
+            available_inputs, constraints, warnings
+        )
 
         task = TaskSpec(
             task_id=identifier,
@@ -331,18 +378,25 @@ class TaskCompiler:
             dict.fromkeys([str(row["agent"]) for row in fresh] + merged)
         )
         if not fresh:
+            merged_constraints = list(current.constraints) + list(constraints)
+            notes: list[Note] = []
+            merged_inputs = _separate_descriptive_inputs(
+                {**current.available_inputs, **inputs}, merged_constraints, notes
+            )
             changes: dict[str, Any] = {
                 "subgoals": base_rows,
-                "constraints": tuple(current.constraints) + constraints,
+                "constraints": tuple(merged_constraints),
                 "exclusions": tuple(current.exclusions) + exclusions,
-                "available_inputs": {**current.available_inputs, **inputs},
+                "available_inputs": merged_inputs,
                 "status": current.status if current.status in ("running", "blocked") else "ready",
                 "revision": current.revision + 1,
             }
             if plan_changed:
                 changes["screening_plan"] = plan
             updated = current.with_updates(**changes)
-            return Compilation(task=updated, affected_roles=affected)
+            return Compilation(
+                task=updated, warnings=tuple(notes), affected_roles=affected
+            )
 
         intent = IntentSpec(
             goal=current.objective,

@@ -186,6 +186,7 @@ _EXIT_TEXT = {
     "cancelled": "被中断",
     "error": "请求出错",
     "tool_failed": "工具连续失败",
+    "repair_exhausted": "提交未通过校验",
     "topic_full": "这个主题已经足够长，先收了一段",
     "idle": "原地打转，先收一段",
 }

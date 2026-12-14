@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from vsagent.core.agent.roles.contracts import TaskSpec
-from . import coverage
+from . import coverage, inputs
 from .base import Finding
 from .delivery import check as check_outputs
 from .output_contract import contract_for
@@ -51,7 +51,9 @@ def _records(session: Any) -> list[dict[str, Any]]:
     return [
         dict(row)
         for row in rows
-        if isinstance(row, dict) and not str(row.get("stale_reason") or "").strip()
+        if isinstance(row, dict)
+        and str(row.get("status") or "done") == "done"
+        and not str(row.get("stale_reason") or "").strip()
     ]
 
 
@@ -64,7 +66,23 @@ def _goal_texts(record: dict[str, Any]) -> list[str]:
     return out
 
 
-def _covers(record: dict[str, Any], agent: str, goal: str, task: TaskSpec) -> bool:
+def _record_inputs(record: dict[str, Any], ledger: Any) -> tuple[tuple[str, str], ...]:
+    values = list((record.get("inputs") or {}).values())
+    values.extend(record.get("artifact_refs") or ())
+    for rows in (record.get("input_bindings") or {}).values():
+        values.extend(str(item.get("handle") or "") for item in rows if isinstance(item, dict))
+    return inputs.unusable(
+        values, ledger, fingerprints=record.get("fingerprints") or {}
+    )
+
+
+def _covers(
+    record: dict[str, Any],
+    agent: str,
+    goal: str,
+    task: TaskSpec,
+    ledger: Any = None,
+) -> bool:
     if str(record.get("role") or "") != agent:
         return False
     record_task = str(record.get("task_id") or "").strip()
@@ -84,6 +102,8 @@ def _covers(record: dict[str, Any], agent: str, goal: str, task: TaskSpec) -> bo
     if not wanted:
         return False
     if _unbacked(record):
+        return False
+    if _record_inputs(record, ledger):
         return False
     return wanted in _goal_texts(record)
 
@@ -159,11 +179,34 @@ def check(
         for index, record in enumerate(records):
             if index in used:
                 continue
-            if _covers(record, agent, goal, task):
+            if _covers(record, agent, goal, task, ledger):
                 found = index
                 break
         if found is not None:
             used.add(found)
+            continue
+        stale = next(
+            (
+                record
+                for record in records
+                if _same_item(record, agent, goal)
+                and _record_inputs(record, ledger)
+            ),
+            None,
+        )
+        if stale is not None:
+            broken = _record_inputs(stale, ledger)
+            findings.append(
+                Finding(
+                    validator=NAME,
+                    code="stale_completion",
+                    message=(
+                        f"子目标有完成记录，但引用的产物已经不能用了：{agent}：{goal}；"
+                        f"{inputs.message(broken)}。先重跑上游，再重新交付这一段。"
+                    ),
+                    severity="deny",
+                )
+            )
             continue
         thin = next(
             (
@@ -215,4 +258,24 @@ def check(
     return Verdict(True, campaign_state.DELIVERY, coverage=metrics)
 
 
-__all__ = ["NAME", "Verdict", "check"]
+def repair_targets(verdict: Verdict) -> tuple[dict[str, str], ...]:
+    """把闸门发现翻成「哪个对象、为什么」。分派与失效由修复回路决定。"""
+    from vsagent.core.agent.execution import repair
+
+    out: list[dict[str, str]] = []
+    for item in verdict.findings:
+        handles = repair.handle_tokens(item.message)
+        if item.code in repair.INVALID_CODES:
+            for handle in handles:
+                out.append({"kind": "invalid", "handle": handle, "reason": item.message})
+        elif item.code in repair.STALE_CODES:
+            for handle in handles:
+                out.append({"kind": "stale", "handle": handle, "reason": item.message})
+        elif item.code in ("missing_subgoal", "unbacked_completion"):
+            role = item.message.split("：", 2)[1].strip() if "：" in item.message else ""
+            if role:
+                out.append({"kind": "rerun", "role": role, "reason": item.message})
+    return tuple(out)
+
+
+__all__ = ["NAME", "Verdict", "check", "repair_targets"]

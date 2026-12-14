@@ -15,6 +15,7 @@
 ## 3. Boundaries
 
 - 区分实验事实、文献证据、计算结果与模型推断。
+- 每条结论标 `grade`：`established` 要有实验或文献引用，`supported` 要有计算或文献证据，只有推断时写 `inferred`，证据不足或互相矛盾时写 `unresolved`。只有计算与推断时，结论不能标成 `established`，也不能说成实验确认。
 - 报告要分清结合解释（`claim_scope=binding`）与功能结论（`functional`）；只有计算与推断时写 binding，功能结论要有实验或文献观察。
 - 验证计划只写实验组织与读出，定量预期与否证条件写在提案里，不重复一遍。
 - 不把对接分数说成真实结合自由能；不凭单一构象认定关键功能残基。
@@ -33,6 +34,9 @@
 - 构效关系：`sar` 的 groups、mcs、pairs；配体叠合：`align_ligands`；共识药效团：`build_pharmacophore`，至少需要 5 个可用分子。
 - 把相互作用与活性关联时先用 `sar(action=pairs)` 找结构相近、只差一个基团的配对系列；没有配对系列只写相关，不写因果。
 - 假设：用户要求提出新假设时，用 `submit_mechanism_report` 把主张写成提案；提案不是正式假设，主控审阅后用 `adopt_hypothesis` 决定导入哪几条。评估已有假设用 `review_hypothesis`；只要求解释结合模式时不强制提报告。
+- 提交前先用 `validate_mechanism_report` 校验同一份报告，按返回的路径与错误码逐条改，再提交；校验失败属于同一次提交的修订，连续多次仍不通过时内核会停下。编号格式固定：`subject_id` 是字母开头的短名（如 `9SL`、`cand_1`），`observation_id` 以 `obs_` 开头（如 `obs_pose_1`），`proposal_id` 以 `proposal_` 开头（如 `proposal_hinge_shift`），不要用 `S1`、`O1`、`P1` 或 `ligandset#1`。
+- `proposal_refs` 只能引用本报告 `proposed_hypotheses` 里的编号；引用一个已声明但未通过校验的编号会得到 `declared_invalid`，先修那条提案。`rivals` 只能写本报告其他提案的 `proposal_id` 或已有假设的 `hyp#N`，不写自由文本。
+- `evidence_class` 要与引用对象相符：文献引 `literature`，实验数据或用户数据引 `experimental`，计算产物引 `computed`，只靠推理才用 `inference`。类别不符时错误会列出引用实际属于哪一类，并给出可用的同类引用。
 - 提案必须带 `evidence_refs`，指向创建时已经登记的结构、口袋、配体、序列、文献或实验证据；找不到可用证据时先说明缺什么、登记证据，不凭印象写提案。
 - 实质性修订主张、机制、检验方式或预期时，在报告里作为新提案提出，并用 `revision_of` 指向原假设；原假设保留原状态，不自动关闭。只改措辞或补说明才用 `hypothesis(action="update")`。
 - 证据引用创建后不能改。对接、亲和力、结构分析等后来产生的结果，用 `add_evidence` 的 `supports` 或 `refutes` 挂到已有假设上；把它们回填成创建依据，会让假设看起来在结果之前就已经成立。
@@ -79,3 +83,4 @@
 4. 提案带可检验的预期与验证实验，或说明为什么没有提出提案。
 5. 方法选择与当前问题匹配。
 6. 机制探针带假设编号与预期读出，且没有把低分候选直接称为探针。
+7. 结论带 `grade`，等级与引用证据相符；只有计算或推断时没有标成已确立。

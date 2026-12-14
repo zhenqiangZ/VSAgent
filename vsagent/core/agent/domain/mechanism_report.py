@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -19,16 +20,30 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from vsagent.core.paths import config_home
-from ..tools import Tool, ToolResult, ToolSpec
+from ..tools import FailureKind, Tool, ToolResult, ToolSpec
 from . import products
 
-__all__ = ["SubmitMechanismReportTool", "mechanism_report_dir", "domain_tools"]
+__all__ = [
+    "SubmitMechanismReportTool",
+    "ValidateMechanismReportTool",
+    "mechanism_report_dir",
+    "domain_tools",
+]
 
 REPORT_FILE = "mechanism_report.json"
 CLAIM_SCOPES = ("binding", "functional")
 MECHANISM_LEVELS = ("site", "pose", "interaction", "functional")
 SUBJECT_ROLES = ("candidate", "control", "reference", "probe")
 EVIDENCE_CLASSES = ("literature", "experimental", "computed", "inference")
+CONCLUSION_GRADES = ("established", "supported", "inferred", "unresolved")
+CONCLUSION_GRADE_LABELS = {
+    "established": "已确立",
+    "supported": "有支持",
+    "inferred": "推断",
+    "unresolved": "未解决",
+}
+CONCLUSION_FIELDS = {"text", "grade", "evidence_refs"}
+MAX_CONCLUSIONS = 20
 PRIORITIES = ("high", "medium", "low")
 MAX_SUBJECTS = 20
 MAX_OBSERVATIONS = 40
@@ -110,8 +125,106 @@ def _extra(raw: Mapping[str, Any], allowed: set[str], label: str) -> str:
     )
 
 
-def _problems_output(problems: Sequence[str]) -> str:
-    return f"机制报告有 {len(problems)} 处问题：{'；'.join(problems)}"
+@dataclass(frozen=True)
+class ReportProblem:
+    """一处报告问题，路径与错误码组成模型用来定点修正的坐标。"""
+
+    path: str
+    code: str
+    message: str
+
+    def render(self) -> str:
+        head = f"{self.path} [{self.code}] " if self.path else ""
+        return f"{head}{self.message}"
+
+
+# 一次最多列出这么多条：再多的条目模型也改不过来，先修能看见的，再复查。
+PROBLEM_LINES = 40
+
+
+def _problems_output(problems: Sequence[str | ReportProblem]) -> str:
+    lines = [f"机制报告有 {len(problems)} 处问题："]
+    for item in problems[:PROBLEM_LINES]:
+        lines.append(f"- {item.render() if isinstance(item, ReportProblem) else item}")
+    if len(problems) > PROBLEM_LINES:
+        lines.append(
+            f"- 还有 {len(problems) - PROBLEM_LINES} 处未列出；"
+            "先修已列出的，再用 validate_mechanism_report 复查。"
+        )
+    return "\n".join(lines)
+
+
+def _problem_records(
+    problems: Sequence[str | ReportProblem],
+) -> list[dict[str, str]]:
+    """给 meta 用的结构化清单；没有路径的旧消息保留原文。"""
+    records: list[dict[str, str]] = []
+    for item in problems:
+        if isinstance(item, ReportProblem):
+            records.append(
+                {"path": item.path, "code": item.code, "message": item.message}
+            )
+        else:
+            records.append({"path": "", "code": "", "message": str(item)})
+    return records
+
+
+def _declared_map(raw: Any) -> dict[str, str]:
+    """先登记本报告声明了哪些提案编号，再逐条校验。
+
+    先有这份索引，后面引用一个没通过校验的提案时才能说「已声明但本身有错」，
+    不会与 `rivals` 提示里的「现有的」自相矛盾。
+    """
+    declared: dict[str, str] = {}
+    if not isinstance(raw, list):
+        return declared
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        value = str(item.get("proposal_id") or "").strip()
+        if PROPOSAL_PATTERN.fullmatch(value):
+            declared.setdefault(value, "")
+    return declared
+
+
+def _declared_problem(proposal_id: str, declared: Mapping[str, str]) -> str:
+    if proposal_id not in declared:
+        return f"提案编号不存在：{proposal_id}"
+    if not declared[proposal_id]:
+        return f"{proposal_id} 已声明且通过校验，可以直接引用"
+    return f"{proposal_id} 已在本报告声明，但它本身未通过校验：{declared[proposal_id]}"
+
+
+def _proposal_ref_problems(
+    refs: Sequence[str],
+    accepted: Mapping[str, Any],
+    declared: Mapping[str, str],
+    collection: str,
+    index: int,
+) -> list[ReportProblem]:
+    problems: list[ReportProblem] = []
+    for ref in refs:
+        if ref in accepted:
+            continue
+        if ref in declared:
+            code = "declared_invalid"
+            message = _declared_problem(ref, declared)
+        else:
+            code = "unknown_ref"
+            message = f"提案编号不存在：{ref}；本报告只声明了 {'、'.join(declared) or '无'}"
+        problems.append(
+            _field_problem(collection, index, "proposal_refs", code, message)
+        )
+    return problems
+
+
+def _field_problem(
+    collection: str, index: int, field: str, code: str, message: str
+) -> ReportProblem:
+    path = f"{collection}[{index - 1}]"
+    if field:
+        path = f"{path}.{field}"
+    return ReportProblem(path, code, message)
 
 
 def _text(raw: Any, label: str, *, allow_empty: bool = False) -> tuple[str, str]:
@@ -168,6 +281,32 @@ def _is_computed(ref: str, ledger: SessionLedger, workspace: Any) -> bool:
     if kind in ("pocket", "structure", "ligand", "target"):
         return True
     return kind == "evidence" and evidence_class == "prediction"
+
+
+def _ref_category(ref: str, ledger: SessionLedger, workspace: Any) -> str:
+    """一个引用在报告里能支撑哪一类观察；由登记元数据算出。"""
+    if _is_experimental(ref, ledger, workspace):
+        return "experimental"
+    if _is_literature(ref, ledger, workspace):
+        return "literature"
+    if _is_computed(ref, ledger, workspace):
+        return "computed"
+    return "unknown"
+
+
+def _matching_refs(
+    category: str, ledger: SessionLedger, workspace: Any, limit: int = 3
+) -> str:
+    """报错时给几条现成可用的引用，模型不用凭记忆猜。"""
+    found: list[str] = []
+    for entry in ledger.entries()[-20:]:
+        ref = str(entry.handle)
+        if ref not in found and _ref_category(ref, ledger, workspace) == category:
+            found.append(ref)
+    for obj in workspace.find():
+        if obj.id not in found and _ref_category(obj.id, ledger, workspace) == category:
+            found.append(obj.id)
+    return "、".join(found[:limit])
 
 
 def _ligand_ids(entry: Any) -> set[str]:
@@ -229,13 +368,15 @@ def _subject_source(
 
 def _normalize_subjects(
     raw: Any, ledger: SessionLedger, workspace: Any
-) -> tuple[list[dict[str, Any]], list[str], dict[str, dict[str, Any]]]:
+) -> tuple[
+    list[dict[str, Any]], list[str | ReportProblem], dict[str, dict[str, Any]]
+]:
     if not isinstance(raw, list):
         return [], ["subjects 应当是数组"], {}
     if not 1 <= len(raw) <= MAX_SUBJECTS:
         return [], [f"subjects 要有 1–{MAX_SUBJECTS} 条"], {}
     out: list[dict[str, Any]] = []
-    problems: list[str] = []
+    problems: list[str | ReportProblem] = []
     by_id: dict[str, dict[str, Any]] = {}
     ligand_cache: dict[str, set[str]] = {}
     for index, item in enumerate(raw, start=1):
@@ -250,16 +391,33 @@ def _normalize_subjects(
         subject_id = str(item.get("subject_id") or "").strip()
         if not SUBJECT_PATTERN.fullmatch(subject_id):
             problems.append(
-                f"{label} 的 subject_id 不合法（{subject_id!r}）："
-                "用字母开头、至多 16 位的字母数字下划线或连字符"
+                ReportProblem(
+                    f"subjects[{index - 1}].subject_id",
+                    "invalid_id",
+                    f"{label} 的 subject_id 不合法（{subject_id!r}）："
+                    "用字母开头、至多 16 位的字母数字下划线或连字符，"
+                    "例如 S1、toxin_9sl；不要写 ligandset#1 或 6J8G:9SL",
+                )
             )
             continue
         if subject_id in by_id:
-            problems.append(f"{label} 的 subject_id 重复：{subject_id}")
+            problems.append(
+                ReportProblem(
+                    f"subjects[{index - 1}].subject_id",
+                    "duplicate_id",
+                    f"{label} 的 subject_id 重复：{subject_id}",
+                )
+            )
             continue
         role = str(item.get("role") or "").strip().lower()
         if role not in SUBJECT_ROLES:
-            problems.append(f"{label} 的 role 只能是 {' / '.join(SUBJECT_ROLES)}")
+            problems.append(
+                ReportProblem(
+                    f"subjects[{index - 1}].role",
+                    "invalid_enum",
+                    f"{label} 的 role 只能是 {' / '.join(SUBJECT_ROLES)}",
+                )
+            )
             continue
         molecule = item.get("molecule")
         if not isinstance(molecule, Mapping):
@@ -285,7 +443,13 @@ def _normalize_subjects(
             source, molecule_id, ledger, workspace, ligand_cache
         )
         if problem:
-            problems.append(f"{label}：{problem}")
+            problems.append(
+                ReportProblem(
+                    f"subjects[{index - 1}].molecule.source",
+                    "unknown_ref",
+                    f"{label}：{problem}",
+                )
+            )
             continue
         row = {
             "subject_id": subject_id,
@@ -303,13 +467,13 @@ def _normalize_observations(
     ledger: SessionLedger,
     workspace: Any,
     subjects: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[list[dict[str, Any]], list[str | ReportProblem]]:
     if not isinstance(raw, list):
         return [], ["observations 应当是数组"]
     if not 1 <= len(raw) <= MAX_OBSERVATIONS:
         return [], [f"observations 要有 1–{MAX_OBSERVATIONS} 条"]
     out: list[dict[str, Any]] = []
-    problems: list[str] = []
+    problems: list[str | ReportProblem] = []
     seen: set[str] = set()
     for index, item in enumerate(raw, start=1):
         label = f"observations 第 {index} 条"
@@ -323,27 +487,55 @@ def _normalize_observations(
         observation_id = str(item.get("observation_id") or "").strip()
         if not OBSERVATION_PATTERN.fullmatch(observation_id):
             problems.append(
-                f"{label} 的 observation_id 不合法（{observation_id!r}）："
-                "用 obs_ 或 ob_ 开头、至多 28 位的字母数字下划线或连字符"
+                ReportProblem(
+                    f"observations[{index - 1}].observation_id",
+                    "invalid_id",
+                    f"{label} 的 observation_id 不合法（{observation_id!r}）："
+                    "用 obs_ 或 ob_ 开头、至多 28 位的字母数字下划线或连字符，"
+                    "例如 obs_pose_1；不要写 O1",
+                )
             )
             continue
         if observation_id in seen:
-            problems.append(f"{label} 的 observation_id 重复：{observation_id}")
+            problems.append(
+                ReportProblem(
+                    f"observations[{index - 1}].observation_id",
+                    "duplicate_id",
+                    f"{label} 的 observation_id 重复：{observation_id}",
+                )
+            )
             continue
         seen.add(observation_id)
         subject_refs, problem = _text_list(
             item.get("subject_refs"), f"{label} 的 subject_refs"
         )
         if problem:
-            problems.append(problem)
+            problems.append(
+                ReportProblem(
+                    f"observations[{index - 1}].subject_refs",
+                    "invalid_type",
+                    problem,
+                )
+            )
             continue
         if not subject_refs:
-            problems.append(f"{label} 的 subject_refs 不能为空")
+            problems.append(
+                ReportProblem(
+                    f"observations[{index - 1}].subject_refs",
+                    "missing",
+                    f"{label} 的 subject_refs 不能为空：每条观察要写它针对哪个 subject_id",
+                )
+            )
             continue
         unknown = [value for value in subject_refs if value not in subjects]
         if unknown:
             problems.append(
-                f"{label} 的 subject_refs 里有不认识的编号：{'、'.join(unknown)}"
+                ReportProblem(
+                    f"observations[{index - 1}].subject_refs",
+                    "unknown_ref",
+                    f"{label} 的 subject_refs 里有不认识的编号：{'、'.join(unknown)}；"
+                    f"本报告的 subject_id：{'、'.join(sorted(subjects)) or '（还没有）'}",
+                )
             )
             continue
         text, problem = _text(item.get("text"), f"{label} 的 text")
@@ -353,7 +545,12 @@ def _normalize_observations(
         evidence_class = str(item.get("evidence_class") or "").strip().lower()
         if evidence_class not in EVIDENCE_CLASSES:
             problems.append(
-                f"{label} 的 evidence_class 只能是 {' / '.join(EVIDENCE_CLASSES)}"
+                ReportProblem(
+                    f"observations[{index - 1}].evidence_class",
+                    "invalid_enum",
+                    f"{label} 的 evidence_class 只能是 "
+                    f"{' / '.join(EVIDENCE_CLASSES)}",
+                )
             )
             continue
         ref_problems, resolved = references.check(
@@ -364,28 +561,37 @@ def _normalize_observations(
             label=f"{label} 的 evidence_refs",
         )
         if ref_problems:
-            problems.extend(ref_problems)
+            problems.extend(
+                ReportProblem(
+                    f"observations[{index - 1}].evidence_refs",
+                    "unknown_ref",
+                    value,
+                )
+                for value in ref_problems
+            )
             continue
         refs = [entry.ref for entry in resolved]
-        if evidence_class == "literature" and not any(
-            _is_literature(entry.ref, ledger, workspace) for entry in resolved
+        checker = {
+            "literature": _is_literature,
+            "experimental": _is_experimental,
+            "computed": _is_computed,
+        }.get(evidence_class)
+        if checker is not None and not any(
+            checker(entry.ref, ledger, workspace) for entry in resolved
         ):
-            problems.append(
-                f"{label} 标成 literature，但引用里没有 literature 证据对象"
+            cited = "、".join(
+                f"{entry.ref}={_ref_category(entry.ref, ledger, workspace)}"
+                for entry in resolved
             )
-            continue
-        if evidence_class == "experimental" and not any(
-            _is_experimental(entry.ref, ledger, workspace) for entry in resolved
-        ):
+            hint = _matching_refs(evidence_class, ledger, workspace)
             problems.append(
-                f"{label} 标成 experimental，但引用里没有实测数据或实验结构"
-            )
-            continue
-        if evidence_class == "computed" and not any(
-            _is_computed(entry.ref, ledger, workspace) for entry in resolved
-        ):
-            problems.append(
-                f"{label} 标成 computed，但引用里没有计算产物或预测证据"
+                ReportProblem(
+                    f"observations[{index - 1}].evidence_class",
+                    "evidence_class_mismatch",
+                    f"{label} 标成 {evidence_class}，但引用里没有能支撑这一类的对象"
+                    f"（{cited}）"
+                    + (f"；可用的 {evidence_class} 引用：{hint}" if hint else ""),
+                )
             )
             continue
         out.append(
@@ -406,13 +612,15 @@ def _normalize_proposals(
     ledger: SessionLedger,
     workspace: Any,
     state: Any,
-) -> tuple[list[dict[str, Any]], list[str]]:
+) -> tuple[
+    list[dict[str, Any]], list[str | ReportProblem], dict[str, str]
+]:
     if not isinstance(raw, list):
-        return [], ["proposed_hypotheses 应当是数组"]
+        return [], ["proposed_hypotheses 应当是数组"], {}
     if len(raw) > MAX_PROPOSALS:
-        return [], [f"proposed_hypotheses 至多 {MAX_PROPOSALS} 条"]
+        return [], [f"proposed_hypotheses 至多 {MAX_PROPOSALS} 条"], {}
     out: list[dict[str, Any]] = []
-    problems: list[str] = []
+    problems: list[str | ReportProblem] = []
     seen: set[str] = set()
     claims: set[str] = set()
     proposal_ids: set[str] = set()
@@ -427,33 +635,44 @@ def _normalize_proposals(
     for index, item in enumerate(raw, start=1):
         label = f"proposed_hypotheses 第 {index} 条"
         if not isinstance(item, Mapping):
-            problems.append(f"{label} 应当是对象")
+            problems.append(_field_problem("proposed_hypotheses", index, "", "invalid_type", f"{label} 应当是对象"))
             continue
         problem = _extra(item, PROPOSAL_FIELDS, label)
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "", "unknown_field", problem))
             continue
         proposal_id = str(item.get("proposal_id") or "").strip()
         if not PROPOSAL_PATTERN.fullmatch(proposal_id):
             problems.append(
-                f"{label} 的 proposal_id 不合法（{proposal_id!r}）："
-                "用 proposal_ 开头、至多 33 位的字母数字下划线或连字符"
+                _field_problem(
+                    "proposed_hypotheses", index, "proposal_id", "invalid_id",
+                    f"{label} 的 proposal_id 不合法（{proposal_id!r}）："
+                    "用 proposal_ 开头、至多 33 位的字母数字下划线或连字符",
+                )
             )
             continue
         if proposal_id in seen:
-            problems.append(f"{label} 的 proposal_id 重复：{proposal_id}")
+            problems.append(
+                _field_problem(
+                    "proposed_hypotheses", index, "proposal_id", "duplicate_id",
+                    f"{label} 的 proposal_id 重复：{proposal_id}",
+                )
+            )
             continue
         seen.add(proposal_id)
         claim, problem = _text(item.get("claim"), f"{label} 的 claim")
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "claim", "missing", problem))
             continue
         revision_of = str(item.get("revision_of") or "").strip()
         target = None
         if revision_of:
             if not HYPOTHESIS_PATTERN.fullmatch(revision_of):
                 problems.append(
-                    f"{label} 的 revision_of 要写成 hyp#N，收到 {revision_of!r}"
+                    _field_problem(
+                        "proposed_hypotheses", index, "revision_of", "invalid_id",
+                        f"{label} 的 revision_of 要写成 hyp#N，收到 {revision_of!r}",
+                    )
                 )
                 continue
             target = next(
@@ -462,16 +681,27 @@ def _normalize_proposals(
             )
             if target is None:
                 problems.append(
-                    f"{label} 的 revision_of 指向不存在的假设：{revision_of}"
+                    _field_problem(
+                        "proposed_hypotheses", index, "revision_of", "unknown_ref",
+                        f"{label} 的 revision_of 指向不存在的假设：{revision_of}",
+                    )
                 )
                 continue
             if target.kind != "mechanism":
                 problems.append(
-                    f"{label} 的 revision_of 要指向机制假设，{revision_of} 是 {target.kind}"
+                    _field_problem(
+                        "proposed_hypotheses", index, "revision_of", "invalid_reference",
+                        f"{label} 的 revision_of 要指向机制假设，{revision_of} 是 {target.kind}",
+                    )
                 )
                 continue
         if claim in claims:
-            problems.append(f"{label} 的主张与另一条提案重复：{claim}")
+            problems.append(
+                _field_problem(
+                    "proposed_hypotheses", index, "claim", "duplicate_claim",
+                    f"{label} 的主张与另一条提案重复：{claim}",
+                )
+            )
             continue
         claims.add(claim)
         duplicate = None
@@ -481,35 +711,38 @@ def _normalize_proposals(
                 break
         if duplicate is not None:
             problems.append(
-                f"{label} 的主张已经是正式假设 {duplicate.id}；"
-                "要修订用 hypothesis(action=propose, revision_of=...)，不要重复提出"
+                _field_problem(
+                    "proposed_hypotheses", index, "claim", "duplicate_claim",
+                    f"{label} 的主张已经是正式假设 {duplicate.id}；"
+                    "要修订用 hypothesis(action=propose, revision_of=...)，不要重复提出",
+                )
             )
             continue
         mechanism, problem = _text(
             item.get("mechanism"), f"{label} 的 mechanism"
         )
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "mechanism", "missing", problem))
             continue
         evidence, problem = _text(
             item.get("evidence"), f"{label} 的 evidence"
         )
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "evidence", "missing", problem))
             continue
         test, problem = _text(item.get("test"), f"{label} 的 test")
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "test", "missing", problem))
             continue
         expected, problem = _text(
             item.get("expected"), f"{label} 的 expected"
         )
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "expected", "missing", problem))
             continue
         problem = expected_problem(expected, label=f"{label} 的 expected")
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "expected", "vague", problem))
             continue
         if target is not None:
             unchanged = (
@@ -522,8 +755,11 @@ def _normalize_proposals(
             )
             if unchanged:
                 problems.append(
-                    f"{label} 与 {revision_of} 没有实质变化："
-                    "至少改主张、机制、检验或预期中的一项"
+                    _field_problem(
+                        "proposed_hypotheses", index, "revision_of", "unchanged",
+                        f"{label} 与 {revision_of} 没有实质变化："
+                        "至少改主张、机制、检验或预期中的一项",
+                    )
                 )
                 continue
         rivals, problem = rivals_problem(
@@ -532,10 +768,15 @@ def _normalize_proposals(
             label=f"{label} 的 rivals",
         )
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "rivals", "invalid_reference", problem))
             continue
         if proposal_id in rivals:
-            problems.append(f"{label} 不能把自己写成对手")
+            problems.append(
+                _field_problem(
+                    "proposed_hypotheses", index, "rivals", "self_reference",
+                    f"{label} 不能把自己写成对手",
+                )
+            )
             continue
         discriminator = str(item.get("discriminator") or "").strip()
         problem = discriminator_problem(
@@ -545,7 +786,7 @@ def _normalize_proposals(
             label=f"{label} 的 discriminator",
         )
         if problem:
-            problems.append(problem)
+            problems.append(_field_problem("proposed_hypotheses", index, "discriminator", "invalid_value", problem))
             continue
         ref_problems, resolved = references.check(
             item.get("evidence_refs"),
@@ -555,7 +796,10 @@ def _normalize_proposals(
             label=f"{label} 的 evidence_refs",
         )
         if ref_problems:
-            problems.extend(ref_problems)
+            problems.extend(
+                _field_problem("proposed_hypotheses", index, "evidence_refs", "unknown_ref", value)
+                for value in ref_problems
+            )
             continue
         refs = [entry.ref for entry in resolved]
         out.append(
@@ -572,7 +816,12 @@ def _normalize_proposals(
                 "revision_of": revision_of,
             }
         )
-    return out, problems
+    accepted = {entry["proposal_id"] for entry in out}
+    declared = _declared_map(raw)
+    for proposal_id in list(declared):
+        if proposal_id not in accepted:
+            declared[proposal_id] = "见 proposed_hypotheses 下同一编号的字段错误"
+    return out, problems, declared
 
 
 def _normalize_explanations(
@@ -582,13 +831,14 @@ def _normalize_explanations(
     workspace: Any,
     state: Any,
     proposals: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
+    declared: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], list[str | ReportProblem]]:
     if not isinstance(raw, list):
         return [], ["competing_explanations 应当是数组"]
     if len(raw) > MAX_EXPLANATIONS:
         return [], [f"competing_explanations 至多 {MAX_EXPLANATIONS} 条"]
     out: list[dict[str, Any]] = []
-    problems: list[str] = []
+    problems: list[str | ReportProblem] = []
     for index, item in enumerate(raw, start=1):
         label = f"competing_explanations 第 {index} 条"
         if not isinstance(item, Mapping):
@@ -630,11 +880,11 @@ def _normalize_explanations(
             if problem:
                 problems.append(problem)
                 continue
-            unknown = [value for value in proposal_refs if value not in proposals]
-            if unknown:
-                problems.append(
-                    f"{label} 的 proposal_refs 里有不存在的提案：{'、'.join(unknown)}"
-                )
+            ref_problems = _proposal_ref_problems(
+                proposal_refs, proposals, declared, "competing_explanations", index
+            )
+            if ref_problems:
+                problems.extend(ref_problems)
                 continue
             ref_problems, resolved = references.check(
                 item.get("evidence_refs"),
@@ -666,13 +916,14 @@ def _normalize_validation(
     workspace: Any,
     state: Any,
     proposals: dict[str, dict[str, Any]],
-) -> tuple[list[dict[str, Any]], list[str]]:
+    declared: Mapping[str, str],
+) -> tuple[list[dict[str, Any]], list[str | ReportProblem]]:
     if not isinstance(raw, list):
         return [], ["validation_plan 应当是数组"]
     if len(raw) > MAX_VALIDATIONS:
         return [], [f"validation_plan 至多 {MAX_VALIDATIONS} 条"]
     out: list[dict[str, Any]] = []
-    problems: list[str] = []
+    problems: list[str | ReportProblem] = []
     for index, item in enumerate(raw, start=1):
         label = f"validation_plan 第 {index} 条"
         if not isinstance(item, Mapping):
@@ -712,11 +963,11 @@ def _normalize_validation(
             if problem:
                 problems.append(problem)
                 continue
-            unknown = [value for value in proposal_refs if value not in proposals]
-            if unknown:
-                problems.append(
-                    f"{label} 的 proposal_refs 里有不存在的提案：{'、'.join(unknown)}"
-                )
+            ref_problems = _proposal_ref_problems(
+                proposal_refs, proposals, declared, "validation_plan", index
+            )
+            if ref_problems:
+                problems.extend(ref_problems)
                 continue
             if not hypothesis_refs and not proposal_refs:
                 problems.append(
@@ -745,6 +996,95 @@ def _normalize_validation(
                     "priority": priority,
                 }
             )
+    return out, problems
+
+
+def _normalize_conclusions(
+    raw: Any, ledger: SessionLedger, workspace: Any
+) -> tuple[list[dict[str, Any]], list[str | ReportProblem]]:
+    if not isinstance(raw, list):
+        return [], ["conclusions 应当是数组"]
+    if len(raw) > MAX_CONCLUSIONS:
+        return [], [f"conclusions 至多 {MAX_CONCLUSIONS} 条"]
+    out: list[dict[str, Any]] = []
+    problems: list[str | ReportProblem] = []
+    for index, item in enumerate(raw, start=1):
+        label = f"conclusions 第 {index} 条"
+        if not isinstance(item, Mapping):
+            problems.append(
+                _field_problem("conclusions", index, "", "invalid_type", f"{label} 应当是对象")
+            )
+            continue
+        problem = _extra(item, CONCLUSION_FIELDS, label)
+        if problem:
+            problems.append(
+                _field_problem("conclusions", index, "", "unknown_field", problem)
+            )
+            continue
+        text, problem = _text(item.get("text"), f"{label} 的 text")
+        if problem:
+            problems.append(
+                _field_problem("conclusions", index, "text", "missing", problem)
+            )
+            continue
+        grade = str(item.get("grade") or "").strip().lower()
+        if grade not in CONCLUSION_GRADES:
+            problems.append(
+                _field_problem(
+                    "conclusions", index, "grade", "invalid_enum",
+                    f"{label} 的 grade 只能是 {' / '.join(CONCLUSION_GRADES)}",
+                )
+            )
+            continue
+        ref_problems, resolved = references.check(
+            item.get("evidence_refs"),
+            ledger,
+            workspace,
+            required=False,
+            label=f"{label} 的 evidence_refs",
+        )
+        if ref_problems:
+            problems.extend(
+                _field_problem("conclusions", index, "evidence_refs", "unknown_ref", value)
+                for value in ref_problems
+            )
+            continue
+        refs = [entry.ref for entry in resolved]
+        if grade in ("established", "supported") and not refs:
+            problems.append(
+                _field_problem(
+                    "conclusions", index, "evidence_refs", "missing_evidence",
+                    f"{label} 标成 {grade}，但没有 evidence_refs；"
+                    "只有推断时用 inferred，现有证据解释不了时用 unresolved",
+                )
+            )
+            continue
+        if grade == "established" and not any(
+            _is_experimental(entry.ref, ledger, workspace)
+            or _is_literature(entry.ref, ledger, workspace)
+            for entry in resolved
+        ):
+            cited = "、".join(
+                f"{entry.ref}={_ref_category(entry.ref, ledger, workspace)}"
+                for entry in resolved
+            )
+            hints = "、".join(
+                value
+                for value in (
+                    _matching_refs("experimental", ledger, workspace),
+                    _matching_refs("literature", ledger, workspace),
+                )
+                if value
+            )
+            problems.append(
+                _field_problem(
+                    "conclusions", index, "grade", "evidence_class_mismatch",
+                    f"{label} 标成 established，但引用里没有实验或文献证据（{cited}）"
+                    + (f"；可用的实验或文献引用：{hints}" if hints else "；改用 supported 或 inferred"),
+                )
+            )
+            continue
+        out.append({"text": text, "grade": grade, "evidence_refs": refs})
     return out, problems
 
 
@@ -806,6 +1146,7 @@ def _render(
     mechanism_level: str,
     proposals: Sequence[Mapping[str, Any]],
     subjects: Sequence[Mapping[str, Any]],
+    conclusions: Sequence[Mapping[str, Any]],
     selectivity: Mapping[str, Any],
 ) -> str:
     lines = [
@@ -828,9 +1169,188 @@ def _render(
         lines.append("这些是提案，不是正式假设；由主控审阅后再决定导入哪几条。")
     else:
         lines.append("这次没有提出新假设；未解释的问题写在报告里。")
+    if conclusions:
+        lines.append(f"结论 {len(conclusions)} 条：")
+        for item in conclusions[:8]:
+            label = CONCLUSION_GRADE_LABELS.get(item["grade"], item["grade"])
+            lines.append(f"  · [{label}] {item['text']}")
+        if all(
+            item["grade"] in ("inferred", "unresolved") for item in conclusions
+        ):
+            lines.append("这些结论只有推断或尚未解决，不能当作实验确认。")
     if selectivity.get("assessment"):
         lines.append(f"选择性：{selectivity['assessment']}")
     return "\n".join(lines)
+
+
+def _validate_report(
+    payload: Mapping[str, Any],
+    *,
+    ledger: SessionLedger,
+    workspace: Any,
+    state: Any,
+) -> tuple[list[str | ReportProblem], dict[str, Any] | None]:
+    problems: list[str | ReportProblem] = []
+    problem = _extra(
+        payload,
+        TOP_FIELDS | {"ledger", "state", "workspace", "session", "report"},
+        "机制报告",
+    )
+    if problem:
+        problems.append(ReportProblem("", "unknown_field", problem))
+    if payload.get("schema_version") != 1:
+        problems.append(
+            ReportProblem("schema_version", "invalid_value", "schema_version 只能是 1。")
+        )
+    question, problem = _text(payload.get("question"), "question")
+    if problem:
+        problems.append(ReportProblem("question", "missing", problem))
+    claim_scope = str(payload.get("claim_scope") or "").strip().lower()
+    if claim_scope not in CLAIM_SCOPES:
+        problems.append(
+            ReportProblem(
+                "claim_scope", "invalid_enum",
+                "claim_scope 只能是 binding / functional。",
+            )
+        )
+    mechanism_level = str(
+        payload.get("mechanism_level") or ""
+    ).strip().lower()
+    if mechanism_level not in MECHANISM_LEVELS:
+        problems.append(
+            ReportProblem(
+                "mechanism_level", "invalid_enum",
+                "mechanism_level 只能是 site / pose / interaction / functional。",
+            )
+        )
+    if claim_scope == "functional" and mechanism_level != "functional":
+        problems.append(
+            ReportProblem(
+                "mechanism_level", "invalid_value",
+                "claim_scope=functional 时 mechanism_level 必须是 functional。",
+            )
+        )
+    if claim_scope == "binding" and mechanism_level == "functional":
+        problems.append(
+            ReportProblem(
+                "mechanism_level", "invalid_value",
+                "claim_scope=binding 时不能声称功能机制。",
+            )
+        )
+
+    subjects, section, subject_map = _normalize_subjects(
+        payload.get("subjects"), ledger, workspace
+    )
+    problems.extend(section)
+    observations, section = _normalize_observations(
+        payload.get("observations"), ledger, workspace, subject_map
+    )
+    problems.extend(section)
+    proposals, section, declared = _normalize_proposals(
+        payload.get("proposed_hypotheses"),
+        ledger=ledger,
+        workspace=workspace,
+        state=state,
+    )
+    problems.extend(section)
+    proposal_map = {item["proposal_id"]: item for item in proposals}
+    explanations, section = _normalize_explanations(
+        payload.get("competing_explanations"),
+        ledger=ledger,
+        workspace=workspace,
+        state=state,
+        proposals=proposal_map,
+        declared=declared,
+    )
+    problems.extend(section)
+    validation, section = _normalize_validation(
+        payload.get("validation_plan"),
+        ledger=ledger,
+        workspace=workspace,
+        state=state,
+        proposals=proposal_map,
+        declared=declared,
+    )
+    problems.extend(section)
+    selectivity, section = _normalize_selectivity(
+        payload.get("selectivity"), ledger, workspace
+    )
+    problems.extend(section)
+
+    conclusions, section = _normalize_conclusions(
+        payload.get("conclusions"), ledger, workspace
+    )
+    problems.extend(section)
+    unexplained, problem = _text_list(
+        payload.get("unexplained"), "unexplained"
+    )
+    if problem:
+        problems.append(ReportProblem("unexplained", "invalid_type", problem))
+    limitations, problem = _text_list(
+        payload.get("limitations"), "limitations"
+    )
+    if problem:
+        problems.append(ReportProblem("limitations", "invalid_type", problem))
+    evidence_refs, problem = _text_list(
+        payload.get("evidence_refs"), "evidence_refs"
+    )
+    if problem:
+        problems.append(ReportProblem("evidence_refs", "invalid_type", problem))
+    ref_problems, resolved = references.check(
+        evidence_refs, ledger, workspace, required=False, label="evidence_refs"
+    )
+    if ref_problems:
+        problems.extend(
+            ReportProblem("evidence_refs", "unknown_ref", value)
+            for value in ref_problems
+        )
+    refs = [entry.ref for entry in resolved]
+
+    if claim_scope == "functional" and not any(
+        item["evidence_class"] in ("experimental", "literature")
+        for item in observations
+    ):
+        problems.append(
+            ReportProblem(
+                "claim_scope", "missing_experimental",
+                "functional 结论需要至少一条 experimental 或 literature 观察；"
+                "只有计算与推断时，claim_scope 应当是 binding",
+            )
+        )
+    if proposals and not validation:
+        problems.append(
+            ReportProblem(
+                "validation_plan", "missing",
+                "有提案时 validation_plan 不能为空：写清做什么实验、看什么读出",
+            )
+        )
+    if not proposals and not unexplained:
+        problems.append(
+            ReportProblem(
+                "unexplained", "missing",
+                "这次没有提出新假设时，unexplained 要写清现有证据解释不了什么",
+            )
+        )
+
+    if problems:
+        return problems, None
+    report = {
+        "schema_version": 1,
+        "question": question,
+        "claim_scope": claim_scope,
+        "mechanism_level": mechanism_level,
+        "subjects": subjects,
+        "observations": observations,
+        "proposed_hypotheses": proposals,
+        "competing_explanations": explanations,
+        "selectivity": selectivity,
+        "validation_plan": validation,
+        "conclusions": conclusions,
+        "unexplained": unexplained,
+        "evidence_refs": refs,
+        "limitations": limitations,
+    }
+    return [], report
 
 
 class SubmitMechanismReportTool(Tool):
@@ -840,11 +1360,12 @@ class SubmitMechanismReportTool(Tool):
             "机制分析做完了，结合模式、相互作用、功能解释与选择性要怎样整理成一份可追溯的报告？\n"
             "输入：question、claim_scope、mechanism_level、subjects、observations、"
             "proposed_hypotheses、selectivity、conclusions、unexplained、evidence_refs、"
-            "limitations；验证计划只写实验组织与读出，预期与否证条件留给假设。\n"
+            "limitations；conclusions 每条带 grade 与 evidence_refs；"
+            "验证计划只写实验组织与读出，预期与否证条件留给假设。\n"
             "输出：内容寻址的 mechanism_report artifact，带正式假设引用与提案清单。\n"
             "边界：不修改正式假设状态；提案不是结论，必须由主控用 adopt_hypothesis 导入；"
             "functional 结论要有实验或文献观察；computed 与 experimental 分开写；"
-            "字段缺失或证据失效时整份不写。"
+            "字段缺失或证据失效时整份不写；先用 validate_mechanism_report 自检可提前看到问题。"
         ),
         parameters={
             "type": "object",
@@ -866,7 +1387,13 @@ class SubmitMechanismReportTool(Tool):
                     "items": {
                         "type": "object",
                         "properties": {
-                            "subject_id": {"type": "string"},
+                            "subject_id": {
+                                "type": "string",
+                                "description": (
+                                    "报告内短名，字母开头、至多 16 位字母数字下划线或连字符，"
+                                    "如 9SL、cand_1；不要写 ligandset#1 或 6J8G:9SL"
+                                ),
+                            },
                             "molecule": {
                                 "type": "object",
                                 "properties": {
@@ -892,7 +1419,13 @@ class SubmitMechanismReportTool(Tool):
                     "items": {
                         "type": "object",
                         "properties": {
-                            "observation_id": {"type": "string"},
+                            "observation_id": {
+                                "type": "string",
+                                "description": (
+                                    "以 obs_ 开头、至多 28 位字母数字下划线或连字符，"
+                                    "如 obs_pose_1；不要写 O1 或 1"
+                                ),
+                            },
                             "subject_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -901,10 +1434,15 @@ class SubmitMechanismReportTool(Tool):
                             "evidence_class": {
                                 "type": "string",
                                 "enum": list(EVIDENCE_CLASSES),
+                                "description": (
+                                    "literature 引文献、experimental 引实验或用户数据、"
+                                    "computed 引计算产物、inference 才可只靠推理"
+                                ),
                             },
                             "evidence_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                                "description": "除 inference 外至少一项，且类别要与引用对象相符",
                             },
                         },
                         "required": [
@@ -922,7 +1460,13 @@ class SubmitMechanismReportTool(Tool):
                     "items": {
                         "type": "object",
                         "properties": {
-                            "proposal_id": {"type": "string"},
+                            "proposal_id": {
+                                "type": "string",
+                                "description": (
+                                    "以 proposal_ 开头、至多 33 位字母数字下划线或连字符，"
+                                    "如 proposal_hinge_shift；不要写 P1"
+                                ),
+                            },
                             "claim": {"type": "string"},
                             "mechanism": {"type": "string"},
                             "evidence": {"type": "string"},
@@ -931,11 +1475,18 @@ class SubmitMechanismReportTool(Tool):
                             "rivals": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                                "description": (
+                                    "本报告内其他提案的 proposal_id 或已有假设的 hyp#N；"
+                                    "每条都必须存在，不能写自由文本"
+                                ),
                             },
                             "discriminator": {"type": "string"},
                             "evidence_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                                "description": (
+                                    "登记表 handle 或工作区对象 ID，要能被证据类别支撑"
+                                ),
                             },
                             "revision_of": {
                                 "type": "string",
@@ -974,6 +1525,10 @@ class SubmitMechanismReportTool(Tool):
                             "proposal_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                                "description": (
+                                    "只能引用本报告 proposed_hypotheses 里的 proposal_id；"
+                                    "引用未通过校验的编号会报 declared_invalid"
+                                ),
                             },
                             "assessment": {"type": "string"},
                             "evidence_refs": {
@@ -1020,6 +1575,10 @@ class SubmitMechanismReportTool(Tool):
                             "proposal_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
+                                "description": (
+                                    "只能引用本报告 proposed_hypotheses 里的 proposal_id；"
+                                    "引用未通过校验的编号会报 declared_invalid"
+                                ),
                             },
                             "controls": {
                                 "type": "array",
@@ -1037,8 +1596,35 @@ class SubmitMechanismReportTool(Tool):
                 },
                 "conclusions": {
                     "type": "array",
-                    "items": {"type": "string"},
-                    "description": "结论，一条一句",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "text": {
+                                "type": "string",
+                                "description": "一条结论，一句话",
+                            },
+                            "grade": {
+                                "type": "string",
+                                "enum": list(CONCLUSION_GRADES),
+                                "description": (
+                                    "established 有实验或文献直接支持；supported 有计算或"
+                                    "文献支持但未实验确认；inferred 只有推断；"
+                                    "unresolved 现有证据解释不了"
+                                ),
+                            },
+                            "evidence_refs": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": (
+                                    "established 与 supported 必须给出；established 里至少"
+                                    "一项要是实验或文献证据"
+                                ),
+                            },
+                        },
+                        "required": ["text", "grade"],
+                        "additionalProperties": False,
+                    },
+                    "description": "结论逐条标 grade；没有证据的只能写 inferred 或 unresolved",
                 },
                 "unexplained": {
                     "type": "array",
@@ -1065,6 +1651,7 @@ class SubmitMechanismReportTool(Tool):
     task_argument = "state"
     workspace_argument = "workspace"
     session_argument = "session"
+    repair_on_argument = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -1092,136 +1679,29 @@ class SubmitMechanismReportTool(Tool):
                 failed=True,
             )
 
-        problems: list[str] = []
-        problem = _extra(
-            arguments,
-            TOP_FIELDS | {"ledger", "state", "workspace", "session"},
-            "机制报告",
+        problems, normalized = _validate_report(
+            arguments, ledger=ledger, workspace=workspace, state=state
         )
-        if problem:
-            problems.append(problem)
-        if arguments.get("schema_version") != 1:
-            problems.append("schema_version 只能是 1。")
-        question, problem = _text(arguments.get("question"), "question")
-        if problem:
-            problems.append(problem)
-        claim_scope = str(arguments.get("claim_scope") or "").strip().lower()
-        if claim_scope not in CLAIM_SCOPES:
-            problems.append("claim_scope 只能是 binding / functional。")
-        mechanism_level = str(
-            arguments.get("mechanism_level") or ""
-        ).strip().lower()
-        if mechanism_level not in MECHANISM_LEVELS:
-            problems.append(
-                "mechanism_level 只能是 site / pose / interaction / functional。"
-            )
-        if claim_scope == "functional" and mechanism_level != "functional":
-            problems.append("claim_scope=functional 时 mechanism_level 必须是 functional。")
-        if claim_scope == "binding" and mechanism_level == "functional":
-            problems.append("claim_scope=binding 时不能声称功能机制。")
-
-        subjects, section, subject_map = _normalize_subjects(
-            arguments.get("subjects"), ledger, workspace
-        )
-        problems.extend(section)
-        observations, section = _normalize_observations(
-            arguments.get("observations"), ledger, workspace, subject_map
-        )
-        problems.extend(section)
-        proposals, section = _normalize_proposals(
-            arguments.get("proposed_hypotheses"),
-            ledger=ledger,
-            workspace=workspace,
-            state=state,
-        )
-        problems.extend(section)
-        proposal_map = {item["proposal_id"]: item for item in proposals}
-        explanations, section = _normalize_explanations(
-            arguments.get("competing_explanations"),
-            ledger=ledger,
-            workspace=workspace,
-            state=state,
-            proposals=proposal_map,
-        )
-        problems.extend(section)
-        validation, section = _normalize_validation(
-            arguments.get("validation_plan"),
-            ledger=ledger,
-            workspace=workspace,
-            state=state,
-            proposals=proposal_map,
-        )
-        problems.extend(section)
-        selectivity, section = _normalize_selectivity(
-            arguments.get("selectivity"), ledger, workspace
-        )
-        problems.extend(section)
-
-        conclusions, problem = _text_list(
-            arguments.get("conclusions"), "conclusions"
-        )
-        if problem:
-            problems.append(problem)
-        unexplained, problem = _text_list(
-            arguments.get("unexplained"), "unexplained"
-        )
-        if problem:
-            problems.append(problem)
-        limitations, problem = _text_list(
-            arguments.get("limitations"), "limitations"
-        )
-        if problem:
-            problems.append(problem)
-        evidence_refs, problem = _text_list(
-            arguments.get("evidence_refs"), "evidence_refs"
-        )
-        if problem:
-            problems.append(problem)
-        ref_problems, resolved = references.check(
-            evidence_refs, ledger, workspace, required=False, label="evidence_refs"
-        )
-        if ref_problems:
-            problems.extend(ref_problems)
-        refs = [entry.ref for entry in resolved]
-
-        if claim_scope == "functional" and not any(
-            item["evidence_class"] in ("experimental", "literature")
-            for item in observations
-        ):
-            problems.append(
-                "functional 结论需要至少一条 experimental 或 literature 观察；"
-                "只有计算与推断时，claim_scope 应当是 binding"
-            )
-        if proposals and not validation:
-            problems.append(
-                "有提案时 validation_plan 不能为空：写清做什么实验、看什么读出"
-            )
-        if not proposals and not unexplained:
-            problems.append(
-                "这次没有提出新假设时，unexplained 要写清现有证据解释不了什么"
-            )
-
         if problems:
-            return ToolResult(output=_problems_output(problems), failed=True)
-
-        task_id = _task_id(session)
-        report = {
-            "schema_version": 1,
-            "task_id": task_id,
-            "question": question,
-            "claim_scope": claim_scope,
-            "mechanism_level": mechanism_level,
-            "subjects": subjects,
-            "observations": observations,
-            "proposed_hypotheses": proposals,
-            "competing_explanations": explanations,
-            "selectivity": selectivity,
-            "validation_plan": validation,
-            "conclusions": conclusions,
-            "unexplained": unexplained,
-            "evidence_refs": refs,
-            "limitations": limitations,
-        }
+            return ToolResult(
+                output=_problems_output(problems),
+                failed=True,
+                failure_kind=FailureKind.ARGUMENT,
+                meta={"repair": True, "problems": _problem_records(problems)},
+            )
+        report = {"task_id": _task_id(session), **(normalized or {})}
+        task_id = report["task_id"]
+        question = report["question"]
+        claim_scope = report["claim_scope"]
+        mechanism_level = report["mechanism_level"]
+        subjects = report["subjects"]
+        proposals = report["proposed_hypotheses"]
+        explanations = report["competing_explanations"]
+        conclusions = report["conclusions"]
+        selectivity = report["selectivity"]
+        refs = report["evidence_refs"]
+        limitations = report["limitations"]
+        unexplained = report["unexplained"]
         params = {**report, "schema_version": 1}
         try:
             target, reused = products.content_dir(
@@ -1277,6 +1757,12 @@ class SubmitMechanismReportTool(Tool):
                     "subject_ids": [item["subject_id"] for item in subjects],
                     "proposal_ids": [item["proposal_id"] for item in proposals],
                     "proposal_count": len(proposals),
+                    "conclusion_grades": {
+                        grade: sum(
+                            1 for item in conclusions if item["grade"] == grade
+                        )
+                        for grade in CONCLUSION_GRADES
+                    },
                     "hypothesis_refs": sorted(
                         {
                             value
@@ -1313,6 +1799,7 @@ class SubmitMechanismReportTool(Tool):
                 mechanism_level=mechanism_level,
                 proposals=proposals,
                 subjects=subjects,
+                conclusions=report["conclusions"],
                 selectivity=selectivity,
             ),
             meta={
@@ -1323,6 +1810,10 @@ class SubmitMechanismReportTool(Tool):
                 "subject_ids": [item["subject_id"] for item in subjects],
                 "proposal_ids": [item["proposal_id"] for item in proposals],
                 "proposal_count": len(proposals),
+                "conclusion_grades": {
+                    grade: sum(1 for item in conclusions if item["grade"] == grade)
+                    for grade in CONCLUSION_GRADES
+                },
                 "hypothesis_refs": sorted(
                     {
                         value
@@ -1340,8 +1831,105 @@ class SubmitMechanismReportTool(Tool):
         )
 
 
+class ValidateMechanismReportTool(Tool):
+    spec = ToolSpec(
+        name="validate_mechanism_report",
+        description=(
+            "提交前想确认机制报告能不能通过校验，又不想留下半份产物？\n"
+            "输入：report，结构与 submit_mechanism_report 的参数相同。\n"
+            "输出：通过时列出解析后的对象、提案与证据引用，不通过时逐条给出路径、"
+            "错误码与修法。\n"
+            "边界：只读校验，不写报告、不登记对象、不改正式假设；"
+            "校验通过后仍要用 submit_mechanism_report 正式提交。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "report": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": (
+                        "与 submit_mechanism_report 相同的报告对象，字段名与结构不要改"
+                    ),
+                },
+            },
+            "required": ["report"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "report"
+    context_argument = "ledger"
+    task_argument = "state"
+    workspace_argument = "workspace"
+    repair_on_argument = True
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：validate_mechanism_report 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        workspace = arguments.get("workspace")
+        if workspace is None:
+            return ToolResult(
+                output="内核装配问题：validate_mechanism_report 需要科研工作区，但这次调用没有拿到。",
+                failed=True,
+            )
+        state = arguments.get("state")
+        if state is None:
+            return ToolResult(
+                output="内核装配问题：validate_mechanism_report 需要任务状态，但这次调用没有拿到。",
+                failed=True,
+            )
+        report = arguments.get("report")
+        if not isinstance(report, Mapping):
+            return ToolResult(
+                output="validate_mechanism_report 的 report 应当是对象。",
+                failed=True,
+                failure_kind=FailureKind.ARGUMENT,
+                meta={"valid": False, "errors": [], "repair": True},
+            )
+        problems, normalized = _validate_report(
+            report, ledger=ledger, workspace=workspace, state=state
+        )
+        if problems:
+            return ToolResult(
+                output=_problems_output(problems),
+                failed=True,
+                failure_kind=FailureKind.ARGUMENT,
+                meta={
+                    "valid": False,
+                    "errors": _problem_records(problems),
+                    "repair": True,
+                },
+            )
+        assert normalized is not None
+        resolved = {
+            "subject_ids": [item["subject_id"] for item in normalized["subjects"]],
+            "proposal_ids": [
+                item["proposal_id"] for item in normalized["proposed_hypotheses"]
+            ],
+            "evidence_refs": normalized["evidence_refs"],
+        }
+        output = (
+            "机制报告校验通过："
+            f"对象 {len(resolved['subject_ids'])} 个、"
+            f"观察 {len(normalized['observations'])} 条、"
+            f"提案 {len(resolved['proposal_ids'])} 条、"
+            f"证据引用 {len(resolved['evidence_refs'])} 个。\n"
+            f"对象：{'、'.join(resolved['subject_ids']) or '无'}\n"
+            f"提案：{'、'.join(resolved['proposal_ids']) or '无'}\n"
+            "接下来用 submit_mechanism_report 提交同一份内容。"
+        )
+        return ToolResult(
+            output=output,
+            meta={"valid": True, "errors": [], "resolved_refs": resolved},
+        )
+
+
 def domain_tools() -> list[Tool]:
-    return [SubmitMechanismReportTool()]
+    return [SubmitMechanismReportTool(), ValidateMechanismReportTool()]
 
 
 if __name__ == "__main__":

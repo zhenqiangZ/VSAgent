@@ -48,6 +48,7 @@
 | `export.py` | 从坐标算口袋的纯几何（第 1 步）+ `write_run` / `open_viewer` 两个工具（第 4 步） |
 | `complexes.py` | P0 主来源：搜该蛋白所有复合物 → 排序 → 下载坐标（不登记工具） |
 | `docking.py` | AutoDock Vina 对接（1 个工具） |
+| `jobs.py` | 后台对接与配体准备的作业记录、取消与续跑（`job`，1 个） |
 | `products.py` | 内容寻址产物目录、`params.json` 提交标记、原子写盘（不登记工具） |
 | `pockets.py` | 三层口袋来源的装配点 + `detect_pockets` / `define_pocket` 两个工具（第 2 步） |
 | `pocket_intel.py` | 靶点口袋情报：模型先验与口袋表、`pocket_intel` 产物（1 个工具） |
@@ -73,6 +74,7 @@
 | `receptor.py` | 准备受体（1 个工具） |
 | `ligand.py` | 导入 / PDB 目录接入 / 准备 / 筛库 / 参考集 / 叠合（6 个工具） |
 | `listing.py` | 浏览登记表与切换当前受体（`registry` / `switch_receptor`，2 个） |
+| `artifacts.py` | 产物生命周期：失效、替代、归档、恢复（4 个） |
 | `research.py` | 科研工作区与证据：`workspace`、`add_evidence`、`review_hypothesis`（3 个） |
 | `dossier.py` | 结构化调研档案：`submit_dossier` 校验对象与证据，写 `research_dossier` 产物（1 个） |
 | `mechanism_report.py` | 机制报告：`submit_mechanism_report` 组织观察、竞争解释、提案与验证计划，写 `mechanism_report` 产物（1 个） |
@@ -90,6 +92,7 @@ __all__ = [
     "affinity",
     "align",
     "analysis",
+    "artifacts",
     "candidate_evaluation",
     "chembl",
     "chemistry",
@@ -102,6 +105,7 @@ __all__ = [
     "finetune",
     "http",
     "interactions",
+    "jobs",
     "ligand",
     "listing",
     "literature",

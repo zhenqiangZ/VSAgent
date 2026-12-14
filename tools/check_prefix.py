@@ -90,6 +90,7 @@ PLAN_ACTIONS: dict[str, str] = {
     "score_affinity": "打分与微调",
     "fit_affinity": "打分与微调",
     "write_run": "写运行目录",
+    "record_view_page": "登记视图页",
     "rank_candidates": "批量筛选与排序",
     "screen": "批量筛选与排序",
     "curate_ligands": "批量筛选与排序",
@@ -277,7 +278,7 @@ def main() -> int:
     for name in ("write_run", "open_viewer"):
         if name not in core_names:
             failures.append(f"{name} 不在基础档里：主控与子会话都看不见它")
-    if set(all_names()) & core_names - {"survey_structures", "hypothesis", "open_viewer", "registry", "add_evidence", "workspace"}:
+    if set(all_names()) & core_names - {"survey_structures", "hypothesis", "open_viewer", "registry", "add_evidence", "workspace", "job"}:
         overlap = sorted(set(all_names()) & core_names)
         failures.append(f"这些工具既在领域清单又在基础档里：{overlap}")
 

@@ -80,6 +80,56 @@ from vsagent.env import load_env
 # 占位，开跑前从登记表现取——编号会随前面登记了几条而变，占位跟着表走。
 #
 # 新加工具时在这里补一行（漏掉也不会丢，会接在末尾跑，只是顺序不一定对）。
+MECHANISM_REPORT: dict[str, Any] = {
+    "schema_version": 1,
+    "question": "现有计算产物能否支持一个初步结合模式提案？",
+    "claim_scope": "binding",
+    "mechanism_level": "interaction",
+    "subjects": [{
+        "subject_id": "S1",
+        "molecule": {"id": "probe", "source": "{artifact}"},
+        "role": "probe",
+    }],
+    "observations": [{
+        "observation_id": "obs_1",
+        "subject_refs": ["S1"],
+        "text": "现有产物显示该探针落在同一类口袋接触上。",
+        "evidence_class": "computed",
+        "evidence_refs": ["{artifact}"],
+    }],
+    "proposed_hypotheses": [{
+        "proposal_id": "proposal_pose",
+        "claim": "该探针的结合模式主要由疏水接触决定。",
+        "mechanism": "疏水基团填入口袋的疏水亚位点。",
+        "evidence": "当前计算产物中的接触统计支持这一方向。",
+        "test": "合成去掉疏水基团的类似物并测活性。",
+        "expected": "活性下降 ≥10 倍",
+        "evidence_refs": ["{artifact}"],
+    }],
+    "competing_explanations": [],
+    "selectivity": {
+        "off_targets": [],
+        "assessment": "未评估选择性：当前只有单一靶点的计算产物。",
+        "evidence_refs": [],
+        "risks": ["没有反靶点数据"],
+    },
+    "validation_plan": [{
+        "experiment": "合成疏水基团缺失的类似物并测 IC50。",
+        "readout": "IC50",
+        "proposal_refs": ["proposal_pose"],
+        "controls": [],
+        "priority": "medium",
+    }],
+    "conclusions": [{
+        "text": "现有产物只能支持初步结合模式提案。",
+        "grade": "inferred",
+        "evidence_refs": ["{artifact}"],
+    }],
+    "unexplained": ["功能后果还没有实验数据。"],
+    "evidence_refs": ["{artifact}"],
+    "limitations": ["调试报告只验证字段形状。"],
+}
+
 CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 先看空表——它会自己说「表是空的」，这就是它空手跑的意义
     ("registry", {}),
@@ -112,53 +162,10 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "limitations": ["调试档案只验证最小形状，口袋与配体留空。"],
         "unresolved_questions": [],
     }),
-    # 机制报告：最小成功形状。观察用 computed 引用现有产物，
+    # 机制报告：先只读校验最小成功形状，再提交同一份内容。
     # 提案只作演示，导入正式假设由主控另做。
-    ("submit_mechanism_report", {
-        "schema_version": 1,
-        "question": "现有计算产物能否支持一个初步结合模式提案？",
-        "claim_scope": "binding",
-        "mechanism_level": "interaction",
-        "subjects": [{
-            "subject_id": "S1",
-            "molecule": {"id": "probe", "source": "{artifact}"},
-            "role": "probe",
-        }],
-        "observations": [{
-            "observation_id": "obs_1",
-            "subject_refs": ["S1"],
-            "text": "现有产物显示该探针落在同一类口袋接触上。",
-            "evidence_class": "computed",
-            "evidence_refs": ["{artifact}"],
-        }],
-        "proposed_hypotheses": [{
-            "proposal_id": "proposal_pose",
-            "claim": "该探针的结合模式主要由疏水接触决定。",
-            "mechanism": "疏水基团填入口袋的疏水亚位点。",
-            "evidence": "当前计算产物中的接触统计支持这一方向。",
-            "test": "合成去掉疏水基团的类似物并测活性。",
-            "expected": "活性下降 ≥10 倍",
-            "evidence_refs": ["{artifact}"],
-        }],
-        "competing_explanations": [],
-        "selectivity": {
-            "off_targets": [],
-            "assessment": "未评估选择性：当前只有单一靶点的计算产物。",
-            "evidence_refs": [],
-            "risks": ["没有反靶点数据"],
-        },
-        "validation_plan": [{
-            "experiment": "合成疏水基团缺失的类似物并测 IC50。",
-            "readout": "IC50",
-            "proposal_refs": ["proposal_pose"],
-            "controls": [],
-            "priority": "medium",
-        }],
-        "conclusions": ["现有产物只能支持初步结合模式提案。"],
-        "unexplained": ["功能后果还没有实验数据。"],
-        "evidence_refs": ["{artifact}"],
-        "limitations": ["调试报告只验证字段形状。"],
-    }),
+    ("validate_mechanism_report", {"report": MECHANISM_REPORT}),
+    ("submit_mechanism_report", MECHANISM_REPORT),
     # 取一份远端结构（1M17，EGFR 激酶域），登记成 raw 的受体
     ("load_structure", {"source": "pdb", "pdb_id": "1M17"}),
     # 先看一眼这套结构能不能用：方法、分辨率、缺口、交替构象
@@ -214,6 +221,11 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 不是同一个分子」，看着像工具坏了，其实是链上没有可比的分子。
     # 只读已有产物，不跑引擎；阈值默认 2 埃。
     ("validate_docking", {"receptor": "{receptor:prepared}", "docking": "{artifact:docking}"}),
+    # 后台作业：这里只看一个不存在的编号，验证查询路径能照实报错；
+    # 真正的编号来自带 background=true 的 dock 或 ingest。
+    ("job", {"action": "status", "job_id": "dock-debug-not-submitted"}),
+    # 位姿几何：质心、到盒子中心的距离、接触数、相对参照模式的 RMSD。只读产物。
+    ("pose_geometry", {"docking": "{artifact:docking}", "molecule": "aspirin"}),
     # 亲和力打分：真加载模型，需要 DTA 的独立 Python 环境（见 models/DTA/README.md）。
     # 没有环境时这一步会照实失败并给出安装指引；limit 调小是为了调试快。
     ("score_affinity", {
@@ -409,6 +421,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "uniprot": "P00533",
     }),
     ("open_viewer", {"run": "{artifact}"}),
+    ("record_view_page", {"run": "{artifact}"}),
     # 口袋之间的比较（1）：同一蛋白的两份结构。先取一份 4HJO（也是 EGFR 激酶域），
     # 与准备好的 1M17 逐残基比——两条序列几乎相同，差异应当接近 0。
     ("load_structure", {"source": "pdb", "pdb_id": "4HJO"}),
@@ -446,6 +459,16 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 受体，插在中间就会把「当前受体」和 `{receptor:raw}` 指到它上面，后面的整条链
     # 都跟着换靶点。用 P69905（血红蛋白 α，142 残基）而不是 P00533：坐标只有一百多 KB。
     ("load_structure", {"source": "alphafold", "uniprot_id": "P69905"}),
+    # 产物生命周期的四个动作放在最后：它们会改登记状态，插在中间会让后面的
+    # 工具读到已失效或已归档的句柄。
+    ("supersede_artifact", {
+        "old": "{receptor:raw}",
+        "new": "{receptor:prepared}",
+        "reason": "调试：准备后的受体替代原始结构",
+    }),
+    ("revalidate_artifact", {"handle": "{artifact}", "basis": "调试复核"}),
+    ("archive_artifact", {"handle": "{artifact}", "reason": "调试归档"}),
+    ("invalidate_artifact", {"handle": "{artifact}", "reason": "调试失效", "cascade": False}),
 )
 
 # 按工具名查样例参数：单个工具模式（`debug_tools.py <模块> <工具名>`）用它兜底，

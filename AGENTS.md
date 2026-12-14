@@ -22,10 +22,11 @@ This file provides guidance to the AI agent when working with code in this repos
 - 不用 ASCII Art 画图；需要图时用 mermaid。
 - 先把代码读完再动手，不擅自进入 plan mode。
 - 提交信息用「范围：一句话」的中文格式，正文写清动机与影响，不加署名行；例：「口袋：移除预测来源，只留配体、复合物与先验」。
+- 提交前跑 `python tools/check_repo.py --staged`（凭据扫描只看暂存区）；只按文件名暂存，不用 `git add -A`，未跟踪的临时脚本与 `.env` 不要提交。
 
 ## 运行与判据
 
-Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，测试是直接跑的脚本。
+Python 3.12，依赖在仓库根 `.venv/`。不要引入 pyproject / setup.py / pytest / ruff / mypy / Makefile；测试是直接跑的脚本。本机判据用 `.venv/bin/python`（下文命令里的 `python` 都指它）；系统 `python` 没有 textual，直接跑会 ModuleNotFoundError。
 
 - 全量判据：`python tools/check_all.py`，按固定顺序跑完全部判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。网页界面那条（`check_web_ui.js`）要 playwright，仍单独跑。
 - 内核判据：`python tests/test_agent.py`；`--list` 看组名，`--only permission`、`--only hooks-in-loop` 只跑匹配组。`python tests/test_smoke.py` 是界面加内核的超集，改内核后跑它一个就够。
@@ -35,7 +36,7 @@ Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，�
 - 测试全程离线：`test_agent.py` 默认设 `VSA_ROUTE=off`、`VSA_VALIDATE=off`、`VSA_SAR=off`，模型走 `FakeModelServer`；只有 `python debug_tools.py` 打真实网络。
 - 启动：`python -m vsagent`。网页：`python -m vsagent.core.web`（默认端口 8860）。
 - 前端：只有 `viz/` 装 npm 包，`cd viz && npm install && npm run build`；`web/` 无构建步骤。`NODE_PATH=viz/node_modules node tools/check_web_ui.js`，playwright 要单独装，不在 `viz/package.json` 里。
-- 打包只在 Windows 验证：`pip install -r requirements-pack.txt && pyinstaller --clean vsagent.spec`；`tests/verify_exe.py` 需要 pywinpty。
+- 打包只在 Windows 验证：`pip install -r requirements-pack.txt && pyinstaller --clean vsagent.spec`；`tests/verify_exe.py` 需要 pywinpty。CI 只有 Ubuntu 两个 job，不要加没在本机跑过的 job。
 
 ## 配置
 
@@ -58,11 +59,12 @@ Python 3.12。没有 pyproject / setup.py / pytest / ruff / mypy / Makefile，�
 
 ## 工具与产物约定
 
-- 新增领域工具：模块里加 `domain_tools()` → 需要时补 `domain/__init__.py` 的 `__all__` → 在 `roles/agents.toml` 加进角色名单 → 在 `debug_tools.py` 的 `CALLS` 按依赖顺序补一行 → 逐条对 `domain/__init__.py` 的九条纪律。`tools/check_agents.py` 会抓出没进任何名单的领域工具。
+- 新增领域工具：模块里加 `domain_tools()` → 需要时补 `domain/__init__.py` 的 `__all__` → 在 `roles/agents.toml` 加进实际使用它的角色名单 → 在 `debug_tools.py` 的 `CALLS` 按依赖顺序补一行 → 逐条对 `domain/__init__.py` 的九条纪律。`tools/check_agents.py` 会抓出没进任何名单的领域工具。主控档与 `worker` 档各有工具预算（`tools/check_toolset.py`，8600 / 5300 token），领域工具不要塞进 `orchestrator`。
+- 工具说明按固定四段写：首段问句以「？」结尾，随后 `输入：`、`输出：`、`边界：` 各一段；整段不超过 900 字，单参数说明不超过 160 字，不写内部类名或模块名。`tools/check_tool_descriptions.py` 按这个格式逐条检查。
 - `domain/all_tools.py:domain_tools()` 的拼接顺序会影响模型的选择，改动前先想清楚。
 - 依赖注入是声明式的（`primary_argument`、`context_argument`、`task_argument`、`evidence_argument` 等类属性）；不要在手写 `run()` 里断言并自行抛出，内核统一返回「内核装配问题」。
 - 失败返回 `ToolResult(failed=True, output=...)`，不抛异常；`RetryableToolError` 只标瞬时故障，工具层只重试 1 次，domain 层不许用 `except Exception` 把它包成永久失败。
 - 返回值要有预算：长清单按条数截断，并在末尾写明还剩多少、怎么取到；截断实现只保留一份。
 - 登记工具只收 handle，不收路径（少数以工具 schema 为准）；纯查询不声明 `context_argument`；RMSD、Tanimoto、接触距离这类数用代码算。
-- `docs/tools.md` 是生成物，不要手改；改完工具或角色配置跑 `python tools/gen_tools_doc.py`，`check_tools_doc.py` 逐字节比对。
+- `docs/tools.md` 是生成物，不要手改；改完工具或角色配置跑 `python tools/gen_tools_doc.py`，`check_tools_doc.py` 逐字节比对。新增领域模块要在 `gen_tools_doc.py` 的 `MODULE_TITLES` 补标题，否则生成时直接 KeyError。
 - `dist/AGENTS.md` 与 `dist/rules/` 已纳入版本控制并由 `vsagent.spec` 打包；改规则后跑 `python tests/test_agent.py --only rules` 核对编码与分档。

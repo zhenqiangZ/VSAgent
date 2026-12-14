@@ -23,6 +23,7 @@
 | `pose` 的分子 id 只能试错发现 | `ses_0177` 连猜 5 次；错误信息才列可用 id（`analysis.py:1631`） |
 | `rank_candidates` 拒绝合并多个对接来源 | `analysis.py:787`，5 个批次只能逐批出表 |
 | mechanism 用 counts 代替分布 | `ses_0177` 报告自注「来自 counts 字段，非分布」 |
+| 四个后台 dock 同时运行，16 个 Vina 各占 16 核 | `ses_0263` 的四条作业记录；每条 `jobs=4`，单次调用都按预算 64 均分，合计 256 个线程，整机失去响应 |
 
 ### 1.2 判定
 
@@ -221,9 +222,24 @@ flowchart TD
 
 执行前先按指纹建立 Job 记录，并用原子创建或登记表锁保证同一指纹只有一个活动执行。第二个提交方读取活动 Job，等待或取得其产物，不在计算完成前各自启动一次。`force=true` 创建新的执行版本与新的产物，不覆盖旧记录。
 
+同一指纹的活动 Job 只保留一个；指纹要覆盖受体内容、配体集内容、盒子、力场、参数与本次批次范围（`offset`/`limit`/`only_ids`），只取两个 handle 会把不同批次也合并。并发额度在进程内统一记账：所有活动 dock 作业共享同一份可用资源，额度上限由 §3.3.5 的机器画像与任务类型算出，不直接取 `os.cpu_count()`。额度不足的作业停在 `pending`，不启动 worker；取消或结束后释放额度，按创建顺序唤醒下一个。
+
 #### 3.3.4 重试粒度
 
 失败只按 id 重试。`ingest` 与 `dock` 的失败集合保留 id、原因与错误类别；恢复时只提交未完成与失败的 id。
+
+#### 3.3.5 机器画像与分任务额度
+
+额度从本机可用资源算，不从单一核数算：
+
+- CPU 可用核取三者的最小值：`sched_getaffinity`（容器 cpuset）、cgroup v2 `cpu.max` 换算值、`os.cpu_count()`；再预留 1–2 核给界面与主循环。
+- 内存取 `/proc/meminfo` 的 `MemAvailable` 与 cgroup `memory.max - memory.current` 的较小值。
+- GPU 复用 `compute/device.py` 的查询与 `compute/lease.py` 的租约；每张卡同时只给一个训练或打分任务。
+- 每类任务带成本模型：`dock` 按「Vina 进程数 × 每进程核数 × 每进程内存估算」，`prepare_ligands` / `ingest` 按 worker 数与单 worker 峰值内存，`affinity` / `finetune` 按显存。成本常量的初值写在代码里，实测后调整。
+
+派发与执行用同一份额度：`dispatch_campaign` 把「这台机器最多 jobs / cpu / 并发进程数」写进任务书；`dock`、`prepare_ligands`、`ingest` 启动前向同一个额度账本申请，申请不到就排队，同步调用直接拒绝并给出可用值。dock 与 prepare 同时运行时，两者占用相加不得超过可用核数与内存。
+
+`VSA_DOCK_CPU_BUDGET` 与 `VSA_COMPUTE_CPU_BUDGET` 保留为上限，默认只能收紧画像结果；设置高于画像时按画像截断，只有显式 `VSA_ALLOW_OVERCOMMIT=1` 才放行。默认不会因为某台机器的核数多，就把并发放大到内存承受不了。
 
 ### 3.4 授权
 
@@ -471,6 +487,30 @@ flowchart LR
 - 默认同步等待的执行路径不占住事件循环：逐文件或逐分子提交线程，主协程等待完成事件，并定期发布进度。
 - 涉及：`domain/ligand.py`、`domain/docking.py`、`execution`（Job 记录）、`core/agent/tools.py`、`core/event.py`、`roles/agents.toml`。
 
+#### P1-9 对接全局并发与活动作业去重
+
+**已实施（2026-12-13）**：`jobs.submit` 按 `kind + 执行指纹` 合并正在跑的同参数作业，指纹覆盖除 `force`、受体与配体 handle 之外的全部参数（含 `offset` / `limit` / `only_ids`）；进程内共享核数额度，按 `jobs × cpu` 预占，不足时直接失败并写明剩余核数（不做排队）；后台提交不再抢 `_input_lock`；`job status` 输出逐条失败明细与截断后的剩余清单；`job status` 不再被重复调用守卫当成重复写调用。机器画像与跨进程额度仍待 P1-10。
+
+**现状**：CPU 预算按单次调用计算。`ses_0263` 一次提交 4 个后台 dock，每个 `jobs=4`，各自把 `VSA_DOCK_CPU_BUDGET`（64）除以 4，得到 4 × 4 个 Vina、每个 16 核，合计 256 个线程；四条作业的指纹都只取 `receptor|ligandset`，`jobs.py` 提交前不查活动作业，于是四份输入同时启动，整机失去响应。
+
+- 执行指纹改成完整输入：受体内容、配体集内容、盒子、力场与参数、`offset` / `limit` / `only_ids`。`jobs.submit` 先按 `kind + fingerprint` 查活动作业（`pending` / `running`），命中就返回已有 `job_id`，不新建执行；`force=true` 才生成新版本。指纹包含批次范围，不同 `offset` 不会被误合并，同一批重复提交才会收敛到一个作业。
+- 全局额度：所有活动 dock 作业共享同一份额度，上限由 P1-10 的机器画像给出。启动 worker 前按 `jobs × cpu` 申请额度；`cpu=0` 先换算成具体核数（`budget // jobs`），不让多个 Vina 同时以「用满全部核」启动。额度不足时作业停在 `pending`，`job status` 写明等待原因；结束、失败或取消都在 `finally` 释放额度，按创建顺序唤醒下一个。
+- 同时运行的 Vina 进程数由核数与内存共同算出；进程数与 `jobs × cpu` 两条都满足才启动。默认 `jobs=1`；需要覆盖大批分子时用一个作业跑完，不把同一份输入分成四个批次并行。
+- 工具描述与规则补一条：同一受体与配体集只保留一个后台作业；要续跑用 `resume`，要换批次范围先等前一个结束或取消。
+- 判据：4 个同指纹后台提交只产生 1 个活动执行；`budget=4` 时两个 `jobs=2` 的作业不会同时启动，第二个显示 `pending`；取消第一个后第二个启动；不同指纹作业的总 `jobs × cpu` 不超过预算；同一输入不同 `offset` 仍是两个作业。
+- 涉及：`domain/jobs.py`、`domain/docking.py`、`compute/profile.py`、`roles/agents.toml`、`dist/rules/agents/docking.md`、`tests/test_agent.py`。
+
+#### P1-10 机器画像与分任务额度
+
+**现状**：`dock` 默认用 `os.cpu_count()`，`prepare_ligands` / `ingest` 默认固定 8，两者各算各的；容器 cpuset、cgroup 配额与可用内存都没有参与，派发阶段也不知道机器还能接多少。同一台 64 核机器上，四个 `jobs=4` 的 dock 各自都认为自己在预算内。
+
+- 新增 `compute/profile.py`：可用核数取 `sched_getaffinity`、cgroup `cpu.max` 与 `os.cpu_count()` 的最小值，再预留 1–2 核；可用内存取 `MemAvailable` 与 cgroup 剩余内存的较小值；GPU 复用 `compute/device.py` 与 `compute/lease.py`。
+- 每类任务声明成本：dock 按 Vina 进程数、每进程核数与内存估算；prepare/ingest 按 worker 数与单 worker 峰值；affinity/finetune 按显存。初值写常量，实测后调整。
+- 派发与执行共用一个额度账本：`dispatch_campaign` 把本机最多 `jobs` / `cpu` / 并发进程数写进任务书；`dock`、`prepare_ligands`、`ingest` 启动前申请同一份额度，申请不到就排队，同步调用直接拒绝并给出可用值。dock 与 prepare 同时运行时占用相加，不得超过可用核数与内存。
+- 环境变量只收紧：`VSA_DOCK_CPU_BUDGET`、`VSA_COMPUTE_CPU_BUDGET` 高于画像时按画像截断，显式 `VSA_ALLOW_OVERCOMMIT=1` 才放行。
+- 判据：8 核 16 GB 画像下 4 个 `jobs=4` 的 dock 不能同时启动；cgroup 限 4 核而 `os.cpu_count()` 报 64 时按 4 核算；内存不足时并发 worker 数下降；环境变量高于画像时默认被截断；dock 与 prepare 同时运行时总和不超过画像。
+- 涉及：`compute/profile.py`、`domain/docking.py`、`domain/ligand.py`、`compute/limits.py`、`compute/manager.py`、`execution/spawn.py`、`tests/test_agent.py`。
+
 ### 4.3 P2 与后议
 
 - **P2-1 BashTool 执行器**：POSIX 上显式用 `/bin/bash -c`，Windows 保持现状，补一条 bash 语法用例（`tools.py:799`）。
@@ -594,6 +634,13 @@ flowchart LR
 | 76 个降级产物 | 不显示为 76 个正常产物；`pdbqt_usable` 为真的仍可对接 |
 | `only_ids` 重跑 | 只处理指定分子；未知 id 报错；无可用 PDBQT 的 id 单独列出 |
 | 同输入重复对接 | 顺序调用复用；并发调用只执行一次；`force` 生成新版本 |
+| 同指纹四个后台 dock | 只保留一个活动执行，其余返回同一 `job_id` |
+| 两个不同指纹作业共享小预算 | 总 `jobs × cpu` 不超预算；后一个 `pending`，前一个结束后启动 |
+| 同一输入不同 `offset` | 视为两个批次，不合并成一个作业 |
+| 8 核 16 GB 机器提交 4×4 的 dock | 拒绝或排队，并给出本机最多 jobs / cpu |
+| cgroup 限 4 核、`os.cpu_count()` 报 64 | 按 4 核计算，不按 64 |
+| 可用内存不足 | 并发 worker 数按内存下调 |
+| 环境变量高于机器画像 | 默认截断到画像；显式 `VSA_ALLOW_OVERCOMMIT=1` 才放行 |
 | obabel 连续崩溃 | 预检截停；运行中熔断；修复后只处理剩余 id |
 | pose 未知 id | `action=list` 直接给合法 id；`top_molecules` 不混淆分子间位姿 |
 | 五个同条件批次 | 合并保留来源与原始分数；分位数标注为批内 |
@@ -615,6 +662,7 @@ flowchart LR
 | 二 | P0-3 登记表明细；P0-6 ingest 状态；P0-4 dock 子集；P0-5 输入幂等与并发 | 清单可读、降级可查；子集与并发判据 |
 | 三 | P0-1 的覆盖与质量（依赖阶段二）；P1-7 结构化验收 | 试跑与全库两种规格的验收判据 |
 | 四 | P1-3 pose 枚举；P1-4 分数与多批次；P1-5 位姿几何；P1-6 预检；P1-8 异步 Job | 诊断能力判据；断线恢复与并发判据 |
+| 四·补 | P1-9 对接全局并发与活动作业去重；P1-10 机器画像与分任务额度 | 同指纹只一个执行；额度来自机器画像；总 Vina 进程、CPU 与内存不超预算；取消释放额度 |
 | 五 | P2-1 bash 执行器；P2-2 主控收回 bash | 判据全量通过 |
 
 阶段一只做子目标覆盖的闸门位置，覆盖率留在阶段三，避免闸门依赖尚未修好的清单。阶段二的两项先于阶段三。
@@ -625,12 +673,15 @@ flowchart LR
 
 阶段三已完成：意图与任务规格带 `acceptance_scope`（源清单总量、要求接入数、试跑或全库、排除项），任务编译器把它带进 `TaskSpec`，验收闸门按登记表计数算出接入、准备、对接与合格完成四个比率；`batch_coverage` 与 `batch_quality` 两类条件只有 `source="contract"` 时阻塞，数据缺失写 `coverage_unverified`。analysis 的 `ScoringReport` 改为 `candidates.json` 表，带 `summary` 与分位数；`output_contract` 按字段、计数与分位顺序、来源 handle 三层核对。判据见 `--only coverage`、`--only structured-acceptance`。
 
+阶段四已完成：P1-3 pose 枚举、P1-4 跨批次排序、P1-5 位姿几何、P1-6 obabel 预检、P1-8 长任务异步 Job；P1-9 的进程内并发额度、同参数作业合并、状态失败明细与 `job status` 只读豁免已完成。P1-10 机器画像与跨进程额度未开始：可用核数仍取 `os.cpu_count()`，容器配额与可用内存没有参与，dock 与 prepare 的额度也尚未相加。
+
 阶段五已完成：`BashTool` 在 POSIX 上显式走 `/bin/bash -c`，Windows 保持原样；orchestrator 档移除 bash，主控改用登记表与 `read`/`grep` 读产物，命令语法与平台说明只在有 bash 的会话里出现。判据见 `--only bash`、`--only orchestrator-tools`。
 
 ## 8 取舍说明
 
 - **`hold` 进入本轮**。第一版把它放到后议；本次按持久化挂起实现，只保存待执行调用，不引入可暂停的通用执行器。
 - **异步 Job 采用轻量方案**。只覆盖 `dock` 与 `ingest`，复用登记表与会话状态；不做面向全部工具的通用批处理平台。
+- **额度按机器画像与任务类型分配**。dock 与 prepare/ingest 共享可用核数与内存，环境变量只收紧；不引入跨机器的集群调度，也不按用户请求直接放大并发。
 - **覆盖率分母取完整源清单**。准备子集只出现在合格分子完成率里；全库模式由用户显式要求。
 - **分位数只表示批内位置**。跨批次输出保留原始分数、批内分位、批内秩与综合秩，避免把相对位置读成绝对结合能力。
 - **规则文件与代码项分开排期**。规则负责引导，代码负责判定。

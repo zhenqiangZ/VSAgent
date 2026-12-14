@@ -6,7 +6,7 @@
 # `core` 内置两档：orchestrator / worker；full 是调试档，等于全部工具。其他名字
 # 直接在 `[core.<名字>]` 里定义，加一档只改这份配置，不动代码。`tools` 里可以写领域
 # 工具，也可以写常驻工具（`hypothesis`、`open_viewer`、`survey_structures`）或共享设施
-# （`registry`、`add_evidence`、`workspace`），装配时并进这一档的名单。
+# （`registry`、`add_evidence`、`workspace`、`job`），装配时并进这一档的名单。
 
 [core.orchestrator]
 tools = ["read", "write", "patch", "grep", "remember", "recall",
@@ -17,11 +17,11 @@ tools = ["read", "write", "patch", "grep", "remember", "recall",
 
 [core.worker]
 tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
-         "close_topic", "recall_event", "write_run", "registry",
+         "close_topic", "recall_event", "write_run", "registry", "job",
          "add_evidence", "workspace"]
 
 [core.worker_ro]
-tools = ["registry",
+tools = ["registry", "job",
          "add_evidence", "workspace"]
 
 # 调试与回滚用：全部工具。
@@ -43,11 +43,13 @@ tools = ["survey_structures", "search_pdb", "load_structure",
 [agents.prepare]
 core = "worker_ro"
 tools = ["prepare_receptor", "prepare_ligands", "curate_ligands",
-         "import_ligandset", "ingest_ligand_directory", "build_reference_set"]
+         "import_ligandset", "ingest_ligand_directory", "build_reference_set",
+         "invalidate_artifact", "supersede_artifact", "archive_artifact",
+         "revalidate_artifact"]
 
 [agents.docking]
 core = "worker_ro"
-tools = ["dock", "validate_docking"]
+tools = ["dock", "validate_docking", "pose_geometry"]
 
 [agents.affinity]
 core = "worker_ro"
@@ -56,15 +58,15 @@ tools = ["fit_affinity", "score_affinity"]
 [agents.analysis]
 core = "worker_ro"
 tools = ["rank_candidates", "annotate_candidates", "pareto_front", "pose",
-         "efficiency_profile", "predict_admet", "screen",
+         "pose_geometry", "efficiency_profile", "predict_admet", "screen",
          "compare_computations", "submit_candidate_evaluation"]
 
 [agents.mechanism]
 core = "worker_ro"
-tools = ["submit_mechanism_report", "review_hypothesis", "pose",
-         "compare_poses", "interaction_knowledge", "sar",
+tools = ["submit_mechanism_report", "validate_mechanism_report", "review_hypothesis",
+         "pose", "compare_poses", "interaction_knowledge", "sar",
          "build_pharmacophore", "align_ligands", "record_assay"]
 
 [agents.visualization]
 core = "worker_ro"
-tools = ["open_viewer"]
+tools = ["open_viewer", "record_view_page"]

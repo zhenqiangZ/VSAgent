@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .domain.export import OpenViewerTool, WriteRunTool
+from .domain.export import OpenViewerTool, RecordViewPageTool, WriteRunTool
 from .domain.research_decision import RecordResearchDecisionTool
 from .domain.screening import RecordScreeningPlanTool
 from .domain.survey import SurveyStructuresTool
@@ -58,7 +58,7 @@ def build_core_tools(
         SearchHistoryTool(sessions),
     ]
     tools.extend(event_tools(sessions))
-    tools.extend([WriteRunTool(), OpenViewerTool()])
+    tools.extend([WriteRunTool(), OpenViewerTool(), RecordViewPageTool()])
     if allow_agents:
         # 每轮第一步的意图工具：只在根会话的注册表里，且只在路由开启时出现。
         tools.append(RouteIntentTool())

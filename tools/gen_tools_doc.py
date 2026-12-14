@@ -27,7 +27,7 @@ CORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("记忆、任务与假设", ("remember", "recall", "task", "hypothesis")),
     ("会话历史", ("read_turn", "search_history", "close_topic", "recall_event")),
     ("开工盘点", ("survey_structures",)),
-    ("呈现与交付", ("write_run", "open_viewer")),
+    ("呈现与交付", ("write_run", "open_viewer", "record_view_page")),
     ("派发与假设采纳", (
         "dispatch_campaign",
         "record_screening_plan",
@@ -38,6 +38,7 @@ CORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 MODULE_TITLES: dict[str, str] = {
     "listing": "浏览登记表",
+    "artifacts": "产物生命周期",
     "uniprot": "靶点信息",
     "rsearch": "实验结构检索",
     "structure": "实验结构与预测结构",
@@ -54,6 +55,7 @@ MODULE_TITLES: dict[str, str] = {
     "ligand": "配体库",
     "screen": "不看靶点的粗筛",
     "docking": "对接",
+    "jobs": "后台作业",
     "finetune": "微调亲和力模型",
     "affinity": "亲和力预测",
     "analysis": "结果分析",
@@ -100,7 +102,7 @@ BY_TASK = """### 3.2 按任务找工具
 | 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
 | 机制报告与提案 | `submit_mechanism_report`、`adopt_hypothesis` |
-| 画图与交付 | `write_run`、`open_viewer` |
+| 画图与交付 | `write_run`、`open_viewer`、`record_view_page` |
 
 ### 3.3 参数里的常见约定
 

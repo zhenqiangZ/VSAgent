@@ -22,13 +22,13 @@ This file provides guidance to the AI agent when working with code in this repos
 - 不用 ASCII Art 画图；需要图时用 mermaid。
 - 先把代码读完再动手，不擅自进入 plan mode。
 - 提交信息用「范围：一句话」的中文格式，正文写清动机与影响，不加署名行；例：「口袋：移除预测来源，只留配体、复合物与先验」。
-- 提交前跑 `python tools/check_repo.py --staged`（凭据扫描只看暂存区）；只按文件名暂存，不用 `git add -A`，未跟踪的临时脚本与 `.env` 不要提交。
+- 提交前跑 `python tools/check_repo.py --staged`（凭据扫描只看暂存区）；只按文件名暂存，不用 `git add -A`，未跟踪的临时脚本与 `.env` 不要提交。根目录 `test.py` 是未跟踪的临时脚本，含真实凭据，不读、不改、不暂存。
 
 ## 运行与判据
 
 Python 3.12，依赖在仓库根 `.venv/`。不要引入 pyproject / setup.py / pytest / ruff / mypy / Makefile；测试是直接跑的脚本。本机判据用 `.venv/bin/python`（下文命令里的 `python` 都指它）；系统 `python` 没有 textual，直接跑会 ModuleNotFoundError。
 
-- 全量判据：`python tools/check_all.py`，按固定顺序跑完全部判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。网页界面那条（`check_web_ui.js`）要 playwright，仍单独跑。
+- 全量判据：`python tools/check_all.py`，按固定顺序跑完默认的 11 条判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。`check_retrieval.py`、`check_demo_data.py` 与网页界面那条（`check_web_ui.js`，要 playwright）不在默认列表里，改了对应区域要单独跑。
 - 内核判据：`python tests/test_agent.py`；`--list` 看组名，`--only permission`、`--only hooks-in-loop` 只跑匹配组。`python tests/test_smoke.py` 是界面加内核的超集，改内核后跑它一个就够。
 - 计算判据：`python tests/test_compute.py` 验事件循环不被阻塞、单条超时、失败隔离与取消后续跑；改 `core/agent/compute/` 后单独跑它，`test_smoke.py` 不含这一组。
 - 新增判据：函数写进 `tests/test_agent.py` 后，还要到文件末尾的 `GROUPS` 元组登记一行；漏登记时全量与 `--only` 都跑不到它，看起来照样通过。

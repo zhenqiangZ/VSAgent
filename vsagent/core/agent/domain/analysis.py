@@ -117,6 +117,8 @@ class CandidateRow:
     purpose: list[str] = field(default_factory=list)
     hypothesis_refs: list[str] = field(default_factory=list)
     expected_readout: str = ""
+    global_rank: int = 0
+    batch_percentiles: dict[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -125,7 +127,9 @@ class CandidateRow:
             "smiles": self.smiles,
             "scores": {k: v for k, v in self.scores.items()},
             "ranks": {k: v for k, v in self.ranks.items()},
+            "batch_percentiles": {k: v for k, v in self.batch_percentiles.items()},
             "consensus_rank": self.consensus,
+            "global_rank": self.global_rank,
             "tier": self.tier,
             "tie": self.tie,
             "gates": self.gates,
@@ -194,6 +198,74 @@ def _validation_gates(ledger: SessionLedger, docking_handle: str) -> dict[str, f
             if rmsd is not None:
                 gates[str(row.get("id") or "")] = rmsd
     return gates
+
+
+BATCH_PARAM_KEYS = ("scoring", "exhaustiveness", "num_modes", "seed", "energy_range")
+"""跨批次合并时要求一致的对接参数。
+
+并发数、超时与分页只影响调度和取哪一段，不改变每个分子算出来的分数，不参与比较。
+"""
+
+COMBINE_CHOICES = ("best", "mean", "latest")
+"""同一分子在多个批次里出现时，按哪一条参与综合排名。
+
+`best` 取批内秩最好的一条，`mean` 取各批秩的平均，`latest` 取最后一批。
+**不做静默平均**：用哪条必须写进产物参数。
+"""
+
+
+def _batch_condition(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """一次对接的可比条件：引擎、力场、受体、盒子与评分参数。"""
+    engine = manifest.get("engine") or {}
+    receptor = manifest.get("receptor") or {}
+    box = receptor.get("box") or {}
+    params = manifest.get("params") or {}
+    return {
+        "engine": [
+            str(engine.get("name") or ""),
+            str(engine.get("version") or ""),
+            str(engine.get("scoring") or ""),
+        ],
+        "receptor": str(receptor.get("fingerprint") or ""),
+        "box": [box.get("center") or [], box.get("size") or []],
+        "params": {key: params.get(key) for key in BATCH_PARAM_KEYS},
+        "maps": bool(engine.get("maps")),
+    }
+
+
+def _condition_diff(
+    left: Mapping[str, Any], right: Mapping[str, Any]
+) -> list[str]:
+    return [
+        key
+        for key in left
+        if left.get(key) != right.get(key)
+    ]
+
+
+def _batch_records(manifest: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """一份对接产物里的分子与分数；同批重复 id 只留第一条。"""
+    seen: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for item in manifest.get("results") or []:
+        if not isinstance(item, Mapping):
+            continue
+        identity = str(item.get("id") or "")
+        score = _number(item.get("score"))
+        if score is None or (identity and identity in seen):
+            continue
+        if identity:
+            seen.add(identity)
+        records.append(
+            {
+                "id": identity,
+                "name": str(item.get("name") or ""),
+                "smiles": str(item.get("smiles") or ""),
+                "score": score,
+                "gates": {},
+            }
+        )
+    return tuple(records)
 
 
 def _records_of(
@@ -501,13 +573,19 @@ def _cutoffs(arguments: dict[str, Any]) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 # 落盘
 # ---------------------------------------------------------------------------
-def _csv_text(rows: Sequence[CandidateRow], labels: Sequence[str]) -> str:
+def _csv_text(
+    rows: Sequence[CandidateRow], labels: Sequence[str], *, extended: bool = False
+) -> str:
     buffer = io.StringIO()
     header = ["id", "name", "smiles", "consensus_rank", "tier", "tie"]
     for label in labels:
         header.extend([label, f"{label}_rank"])
+        if extended:
+            header.append(f"{label}_pct")
     header.append("sources")
     header.extend(["purpose", "hypothesis_refs", "expected_readout"])
+    if extended:
+        header.append("global_rank")
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(header)
     for row in rows:
@@ -517,6 +595,9 @@ def _csv_text(rows: Sequence[CandidateRow], labels: Sequence[str]) -> str:
         for label in labels:
             line.append("" if label not in row.scores else f"{row.scores[label]:g}")
             line.append("" if label not in row.ranks else f"{row.ranks[label]:g}")
+            if extended:
+                pct = row.batch_percentiles.get(label)
+                line.append("" if pct is None else f"{pct:g}")
         line.append(",".join(row.sources))
         line.extend(
             [
@@ -525,6 +606,8 @@ def _csv_text(rows: Sequence[CandidateRow], labels: Sequence[str]) -> str:
                 row.expected_readout,
             ]
         )
+        if extended:
+            line.append(row.global_rank)
         writer.writerow(line)
     return buffer.getvalue()
 
@@ -613,6 +696,7 @@ def _render(
     unmatched: int,
     sources: Sequence[_Source],
     target: Path,
+    multibatch: bool = False,
 ) -> str:
     total = len(rows)
     distribution = "/".join(str(counts[tier]) for tier in TIERS)
@@ -647,6 +731,11 @@ def _render(
     )
     if len(sources) == 1:
         lines.append("只有一路来源：这是单路分位数，不能当共识。")
+    elif multibatch:
+        lines.append(
+            f"跨批次：{len(sources)} 批同条件对接；同一分子在多批里出现时按产物参数里的"
+            "combine 策略参与综合排名，分位数只表示批内位置。"
+        )
     else:
         lines.append(
             "秩：每路先转秩再取平均；缺一路的不补 0，按已有几路取平均，"
@@ -666,7 +755,10 @@ def _render(
     header = f"{'#':>3}  {'分子':<14}{'名称':<14}"
     for label in labels:
         header += f"{label:>10}{'秩':>6}"
-    header += f"{'共识':>7}  档位"
+    if multibatch:
+        for label in labels:
+            header += f"{label + '%':>8}"
+    header += f"{'综合秩':>7}  档位"
     lines.append(header)
     for index, row in enumerate(rows[:top], start=1):
         line = f"{index:>3}  {row.id[:14]:<14}{row.name[:14]:<14}"
@@ -675,7 +767,11 @@ def _render(
             rank = row.ranks.get(label)
             line += f"{'—' if score is None else f'{score:.2f}':>10}"
             line += f"{'—' if rank is None else f'{rank:g}':>6}"
-        line += f"{row.consensus:>7.1f}  {row.tier}"
+        if multibatch:
+            for label in labels:
+                pct = row.batch_percentiles.get(label)
+                line += f"{'—' if pct is None else f'{pct:.0f}%':>8}"
+        line += f"{row.global_rank or index:>7}  {row.tier}"
         if row.tie:
             line += f" 并列{row.tie}"
         failures = _gate_failures(row.gates)
@@ -720,12 +816,13 @@ class RankCandidatesTool(Tool):
         name="rank_candidates",
         description=(
             "这批分子按多路分数合起来该怎么排，前几名里哪几个是对照？\n"
-            "输入：sources 必填，填产物 handle，逗号分隔；with_controls=true 时"
-            "再从生成的表里挑对照，可带 pocket 与 hypothesis。\n"
-            "输出：一张候选表（平均秩、分档、并列组），登记成 artifact；"
-            "with_controls=true 时后面附三类对照与各自的理由。\n"
-            "边界：只合并、不重算，某一路缺这个分子时该列留空；平均秩没有物理单位，"
-            "1 kcal/mol 以内分不出高低，结论里不要写「A 比 B 好」。"
+            "输入：sources 必填，填产物 handle，逗号分隔；多份同条件的对接产物可以合并成"
+            "多批次，条件不同会被拒绝；combine 选同一分子按哪批参与综合排名。"
+            "with_controls=true 时再从生成的表里挑对照，可带 pocket 与 hypothesis。\n"
+            "输出：一张候选表（原始分数、批内秩、批内分位、综合秩、分档、并列组），"
+            "登记成 artifact；with_controls=true 时后面附三类对照与各自的理由。\n"
+            "边界：只合并、不重算，某一路缺这个分子时该列留空；分位数只表示批内位置，"
+            "不是绝对结合能力；平均秩没有物理单位，1 kcal/mol 以内分不出高低。"
         ),
         parameters={
             "type": "object",
@@ -762,6 +859,14 @@ class RankCandidatesTool(Tool):
                     "description": "with_controls 时每类最多挑几个（默认 1，最多 3）",
                 },
                 "name": {"type": "string", "description": "显示名，只影响产物目录名"},
+                "combine": {
+                    "type": "string",
+                    "enum": ["best", "mean", "latest"],
+                    "description": (
+                        "多批同一分子按哪条参与综合排名：best 取最好批内秩，"
+                        "mean 取各批平均，latest 取最后一批；默认 best"
+                    ),
+                },
             },
             "required": ["sources"],
             "additionalProperties": False,
@@ -829,32 +934,89 @@ class RankCandidatesTool(Tool):
             cutoffs = _cutoffs(arguments)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
+        combine = str(arguments.get("combine") or "best").strip().lower()
+        if combine not in COMBINE_CHOICES:
+            return ToolResult(
+                output=(
+                    f"combine 只认 {'/'.join(COMBINE_CHOICES)}："
+                    "同一分子在多批里出现时，按哪一条参与综合排名。"
+                ),
+                failed=True,
+            )
 
+        multibatch = len(entries) > 1 and all(
+            str((entry.meta or {}).get("kind") or "") == "docking" for entry in entries
+        )
+        signatures: list[dict[str, Any]] = []
         sources: list[_Source] = []
-        for entry in entries:
-            kind = str((entry.meta or {}).get("kind") or "")
-            try:
-                label, records, higher, note = _records_of(entry, ledger)
-            except ToolError as error:
-                return ToolResult(output=str(error), failed=True)
-            if any(source.label == label for source in sources):
+        if multibatch:
+            manifests: list[dict[str, Any]] = []
+            for entry in entries:
+                try:
+                    manifests.append(_read_manifest(entry, docking.MANIFEST_FILE))
+                except ToolError as error:
+                    return ToolResult(output=str(error), failed=True)
+            signatures = [_batch_condition(manifest) for manifest in manifests]
+            base = signatures[0]
+            differences = {
+                str(entry.handle): _condition_diff(base, signature)
+                for entry, signature in zip(entries, signatures)
+                if _condition_diff(base, signature)
+            }
+            if differences:
+                detail = "；".join(
+                    f"{handle} 与 {entries[0].handle} 在 {'、'.join(keys)} 上不同"
+                    for handle, keys in differences.items()
+                )
                 return ToolResult(
                     output=(
-                        f"两路来源都是 {label}（{entry.handle}），合起来没有意义："
-                        "同一列会出现两个值，秩也会被算两遍。换一路不同类型的产物。"
+                        f"这些对接产物的条件不一致，不能合成一张表：{detail}。"
+                        "先按批次各自 rank_candidates，再分层看；"
+                        "条件一致（同引擎、同力场、同受体、同盒子、同评分参数）才能合并。"
                     ),
                     failed=True,
                 )
-            sources.append(
-                _Source(
-                    handle=str(entry.handle),
-                    kind=kind,
-                    label=label,
-                    higher_is_better=higher,
-                    records=records,
-                    note=note,
+            for index, (entry, manifest) in enumerate(zip(entries, manifests), start=1):
+                engine = manifest.get("engine") or {}
+                sources.append(
+                    _Source(
+                        handle=str(entry.handle),
+                        kind="docking",
+                        label=f"dock#{index}",
+                        higher_is_better=False,
+                        records=_batch_records(manifest),
+                        note=f"{engine.get('name') or 'vina'}:{engine.get('scoring') or 'vina'}",
+                    )
                 )
-            )
+            if not any(source.records for source in sources):
+                return ToolResult(
+                    output="这些对接产物里没有一行可用的分数。", failed=True
+                )
+        else:
+            for entry in entries:
+                kind = str((entry.meta or {}).get("kind") or "")
+                try:
+                    label, records, higher, note = _records_of(entry, ledger)
+                except ToolError as error:
+                    return ToolResult(output=str(error), failed=True)
+                if any(source.label == label for source in sources):
+                    return ToolResult(
+                        output=(
+                            f"两路来源都是 {label}（{entry.handle}），合起来没有意义："
+                            "同一列会出现两个值，秩也会被算两遍。换一路不同类型的产物。"
+                        ),
+                        failed=True,
+                    )
+                sources.append(
+                    _Source(
+                        handle=str(entry.handle),
+                        kind=kind,
+                        label=label,
+                        higher_is_better=higher,
+                        records=records,
+                        note=note,
+                    )
+                )
 
         params = {
             "sources": [
@@ -863,6 +1025,7 @@ class RankCandidatesTool(Tool):
             ],
             "cutoffs": [cutoffs[0], cutoffs[1]],
             "top": top,
+            **({"combine": combine} if multibatch else {}),
         }
         stem = str(arguments.get("name") or "candidates")
         try:
@@ -895,6 +1058,7 @@ class RankCandidatesTool(Tool):
                             unmatched=int(payload.get("alignment_warnings") or 0),
                             sources=sources,
                             target=target,
+                            multibatch=bool(payload.get("multibatch")),
                         ),
                         meta={
                             "handle": str(candidate.handle),
@@ -918,11 +1082,35 @@ class RankCandidatesTool(Tool):
                     row.ranks[source.label] = ranks[str(index)]
 
         for row in rows:
-            available = [row.ranks[label] for label in row.ranks]
-            row.consensus = round(sum(available) / len(available), 3)
+            available = [
+                (label, row.ranks[label]) for label in row.ranks
+            ]
+            if not available:
+                continue
+            if multibatch and combine == "best":
+                row.consensus = round(min(rank for _label, rank in available), 3)
+            elif multibatch and combine == "latest":
+                row.consensus = round(available[-1][1], 3)
+            else:
+                row.consensus = round(
+                    sum(rank for _label, rank in available) / len(available), 3
+                )
         rows.sort(key=lambda row: (row.consensus, -len(row.ranks), row.id))
-        dock_label = next(
-            (source.label for source in sources if source.kind == "docking"), ""
+        for position, row in enumerate(rows, start=1):
+            row.global_rank = position
+        # 分位数按批内名次算：同一个批里有多少条，这一条排在前面百分之几。
+        for source in sources:
+            members = sum(1 for row in rows if source.label in row.ranks)
+            if not members:
+                continue
+            for row in rows:
+                rank = row.ranks.get(source.label)
+                if rank is not None:
+                    row.batch_percentiles[source.label] = round(rank / members * 100, 2)
+        dock_label = (
+            sources[0].label
+            if multibatch
+            else next((source.label for source in sources if source.kind == "docking"), "")
         )
         counts = _assign_tiers(rows, cutoffs, dock_label)
 
@@ -936,6 +1124,7 @@ class RankCandidatesTool(Tool):
             "tier_method": "percentile+tie",
             "tie_delta": TIE_DELTA,
             "cutoffs": [cutoffs[0], cutoffs[1]],
+            **({"multibatch": True, "combine": combine} if multibatch else {}),
             "counts": counts,
             "summary": {
                 "total": len(rows),
@@ -952,7 +1141,7 @@ class RankCandidatesTool(Tool):
             products.write_json_atomic(target / CANDIDATES_FILE, payload)
             products.write_text_atomic(
                 target / CANDIDATES_CSV,
-                _csv_text(rows, [source.label for source in sources]),
+                _csv_text(rows, [source.label for source in sources], extended=multibatch),
             )
             # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
             products.write_json_atomic(target / PARAMS_FILE, params)
@@ -1000,6 +1189,7 @@ class RankCandidatesTool(Tool):
                 unmatched=unmatched,
                 sources=sources,
                 target=target,
+                multibatch=multibatch,
             ),
             meta={
                 "handle": handle,
@@ -1023,6 +1213,11 @@ def _rows_from_payload(payload: dict[str, Any]) -> list[CandidateRow]:
                 smiles=str(item.get("smiles") or ""),
                 scores={k: float(v) for k, v in (item.get("scores") or {}).items()},
                 ranks={k: float(v) for k, v in (item.get("ranks") or {}).items()},
+                batch_percentiles={
+                    k: float(v)
+                    for k, v in (item.get("batch_percentiles") or {}).items()
+                },
+                global_rank=int(item.get("global_rank") or 0),
                 sources=[str(v) for v in (item.get("sources") or [])],
                 gates=dict(item.get("gates") or {}),
                 consensus=float(item.get("consensus_rank") or 0.0),
@@ -2429,10 +2624,15 @@ def _contact_map(
 
 DEFAULT_POSE_MODES = 9
 MAX_POSE_MODES = 50
+DEFAULT_POSE_LIST = 20
+MAX_POSE_LIST = 200
+DEFAULT_TOP_MOLECULES = 3
+MAX_TOP_MOLECULES = 10
 DEFAULT_ALT_JACCARD = 0.5
 MIN_ALT_JACCARD = 0.3
 MAX_ALT_JACCARD = 0.9
 MAX_ALT_CLUSTERS = 10
+GEOMETRY_RMSD_TOLERANCE = 2.0
 
 
 def _split_pdbqt_models(text: str) -> list[str]:
@@ -2471,8 +2671,9 @@ class AlternativePosesTool(Tool):
         name="alternative_poses",
         description=(
             "这次对接给出的第二种摆法，是不是真的不同？\n"
-            "输入：docking 与 molecule 必填；max_poses 控制看几个模式；jaccard 是聚簇阈值。\n"
-            "输出：每簇的模式数、分数与接触残基差异。\n"
+            "输入：docking 必填；molecule 填一个分子，或 top_molecules 取分数最优的前几个"
+            "分子逐个看；max_poses 控制看几个模式；jaccard 是聚簇阈值。\n"
+            "输出：每簇的模式数、分数与接触残基差异；top_molecules 时逐分子分段。\n"
             "边界：只读位姿文件里记的全部模式；只有一簇时明说没有第二个可区分的摆法，这是有用的读数，不是空结果。"
         ),
         parameters={
@@ -2481,7 +2682,14 @@ class AlternativePosesTool(Tool):
                 "docking": {"type": "string", "description": "dock 产物的 handle"},
                 "molecule": {
                     "type": "string",
-                    "description": "产物里的 id 列（不是序号）",
+                    "description": "产物里的 id 列（不是序号）；与 top_molecules 二选一",
+                },
+                "top_molecules": {
+                    "type": "integer",
+                    "description": (
+                        f"看分数最优的前几个分子，默认 {DEFAULT_TOP_MOLECULES}，"
+                        f"上限 {MAX_TOP_MOLECULES}；与 molecule 二选一"
+                    ),
                 },
                 "max_poses": {
                     "type": "integer",
@@ -2500,7 +2708,7 @@ class AlternativePosesTool(Tool):
                     "description": f"最多列几簇，默认 5，上限 {MAX_ALT_CLUSTERS}",
                 },
             },
-            "required": ["docking", "molecule"],
+            "required": ["docking"],
             "additionalProperties": False,
         },
     )
@@ -2521,12 +2729,88 @@ class AlternativePosesTool(Tool):
             return failure
 
         molecule = str(arguments.get("molecule") or "").strip()
-        if not molecule:
+        top_molecules = arguments.get("top_molecules")
+        if molecule and top_molecules is not None:
             return ToolResult(
-                output="缺少参数 molecule。它是 dock 产物里的 id 列，不是序号。",
+                output="molecule 与 top_molecules 只能给一个：单看一个分子，或按分数取前几个。",
                 failed=True,
             )
+        if not molecule:
+            if top_molecules is None:
+                return ToolResult(
+                    output=(
+                        "缺少参数 molecule。它是 dock 产物里的 id 列，不是序号；"
+                        "要看前几个分子用 top_molecules。"
+                    ),
+                    failed=True,
+                )
+            if isinstance(top_molecules, bool) or not isinstance(top_molecules, int):
+                return ToolResult(output="参数 top_molecules 应当是整数", failed=True)
+            if not 1 <= top_molecules <= MAX_TOP_MOLECULES:
+                return ToolResult(
+                    output=f"top_molecules 1–{MAX_TOP_MOLECULES}（现在是 {top_molecules}）",
+                    failed=True,
+                )
+            return await self._run_many(arguments, entry, top_molecules)
 
+        return await self._run_one(arguments, entry, molecule)
+
+    async def _run_many(
+        self, arguments: dict[str, Any], entry: Any, count: int
+    ) -> ToolResult:
+        try:
+            manifest = _read_manifest(entry, docking.MANIFEST_FILE)
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        results = [item for item in manifest.get("results") or [] if isinstance(item, dict)]
+
+        def score_of(item: dict[str, Any]) -> float:
+            value = item.get("score")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return math.inf
+            return float(value)
+
+        chosen = [
+            item
+            for item in sorted(results, key=score_of)
+            if str(item.get("pose_pdbqt") or "").strip()
+        ][:count]
+        if not chosen:
+            return ToolResult(
+                output=f"{entry.handle} 里没有带多模式位姿文件的分子，逐个分析不了摆法。",
+                failed=True,
+            )
+        sections: list[str] = []
+        metas: list[dict[str, Any]] = []
+        for item in chosen:
+            single = dict(arguments)
+            single.pop("top_molecules", None)
+            single["molecule"] = str(item.get("id") or "")
+            result = await self._run_one(single, entry, single["molecule"])
+            if result.failed:
+                sections.append(f"{single['molecule']}：{result.output}")
+                continue
+            sections.append(result.output)
+            metas.append(result.meta)
+        if len(chosen) < count:
+            sections.append(
+                f"只有 {len(chosen)} 个分子带多模式位姿文件，按分数取了这些。"
+            )
+        return ToolResult(
+            output="\n\n".join(sections),
+            meta={"molecules": [str(item.get("id") or "") for item in chosen], "sections": metas},
+            failed=not metas,
+        )
+
+    async def _run_one(
+        self, arguments: dict[str, Any], entry: Any, molecule: str
+    ) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：alternative_poses 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
         max_poses = arguments.get("max_poses", DEFAULT_POSE_MODES)
         top = arguments.get("top", 5)
         for name, value in (("max_poses", max_poses), ("top", top)):
@@ -4949,12 +5233,12 @@ def _render_efficiency(
     if without_lelp:
         lines.append(f"（{without_lelp} 条算不出 logP——SMILES 缺失或读不出来，它们排在最后。）")
 
-    header = f"  {'#':>3}  {'分子':<14}{'重原子':>6}{'logP':>8}{'LE':>8}{'LELP':>8}"
+    header = f"  {'#':>3}  {'分子':<14}{'分数':>9}{'重原子':>6}{'logP':>8}{'LE':>8}{'LELP':>8}"
     if has_potency:
         header += f"{'pChEMBL':>9}{'LLE':>7}"
     lines.append(header)
     for index, row in enumerate(shown, start=1):
-        line = f"  {index:>3}  {row.id[:14]:<14}{row.heavy_atoms:>6}"
+        line = f"  {index:>3}  {row.id[:14]:<14}{row.score:>9.2f}{row.heavy_atoms:>6}"
         line += f"{row.logp:>8.2f}" if row.logp is not None else f"{'—':>8}"
         line += f"{row.le:>8.2f}" if row.le is not None else f"{'—':>8}"
         line += f"{row.lelp:>8.1f}" if row.lelp is not None else f"{'—':>8}"
@@ -4977,7 +5261,8 @@ class EfficiencyProfileTool(Tool):
         description=(
             "榜单前面那几个是不是分子肥胖？\n"
             "输入：docking 填对接产物；actives 填带 pchembl_value 的配体集时才算 LLE；sort 与 top 控制排序与条数。\n"
-            "输出：每个分子的 LE、LELP，有活性时另给 LLE，并标出「大而油」（logP 不低于 4 且 LELP 不低于 6）。\n"
+            "输出：每个分子的原始对接分数、LE、LELP，有活性时另给 LLE，并标出「大而油」"
+            "（logP 不低于 4 且 LELP 不低于 6）。\n"
             "边界：从对接分数算的 LE 不等于从 ΔG 算的 LE，只能在同一批、同一引擎、同一力场里比；只读，不登记。"
         ),
         parameters={
@@ -5724,6 +6009,105 @@ def _pick_controls(
     return result
 
 
+class ListPosesTool(Tool):
+    """整份对接产物按分数排开，给 id、最优分数、位姿数与有没有 PDB。"""
+
+    spec = ToolSpec(
+        name="list_poses",
+        description=(
+            "这份对接产物里都有哪些分子、各自的最优分数与位姿数？\n"
+            "输入：docking 必填；offset 从第几条开始，limit 本页几条，默认 20。\n"
+            "输出：按分数从好到差分页列出 id、分数、位姿数与有没有 PDB，"
+            "末尾写明还剩多少、下一页从哪开始。\n"
+            "边界：只读已登记的对接清单，不重新对接；分数缺失的分子排在最后并标出来。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "docking": {"type": "string", "description": "对接产物的 handle，如 artifact#3"},
+                "offset": {"type": "integer", "description": "从第几条开始，默认 0"},
+                "limit": {
+                    "type": "integer",
+                    "description": f"本页几条，默认 {DEFAULT_POSE_LIST}，上限 {MAX_POSE_LIST}",
+                },
+            },
+            "required": ["docking"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "docking"
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：list_poses 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        entry, failure = _docking_entry(ledger, arguments, tool_name="list_poses")
+        if failure is not None:
+            return failure
+        try:
+            manifest = _read_manifest(entry, docking.MANIFEST_FILE)
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        raw_results = [item for item in manifest.get("results") or [] if isinstance(item, dict)]
+        if not raw_results:
+            return ToolResult(
+                output=f"{entry.handle} 里没有任何对接结果。",
+                meta={"handle": str(entry.handle), "total": 0},
+            )
+
+        def score_of(item: dict[str, Any]) -> float:
+            value = item.get("score")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return math.inf
+            return float(value)
+
+        ordered = sorted(raw_results, key=score_of)
+        try:
+            offset = _int_argument(arguments, "offset", 0, 0, len(ordered))
+            limit = _int_argument(
+                arguments, "limit", DEFAULT_POSE_LIST, 1, MAX_POSE_LIST
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        page = ordered[offset : offset + limit]
+        lines = [
+            f"{entry.handle} 共 {len(ordered)} 个分子，按分数从好到差；"
+            f"本页 {len(page)} 条（offset={offset}）。"
+        ]
+        for index, item in enumerate(page, start=offset + 1):
+            score = score_of(item)
+            score_text = "没有分数记录" if math.isinf(score) else f"{score:.2f}"
+            modes = item.get("modes")
+            modes_text = f"{modes} 个模式" if isinstance(modes, int) else "模式数未知"
+            pdb_text = "有 PDB" if str(item.get("pose_pdb") or "").strip() else "没有 PDB"
+            lines.append(
+                f"- {index}. {item.get('id') or '未命名'}：{score_text}，{modes_text}，{pdb_text}"
+            )
+        remaining = len(ordered) - (offset + len(page))
+        if remaining > 0:
+            lines.append(
+                f"还有 {remaining} 条；下一页用 offset={offset + len(page)}。"
+            )
+        elif offset + len(page) < len(ordered):
+            lines.append("这一页之后没有了。")
+        return ToolResult(
+            output="\n".join(lines),
+            meta={
+                "handle": str(entry.handle),
+                "total": len(ordered),
+                "offset": offset,
+                "limit": limit,
+                "count": len(page),
+                "next_offset": offset + len(page) if remaining > 0 else None,
+            },
+        )
+
+
 class PoseTool(Tool):
     """按 action 分派单个位姿与整份产物的几种只读读法。"""
 
@@ -5732,8 +6116,9 @@ class PoseTool(Tool):
         description=(
             "这个位姿靠什么撑住、还有没有别的摆法、整份产物挤在哪、高分是不是虚的？\n"
             "输入：action 选一种读法，docking 填对接产物；contacts、alternatives、"
-            "hydrophobic 还要 molecule（id，不是序号），coverage 不要。\n"
-            "输出：contacts 给接触残基、氢键与冲突；alternatives 按占据空间把多个模式聚簇；"
+            "hydrophobic 还要 molecule（id，不是序号），coverage、list 不要。\n"
+            "输出：list 按分数分页列出 id、分数、位姿数与有没有 PDB；contacts 给接触残基、"
+            "氢键与冲突；alternatives 按占据空间把多个模式聚簇；"
             "coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账。\n"
             "边界：只读位姿文件，不登记；距离由代码算；单个位姿的相互作用指纹用 contacts，"
             "整批分子的口袋分布用 coverage。"
@@ -5743,9 +6128,9 @@ class PoseTool(Tool):
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["contacts", "alternatives", "coverage", "hydrophobic"],
+                    "enum": ["list", "contacts", "alternatives", "coverage", "hydrophobic"],
                     "description": (
-                        "contacts 接触与氢键；alternatives 多模式聚簇；"
+                        "list 分页列分子；contacts 接触与氢键；alternatives 多模式聚簇；"
                         "coverage 整份产物的接触频次表；hydrophobic 疏水匹配"
                     ),
                 },
@@ -5755,7 +6140,15 @@ class PoseTool(Tool):
                 },
                 "molecule": {
                     "type": "string",
-                    "description": "分子 id（dock 产物里的 id 列）；action=coverage 不需要",
+                    "description": "分子 id（dock 产物里的 id 列）；coverage、list 不需要",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "action=list：从第几条开始，默认 0",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": f"action=list：本页几条，默认 {DEFAULT_POSE_LIST}",
                 },
                 "cutoff": {
                     "type": "number",
@@ -5811,6 +6204,8 @@ class PoseTool(Tool):
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         action = str(arguments.get("action") or "").strip().lower()
+        if action == "list":
+            return await ListPosesTool().run(arguments)
         if action == "contacts":
             return await AnalyzePoseTool().run(arguments)
         if action == "alternatives":
@@ -5821,12 +6216,248 @@ class PoseTool(Tool):
             return await AnalyzeHydrophobicTool().run(arguments)
         return ToolResult(
             output=(
-                "action 只认 contacts / alternatives / coverage / hydrophobic："
-                "单看一个位姿用 contacts，比较多个摆法用 alternatives，"
+                "action 只认 list / contacts / alternatives / coverage / hydrophobic："
+                "先看有哪些分子用 list，单看一个位姿用 contacts，比较多个摆法用 alternatives，"
                 "看整份产物的口袋分布用 coverage，判断高分靠什么撑住用 hydrophobic。"
             ),
             failed=True,
         )
+
+
+class PoseGeometryTool(Tool):
+    """质心、盒子内外、与最优位姿的 RMSD 与接触数。只读。"""
+
+    spec = ToolSpec(
+        name="pose_geometry",
+        description=(
+            "这个分子的位姿落在盒子的哪一侧、离最优摆法有多远？\n"
+            "输入：docking 与 molecule 必填；max_poses 控制看几个模式；cutoff 是接触判据。\n"
+            "输出：每个模式的配体重原子质心、到盒子中心的距离、与最优位姿的 RMSD、"
+            "接触残基数与几何状态（盒子内外、摆法是否接近、有没有接触）。\n"
+            "边界：RMSD 只在同一分子的模式之间按原子顺序配对，不做对称等价原子校正；"
+            "盒子信息取自对接产物，没记盒子时距离与内外判定留空；只读，不登记。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "docking": {"type": "string", "description": "对接产物的 handle，如 artifact#3"},
+                "molecule": {"type": "string", "description": "分子 id（dock 产物里的 id 列，不是序号）"},
+                "max_poses": {
+                    "type": "integer",
+                    "description": f"最多看几个模式，默认 {DEFAULT_POSE_MODES}，上限 {MAX_POSE_MODES}",
+                },
+                "cutoff": {
+                    "type": "number",
+                    "description": (
+                        f"接触判据（埃），默认 {CONTACT_CUTOFF:g}，"
+                        f"范围 {MIN_CONTACT_CUTOFF:g}–{MAX_CONTACT_CUTOFF:g}"
+                    ),
+                },
+            },
+            "required": ["docking", "molecule"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "docking"
+    evidence_key = ("molecule",)
+    context_argument = "ledger"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：pose_geometry 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        molecule = str(arguments.get("molecule") or "").strip()
+        if not molecule:
+            return ToolResult(
+                output="缺少参数 molecule。它是 dock 产物里的 id 列，不是序号。", failed=True
+            )
+        try:
+            cutoff = _number_argument(
+                arguments, "cutoff", CONTACT_CUTOFF, MIN_CONTACT_CUTOFF, MAX_CONTACT_CUTOFF
+            )
+            max_poses = _int_argument(
+                arguments, "max_poses", DEFAULT_POSE_MODES, 1, MAX_POSE_MODES
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        entry, failure = _docking_entry(ledger, arguments, tool_name="pose_geometry")
+        if failure is not None:
+            return failure
+        try:
+            manifest = _read_manifest(entry, docking.MANIFEST_FILE)
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        results = manifest.get("results") or []
+        record = next(
+            (item for item in results if str(item.get("id") or "") == molecule), None
+        )
+        if record is None:
+            available = [str(item.get("id") or "") for item in results][:MAX_IDS_SHOWN]
+            listing = "、".join(available) if available else "（这份产物里一条结果都没有）"
+            return ToolResult(
+                output=(
+                    f"{entry.handle} 里没有 id 为 {molecule} 的分子。"
+                    f"可用的 id：{listing}"
+                    + ("……" if len(results) > MAX_IDS_SHOWN else "")
+                ),
+                failed=True,
+            )
+
+        relative = str(
+            record.get("pose_pdbqt") or record.get("pose_pdb") or ""
+        ).strip()
+        if not relative:
+            return ToolResult(
+                output=(
+                    f"{molecule} 这条没有记位姿文件（PDB 与 PDBQT 都没有），"
+                    "分数还在，几何算不了。"
+                ),
+                failed=True,
+            )
+        path = Path(str(entry.path)) / relative
+        if not path.is_file():
+            return ToolResult(
+                output=f"产物里记的位姿文件不在了：{path}（目录被移动或清过？）",
+                failed=True,
+            )
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as error:
+            return ToolResult(output=f"读位姿文件失败：{error}", failed=True)
+
+        poses: list[tuple[int, tuple[pdbtext.AtomRecord, ...]]] = []
+        skipped: list[int] = []
+        for index, block in enumerate(_split_pdbqt_models(text)[:max_poses], start=1):
+            try:
+                document = pdbtext.parse(block)
+            except pdbtext.PdbEditError:
+                skipped.append(index)
+                continue
+            atoms = tuple(atom for atom in document.atoms if pdbtext.is_heavy(atom))
+            if not atoms:
+                skipped.append(index)
+                continue
+            poses.append((index, atoms))
+        if not poses:
+            return ToolResult(
+                output=f"{molecule} 的位姿文件里读不出任何重原子，几何算不了。",
+                failed=True,
+            )
+
+        receptor, failure = _receptor_of(ledger, entry, manifest)
+        if failure is not None:
+            return failure
+
+        box = (manifest.get("receptor") or {}).get("box") or {}
+        center = box.get("center")
+        size = box.get("size")
+        has_center = _is_vector3(center)
+        has_box = has_center and _is_vector3(size)
+        reference_index, reference_atoms = poses[0]
+        reference_centroid = _centroid(reference_atoms)
+
+        lines = [
+            f"{molecule} 的 {len(poses)} 个模式（受体 {receptor.entry.handle}；"
+            + (
+                f"盒子中心 {_vector_text(center)}，尺寸 {_vector_text(size)}）"
+                if has_box
+                else (
+                    f"盒子中心 {_vector_text(center)}，尺寸没记）"
+                    if has_center
+                    else "产物没记盒子中心与尺寸，距离与内外判定跳过）"
+                )
+            )
+        ]
+        outside = 0
+        without_contacts = 0
+        for index, atoms in poses:
+            centroid = _centroid(atoms)
+            parts = [f"质心 {_vector_text(centroid)}"]
+            distance = None
+            inside: bool | None = None
+            if has_center:
+                distance = _distance(centroid, center)
+                parts.append(f"距盒子中心 {distance:.2f} 埃")
+            if has_box:
+                inside = all(
+                    abs(centroid[axis] - float(center[axis])) <= float(size[axis]) / 2
+                    for axis in range(3)
+                )
+                parts.append("质心在盒子内" if inside else "质心在盒子外")
+                if not inside:
+                    outside += 1
+            contact_count = len(_contacts(receptor.atoms, atoms, cutoff))
+            parts.append(f"接触 {contact_count} 个残基" if contact_count else "没有残基接触")
+            if not contact_count:
+                without_contacts += 1
+            if index == reference_index:
+                parts.append("最优位姿作参照")
+                rmsd = 0.0
+            else:
+                rmsd = _paired_rmsd(reference_atoms, atoms)
+                if rmsd is None:
+                    parts.append("与最优位姿的重原子数不同，RMSD 不可比")
+                else:
+                    verdict = "摆法接近" if rmsd <= GEOMETRY_RMSD_TOLERANCE else "摆法不同"
+                    parts.append(f"RMSD {rmsd:.2f} 埃（与最优位姿{verdict}）")
+            lines.append(f"- 模式 {index}：" + "，".join(parts))
+
+        summary = [
+            f"几何状态：{len(poses)} 个模式可读",
+            f"{outside} 个质心在盒子外" if has_box else "",
+            f"{without_contacts} 个没有残基接触" if without_contacts else "",
+        ]
+        lines.append("；".join(item for item in summary if item) + "。")
+        lines.append(
+            f"RMSD 以模式 {reference_index} 为参照，按重原子顺序配对，"
+            "不做对称等价原子校正；只在同一分子的模式之间比，不跨分子。"
+        )
+        if skipped:
+            lines.append(f"读不出的模式：{'、'.join(str(item) for item in skipped)}")
+        return ToolResult(
+            output="\n".join(lines),
+            meta={
+                "molecule": molecule,
+                "modes": len(poses) + len(skipped),
+                "parsed": len(poses),
+                "reference_mode": reference_index,
+                "centroid": [round(value, 3) for value in reference_centroid],
+                "box_center": list(center) if has_center else None,
+                "box_size": list(size) if has_box else None,
+                "outside": outside if has_box else None,
+                "without_contacts": without_contacts,
+                "skipped": skipped,
+            },
+        )
+
+
+def _is_vector3(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 3
+        and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in value
+        )
+    )
+
+
+def _centroid(atoms: Sequence[pdbtext.AtomRecord]) -> tuple[float, float, float]:
+    count = len(atoms)
+    return (
+        sum(atom.coord[0] for atom in atoms) / count,
+        sum(atom.coord[1] for atom in atoms) / count,
+        sum(atom.coord[2] for atom in atoms) / count,
+    )
+
+
+def _vector_text(value: Sequence[float]) -> str:
+    return "(" + ", ".join(f"{float(item):.2f}" for item in value) + ")"
 
 
 class ComparePosesTool(Tool):
@@ -6010,6 +6641,7 @@ def domain_tools() -> list[Tool]:
         AnnotateCandidatesTool(),
         ParetoFrontTool(),
         PoseTool(),
+        PoseGeometryTool(),
         EfficiencyProfileTool(),
         ValidateDockingTool(),
         ComparePosesTool(),

@@ -42,7 +42,7 @@ from ..tools import (
     release_pipes,
     terminate_tree,
 )
-from . import computation_quality, products
+from . import computation_quality, jobs, products
 from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
@@ -117,6 +117,10 @@ DEFAULT_CPU = 0
 MAX_CPU = 256
 DEFAULT_JOBS = 1
 MAX_JOBS = 64
+
+# 批量熔断：连续这么多条都是工具或环境错误时，后面的不再提交。
+DOCK_BREAKER_THRESHOLD = 5
+DOCK_BREAKER_KINDS = frozenset({"tool_error", "environment_error"})
 DEFAULT_ENERGY_RANGE = 3.0
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 500
@@ -900,6 +904,29 @@ def _failure_digest(failures: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _dock_failure_kind(reason: str) -> str:
+    """把单条失败归类，供连续错误熔断使用。
+
+    引擎起不来、非正常退出码是环境问题；输出缺失或不可解析是工具问题；
+    时限与资源问题单独一类，避免一个特别大的分子把整批判成环境坏了。
+    """
+    if reason == "engine_error":
+        return "environment_error"
+    if reason in ("no_output", "no_result"):
+        return "tool_error"
+    if reason.startswith("vina_exit_"):
+        try:
+            code = int(reason.removeprefix("vina_exit_"))
+        except ValueError:
+            return "tool_error"
+        if code < 0 or code in (126, 127, 134, 139):
+            return "environment_error"
+        return "molecule_error"
+    if reason == "timeout":
+        return "resource_error"
+    return "molecule_error"
+
+
 async def _dock_one(plan: DockPlan, *, target: Path, timeout: float) -> DockOutcome:
     try:
         run = await run_vina(
@@ -1091,6 +1118,11 @@ def _render_docked(
     digest = _failure_digest(failures)
     if digest:
         lines.append(digest)
+    if counts.get("not_attempted"):
+        lines.append(
+            f"另有 {counts['not_attempted']} 个因连续工具或环境错误没有提交；"
+            "修好环境后用 only_ids 或同一 offset 重跑剩余部分。"
+        )
     lines.append(f"产物目录：{target}")
     lines.append(f"下一步：write_run(receptor=..., docking={handle})。")
     return "\n".join(lines)
@@ -1106,6 +1138,11 @@ def _render_no_docked(
     digest = _failure_digest(failures)
     if digest:
         lines.append(digest)
+    if counts.get("not_attempted"):
+        lines.append(
+            f"另有 {counts['not_attempted']} 个因连续工具或环境错误没有提交；"
+            "修好环境后用同一 offset 重跑剩余部分。"
+        )
     lines.append(f"产物目录（未登记）：{target}")
     return "\n".join(lines)
 
@@ -1217,6 +1254,35 @@ def cpu_budget() -> int:
     if value < 1:
         raise ToolError(f"{CPU_BUDGET_ENV} 应当是正整数（现在是 {value}）")
     return value
+
+
+_USED_CORES = 0
+
+
+def _reserved_cores(scheduling: Scheduling) -> int:
+    """这次执行要占住的核心数：jobs=1 且 cpu=0 时一个 Vina 吃满预算。"""
+    per_job = scheduling.cpu_per_job or scheduling.cpu_budget
+    return max(1, scheduling.effective_jobs * per_job)
+
+
+def _reserve_cores(cores: int, scheduling: Scheduling) -> None:
+    """并发额度只在进程内共享：单次调用内的 jobs × cpu 校验拦不住多个后台作业。"""
+    global _USED_CORES
+    budget = scheduling.cpu_budget
+    remaining = max(budget - _USED_CORES, 0)
+    if cores > remaining:
+        per_job = scheduling.cpu_per_job or budget
+        raise ToolError(
+            f"对接 CPU 预算已被其他作业占用：预算 {budget} 核，已占 {_USED_CORES} 核，"
+            f"剩 {remaining} 核，本次要 {cores} 核（jobs={scheduling.jobs}，"
+            f"每个 {per_job} 核）。等前面的作业结束再提交，或把 jobs 调小到剩余额度以内。"
+        )
+    _USED_CORES += cores
+
+
+def _release_cores(cores: int) -> None:
+    global _USED_CORES
+    _USED_CORES = max(_USED_CORES - cores, 0)
 
 
 def _resolve_scheduling(params: DockParams, selected_count: int) -> Scheduling:
@@ -1447,8 +1513,8 @@ class DockTool(Tool):
         description=(
             "已准备的受体和一组配体，对出来哪个位姿最可信？\n"
             "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制同时运行的 Vina 数，only_ids 或 exclude_ids 收窄到指定编号。\n"
-            "输出：对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact。\n"
-            "边界：三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改。"
+            "输出：对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact；background=true 时立即返回作业编号。\n"
+            "边界：三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改；后台作业用 job 查看、取消或续跑。"
         ),
         parameters={
             "type": "object",
@@ -1535,6 +1601,10 @@ class DockTool(Tool):
                         f"范围 {MIN_TIMEOUT:g}–{MAX_TIMEOUT:g}；超时只跳过该配体"
                     ),
                 },
+                "background": {
+                    "type": "boolean",
+                    "description": "true 时立即返回作业编号，对接在后台继续；用 job 查看、取消或续跑",
+                },
             },
             "required": ["receptor", "ligands"],
             "additionalProperties": False,
@@ -1546,7 +1616,13 @@ class DockTool(Tool):
     context_argument = "ledger"
 
     async def execute(self, arguments: dict[str, Any], **kwargs: Any) -> ToolResult:
-        """同一输入的并发调用只算一次：先拿锁，算完的后来者直接复用产物。"""
+        """同一输入的并发调用只算一次：先拿锁，算完的后来者直接复用产物。
+
+        后台提交不拿这把锁：真正跑的任务还会以同样的参数再进来一次，那时才需要
+        锁；提交这一步只写作业记录，先去重再排队，否则会等正在跑的那一份空转。
+        """
+        if arguments.get("background"):
+            return await super().execute(arguments, **kwargs)
         key = _lock_key(arguments)
         if key is None:
             return await super().execute(arguments, **kwargs)
@@ -1594,6 +1670,23 @@ class DockTool(Tool):
             expect_handle(ligand_entry, LigandSetHandle, "ligands")
         except Exception as error:
             return ToolResult(output=str(error), failed=True)
+
+        if arguments.get("background"):
+            return await jobs.submit(
+                self,
+                arguments,
+                kind="dock",
+                fingerprint=(
+                    f"{receptor_entry.fingerprint or raw_receptor}"
+                    f"|{ligand_entry.fingerprint or raw_ligands}"
+                ),
+                inputs={
+                    "receptor": raw_receptor,
+                    "receptor_fingerprint": str(receptor_entry.fingerprint or ""),
+                    "ligands": raw_ligands,
+                    "ligands_fingerprint": str(ligand_entry.fingerprint or ""),
+                },
+            )
 
         try:
             params = _dock_params(arguments)
@@ -1849,6 +1942,9 @@ class DockTool(Tool):
         outcomes: list[DockOutcome] = []
         progress = {"done": 0, "docked": 0, "failed": 0, "current": set()}
         progress_path = target / PROGRESS_FILE
+        partial_path = target / "manifest.partial.json"
+        selected_ids = [record["id"] for record in selected]
+        breaker = {"consecutive": 0, "paused": False, "kind": ""}
 
         def write_progress() -> None:
             payload = {
@@ -1864,6 +1960,53 @@ class DockTool(Tool):
             except OSError:
                 # 进度是旁路信息；写不下不该把已经跑完的对接整批丢掉。
                 pass
+            finished_ids = {str(item.result["id"]) for item in outcomes if item.result}
+            finished_ids.update(
+                str(item.failure["id"]) for item in outcomes if item.failure
+            )
+            remaining_ids = [item for item in selected_ids if item not in finished_ids]
+            try:
+                products.write_json_atomic(
+                    partial_path,
+                    {
+                        "kind": "docking",
+                        "input_key": input_key,
+                        "selected_ids": selected_ids,
+                        "results": [item.result for item in outcomes if item.result],
+                        "failures": [item.failure for item in outcomes if item.failure],
+                        "updated_at": time.time(),
+                    },
+                )
+            except OSError:
+                pass
+            job_id = jobs.current_job_id()
+            if job_id:
+                jobs.update_job(
+                    job_id,
+                    progress={
+                        "total": len(plans),
+                        "done": progress["done"],
+                        "docked": progress["docked"],
+                        "failed": progress["failed"],
+                        "current": sorted(progress["current"]),
+                        "selected_ids": selected_ids,
+                        "completed_ids": sorted(finished_ids),
+                        "remaining_ids": remaining_ids,
+                        "failures": [
+                            {
+                                "id": item.failure.get("id"),
+                                "reason": item.failure.get("reason"),
+                                "detail": item.failure.get("detail"),
+                                "log": item.failure.get("log"),
+                                "log_excerpt": str(
+                                    item.failure.get("log_excerpt") or ""
+                                )[:400],
+                            }
+                            for item in outcomes
+                            if item.failure
+                        ][:20],
+                    },
+                )
 
         write_progress()
         queue: asyncio.Queue[DockPlan] = asyncio.Queue()
@@ -1874,7 +2017,7 @@ class DockTool(Tool):
             queue.put_nowait(plan)
 
         async def worker() -> None:
-            while True:
+            while not breaker["paused"]:
                 try:
                     plan = queue.get_nowait()
                 except asyncio.QueueEmpty:
@@ -1891,28 +2034,58 @@ class DockTool(Tool):
                 progress["done"] += 1
                 if outcome.result is not None:
                     progress["docked"] += 1
+                    breaker["consecutive"] = 0
                 if outcome.failure is not None:
                     progress["failed"] += 1
+                    kind = _dock_failure_kind(str(outcome.failure.get("reason") or ""))
+                    if kind in DOCK_BREAKER_KINDS:
+                        breaker["consecutive"] += 1
+                        breaker["kind"] = kind
+                    else:
+                        breaker["consecutive"] = 0
+                    if breaker["consecutive"] >= DOCK_BREAKER_THRESHOLD:
+                        breaker["paused"] = True
                 write_progress()
 
-        workers = [
-            asyncio.create_task(worker())
-            for _ in range(min(scheduling.effective_jobs, len(plans)))
-        ]
+        reserved = _reserved_cores(scheduling)
         try:
-            await asyncio.gather(*workers)
-        except asyncio.CancelledError:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
-        except Exception:
-            for task in workers:
-                task.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
-            raise
+            _reserve_cores(reserved, scheduling)
+        except ToolError as error:
+            return error.as_result()
+        try:
+            workers = [
+                asyncio.create_task(worker())
+                for _ in range(min(scheduling.effective_jobs, len(plans)))
+            ]
+            try:
+                await asyncio.gather(*workers)
+            except asyncio.CancelledError:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            except Exception:
+                for task in workers:
+                    task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+        finally:
+            _release_cores(reserved)
         progress["current"].clear()
         write_progress()
+
+        not_attempted: list[dict[str, Any]] = []
+        while not queue.empty():
+            plan = queue.get_nowait()
+            not_attempted.append(
+                {
+                    "id": plan.record["id"],
+                    "reason": "not_attempted",
+                    "detail": "批次因连续工具或环境错误暂停，本配体没有提交",
+                    "log": plan.log_relative,
+                }
+            )
+        not_attempted.sort(key=lambda item: str(item["id"]))
 
         outcomes.sort(key=lambda item: item.index)
         results = [item.result for item in outcomes if item.result is not None]
@@ -1945,6 +2118,11 @@ class DockTool(Tool):
         }
         if not_usable:
             counts["unusable"] = len(not_usable)
+        if not_attempted:
+            counts["not_attempted"] = len(not_attempted)
+            counts["paused"] = True
+            if breaker["kind"] == "environment_error":
+                counts["environment_blocked"] = True
 
         if not results:
             return ToolResult(
@@ -1953,7 +2131,6 @@ class DockTool(Tool):
                 ),
                 failed=True,
             )
-
         hard_failures = [
             item for item in failures
             if str(item.get("reason") or "") != "no_pdb"
@@ -2068,6 +2245,7 @@ class DockTool(Tool):
             "diagnostics": diagnostics,
             "results": results,
             "failures": failures,
+            "not_attempted": not_attempted,
         }
         try:
             products.write_json_atomic(target / MANIFEST_FILE, manifest)
@@ -2129,6 +2307,12 @@ def _docking_meta_result(
         "remaining": counts.get("remaining", 0),
         "reused": reused,
     }
+    if counts.get("paused"):
+        meta["paused"] = True
+    if counts.get("not_attempted"):
+        meta["not_attempted"] = counts["not_attempted"]
+    if counts.get("environment_blocked"):
+        meta["environment_blocked"] = True
     if manifest.get("quality"):
         meta["quality"] = computation_quality.meta(manifest["quality"])
     return meta

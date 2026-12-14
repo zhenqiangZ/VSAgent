@@ -329,6 +329,11 @@ class Tool(ABC):
     spec: ToolSpec
     # 判定规则比对的那个参数名。没有单一定位参数的工具留空。
     primary_argument: str = ""
+    # 参数错误也计入「正在修同一份提交」的预算。
+    #
+    # 提交类工具的参数就是整份内容，模型改完再交属于同一次提交的延续；
+    # 普通工具的参数错误更像调错了工具或漏了前提，按普通失败累计即可。
+    repair_on_argument: ClassVar[bool] = False
     # 复合成引用名时还要一起看的参数名。
     #
     # 只靠 `primary_argument` 有时不够：`dock` 的主参数是受体，但换一份配体库

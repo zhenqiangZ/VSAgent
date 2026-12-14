@@ -555,6 +555,28 @@ def _completion_rows(raw: Any) -> list[dict[str, Any]]:
                 if str(name).strip()
             }
 
+        def bindings(key: str) -> dict[str, list[dict[str, str]]]:
+            value = item.get(key)
+            if not isinstance(value, dict):
+                return {}
+            out: dict[str, list[dict[str, str]]] = {}
+            for name, rows in value.items():
+                if not isinstance(rows, (list, tuple)):
+                    continue
+                kept = [
+                    {
+                        "handle": str(row.get("handle") or "").strip(),
+                        "status": str(row.get("status") or "").strip(),
+                        "site": str(row.get("site") or "").strip(),
+                        "frame": str(row.get("frame") or "").strip(),
+                    }
+                    for row in rows
+                    if isinstance(row, dict) and str(row.get("handle") or "").strip()
+                ]
+                if kept:
+                    out[str(name)] = kept
+            return out
+
         out.append(
             {
                 "role": role,
@@ -567,11 +589,13 @@ def _completion_rows(raw: Any) -> list[dict[str, Any]]:
                 "required_outputs": strings("required_outputs"),
                 "artifact_refs": strings("artifact_refs"),
                 "inputs": table("inputs"),
+                "input_bindings": bindings("input_bindings"),
                 "outputs": strings("outputs"),
                 "fingerprints": table("fingerprints"),
                 "status": str(item.get("status") or "done").strip() or "done",
                 "at": str(item.get("at") or "").strip(),
                 "stale_reason": str(item.get("stale_reason") or "").strip(),
+                "stale_refs": strings("stale_refs"),
             }
         )
     return out
@@ -600,6 +624,9 @@ class TaskState:
     # 本会话提出的假设。与 `done` 那几类不同，它们不整段替换：每条有自己的 id 与状态，
     # 由 `hypothesis` 工具与 `record_assay` 分别写。
     hypotheses: list[Hypothesis] = field(default_factory=list)
+    # 自动修复跑到第几轮，以及每次尝试的失败指纹。同一指纹再出现时不再重派。
+    repair_round: int = 0
+    repair_attempts: list[dict[str, Any]] = field(default_factory=list)
     version: int = 0  # 每次真的改了才 +1，供 trace 与判据比对
 
     def is_empty(self) -> bool:
@@ -607,6 +634,7 @@ class TaskState:
         return not (
             self.goal or self.constraints or self.done
             or self.todo or self.blockers or self.hypotheses or self.completed
+            or self.repair_attempts
         )
 
     def find_hypothesis(self, hypothesis_id: str) -> Hypothesis | None:
@@ -798,6 +826,65 @@ class TaskState:
         self.version += 1
         return True
 
+    def invalidate_for_artifacts(self, handles: Iterable[str], reason: str) -> bool:
+        """某个产物失效后，引用过它的完成记录一起失效。
+
+        记录里可能把它写在输入、绑定、产物或指纹任一处；逐处都查，
+        免得换个字段存就漏掉。
+        """
+        targets = {str(handle).strip() for handle in handles if str(handle).strip()}
+        detail = reason.strip()
+        if not targets or not detail:
+            return False
+        changed = False
+        for row in self.completed:
+            used: set[str] = set()
+            used.update(str(item).strip() for item in row.get("artifact_refs") or ())
+            used.update(str(item).strip() for item in row.get("outputs") or ())
+            used.update(str(item).strip() for item in row.get("stale_refs") or ())
+            used.update(str(name).strip() for name in (row.get("fingerprints") or {}))
+            for value in (row.get("inputs") or {}).values():
+                used.update(
+                    token.strip()
+                    for token in str(value).replace("，", "、").split("、")
+                )
+            for rows in (row.get("input_bindings") or {}).values():
+                used.update(str(item.get("handle") or "").strip() for item in rows)
+            if targets & used and str(row.get("stale_reason") or "").strip() != detail:
+                row["stale_reason"] = detail
+                changed = True
+        if changed:
+            self.version += 1
+        return changed
+
+    def record_repair(self, attempt: dict[str, Any]) -> bool:
+        """记一次自动修复尝试。同一指纹只记一次，轮次只增不减。"""
+        fingerprint = str(attempt.get("failure_fingerprint") or "").strip()
+        if not fingerprint:
+            return False
+        if any(
+            str(item.get("failure_fingerprint") or "").strip() == fingerprint
+            for item in self.repair_attempts
+        ):
+            return False
+        row = dict(attempt)
+        row["failure_fingerprint"] = fingerprint
+        try:
+            round_no = int(row.get("round") or 0)
+        except (TypeError, ValueError):
+            round_no = 0
+        self.repair_round = max(self.repair_round, round_no)
+        self.repair_attempts.append(row)
+        self.version += 1
+        return True
+
+    def repair_seen(self, fingerprint: str) -> bool:
+        wanted = str(fingerprint or "").strip()
+        return bool(wanted) and any(
+            str(item.get("failure_fingerprint") or "").strip() == wanted
+            for item in self.repair_attempts
+        )
+
     def invalidate_completed(self, roles: Iterable[str], reason: str) -> bool:
         """把指定角色的完成记录标成失效。
 
@@ -825,6 +912,8 @@ class TaskState:
         for name in TASK_LIST_FIELDS:
             getattr(self, name).clear()
         self.completed.clear()
+        self.repair_attempts.clear()
+        self.repair_round = 0
         self.version += 1
         return True
 
@@ -838,6 +927,8 @@ class TaskState:
             "blockers": list(self.blockers),
             "completed": _completion_rows(self.completed),
             "hypotheses": [item.to_dict() for item in self.hypotheses],
+            "repair_round": self.repair_round,
+            "repair_attempts": [dict(item) for item in self.repair_attempts],
             "version": self.version,
         }
 
@@ -857,6 +948,13 @@ class TaskState:
             for item in (raw_hypotheses if isinstance(raw_hypotheses, list) else [])
             if isinstance(item, dict) and str(item.get("id") or "").strip()
         ]
+        raw_attempts = data.get("repair_attempts")
+        attempts = [
+            dict(item)
+            for item in (raw_attempts if isinstance(raw_attempts, list) else [])
+            if isinstance(item, dict)
+            and str(item.get("failure_fingerprint") or "").strip()
+        ]
 
         return cls(
             goal=str(data.get("goal") or ""),
@@ -866,6 +964,8 @@ class TaskState:
             blockers=strings("blockers"),
             completed=_completion_rows(data.get("completed")),
             hypotheses=hypotheses,
+            repair_round=int(data.get("repair_round") or 0),
+            repair_attempts=attempts,
             version=int(data.get("version") or 0),
         )
 

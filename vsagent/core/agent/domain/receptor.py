@@ -397,6 +397,20 @@ def _chain_summary(facts: StructureFacts) -> str:
     return "；".join(parts)
 
 
+def _ligand_selector(group: HeteroGroup) -> str:
+    """可以原样抄回 ligand 的完整选择器。"""
+    chain = group.key.chain or "_"
+    base = f"{group.resname}:{chain}:{group.key.number}"
+    return f"{base}:{group.key.icode}" if group.key.icode else base
+
+
+def _selector_list(groups: Sequence[HeteroGroup]) -> str:
+    listed = "、".join(_ligand_selector(group) for group in groups[:8])
+    if len(groups) > 8:
+        listed += f" 等 {len(groups)} 组"
+    return listed
+
+
 def _resolve_ligand(
     groups: Sequence[HeteroGroup], raw: str
 ) -> tuple[HeteroGroup | None, str]:
@@ -411,24 +425,47 @@ def _resolve_ligand(
         return None, "按参数要求不取共晶配体"
 
     if spec:
-        resname, _, chain = spec.partition(":")
-        candidates = [group for group in groups if group.resname == resname.strip()]
-        if chain.strip():
-            wanted = _chain_token(chain.strip())
-            candidates = [group for group in candidates if group.key.chain == wanted]
-        if not candidates:
-            listed = "、".join(group.label for group in groups[:8]) or "（一组都没有）"
+        parts = [part.strip() for part in spec.split(":")]
+        if len(parts) > 4 or not parts[0]:
             raise ToolError(
-                f"没找到残基名是 {resname.strip()!r} 的非水杂原子残基；"
-                f"这套结构里有的是 {listed}"
+                "ligand 选择器写成 残基名、残基名:链、残基名:链:序号，"
+                "或 残基名:链:序号:插入码，例如 IYJ:A:2003"
+            )
+        resname = parts[0]
+        chain = parts[1] if len(parts) >= 2 else ""
+        number = parts[2] if len(parts) >= 3 else ""
+        icode = parts[3] if len(parts) >= 4 else ""
+        if icode and not number:
+            raise ToolError(
+                "ligand 选择器里给了插入码却没有序号；"
+                "写成 残基名:链:序号:插入码，例如 IYJ:A:2003:B"
+            )
+
+        by_name = [group for group in groups if group.resname == resname]
+        candidates = by_name
+        if chain:
+            wanted = _chain_token(chain)
+            candidates = [group for group in candidates if group.key.chain == wanted]
+        if number:
+            candidates = [group for group in candidates if group.key.number == number]
+        if icode:
+            candidates = [group for group in candidates if group.key.icode == icode]
+        if not candidates:
+            if not by_name:
+                listed = "、".join(group.label for group in groups[:8]) or "（一组都没有）"
+                raise ToolError(
+                    f"没找到残基名是 {resname!r} 的非水杂原子残基；"
+                    f"这套结构里有的是 {listed}"
+                )
+            raise ToolError(
+                f"没找到 {spec!r} 对应的杂原子残基；同名的残基有 "
+                f"{_selector_list(by_name)}。序号与插入码按 PDB 原样比较"
             )
         if len(candidates) > 1:
-            listed = "、".join(group.label for group in candidates)
-            first = candidates[0]
+            first = _ligand_selector(candidates[0])
             raise ToolError(
-                f"{resname.strip()!r} 对应不止一组（{listed}），请用 "
-                f"ligand=残基名:链 指定，例如 "
-                f"ligand={first.resname}:{_display_chain(first.key.chain)}"
+                f"{resname!r} 对应不止一组（{_selector_list(candidates)}），"
+                f"请补序号，例如 ligand={first}"
             )
         return candidates[0], ""
 
@@ -533,12 +570,18 @@ def _build(
     # 给了口袋时盒子已经定死，不再需要从杂原子里挑一个当配体——多配体结构
     # （1IEP 有 STI 加四个 Cl）否则会卡在「哪个才是配体」这一步，而那个选择
     # 对盒子已经没有任何影响。
-    if pocket_box is not None and not ligand_raw.strip():
+    ligand_omitted = pocket_box is not None and not ligand_raw.strip()
+    if ligand_omitted:
         ligand_raw = NONE
     if ligand_raw.strip().lower() == WHOLE:
         ligand, ligand_note = None, "按参数用整份受体算盒子（盲对接）"
     else:
         ligand, ligand_note = _resolve_ligand(groups, ligand_raw)
+        if ligand_omitted:
+            ligand_note = (
+                "给了口袋且没有指定 ligand，所以没有抽出共晶配体；"
+                "affinity 需要 ligand.pdb，请用 ligand=残基名:链:序号 重新准备"
+            )
 
     ligand_text = ""
     if ligand is not None:
@@ -1042,7 +1085,11 @@ class PrepareReceptorTool(Tool):
                 },
                 "ligand": {
                     "type": "string",
-                    "description": "共晶配体：残基名或 残基名:链；whole 盲对接；none 不取",
+                    "description": (
+                        "共晶配体：残基名、残基名:链、残基名:链:序号，"
+                        "或 残基名:链:序号:插入码；只有这里选中的配体会写成 "
+                        "ligand.pdb；whole 盲对接；none 不取"
+                    ),
                 },
                 "pocket": {
                     "type": "string",
@@ -1069,7 +1116,10 @@ class PrepareReceptorTool(Tool):
                 },
                 "keep_hetero": {
                     "type": "string",
-                    "description": "要保留的杂原子残基名，逗号分隔（金属离子、糖基化位点）",
+                    "description": (
+                        "要保留在 receptor.pdb 里的杂原子残基名，逗号分隔"
+                        "（金属离子、糖基化位点）；不会生成 ligand.pdb"
+                    ),
                 },
                 "relax": {
                     "type": "boolean",
@@ -1175,6 +1225,7 @@ class PrepareReceptorTool(Tool):
         # ---- 口袋：盒子从口袋对象读，不再由配体或整份受体现算 ----
         raw_pocket = str(arguments.get("pocket") or "").strip()
         pocket_box = None
+        pocket_entry = None
         pocket_label = ""
         pocket_residues: list[dict[str, Any]] = []
         if raw_pocket:
@@ -1201,6 +1252,22 @@ class PrepareReceptorTool(Tool):
                         f"{pocket_entry.handle} 不是口袋（meta.kind="
                         f"{pocket_entry.meta.get('kind') or '空'}）。"
                         "先用 define_pocket 定义一处"
+                    ),
+                    failed=True,
+                )
+            if pocket_entry.status not in ("active", "provisional"):
+                return ToolResult(
+                    output=(
+                        f"{pocket_entry.handle} 当前状态为 {pocket_entry.status}，不能用于准备受体。"
+                        "先重新定义或重新验证这个口袋"
+                    ),
+                    failed=True,
+                )
+            if pocket_entry.status == "provisional":
+                return ToolResult(
+                    output=(
+                        f"{pocket_entry.handle} 是临时产物，prepare 默认不接受。"
+                        "先由 Principal 明确验证来源，或在任务里批准使用临时口袋"
                     ),
                     failed=True,
                 )
@@ -1314,6 +1381,14 @@ class PrepareReceptorTool(Tool):
                 params=params,
                 ligand_file=LIGAND_PDB if built.ligand_text else None,
                 ligand_label=plan.ligand.label if plan.ligand else None,
+                pocket_handle=str(pocket_entry.handle) if pocket_entry is not None else "",
+                site=str(pocket_entry.site or "") if pocket_entry is not None else "",
+                frame=str(pocket_entry.frame or "") if pocket_entry is not None else "",
+                evidence_class=(
+                    str(pocket_entry.evidence_class or "")
+                    if pocket_entry is not None
+                    else ""
+                ),
             )
             if added:
                 # 产物在盘上、这一份登记表里却没有它（新会话，或者登记表被清过）。
@@ -1384,6 +1459,14 @@ class PrepareReceptorTool(Tool):
             params=params,
             ligand_file=LIGAND_PDB if built.ligand_text else None,
             ligand_label=plan.ligand.label if plan.ligand else None,
+            pocket_handle=str(pocket_entry.handle) if pocket_entry is not None else "",
+            site=str(pocket_entry.site or "") if pocket_entry is not None else "",
+            frame=str(pocket_entry.frame or "") if pocket_entry is not None else "",
+            evidence_class=(
+                str(pocket_entry.evidence_class or "")
+                if pocket_entry is not None
+                else ""
+            ),
         )
         if added:
             situation.registered = (
@@ -1414,6 +1497,10 @@ def _register_prepared(
     params: dict[str, Any],
     ligand_file: str | None,
     ligand_label: str | None,
+    pocket_handle: str = "",
+    site: str = "",
+    frame: str = "",
+    evidence_class: str = "",
 ) -> tuple[str, bool]:
     """把一份产物登记成 prepared 的受体，返回 (handle, 是不是这一次新登记的)。
 
@@ -1421,23 +1508,41 @@ def _register_prepared(
     复用那条路径原先只查表，查不到就把一句「登记表里找不到对应的条目」当成 handle
     交出去——调用方拿着它做下一步，只会在别处炸开，而这里显示的是成功。
     """
-    existing = ledger.find(kind="receptor", fingerprint=fingerprint, include_archived=True)
+    existing = ledger.find(kind="receptor", fingerprint=fingerprint)
     if existing:
+        if existing[0].status == "provisional":
+            ledger.revalidate(
+                existing[0].handle,
+                basis="同指纹重新准备",
+                by="prepare_receptor",
+            )
         return str(existing[0].handle), False
+    parents: list[str] = [source_handle]
+    if pocket_handle:
+        parents.append(pocket_handle)
     registered = ledger.add(
         "receptor",
         path=product,
         summary=_prepared_summary(situation),
         fingerprint=fingerprint,
-        parents=[source_handle],
+        parents=parents,
+        site=site,
+        frame=frame,
+        evidence_class=evidence_class,
         meta={
             "stage": "prepared",
             "prepared_from": source_handle,
+            "pocket": pocket_handle,
+            "site": site,
+            "frame": frame,
+            "evidence_class": evidence_class,
             "box_file": BOX_FILE,
             "pdbqt_file": RECEPTOR_PDBQT,
             "pdb_file": RECEPTOR_PDB,
             "ligand_file": ligand_file,
             "ligand_label": ligand_label,
+            "ligand_note": situation.ligand_note,
+            "prep_summary": _prepared_summary(situation),
             "chains": list(situation.chains_kept),
             "params": params,
         },
@@ -1452,6 +1557,10 @@ def _prepared_summary(situation: Situation) -> str:
     ]
     if situation.ligand_label:
         parts.append(f"盒子来自 {situation.ligand_label}")
+        if situation.ligand_written:
+            parts.append(f"配体另存 {LIGAND_PDB}")
+    elif situation.ligand_note:
+        parts.append(f"不取共晶配体（{situation.ligand_note}）")
     parts.append(f"{situation.receptor_residues} 残基")
     return " · ".join(parts)
 
@@ -1512,6 +1621,7 @@ def _report(
             if situation.ligand_label
             else None
         ),
+        "ligand_note": situation.ligand_note,
         "box": {
             "center": list(plan.box[0]),
             "size": list(plan.box[1]),

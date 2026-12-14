@@ -30,8 +30,8 @@ from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherE
 from vsagent.core.agent.execution.reports import Built
 from vsagent.core.agent.validators import acceptance
 
-# 调度结果里的状态。比 `AgentTask` 多一个 `partial`：任务跑完了，但报告没有
-# 一条能判断的结论，它既不是成功，也不该让下游直接停掉。
+# 调度结果里的状态。`partial` 表示任务跑完了、报告也交了，但验收没通过：
+# 它既不进完成集合，也不能让下游照常开跑——下游拿到的是没验收的输入。
 SCHEDULE_STATUSES: tuple[str, ...] = (
     "done",
     "partial",
@@ -56,6 +56,8 @@ class Outcome:
     # 主控侧的交付核对结果。子 agent 看不到验收条件，这些只能作建议，
     # 不能改它的状态。
     advisories: tuple[str, ...] = ()
+    # 阻塞验收的发现代码。修复计划按它分流，不再从 problems 的文字里猜。
+    codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in SCHEDULE_STATUSES:
@@ -70,19 +72,20 @@ class Schedule:
     reports: dict[str, Built]
 
     def done(self) -> list[str]:
-        """跑完的任务。`partial` 也算跑完：报告不全不是没结束。"""
+        """通过验收、可以当作上游的任务。`partial` 不在里面。"""
         return [
             key
             for key, item in self.outcomes.items()
-            if item.status in ("done", "partial")
+            if item.status == "done"
         ]
 
     def partial(self) -> list[str]:
         return [key for key, item in self.outcomes.items() if item.status == "partial"]
 
     def unfinished(self) -> list[str]:
+        """没有通过验收的任务，含 `partial`。"""
         return [
-            key for key, item in self.outcomes.items() if item.status not in ("done", "partial")
+            key for key, item in self.outcomes.items() if item.status != "done"
         ]
 
 
@@ -137,6 +140,7 @@ class AgentScheduler:
         role_timeouts: Mapping[str, float] | None = None,
         on_report: Callable[[AgentTask, Built], None] | None = None,
         on_dispatch: Callable[[AgentTask, Any], None] | None = None,
+        bindings: Any = None,
     ) -> Schedule:
         """跑到没有可派的为止。图不成立时抛 `SchedulerError`，一个都不派。
 
@@ -200,7 +204,9 @@ class AgentScheduler:
                         task_deadline[task.task_id] = time.monotonic() + seconds
                 else:
                     # 之前派过的还停在待发：直接收它现在的报告，不再等。
-                    self._settle(task, session, outcomes, reports, done, failed, on_report)
+                    self._settle(
+                        task, session, outcomes, reports, done, failed, on_report, bindings
+                    )
 
             if not live:
                 break
@@ -233,7 +239,9 @@ class AgentScheduler:
                 if entry is None:
                     continue
                 task, session = entry
-                self._settle(task, session, outcomes, reports, done, failed, on_report)
+                self._settle(
+                    task, session, outcomes, reports, done, failed, on_report, bindings
+                )
 
             # 角色自己的时限：到点中断，记失败。与整场超时分开：整场超时是
             # 「这一轮不再等」，角色超时是「这一段卡住了，别的分支照跑」。
@@ -268,10 +276,12 @@ class AgentScheduler:
         done: set[str],
         failed: set[str],
         on_report: Callable[[AgentTask, Built], None] | None,
+        bindings: Any = None,
     ) -> None:
         """一个子会话跑完了：收报告、定状态。"""
         task_id = task.task_id
         problems: list[str] = []
+        codes: list[str] = []
         try:
             built = self.dispatcher.collect(session)
         except DispatcherError as error:
@@ -294,10 +304,13 @@ class AgentScheduler:
                 ledger=ledger,
                 workspace=getattr(host, "workspace_root", None),
                 session=session,
+                bindings=bindings,
             )
             # 模板补的验收条件属于合同，不满足要拦住这一段；任务书里父 agent
             # 另写的条件仍只作建议——子 agent 没看见的要求不该改它的状态。
+            blocking = checked.blocking
             problems.extend(checked.blocking_problems())
+            codes.extend(item.code for item in blocking)
             advisories.extend(checked.advisory_problems())
 
         status = str(session.status or "")
@@ -307,8 +320,8 @@ class AgentScheduler:
         elif status == "failed" and not report_ok:
             outcome = "failed"
         elif problems:
-            # 跑完了但报告不合格：算 partial。下游仍然可以跑——它缺的可能是
-            # 一句出处，而不是产物；要不要重做由调用方按 problems 决定。
+            # 跑完了但验收没通过：算 partial，不进完成集合，下游也标 blocked。
+            # 下游要的是能用的上游产物；没验收的输入直接喂下去只会把问题放大。
             outcome = "partial"
         else:
             outcome = "done"
@@ -323,8 +336,9 @@ class AgentScheduler:
             session_id=session.id,
             problems=tuple(problems),
             advisories=tuple(advisories),
+            codes=tuple(dict.fromkeys(codes)),
         )
-        if outcome in ("done", "partial"):
+        if outcome == "done":
             done.add(task_id)
         else:
             failed.add(task_id)

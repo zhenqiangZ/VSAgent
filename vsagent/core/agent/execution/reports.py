@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vsagent.core.agent.roles.contracts import AgentReport
+from vsagent.core.agent.tools import FailureKind
 from vsagent.core.models import PartType, Session, ToolStatus
 from vsagent.core.agent.roles.profiles import AgentProfile
 from vsagent.core.paths import project_root
@@ -206,14 +207,45 @@ def _dossier(session: Session) -> tuple[list[str], list[str]]:
     return limitations, unresolved
 
 
-def _failures(session: Session) -> list[str]:
-    names: list[str] = []
+MAX_FAILURE_ITEMS = 10
+FAILURE_REASON_LIMIT = 160
+
+
+def failed_calls(
+    session: Session, *, limit: int = MAX_FAILURE_ITEMS
+) -> list[dict[str, str]]:
+    """按出现顺序列出失败的工具调用。
+
+    只取名称、类别与首行原因：子报告与下一次派发的任务书都用这一份，
+    不必各自去翻 Part。原因截断到一行，避免把整段校验错误搬进上下文。
+    """
+    out: list[dict[str, str]] = []
     for message in session.messages:
         for part in message.parts:
-            if part.type is PartType.TOOL and part.tool_status is ToolStatus.FAILED:
-                name = part.tool_name or "?"
-                if name not in names:
-                    names.append(name)
+            if (
+                part.type is not PartType.TOOL
+                or part.tool_status is not ToolStatus.FAILED
+            ):
+                continue
+            reason = (part.tool_output or "").strip().splitlines()
+            out.append(
+                {
+                    "tool": part.tool_name or "?",
+                    "failure_kind": part.tool_failure or FailureKind.TOOL.value,
+                    "reason": (reason[0] if reason else "")[:FAILURE_REASON_LIMIT],
+                }
+            )
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _failures(session: Session) -> list[str]:
+    names: list[str] = []
+    for item in failed_calls(session, limit=MAX_REFS):
+        name = item["tool"]
+        if name not in names:
+            names.append(name)
     return names
 
 
@@ -250,7 +282,7 @@ def _status(session: Session) -> str:
         return "cancelled"
     if reason == "error":
         return "failed"
-    if reason in ("exhausted", "tool_failed", "topic_full", "idle"):
+    if reason in ("exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle"):
         return "partial"
     return "completed"
 

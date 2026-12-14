@@ -22,6 +22,7 @@ from vsagent.core.models import Message, Part, PartType, Session, TaskState
 from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.execution.projection import RolePlan
 from vsagent.core.agent.planning.decision import active_roles, completed_roles
+from vsagent.core.agent.planning.input_binding import bind as bind_inputs
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts.task import (
     ACCEPTANCE_KINDS,
@@ -183,55 +184,72 @@ def task_preamble(
     return "\n".join(lines)
 
 
-def _existing_inputs(ledger: SessionLedger) -> dict[str, str]:
+def _reusable_records(
+    records: Iterable[dict[str, Any]], ledger: SessionLedger
+) -> list[dict[str, Any]]:
+    """完成记录里的输入与产物都还能用时才拿来复用。"""
+    from vsagent.core.agent.validators import inputs as input_check
+
+    out: list[dict[str, Any]] = []
+    for record in records:
+        values = list((record.get("inputs") or {}).values())
+        if input_check.unusable(
+            values, ledger, fingerprints=record.get("fingerprints") or {}
+        ):
+            continue
+        out.append(record)
+    return out
+
+
+def _existing_inputs(ledger: SessionLedger, spec: Any = None) -> dict[str, str]:
     """登记表里已经齐了的输入，交给路由，别再补一遍上游。
 
-    路由只看任务规格里的 `available_inputs`，看不见上一轮算出来的东西。于是
-    每一轮派发下游角色，都会把 `pocket` 重新补成计划里的节点，再做一次
-    `detect_pockets` 与 `define_pocket`，登记表里多出一组同中心的位点。
-    把当前受体上已有的口袋、准备好的受体与配体集按输入报出去，它们在
-    `AUTO_PREREQUISITES` 里就按「已给出」处理。
+    只报**唯一可用**的候选。同一受体有多个可用口袋、或同一位点有多份准备受体时，
+    这里不替任务挑一个：让路由补 pocket 角色，或者让 Principal 在任务里写出
+    具体句柄。上一版取 `pockets[-1]`，等于用登记顺序替科研判断做决定。
 
-    口袋只认当前受体名下的：换了受体，旧口袋不属于这次的任务。准备好的受体
-    与配体集要同时存在，`prepare` 的两个交付物才算齐；只有其中一个时仍让它跑。
+    任务写了 `site` 时按位点收窄；收窄后仍不唯一就不报。
     """
     current = ledger.current_receptor()
     if current is None:
         return {}
-    entries = ledger.find()
+    ledger.reconcile()
+    entries = [
+        entry
+        for entry in ledger.find()
+        if entry.file_state == "ok"
+    ]
+    available = getattr(spec, "available_inputs", None) or {}
+    wanted_site = str(available.get("site") or "").strip()
     pockets = [
         entry
         for entry in entries
         if entry.handle.kind == "artifact"
         and str(entry.meta.get("kind") or "") == "pocket"
         and str(entry.meta.get("receptor") or "") == str(current)
+        and (not wanted_site or entry.site == wanted_site)
     ]
     provided: dict[str, str] = {}
-    if pockets:
-        provided["pocket"] = str(pockets[-1].handle)
+    if len(pockets) == 1:
+        provided["pocket"] = str(pockets[0].handle)
 
-    prepared_receptor = next(
-        (
-            entry
-            for entry in reversed(entries)
-            if entry.handle.kind == "receptor"
-            and str(entry.meta.get("stage") or "") == "prepared"
-            and str(entry.meta.get("prepared_from") or "") == str(current)
-        ),
-        None,
-    )
-    prepared_ligands = next(
-        (
-            entry
-            for entry in reversed(entries)
-            if entry.handle.kind == "ligandset"
-            and str(entry.meta.get("stage") or "") == "prepared"
-        ),
-        None,
-    )
-    if prepared_receptor is not None and prepared_ligands is not None:
-        provided["prepared_receptor"] = str(prepared_receptor.handle)
-        provided["prepared_ligand_set"] = str(prepared_ligands.handle)
+    receptors = [
+        entry
+        for entry in entries
+        if entry.handle.kind == "receptor"
+        and str(entry.meta.get("stage") or "") == "prepared"
+        and str(entry.meta.get("prepared_from") or "") == str(current)
+        and (not wanted_site or entry.site == wanted_site)
+    ]
+    ligands = [
+        entry
+        for entry in entries
+        if entry.handle.kind == "ligandset"
+        and str(entry.meta.get("stage") or "") == "prepared"
+    ]
+    if len(receptors) == 1 and len(ligands) == 1:
+        provided["prepared_receptor"] = str(receptors[0].handle)
+        provided["prepared_ligand_set"] = str(ligands[0].handle)
     return provided
 
 
@@ -579,14 +597,18 @@ class DispatchCampaignTool(Tool):
         elif affected:
             # 同一角色追加了子目标：旧记录代表的是上一批工作，这一轮要重新跑。
             records = [row for row in records if row.get("role") not in affected]
+        records = _reusable_records(records, ledger)
         satisfied = completed_roles(records)
         active = active_roles(spec.roles, records, relation)
         reused = [role for role in spec.roles if role not in active and role in satisfied]
+        provided = _existing_inputs(ledger, spec)
+        bindings = bind_inputs(spec, ledger, provided)
         routing = AgentRouter().route(
             spec,
-            provided=_existing_inputs(ledger),
+            provided=provided,
             active_roles=active,
             satisfied_roles=satisfied,
+            bindings=bindings,
         )
         roles = _requested_roles(arguments)
         if roles:
@@ -716,7 +738,10 @@ class DispatchCampaignTool(Tool):
         # 前置不齐的节点不能派：调度器没有任何东西可以喂给它，跑起来也只是空转。
         # 只判**这次要派的角色**——只派上游时，另一个分支缺前置不该拦这一场。
         missing = missing_prerequisites(
-            routing.plan, [task.role for task in tasks], task=spec
+            routing.plan,
+            [task.role for task in tasks],
+            task=spec,
+            bindings=bindings,
         )
         if missing:
             blocked = (
@@ -795,9 +820,10 @@ class DispatchCampaignTool(Tool):
                 constraints=written,
                 role_plans=plans,
                 on_dispatch=lambda task, child: dispatched.append(child.id),
+                bindings=bindings,
             ),
             on_done=lambda campaign: _record_campaign(
-                session, campaign, ledger, spec=spec
+                session, campaign, ledger, spec=spec, bindings=bindings
             ),
         )
         if not started:
@@ -809,6 +835,23 @@ class DispatchCampaignTool(Tool):
         session.campaign_revision = spec.revision
         campaign, error, cancelled = await host.wait_campaign(session.id)
         children = _campaign_children(session, host, dispatched)
+        repair_notes: list[str] = []
+        if not cancelled and not error and campaign is not None:
+            campaign, children, repair_notes = await _auto_repair(
+                session,
+                host,
+                coordinator,
+                routing.plan,
+                campaign,
+                children,
+                dispatched,
+                spec=spec,
+                custom=custom,
+                written=written,
+                plans=plans,
+                ledger=ledger,
+                bindings=bindings,
+            )
         if cancelled:
             saved, _, index = _write_reports(session, children, routing.plan.task_id)
             return ToolResult(
@@ -846,6 +889,8 @@ class DispatchCampaignTool(Tool):
                 },
             )
         body, evidence = _campaign_result(session, children, campaign)
+        if repair_notes:
+            body += "\n\n自动修复：\n- " + "\n- ".join(repair_notes)
         return ToolResult(
             output=preview + "\n\n" + body,
             meta={
@@ -855,6 +900,7 @@ class DispatchCampaignTool(Tool):
                 "evidence": evidence,
                 "outcomes": _dispatch_outcomes(campaign, children),
                 "pending": list(campaign.pending),
+                "repair": repair_notes,
             },
         )
 
@@ -1423,17 +1469,120 @@ def _campaign_preview(
     return "\n".join(lines)
 
 
+async def _auto_repair(
+    session: Session,
+    host: Any,
+    coordinator: Any,
+    plan: Any,
+    campaign: Any,
+    children: list[Session],
+    dispatched: list[str],
+    *,
+    spec: Any,
+    custom: str,
+    written: Any,
+    plans: Any,
+    ledger: Any,
+    bindings: Any,
+) -> tuple[Any, list[Session], list[str]]:
+    """没通过验收时按修复计划重派，最多两轮；走不通的部分交回主控。
+
+    同一失败指纹第二次出现立即停：能力不足的任务重派只会再失败一次。
+    """
+    from vsagent.core.agent.execution import repair
+
+    notes: list[str] = []
+    state = session.task_state
+    for _ in range(repair.MAX_ROUNDS):
+        current = repair.plan_from_campaign(
+            campaign, spec=spec, ledger=ledger, task_state=state
+        )
+        if current is None:
+            break
+        state.record_repair(current.to_dict())
+        if ledger is not None:
+            from vsagent.core.agent.state.ledger import LedgerError
+
+            for handle in current.invalid_artifacts:
+                try:
+                    ledger.invalidate(handle, current.reason, cascade=True)
+                except LedgerError as error:
+                    notes.append(f"{handle} 没能标失效：{error}")
+        state.invalidate_for_artifacts(
+            [*current.invalid_artifacts, *current.stale_artifacts],
+            current.reason or "上游产物失效",
+        )
+        session.touch()
+        notes.append(f"第 {current.round} 轮：{current.summary()}")
+        if not current.executable():
+            break
+
+        rerun_dispatched: list[str] = []
+        started = host.start_campaign(
+            session,
+            coordinator.run(
+                session,
+                plan,
+                spec,
+                task=custom,
+                constraints=written,
+                roles=current.rerun_roles,
+                role_plans=plans,
+                on_dispatch=lambda task, child: rerun_dispatched.append(child.id),
+                bindings=bindings,
+            ),
+            on_done=lambda done: _record_campaign(
+                session, done, ledger, spec=spec, bindings=bindings
+            ),
+        )
+        if not started:
+            notes.append("修复重派没有启动：这个会话已经有一场在执行")
+            break
+        retry, error, cancelled = await host.wait_campaign(session.id)
+        fresh = _campaign_children(session, host, rerun_dispatched)
+        children.extend(fresh)
+        if cancelled or error or retry is None:
+            notes.append(f"修复重派没有正常结束：{error or '已中断'}")
+            break
+        dispatched.extend(rerun_dispatched)
+        campaign = _merge_campaigns(campaign, retry)
+    return campaign, children, notes
+
+
+def _merge_campaigns(first: Any, second: Any) -> Any:
+    """把一次修复重派并回原来的战役结果，按任务号覆盖旧结局。"""
+    from vsagent.core.agent.execution.scheduler import Schedule
+    from vsagent.core.agent.execution.coordinator import Campaign
+
+    outcomes = dict(first.schedule.outcomes)
+    outcomes.update(second.schedule.outcomes)
+    reports = dict(first.schedule.reports)
+    reports.update(second.schedule.reports)
+    tasks = {task.task_id: task for task in first.tasks}
+    tasks.update({task.task_id: task for task in second.tasks})
+    pending = list(first.pending)
+    pending.extend(role for role in second.pending if role not in pending)
+    return Campaign(
+        plan=first.plan,
+        tasks=tuple(tasks.values()),
+        schedule=Schedule(outcomes=outcomes, reports=reports),
+        warnings=first.warnings,
+        pending=tuple(pending),
+    )
+
+
 def _record_campaign(
     session: Session,
     campaign: Any,
     ledger: SessionLedger | None = None,
     *,
     spec: Any = None,
+    bindings: Any = None,
 ) -> None:
     """把这次执行的结果写进任务状态。只追加，不清掉模型自己记的进度。
 
-    完成记录只收 `done`：`partial` 的报告缺产物或缺出处，下一轮仍应留在活动
-    角色里。`failed` 与 `cancelled` 同理，写进记录会让它被误当成可复用。
+    完成记录只收 `done`：`partial` 没通过验收，下一轮仍应留在活动角色里。
+    `failed` 与 `cancelled` 同理，写进记录会让它被误当成可复用。
     """
     done, todo, blocked = campaign.progress()
     pending = [str(role) for role in getattr(campaign, "pending", ()) or ()]
@@ -1469,7 +1618,13 @@ def _record_campaign(
             if task is None or report is None:
                 continue
             record = _completion_record(
-                task, report, fingerprints, schedule.reports, spec=spec
+                task,
+                report,
+                fingerprints,
+                schedule.reports,
+                spec=spec,
+                ledger=ledger,
+                bindings=bindings,
             )
             if record is not None:
                 state.record_completion(record)
@@ -1483,21 +1638,43 @@ def _completion_record(
     reports: dict[str, Any],
     *,
     spec: Any = None,
+    ledger: Any = None,
+    bindings: Any = None,
 ) -> dict[str, Any] | None:
     """把一份跑完的任务收成可复用的完成记录。
 
     `inputs` 同时带本角色自己的输入与直接上游的产物，`fingerprints` 只收登记表
     里认得的 handle。以后判断这条完成是否还能复用，先看这些编号还在不在。
+    只转发当前可用的产物：跑的过程中被失效或替代的引用进 `stale_refs`。
     """
     role = str(getattr(task, "role", "") or "").strip()
     objective = str(getattr(task, "objective", "") or "").strip()
     if not role or not objective:
         return None
-    outputs = [
+    raw_outputs = [
         str(item).strip()
         for item in getattr(report, "artifact_refs", ())
         if str(item).strip()
     ]
+    outputs: list[str] = []
+    stale_refs: list[str] = []
+    table: dict[str, Any] = {}
+    if ledger is not None:
+        table = {str(entry.handle): entry for entry in ledger.entries(include_inactive=True)}
+    for raw in raw_outputs:
+        for token in str(raw).replace("，", "、").split("、"):
+            key = token.strip()
+            if not key:
+                continue
+            entry = table.get(key)
+            if ledger is None or entry is None or (
+                str(getattr(entry, "status", "active")) in ("active", "provisional")
+                and str(getattr(entry, "file_state", "ok")) == "ok"
+            ):
+                if key not in outputs:
+                    outputs.append(key)
+            elif key not in stale_refs:
+                stale_refs.append(key)
     inputs: dict[str, str] = {
         str(key): str(value)
         for key, value in dict(getattr(task, "input_refs", {}) or {}).items()
@@ -1538,7 +1715,9 @@ def _completion_record(
         ],
         "artifact_refs": list(outputs),
         "inputs": inputs,
+        "input_bindings": bindings.as_dict() if hasattr(bindings, "as_dict") else {},
         "outputs": outputs,
+        "stale_refs": stale_refs,
         "fingerprints": known,
         "status": "done",
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1626,6 +1805,16 @@ def _report_lines(child: Session, built: Any = None) -> list[str]:
         lines.append(f"  产物句柄：{'、'.join(report.artifact_refs[:5])}")
     if report.evidence_refs:
         lines.append(f"  证据：{'、'.join(report.evidence_refs[:3])}")
+    from vsagent.core.agent.execution.reports import failed_calls
+
+    failures = failed_calls(child, limit=3)
+    if failures:
+        lines.append(
+            "  失败："
+            + "；".join(
+                f"{item['tool']}（{item['failure_kind']}）" for item in failures
+            )
+        )
     return lines
 
 
@@ -1633,7 +1822,7 @@ def _report_markdown(
     parent: Session, child: Session, built: Any = None
 ) -> str:
     """写进磁盘的那一份：交付正文全文，不受上下文预算限制。"""
-    from vsagent.core.agent.execution.reports import answer_blocks
+    from vsagent.core.agent.execution.reports import answer_blocks, failed_calls
 
     text = answer_blocks(child)
     lines = [
@@ -1653,6 +1842,13 @@ def _report_markdown(
     if child.agent_role and child.status in ("done", "failed", "cancelled"):
         lines.append("")
         lines.extend(line.strip() for line in _report_lines(child, built))
+    failures = failed_calls(child)
+    if failures:
+        lines.extend(["", "## 失败的工具调用"])
+        for item in failures:
+            lines.append(
+                f"- {item['tool']}（{item['failure_kind']}）：{item['reason']}"
+            )
     files = _output_files(child)
     if files:
         lines.extend(["", "## 产出文件"])

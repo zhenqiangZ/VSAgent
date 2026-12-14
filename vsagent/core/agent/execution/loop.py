@@ -210,6 +210,11 @@ MAX_RETRIES = 2
 MAX_TOOL_RETRIES = 1
 # 连着这么多步「整步工具全失败」就判成卡住，停下来并写收尾总结
 MAX_FAILED_STREAK = 3
+# 提交类工具的参数校验失败另有预算。
+#
+# 报告一次列出的问题可能不止一处，模型修完再交属于同一次提交的延续；
+# 用普通失败额度会把「改到第三版」误判成卡住。成功一次即清零，失败太多才停。
+MAX_REPAIR_ATTEMPTS = 4
 # 根会话连着这么多步只有查询、没有新产物，就进入收束：材料够了，该答复了。
 # 只靠「工具全失败」挡不住这种行为——查询每次都成功，只是没有推进。
 IDLE_FORCE_CLOSING = 5
@@ -228,6 +233,15 @@ READ_ONLY_TOOLS = frozenset(
         "bash",
     }
 )
+
+
+def is_read_only_call(name: str, arguments: dict[str, Any]) -> bool:
+    """`job` 只有 status 是查询；cancel / retry / resume 仍按副作用调用拦重复。"""
+    if name in READ_ONLY_TOOLS:
+        return True
+    return name == "job" and str(arguments.get("action") or "").lower() == "status"
+
+
 # 这些失败换条路还能走：参数能改、普通工具报错能换方法、网络抖动能等。
 RECOVERABLE_FAILURES = frozenset(
     {
@@ -339,6 +353,7 @@ EXIT_EXHAUSTED = "exhausted"
 EXIT_CANCELLED = "cancelled"
 EXIT_ERROR = "error"
 EXIT_TOOL_FAILED = "tool_failed"
+EXIT_REPAIR_EXHAUSTED = "repair_exhausted"
 EXIT_TOPIC_FULL = "topic_full"
 EXIT_IDLE = "idle"
 EXIT_AWAITING_APPROVAL = "awaiting_approval"
@@ -349,6 +364,7 @@ EXIT_LABELS: dict[str, str] = {
     EXIT_CANCELLED: "被中断",
     EXIT_ERROR: "请求出错",
     EXIT_TOOL_FAILED: "工具没能完成",
+    EXIT_REPAIR_EXHAUSTED: "提交未通过校验",
     EXIT_TOPIC_FULL: "这个主题已经足够长，先收一段",
     EXIT_IDLE: "原地打转，先收一段",
     EXIT_AWAITING_APPROVAL: "有一步等用户批准",
@@ -2278,6 +2294,29 @@ class AgentLoop:
             session.campaign_state = campaign_state.advance(
                 session.campaign_state, verdict.target
             )
+            from vsagent.core.agent.execution import repair
+
+            plan = repair.plan_from_findings(
+                verdict.findings,
+                gate.repair_targets(verdict),
+                revision=task.revision,
+                ledger=self.ledger,
+                task_state=session.task_state,
+            )
+            if plan is not None:
+                session.task_state.record_repair(plan.to_dict())
+                if self.ledger is not None:
+                    from vsagent.core.agent.state.ledger import LedgerError
+
+                    for handle in plan.invalid_artifacts:
+                        try:
+                            self.ledger.invalidate(handle, plan.reason, cascade=True)
+                        except LedgerError:
+                            continue
+                session.task_state.invalidate_for_artifacts(
+                    [*plan.invalid_artifacts, *plan.stale_artifacts],
+                    plan.reason or "交付物失效",
+                )
             if verdict.findings:
                 current = list(session.task_state.blockers)
                 fresh = [
@@ -2285,6 +2324,8 @@ class AgentLoop:
                     for item in verdict.findings
                     if f"验收：{item.message}" not in current
                 ]
+                if plan is not None and plan.summary():
+                    fresh.append(f"修复计划：{plan.summary()}")
                 if fresh:
                     session.task_state.apply(blockers=current + fresh)
             session.touch()
@@ -2510,6 +2551,7 @@ class AgentLoop:
         tool_steps = 0
         stop_retries = 0
         failed_streak = 0
+        repair_attempts: dict[str, int] = {}
         idle_streak = 0
         forced_closing = False
         exit_reason: str | None = None
@@ -2675,6 +2717,19 @@ class AgentLoop:
                     if failure == "unrecoverable":
                         exit_reason = EXIT_TOOL_FAILED
                         break
+                    if failure == "repair":
+                        for part in calls:
+                            if not (part.tool_meta or {}).get("repair"):
+                                continue
+                            repair_attempts[part.tool_name] = (
+                                repair_attempts.get(part.tool_name, 0) + 1
+                            )
+                        if any(
+                            count >= MAX_REPAIR_ATTEMPTS
+                            for count in repair_attempts.values()
+                        ):
+                            exit_reason = EXIT_REPAIR_EXHAUSTED
+                            break
                     if failure == "recoverable":
                         failed_streak += 1
                         if failed_streak >= MAX_FAILED_STREAK:
@@ -2682,6 +2737,9 @@ class AgentLoop:
                             break
             else:
                 failed_streak = 0
+                for part in calls:
+                    if part.tool_status is ToolStatus.COMPLETED:
+                        repair_attempts.pop(part.tool_name, None)
             # 查询每次都成功、只是没有新产物时，失败计数永远不动。根会话连着
             # 多步如此就是原地打转：先收束，再不停就停下写总结。子会话不适用：
             # 读语料本来就是连续多步的查询，它整个任务只有一个主题。
@@ -2899,6 +2957,10 @@ class AgentLoop:
             part.tool_failure if part.tool_failure in known else FailureKind.TOOL.value
             for part in calls
         }
+        if kinds == {FailureKind.ARGUMENT.value} and all(
+            (part.tool_meta or {}).get("repair") for part in calls
+        ):
+            return "repair"
         if kinds & RECOVERABLE_FAILURES:
             return "recoverable"
         if kinds & UNRECOVERABLE_FAILURES:
@@ -3486,6 +3548,8 @@ class AgentLoop:
             return
         error = argument_error(tool.spec, part.tool_input)
         if error:
+            if tool.repair_on_argument:
+                part.tool_meta = {**(part.tool_meta or {}), "repair": True}
             self._fail_tool(message, part, error, FailureKind.ARGUMENT)
             return
         cache_key = self._preview_cache_key(tool.spec.name, part.tool_input)
@@ -3507,7 +3571,7 @@ class AgentLoop:
         # 那里会先收束再停下，不会误伤「反复查同一处」。
         if (
             call_key
-            and tool.spec.name not in READ_ONLY_TOOLS
+            and not is_read_only_call(tool.spec.name, part.tool_input)
             and call_key == self._last_successful_call
         ):
             note = (

@@ -29,6 +29,7 @@ from vsagent.core.agent.execution.loop import (
     EXIT_CANCELLED,
     EXIT_ERROR,
     EXIT_LABELS,
+    EXIT_REPAIR_EXHAUSTED,
     EXIT_TOOL_FAILED,
     AgentLoop,
 )
@@ -492,6 +493,7 @@ class AgentHost:
                 EXIT_CANCELLED,
                 EXIT_ERROR,
                 EXIT_TOOL_FAILED,
+                EXIT_REPAIR_EXHAUSTED,
             ):
                 status = "failed"
                 # 存可读原因而不是 exit_reason 的英文码：右栏与返回栏直接显示它。

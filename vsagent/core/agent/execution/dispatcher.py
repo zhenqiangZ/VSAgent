@@ -32,7 +32,7 @@ from vsagent.core.models import Session
 from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.host import MAX_DEPTH
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
-from vsagent.core.agent.execution.reports import Built, build
+from vsagent.core.agent.execution.reports import Built, build, failed_calls
 
 
 class DispatcherError(RuntimeError):
@@ -46,6 +46,10 @@ class Dispatch:
     task: AgentTask
     session: Session
     created: bool
+
+
+PRIOR_FAILURE_SESSIONS = 3
+PRIOR_FAILURE_CALLS = 3
 
 
 def _title_for(spec: AgentProfile) -> str:
@@ -70,7 +74,39 @@ def _next_task_id(task_id: str, children: Iterable[Session]) -> str:
     return f"{task_id}#{top + 1}"
 
 
-def _task_book(task: AgentTask, spec: AgentProfile) -> str:
+def _prior_failures(
+    parent: Session, role: str, host: Any
+) -> list[str]:
+    """同角色此前没跑完的子会话，把失败的工具调用写成这次的约束。
+
+    只取最近几场：更早的失败可能来自已经换掉的接口或输入，列进来只会让
+    子 agent 绕开与当前任务无关的路。原因截成一行，完整记录留在那些子报告里。
+    """
+    failed = [
+        child
+        for child in host.children_of(parent.id)
+        if child.agent_role == role and child.status == "failed"
+    ]
+    if not failed:
+        return []
+    lines: list[str] = []
+    for child in failed[-PRIOR_FAILURE_SESSIONS:]:
+        reason = child.status_note or child.last_exit_reason or "failed"
+        calls = failed_calls(child, limit=PRIOR_FAILURE_CALLS)
+        detail = "；".join(
+            f"{item['tool']}（{item['failure_kind']}）：{item['reason']}"
+            for item in calls
+        )
+        lines.append(
+            f"- {child.task_id or child.id}，停在 {reason}"
+            + (f"；{detail}" if detail else "")
+        )
+    return lines
+
+
+def _task_book(
+    task: AgentTask, spec: AgentProfile, *, prior: Iterable[str] = ()
+) -> str:
     """把任务写成子 agent 读得懂的一段话。
 
     写成用户消息而不是系统提示：它只该在这个子会话里出现一次，进稳定前缀会
@@ -90,6 +126,9 @@ def _task_book(task: AgentTask, spec: AgentProfile) -> str:
     if task.constraints:
         lines.append("限制：")
         lines.extend(f"- {item}" for item in task.constraints)
+    if prior:
+        lines.append("同角色此前的失败（当作约束，先避开同样的调用方式）：")
+        lines.extend(prior)
     lines.extend(
         [
             "按任务与限制直接作答。需要工具时使用当前角色已有的工具；"
@@ -178,7 +217,9 @@ class AgentDispatcher:
         child = self.host.spawn(
             parent,
             title=title.strip() or _title_for(spec),
-            task=_task_book(task, spec),
+            task=_task_book(
+                task, spec, prior=_prior_failures(parent, task.role, self.host)
+            ),
             start=end,
             end=end,
             origin="agent",

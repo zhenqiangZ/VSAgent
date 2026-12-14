@@ -48,7 +48,7 @@ class Campaign:
         return [] if self.schedule is None else self.schedule.done()
 
     def partial(self) -> list[str]:
-        """跑完但报告不全的任务。与 `done` 有重叠：结束和合格是两件事。"""
+        """跑完但没通过验收的任务。它们不并入完成，归入待修复。"""
         return [] if self.schedule is None else self.schedule.partial()
 
     def unfinished(self) -> list[str]:
@@ -68,7 +68,7 @@ class Campaign:
         blocked: list[str] = []
         for task_id, outcome in self.schedule.outcomes.items():
             line = f"{role_label(roles.get(task_id, task_id))}：{STATUS_WORDS.get(outcome.status, outcome.status)}"
-            if outcome.status in ("done", "partial"):
+            if outcome.status == "done":
                 done.append(line)
             else:
                 blocked.append(line)
@@ -80,7 +80,7 @@ class Campaign:
 
 STATUS_WORDS: dict[str, str] = {
     "done": "完成",
-    "partial": "完成（报告不全）",
+    "partial": "未通过验收",
     "failed": "失败",
     "cancelled": "中断",
     "blocked": "卡住（上游失败）",
@@ -169,6 +169,7 @@ class Coordinator:
         constraints: Mapping[str, Iterable[str]] | None = None,
         role_plans: Mapping[str, RolePlan] | None = None,
         on_dispatch: Callable[[AgentTask, Any], None] | None = None,
+        bindings: Any = None,
     ) -> Campaign:
         """翻译、调度、收拢。计划不成立时由调度器抛 `SchedulerError`，这里不吞。"""
         projection = project(
@@ -199,6 +200,7 @@ class Coordinator:
             timeout=timeout,
             role_timeouts=budgets,
             on_dispatch=on_dispatch,
+            bindings=bindings,
         )
         return Campaign(
             plan=plan,

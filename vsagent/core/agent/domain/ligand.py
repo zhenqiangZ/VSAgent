@@ -37,7 +37,7 @@ from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
 from ..tools import DependencyError, Tool, ToolError, ToolResult, ToolSpec
 from ...file_log import record as log_read
-from . import products
+from . import jobs, products
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 RAW_DIR = "raw"
@@ -156,6 +156,50 @@ def _obabel_failure_kind(done: subprocess.CompletedProcess[str]) -> str:
     if code < 0 or code in (126, 127, 134, 139):
         return ERROR_ENVIRONMENT
     return ERROR_MOLECULE
+
+
+def _pdbqt_problem(text: str) -> str:
+    """一眼能看出的不可用：没有原子、缺 ROOT 或 TORSDOF。
+
+    批量预检只读这一层：chem 层的键级与电荷由 `_convert_pdb` 自己保证，
+    这里再看一遍是为了把「进程退出 0 但输出是空壳」挡在整批开始之前。
+    """
+    atoms = sum(
+        1 for line in text.splitlines() if line.startswith(("ATOM", "HETATM"))
+    )
+    if not atoms:
+        return "输出里没有 ATOM/HETATM 行"
+    if "ROOT" not in text:
+        return "输出里没有 ROOT 段"
+    if "TORSDOF" not in text:
+        return "输出里没有 TORSDOF"
+    return ""
+
+
+def _preflight_conversion(
+    obabel: str, version: str, sample: Path, workdir: Path
+) -> tuple[str, str]:
+    """批量开始前真转一个代表性 PDB；返回 `(问题, 类别)`，通过时问题为空。
+
+    只在类别是环境或工具错误时阻断整批：代表性分子本身坏掉（分子错误）
+    不能让整批背锅，逐条失败照原样报给模型。
+    """
+    if not version.strip() or version.strip().lower() == "unknown":
+        return f"obabel -V 没有给出可读版本（{obabel}）", ERROR_ENVIRONMENT
+    try:
+        conversion = _convert_pdb(sample, obabel=obabel, workdir=workdir)
+    except PdbConversionError as error:
+        return f"{sample.name} 转换失败：{error}", error.kind
+    except LigandError as error:
+        return f"{sample.name} 转换失败：{error}", ERROR_MOLECULE
+    except OSError as error:
+        return f"读 {sample.name} 失败（{type(error).__name__}：{error}）", ERROR_ENVIRONMENT
+    if conversion.heavy_atoms <= 0:
+        return f"{sample.name} 的输出没有重原子", ERROR_TOOL
+    problem = _pdbqt_problem(conversion.pdbqt)
+    if problem:
+        return f"{sample.name} 的输出不可用：{problem}", ERROR_TOOL
+    return "", ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1792,8 +1836,8 @@ class IngestLigandDirectoryTool(Tool):
         description=(
             "这个装着 PDB 的目录能不能直接变成可对接的配体集？\n"
             "输入：source 填装着 .pdb 的目录；limit 与 offset 分批；confirm=true 才转换并写盘。\n"
-            "输出：状态 prepared 的配体集（PDBQT），登记成 ligandset；每条记录转换路线与质量。\n"
-            "边界：单条失败不中断，整批全失败不登记；主路线失败后直转的分子标 degraded；不指派质子化态。"
+            "输出：状态 prepared 的配体集（PDBQT），登记成 ligandset；每条记录转换路线与质量；background=true 时立即返回作业编号。\n"
+            "边界：单条失败不中断，整批全失败不登记；主路线失败后直转的分子标 degraded；不指派质子化态；后台作业要 confirm=true，用 job 查看、取消或续跑。"
         ),
         parameters={
             "type": "object",
@@ -1820,6 +1864,10 @@ class IngestLigandDirectoryTool(Tool):
                 "confirm": {
                     "type": "boolean",
                     "description": "true 才转换并写盘；缺省或 false 只扫描预演",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "true 时立即返回作业编号，转换在后台继续；要同时给 confirm=true",
                 },
             },
             "required": ["source"],
@@ -1887,6 +1935,21 @@ class IngestLigandDirectoryTool(Tool):
         selected = paths[offset : offset + limit]
         remaining = max(len(paths) - offset - len(selected), 0)
         name = str(arguments.get("name") or "").strip() or source.name
+        job_id = jobs.current_job_id()
+
+        if arguments.get("background"):
+            if not confirm:
+                return ToolResult(
+                    output="后台作业要同时给 confirm=true；缺省只做预演，不会排进后台。",
+                    failed=True,
+                )
+            return await jobs.submit(
+                self,
+                arguments,
+                kind="ingest",
+                fingerprint=f"{source}:{len(paths)}",
+                inputs={"source": str(source), "file_count": len(paths)},
+            )
 
         if not confirm:
             sample = "、".join(path.stem for path in selected[:5])
@@ -1908,8 +1971,9 @@ class IngestLigandDirectoryTool(Tool):
             )
 
         try:
-            listing_hash = _listing_sha256(paths, source)
-            source_hash = _selected_sha256(selected, source)
+            listing_hash, source_hash = await asyncio.to_thread(
+                lambda: (_listing_sha256(paths, source), _selected_sha256(selected, source))
+            )
         except OSError as error:
             return ToolResult(
                 output=f"读配体文件失败（{type(error).__name__}：{error}）", failed=True
@@ -2020,10 +2084,106 @@ class IngestLigandDirectoryTool(Tool):
                     ERROR_ENVIRONMENT,
                 )
 
+        def not_attempted_record(path: Path) -> dict[str, Any]:
+            return {
+                "id": path.stem,
+                "name": path.stem,
+                "source": path.name,
+                "status": "skipped",
+                "route": "",
+                "quality": "",
+                "conversion_status": "not_attempted",
+                "pdbqt_usable": False,
+                "pose_pdb_exportable": "unknown",
+                "quality_status": QUALITY_SKIPPED,
+                "error_kind": "",
+                "heavy_atoms": 0,
+                "pdbqt": "",
+                "error": "批次因连续环境或工具错误暂停，本分子没有尝试",
+                "warnings": [],
+            }
+
+        attempted = 0
+        cancelled = False
+
+        def report_progress() -> None:
+            if not job_id:
+                return
+            jobs.update_job(
+                job_id,
+                progress={
+                    "total": len(selected),
+                    "done": attempted,
+                    "offset": offset,
+                    "next_offset": offset + attempted,
+                    "remaining_ids": [path.stem for path in selected[attempted:]],
+                },
+            )
+
+        report_progress()
         with tempfile.TemporaryDirectory(prefix="vsagent-ingest-") as work:
             workdir = Path(work)
+            preflight_error, preflight_kind = await asyncio.to_thread(
+                _preflight_conversion, obabel, obabel_version, selected[0], workdir
+            )
+            if preflight_error and preflight_kind in BREAKER_KINDS:
+                return ToolResult(
+                    output=(
+                        f"环境预检没有通过：{preflight_error}。"
+                        f"本批 {len(selected)} 个分子都没有转换，全部记 not_attempted；"
+                        "修好环境后带同样的 offset 与 limit 重跑，只处理未完成的部分。"
+                    ),
+                    failed=True,
+                    meta={
+                        "environment_blocked": True,
+                        "error_kind": preflight_kind,
+                        "not_attempted": len(selected),
+                        "offset": offset,
+                        "limit": limit,
+                        "remaining": remaining,
+                    },
+                )
+            outcomes: list[tuple[Path, PdbConversion | None, str, str]] = []
+            consecutive = 0
             with ThreadPoolExecutor(max_workers=INGEST_WORKERS) as pool:
-                outcomes = list(pool.map(job, selected))
+                while attempted < len(selected):
+                    if job_id and jobs.cancel_requested(job_id):
+                        cancelled = True
+                        break
+                    chunk = selected[attempted : attempted + INGEST_WORKERS]
+                    chunk_outcomes = await asyncio.to_thread(
+                        lambda part: list(pool.map(job, part)), chunk
+                    )
+                    outcomes.extend(chunk_outcomes)
+                    attempted += len(chunk)
+                    report_progress()
+                    for _, conversion, _error, error_kind in chunk_outcomes:
+                        consecutive = (
+                            consecutive + 1
+                            if conversion is None and error_kind in BREAKER_KINDS
+                            else 0
+                        )
+                        if consecutive >= INGEST_BREAKER_THRESHOLD:
+                            break
+                    if consecutive >= INGEST_BREAKER_THRESHOLD:
+                        break
+
+        if cancelled:
+            return ToolResult(
+                output=(
+                    f"作业在完成前被取消：本批已转换 {attempted} 个，未写盘、未登记；"
+                    f"重新提交时带上同样的 offset={offset} 与 limit={limit}。"
+                ),
+                failed=True,
+                meta={
+                    "cancelled": True,
+                    "not_attempted": len(selected) - attempted,
+                    "offset": offset,
+                    "limit": limit,
+                    "next_offset": offset + attempted,
+                    "remaining": remaining,
+                },
+            )
 
         records: list[dict[str, Any]] = []
         prepared_files: list[tuple[str, str]] = []
@@ -2034,25 +2194,7 @@ class IngestLigandDirectoryTool(Tool):
         paused = False
         for path, conversion, error, error_kind in outcomes:
             if paused:
-                records.append(
-                    {
-                        "id": path.stem,
-                        "name": path.stem,
-                        "source": path.name,
-                        "status": "skipped",
-                        "route": "",
-                        "quality": "",
-                        "conversion_status": "not_attempted",
-                        "pdbqt_usable": False,
-                        "pose_pdb_exportable": "unknown",
-                        "quality_status": QUALITY_SKIPPED,
-                        "error_kind": "",
-                        "heavy_atoms": 0,
-                        "pdbqt": "",
-                        "error": "批次因连续环境或工具错误暂停，本分子没有尝试",
-                        "warnings": [],
-                    }
-                )
+                records.append(not_attempted_record(path))
                 continue
             if conversion is None:
                 failed += 1
@@ -2109,6 +2251,9 @@ class IngestLigandDirectoryTool(Tool):
                 }
             )
 
+        for path in selected[attempted:]:
+            records.append(not_attempted_record(path))
+
         counts = {
             "input": len(paths),
             "selected": len(selected),
@@ -2123,6 +2268,12 @@ class IngestLigandDirectoryTool(Tool):
         }
         if paused:
             counts["paused"] = True
+            counts["environment_blocked"] = True
+            counts["not_attempted"] = sum(
+                1
+                for record in records
+                if record.get("conversion_status") == "not_attempted"
+            )
         if not prepared_files:
             lines = [
                 f"没有转换出任何 PDBQT：{len(selected)} 个 PDB 都失败。",
@@ -2198,6 +2349,15 @@ class IngestLigandDirectoryTool(Tool):
                 "remaining": remaining,
                 "next_offset": offset + len(selected),
                 "reused": ledger_reused,
+                **(
+                    {
+                        "paused": True,
+                        "not_attempted": counts.get("not_attempted", 0),
+                        "environment_blocked": True,
+                    }
+                    if paused
+                    else {}
+                ),
             },
         )
 

@@ -481,9 +481,20 @@ def render_entry_detail(
         f"  路径：{path_display(entry.path)}",
         # 正常也明说：单条详查就是要「一眼确认能不能用」，
         # 而缺字段与状态正常在输出里长得一样
+        f"  逻辑状态：{entry.status}",
         f"  文件状态：{_file_state_note(entry.file_state)}",
         f"  指纹：{entry.fingerprint or '（未计算）'}",
     ]
+    if entry.site:
+        lines.append(f"  位点：{entry.site}")
+    if entry.frame:
+        lines.append(f"  坐标参照：{entry.frame}")
+    if entry.evidence_class:
+        lines.append(f"  证据等级：{entry.evidence_class}")
+    if entry.supersedes:
+        lines.append(f"  替代：{entry.supersedes}")
+    if entry.invalid_reason:
+        lines.append(f"  状态说明：{entry.invalid_reason}")
     if entry.parents:
         lines.append("  直接来源：" + "、".join(str(item) for item in entry.parents))
     if include_lineage:
@@ -552,6 +563,10 @@ class RegistryTool(Tool):
                 "include_archived": {
                     "type": "boolean",
                     "description": "连搁置的旧条目一起列出",
+                },
+                "include_inactive": {
+                    "type": "boolean",
+                    "description": "连失效、被替代、待重新验证的条目一起列出",
                 },
                 "include_lineage": {
                     "type": "boolean",
@@ -790,12 +805,17 @@ class RegistryTool(Tool):
                 failed=True,
             )
         include_archived = bool(arguments.get("include_archived"))
+        include_inactive = bool(arguments.get("include_inactive"))
 
         current = ledger.current_receptor()
         # 先对账再列：条目里的 path 是**登记当时**的事实，磁盘上早就可能变了，
         # 而两者在没核对之前长得一模一样。这一步是只读的，不会改存档。
         ledger.reconcile()
-        entries = ledger.find(kind=kind, include_archived=include_archived)
+        entries = ledger.find(
+            kind=kind,
+            include_archived=include_archived,
+            include_inactive=include_inactive,
+        )
 
         lines = [f"当前受体：{current if current else '（尚未设定）'}"]
         if not entries:

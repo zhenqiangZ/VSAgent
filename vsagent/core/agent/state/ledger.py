@@ -33,7 +33,38 @@ _FILE_STATE_NOTES: dict[str, str] = {
     "missing": "产物文件不在了",
 }
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
+
+STATUS_ACTIVE = "active"
+STATUS_PROVISIONAL = "provisional"
+STATUS_NEEDS_REVALIDATION = "needs_revalidation"
+STATUS_SUPERSEDED = "superseded"
+STATUS_INVALIDATED = "invalidated"
+STATUS_ARCHIVED = "archived"
+
+STATUSES: tuple[str, ...] = (
+    STATUS_ACTIVE,
+    STATUS_PROVISIONAL,
+    STATUS_NEEDS_REVALIDATION,
+    STATUS_SUPERSEDED,
+    STATUS_INVALIDATED,
+    STATUS_ARCHIVED,
+)
+
+_USABLE_STATUSES = (STATUS_ACTIVE, STATUS_PROVISIONAL)
+_INACTIVE_STATUSES = (
+    STATUS_NEEDS_REVALIDATION,
+    STATUS_SUPERSEDED,
+    STATUS_INVALIDATED,
+)
+
+_STATUS_NOTES: dict[str, str] = {
+    STATUS_PROVISIONAL: "临时产物，未经确认",
+    STATUS_NEEDS_REVALIDATION: "上游已替代，需要重新验证",
+    STATUS_SUPERSEDED: "已被替代",
+    STATUS_INVALIDATED: "已失效",
+    STATUS_ARCHIVED: "已归档",
+}
 
 # 工作区索引（`SessionLedger.digest`）的限额。
 #
@@ -209,6 +240,33 @@ class Entry:
     不要当着凭据读。
     """
 
+    status: str = STATUS_ACTIVE
+    """逻辑状态：可用、临时、待重新验证、被替代、失效、归档。
+
+    与 `file_state` 分开：文件还在，不代表这个科研对象仍适用于当前任务。
+    """
+
+    supersedes: str = ""
+    """本项替代的旧句柄；空表示没有替代关系。"""
+
+    invalid_reason: str = ""
+    """进入失效、待重新验证或归档状态的原因。"""
+
+    site: str = ""
+    """位点标识（口袋、受体、模型都可能带）。"""
+
+    frame: str = ""
+    """坐标参照，例如 `8I5G:A`。跨参照的产物不能直接互用。"""
+
+    evidence_class: str = ""
+    """证据等级：experimental / transferred / predicted / inferred。"""
+
+    published_by: str = ""
+    """写入本项的任务 ID。"""
+
+    revalidated_by: str = ""
+    revalidation_basis: str = ""
+
     parents: tuple[Handle, ...] = ()
     """血缘：本项由哪些项算出来（决定切换受体时它是否失效）。"""
 
@@ -229,6 +287,8 @@ class Entry:
             parts.append(self.summary)
         if self.parents:
             parts.append("来自 " + ", ".join(str(item) for item in self.parents))
+        if self.status != STATUS_ACTIVE:
+            parts.append(f"（{_STATUS_NOTES.get(self.status, self.status)}）")
         if self.file_state != "ok":
             parts.append(f"（{_FILE_STATE_NOTES.get(self.file_state, self.file_state)}）")
         return " · ".join(parts)
@@ -240,6 +300,15 @@ class Entry:
             "summary": self.summary,
             "fingerprint": self.fingerprint,
             "file_state": self.file_state,
+            "status": self.status,
+            "supersedes": self.supersedes,
+            "invalid_reason": self.invalid_reason,
+            "site": self.site,
+            "frame": self.frame,
+            "evidence_class": self.evidence_class,
+            "published_by": self.published_by,
+            "revalidated_by": self.revalidated_by,
+            "revalidation_basis": self.revalidation_basis,
             "parents": [{"kind": item.kind, "seq": item.seq} for item in self.parents],
             "meta": self.meta,
             "created_at": self.created_at,
@@ -260,20 +329,35 @@ def _handle_from_raw(raw: Any) -> Handle:
         raise LedgerError(f"handle 读不出来：{raw!r}") from error
 
 
-def entry_from_dict(raw: dict[str, Any]) -> Entry:
+def entry_from_dict(raw: dict[str, Any], *, default_status: str = STATUS_ACTIVE) -> Entry:
     """从存档里还原一条登记项。
 
     读不懂的条目抛 `LedgerError`，由调用方决定跳过还是整体失败——
     **一条坏记录不该废掉整份索引**。
+
+    `default_status` 只给旧快照用：旧存档没有逻辑状态，调用方按迁移清单决定
+    默认值。新快照里 `status` 一定写了，缺字段时按 `active` 读。
     """
     raw_path = raw.get("path")
     raw_parents = raw.get("parents")
+    status = str(raw.get("status") or default_status)
+    if status not in STATUSES:
+        status = default_status
     return Entry(
         handle=_handle_from_raw(raw.get("handle")),
         path=Path(str(raw_path)) if raw_path else None,
         summary=str(raw.get("summary") or ""),
         fingerprint=str(raw.get("fingerprint") or ""),
         file_state=_coerce_file_state(raw.get("file_state")),
+        status=status,
+        supersedes=str(raw.get("supersedes") or ""),
+        invalid_reason=str(raw.get("invalid_reason") or ""),
+        site=str(raw.get("site") or ""),
+        frame=str(raw.get("frame") or ""),
+        evidence_class=str(raw.get("evidence_class") or ""),
+        published_by=str(raw.get("published_by") or ""),
+        revalidated_by=str(raw.get("revalidated_by") or ""),
+        revalidation_basis=str(raw.get("revalidation_basis") or ""),
         parents=tuple(
             _handle_from_raw(item)
             for item in (raw_parents if isinstance(raw_parents, list) else [])
@@ -425,12 +509,21 @@ class SessionLedger:
         parents: list[Handle | str] | tuple[Handle | str, ...] = (),
         meta: dict[str, Any] | None = None,
         link_current_receptor: bool = True,
+        status: str = STATUS_ACTIVE,
+        supersedes: str = "",
+        invalid_reason: str = "",
+        site: str = "",
+        frame: str = "",
+        evidence_class: str = "",
+        published_by: str = "",
     ) -> Entry:
         """登记一个新条目并返回它。
 
         `link_current_receptor=False` 给跨靶点的配体库用：它不属于某个受体，
         换靶点时不该跟着被搁置。对接产物、运行目录这些与受体绑定的条目仍用默认值。
         """
+        if status not in STATUSES:
+            raise LedgerError(f"未知的逻辑状态 {status!r}，应当是 {' / '.join(STATUSES)} 之一")
         with self._lock:
             handle = self._allocate(kind)
             resolved = [coerce_handle(item) for item in parents]
@@ -443,13 +536,21 @@ class SessionLedger:
             ):
                 resolved.append(self._current_receptor)
 
+            payload = dict(meta or {})
             entry = Entry(
                 handle=handle,
                 path=Path(path) if path is not None else None,
                 summary=summary,
                 fingerprint=fingerprint,
+                status=status,
+                supersedes=supersedes,
+                invalid_reason=invalid_reason,
+                site=site or str(payload.get("site") or ""),
+                frame=frame or str(payload.get("frame") or ""),
+                evidence_class=evidence_class or str(payload.get("evidence_class") or ""),
+                published_by=published_by,
                 parents=tuple(resolved),
-                meta=dict(meta or {}),
+                meta=payload,
                 created_at=time.time(),
             )
             self._entries[str(handle)] = entry
@@ -515,22 +616,186 @@ class SessionLedger:
         fingerprint: str | None = None,
         include_archived: bool = False,
         meta_match: dict[str, Any] | None = None,
+        include_inactive: bool = False,
     ) -> list[Entry]:
-        """按类型 / 指纹 / meta 片段筛选。默认只看当前受体下的条目。"""
+        """按类型 / 指纹 / meta 片段筛选。
+
+        默认只返回可用与临时的条目。失效、被替代、待重新验证的条目仍在表里，
+        要显式 `include_inactive=True` 才看得到——子 agent 凭默认视图无法把
+        已经退场的句柄当成可用输入。
+        """
         with self._lock:
             found = [
                 entry
                 for key, entry in self._entries.items()
                 if (include_archived or key not in self._archived)
+                and (include_archived or entry.status != STATUS_ARCHIVED)
+                and (include_inactive or entry.status not in _INACTIVE_STATUSES)
                 and (kind is None or entry.handle.kind == kind)
                 and (fingerprint is None or entry.fingerprint == fingerprint)
                 and _meta_contains(entry.meta, meta_match)
             ]
             return sorted(found, key=lambda entry: (entry.handle.kind, entry.handle.seq))
 
-    def entries(self, *, include_archived: bool = False) -> list[Entry]:
+    def entries(
+        self, *, include_archived: bool = False, include_inactive: bool = False
+    ) -> list[Entry]:
         """全部条目，按类型与序号排序。"""
-        return self.find(include_archived=include_archived)
+        return self.find(
+            include_archived=include_archived, include_inactive=include_inactive
+        )
+
+    def active_entries(
+        self,
+        *,
+        kind: Kind | None = None,
+        site: str | None = None,
+        receptor: Handle | str | None = None,
+    ) -> list[Entry]:
+        """可供当前任务使用的条目（active 或 provisional）。"""
+        receptor_key = str(coerce_handle(receptor)) if receptor is not None else ""
+        with self._lock:
+            found = [
+                entry
+                for key, entry in self._entries.items()
+                if key not in self._archived
+                and entry.status in _USABLE_STATUSES
+                and (kind is None or entry.handle.kind == kind)
+                and (site is None or entry.site == site)
+                and (
+                    not receptor_key
+                    or str(entry.meta.get("receptor") or "") == receptor_key
+                )
+            ]
+            return sorted(found, key=lambda entry: (entry.handle.kind, entry.handle.seq))
+
+    def invalidate(
+        self, handle: Handle | str, reason: str, *, cascade: bool = True
+    ) -> list[Entry]:
+        """把条目标为失效；`cascade` 时连同血缘下游一起失效。
+
+        下游可能已经产出过报告或模型。这里只改逻辑状态，不删文件、不改指纹，
+        便于事后追溯为什么某一轮结论不能再使用。
+        """
+        if not reason:
+            raise LedgerError("标记失效必须写明原因")
+        with self._lock:
+            key = str(coerce_handle(handle))
+            self.get(key)
+            keys = self._stale_keys(key) if cascade else [key]
+            changed: list[Entry] = []
+            for item_key in keys:
+                entry = self._entries.get(item_key)
+                if entry is None or entry.status in (
+                    STATUS_INVALIDATED,
+                    STATUS_ARCHIVED,
+                ):
+                    continue
+                local_reason = reason if item_key == key else f"上游 {key} 失效：{reason}"
+                updated = replace(
+                    entry,
+                    status=STATUS_INVALIDATED,
+                    invalid_reason=local_reason,
+                )
+                self._entries[item_key] = updated
+                changed.append(updated)
+            self._save()
+            return changed
+
+    def supersede(
+        self,
+        old: Handle | str,
+        new: Handle | str,
+        reason: str = "",
+    ) -> list[Entry]:
+        """用新条目替代旧条目；下游进入待重新验证状态，不直接判失效。"""
+        with self._lock:
+            old_key = str(coerce_handle(old))
+            new_key = str(coerce_handle(new))
+            old_entry = self.get(old_key)
+            new_entry = self.get(new_key)
+            if old_key == new_key:
+                raise LedgerError("新条目不能替代它自己")
+            updated_old = replace(
+                old_entry,
+                status=STATUS_SUPERSEDED,
+                invalid_reason=reason or f"由 {new_key} 替代",
+            )
+            updated_new = replace(new_entry, supersedes=old_key)
+            self._entries[old_key] = updated_old
+            self._entries[new_key] = updated_new
+            changed = [updated_old, updated_new]
+            for item_key in self._stale_keys(old_key):
+                if item_key in (old_key, new_key):
+                    continue
+                entry = self._entries.get(item_key)
+                if entry is None or entry.status not in _USABLE_STATUSES:
+                    continue
+                updated = replace(
+                    entry,
+                    status=STATUS_NEEDS_REVALIDATION,
+                    invalid_reason=f"上游 {old_key} 已被 {new_key} 替代",
+                )
+                self._entries[item_key] = updated
+                changed.append(updated)
+            self._save()
+            return changed
+
+    def archive(self, handle: Handle | str, reason: str = "") -> Entry:
+        """归档：退出当前候选，历史与血缘保留。"""
+        with self._lock:
+            key = str(coerce_handle(handle))
+            entry = self.get(key)
+            updated = replace(
+                entry,
+                status=STATUS_ARCHIVED,
+                invalid_reason=reason,
+            )
+            self._entries[key] = updated
+            self._archived.add(key)
+            self._save()
+            return updated
+
+    def revalidate(
+        self,
+        handle: Handle | str,
+        basis: str,
+        *,
+        by: str = "",
+    ) -> Entry:
+        """把临时或待重新验证的条目恢复为可用，必须写明依据。"""
+        if not basis:
+            raise LedgerError("恢复可用必须写明依据")
+        with self._lock:
+            key = str(coerce_handle(handle))
+            entry = self.get(key)
+            if entry.status not in (STATUS_PROVISIONAL, STATUS_NEEDS_REVALIDATION):
+                raise LedgerError(
+                    f"{key} 当前状态为 {entry.status}，只有临时或待重新验证的条目可以恢复"
+                )
+            invalid_parents = [
+                str(parent)
+                for parent in entry.parents
+                if (
+                    (known := self._entries.get(str(parent))) is not None
+                    and known.status == STATUS_INVALIDATED
+                )
+            ]
+            if invalid_parents:
+                raise LedgerError(
+                    f"{key} 的上游已失效：{'、'.join(invalid_parents)}。"
+                    "先重跑上游，再恢复这一条"
+                )
+            updated = replace(
+                entry,
+                status=STATUS_ACTIVE,
+                invalid_reason="",
+                revalidated_by=by,
+                revalidation_basis=basis,
+            )
+            self._entries[key] = updated
+            self._save()
+            return updated
 
     def lineage(self, handle: Handle | str) -> list[Entry]:
         """回溯血缘，从直接父项到最远祖先。"""
@@ -659,6 +924,13 @@ class SessionLedger:
             affected_keys = self._stale_keys(previous)
             for key in affected_keys:
                 self._archived.add(key)
+                entry = self._entries.get(key)
+                if entry is not None and entry.status != STATUS_INVALIDATED:
+                    self._entries[key] = replace(
+                        entry,
+                        status=STATUS_ARCHIVED,
+                        invalid_reason=entry.invalid_reason or f"当前受体切换到 {target}",
+                    )
             self._current_receptor = target
             self._save()
             return [self._entries[key] for key in affected_keys if key in self._entries]
@@ -786,19 +1058,48 @@ class SessionLedger:
                 "entries": [self._entries[key].as_dict() for key in sorted(self._entries)],
             }
 
-    def load_snapshot(self, snapshot: dict[str, Any]) -> int:
+    def load_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        hints: dict[str, str] | None = None,
+    ) -> int:
         """从快照恢复，返回读进来几条。
 
         读不懂的条目**跳过并计数**，不让一条坏记录废掉整份索引。
+
+        `hints` 是旧快照的迁移清单，调用方不传时读用户目录那一份；测试用它
+        固定一份清单，不碰真实配置。
         """
         with self._lock:
+            version = int(snapshot.get("version") or 1)
+            resolved_hints: dict[str, str] = {}
+            if version < SNAPSHOT_VERSION:
+                if hints is None:
+                    from vsagent.core.agent.state import migration
+
+                    resolved_hints = migration.status_hints()
+                else:
+                    resolved_hints = dict(hints)
             self._entries = {}
             restored = 0
             for raw in snapshot.get("entries") or []:
                 try:
-                    entry = entry_from_dict(raw)
-                except LedgerError:
+                    entry = entry_from_dict(
+                        raw,
+                        default_status=(
+                            STATUS_ACTIVE if version >= SNAPSHOT_VERSION else STATUS_PROVISIONAL
+                        ),
+                    )
+                except (LedgerError, TypeError, ValueError):
                     continue
+                if version < SNAPSHOT_VERSION:
+                    # 旧版没有逻辑状态；即便文件里混进了 status 字段也不采信，
+                    # 只由迁移清单把明确作废的条目挑出来。
+                    entry = replace(entry, status=STATUS_PROVISIONAL)
+                    hint = resolved_hints.get(str(entry.handle))
+                    if hint is not None:
+                        entry = replace(entry, status=hint)
                 self._entries[str(entry.handle)] = entry
                 restored += 1
             self._counters = self._restore_counters(snapshot.get("counters"), self._entries)
@@ -919,6 +1220,8 @@ def _digest_line(entry: Entry, prefix: str = "") -> str:
     几乎都来自当前受体——那半句每个产物都要重复一遍，白占额度还挤掉摘要。
     """
     text = f"{prefix}{entry.handle}" + (f" · {entry.summary}" if entry.summary else "")
+    if entry.status != STATUS_ACTIVE:
+        text += f"（{_STATUS_NOTES.get(entry.status, entry.status)}）"
     if entry.file_state != "ok":
         text += f"（{_FILE_STATE_NOTES.get(entry.file_state, entry.file_state)}）"
     flat = " ".join(text.split())

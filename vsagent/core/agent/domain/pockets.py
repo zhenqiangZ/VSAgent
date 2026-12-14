@@ -1012,6 +1012,27 @@ def _inherited_meta(ledger: SessionLedger, entry: Any, key: str) -> str:
     return ""
 
 
+EVIDENCE_CLASSES = ("experimental", "transferred", "predicted", "inferred")
+
+
+def _default_evidence(source: str) -> str:
+    if source == "ligand":
+        return "experimental"
+    if source == "complex":
+        return "transferred"
+    return "predicted"
+
+
+def _frame_of(entry: Any, chains: Sequence[str]) -> str:
+    raw = str(getattr(entry, "frame", "") or entry.meta.get("frame") or "")
+    if raw:
+        return raw
+    pdb_id = str(entry.meta.get("pdb_id") or entry.meta.get("pdb") or "")
+    if not pdb_id:
+        return ""
+    return f"{pdb_id}:{chains[0]}" if len(chains) == 1 else pdb_id
+
+
 def _chains_of(entry: Any, facts: structure.StructureFacts) -> tuple[str, ...]:
     """受体要算哪几条链。
 
@@ -1773,8 +1794,7 @@ def _parse_residue_tokens(
     """把 `A:315` / `A:315A` 解析成残基键。
 
     序号与插入码分开匹配：`A:315A` 是「315 号、插入码 A」，与 `A:315` 不是同一个
-    残基。只给 `A:315` 而实际只有 `315A` 时**不自动猜**——列出同号的候选，
-    让调用方自己说清是哪一个。
+    残基。同号有多个插入码时**不自动猜**——列出同号的候选，让调用方自己说清。
     """
     names: dict[pdbtext.ResidueKey, str] = {}
     for atom in doc.atoms:
@@ -1855,12 +1875,16 @@ def _register_pocket(
     receptor: ReceptorHandle,
     pocket: dict[str, Any],
     source: str,
+    site: str = "",
+    frame: str = "",
+    evidence_class: str = "",
+    replaces: str = "",
 ) -> tuple[str, bool]:
-    existing = ledger.find(
-        kind="artifact", fingerprint=fingerprint, include_archived=True
-    )
+    existing = ledger.find(kind="artifact", fingerprint=fingerprint)
     for candidate in existing:
         if str(candidate.meta.get("kind") or "") == "pocket":
+            if replaces:
+                ledger.supersede(replaces, candidate.handle)
             return str(candidate.handle), True
     entry = ledger.add(
         "artifact",
@@ -1868,6 +1892,9 @@ def _register_pocket(
         summary=summary,
         fingerprint=fingerprint,
         parents=[receptor],
+        site=site,
+        frame=frame,
+        evidence_class=evidence_class,
         meta={
             "kind": "pocket",
             "stage": "pocket",
@@ -1876,8 +1903,13 @@ def _register_pocket(
             "size": (pocket.get("box") or {}).get("size"),
             "residue_count": len(pocket.get("residues") or []),
             "receptor": str(receptor),
+            "site": site,
+            "frame": frame,
+            "evidence_class": evidence_class,
         },
     )
+    if replaces:
+        ledger.supersede(replaces, entry.handle)
     return str(entry.handle), False
 
 
@@ -1930,6 +1962,22 @@ class DefinePocketTool(Tool):
                     "type": "string",
                     "description": "显示名，例如 ATP 位点",
                 },
+                "site": {
+                    "type": "string",
+                    "description": "位点标识，例如 pore_region、VSD4；同一受体不同位点靠它区分",
+                },
+                "frame": {
+                    "type": "string",
+                    "description": "坐标参照，例如 8I5G:A；留空时尽量从受体登记信息取",
+                },
+                "evidence_class": {
+                    "type": "string",
+                    "description": "证据等级：experimental / transferred / predicted / inferred；留空按来源推断",
+                },
+                "replaces": {
+                    "type": "string",
+                    "description": "被本口袋替代的旧口袋 handle；给了才建立替代关系",
+                },
             },
             "additionalProperties": False,
         },
@@ -1953,6 +2001,18 @@ class DefinePocketTool(Tool):
         index_raw = arguments.get("index")
         raw_receptor = str(arguments.get("receptor") or "").strip()
         name = str(arguments.get("name") or "").strip()
+        site = str(arguments.get("site") or "").strip()
+        raw_frame = str(arguments.get("frame") or "").strip()
+        evidence_class = str(arguments.get("evidence_class") or "").strip()
+        replaces = str(arguments.get("replaces") or "").strip()
+        if evidence_class and evidence_class not in EVIDENCE_CLASSES:
+            return ToolResult(
+                output=(
+                    f"evidence_class 只能取 {' / '.join(EVIDENCE_CLASSES)} 之一，"
+                    f"收到 {evidence_class!r}"
+                ),
+                failed=True,
+            )
 
         if bool(center_raw) != bool(size_raw):
             return ToolResult(
@@ -2028,6 +2088,25 @@ class DefinePocketTool(Tool):
             except Exception as error:
                 return ToolResult(output=str(error), failed=True)
 
+        if replaces:
+            try:
+                old = ledger.get(replaces)
+            except Exception as error:
+                return ToolResult(output=str(error), failed=True)
+            if str(old.meta.get("kind") or "") != "pocket":
+                return ToolResult(
+                    output=f"replaces 要的是口袋 handle，{replaces} 是 {old.meta.get('kind') or '未知类型'}",
+                    failed=True,
+                )
+            if str(old.meta.get("receptor") or "") != str(receptor_entry.handle):
+                return ToolResult(
+                    output=(
+                        f"{replaces} 属于 {old.meta.get('receptor') or '未登记受体'}，"
+                        f"不能替代 {receptor_entry.handle} 下的口袋"
+                    ),
+                    failed=True,
+                )
+
         try:
             coordinate = _coordinate_of(receptor_entry)
             text = coordinate.read_text(encoding="utf-8", errors="replace")
@@ -2045,6 +2124,17 @@ class DefinePocketTool(Tool):
 
         facts = structure.parse_pdb(text)
         chains = _chains_of(receptor_entry, facts)
+        receptor_frame = _frame_of(receptor_entry, chains)
+        if raw_frame and receptor_frame and raw_frame != receptor_frame:
+            return ToolResult(
+                output=(
+                    f"frame 写的是 {raw_frame}，但受体 {receptor_entry.handle} 的坐标系是 "
+                    f"{receptor_frame}。口袋中心按受体坐标记，两者不一致时下游会把"
+                    "数字套到错误的坐标上；先 align_structures 把结构叠合，再来定义口袋。"
+                ),
+                failed=True,
+            )
+        frame = receptor_frame or raw_frame
         source = ""
         pocket: dict[str, Any] = {}
 
@@ -2172,10 +2262,14 @@ class DefinePocketTool(Tool):
             }
             source = "explicit"
 
+        evidence_class = evidence_class or _default_evidence(source)
         if name:
             pocket["name"] = name
         pocket["receptor"] = str(receptor_entry.handle)
         pocket["chains"] = list(chains)
+        pocket["site"] = site
+        pocket["frame"] = frame
+        pocket["evidence_class"] = evidence_class
 
         params = {
             "receptor": str(receptor_entry.fingerprint or ""),
@@ -2187,6 +2281,9 @@ class DefinePocketTool(Tool):
                 for item in pocket["residues"]
             ],
             "defined_from": pocket.get("defined_from") or "",
+            "site": site,
+            "frame": frame,
+            "evidence_class": evidence_class,
             "format": 1,
         }
         stem = f"{receptor_entry.handle}-{name or source}-pocket"
@@ -2217,6 +2314,10 @@ class DefinePocketTool(Tool):
                 receptor=receptor_entry.handle,
                 pocket=pocket,
                 source=source,
+                site=site,
+                frame=frame,
+                evidence_class=evidence_class,
+                replaces=replaces,
             )
             return self._render(handle, pocket, reused=True, ledger_reused=ledger_reused)
 
@@ -2239,6 +2340,10 @@ class DefinePocketTool(Tool):
             receptor=receptor_entry.handle,
             pocket=pocket,
             source=source,
+            site=site,
+            frame=frame,
+            evidence_class=evidence_class,
+            replaces=replaces,
         )
         return self._render(handle, pocket, reused=False, ledger_reused=ledger_reused)
 

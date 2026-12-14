@@ -221,6 +221,59 @@ def _available(entries: Any, limit: int = 6) -> str:
     return "、".join(labels)
 
 
+USABLE_STATUSES = ("active", "provisional")
+
+
+def _status_finding(output: str, entry: Any) -> Finding:
+    """同一条目在，但状态不许继续当交付物用。"""
+    status = str(getattr(entry, "status", "active") or "active")
+    reason = str(getattr(entry, "invalid_reason", "") or "").strip()
+    detail = f"（{reason}）" if reason else ""
+    code = (
+        "artifact_needs_revalidation"
+        if status == "needs_revalidation"
+        else "artifact_invalidated"
+    )
+    return Finding(
+        validator=NAME,
+        code=code,
+        message=(
+            f"{output} 对应的 {getattr(entry, 'handle', '')} 状态为 {status}{detail}，"
+            "不能作为本次交付"
+        ),
+        severity="warn",
+    )
+
+
+def _lineage_finding(output: str, entry: Any, ledger: Any) -> Finding | None:
+    """交付物的上游已经不能用了，它自己也不该被当成可用。"""
+    getter = getattr(ledger, "get", None)
+    if not callable(getter):
+        return None
+    for parent in getattr(entry, "parents", ()) or ():
+        try:
+            upstream = getter(parent)
+        except Exception:
+            return Finding(
+                validator=NAME,
+                code="stale_input",
+                message=f"{output} 的上游 {parent} 在登记表里找不到了",
+                severity="warn",
+            )
+        status = str(getattr(upstream, "status", "active") or "active")
+        if status not in USABLE_STATUSES:
+            return Finding(
+                validator=NAME,
+                code="stale_input",
+                message=(
+                    f"{output} 依赖的上游 {parent} 状态为 {status}，"
+                    "先重跑上游再交付"
+                ),
+                severity="warn",
+            )
+    return None
+
+
 def verify_handle(
     output: str,
     *,
@@ -228,6 +281,8 @@ def verify_handle(
     kind: str = "",
     meta_kind: str = "",
     exact: str = "",
+    site: str = "",
+    frame: str = "",
 ) -> Finding | None:
     """验登记表里有没有这一类条目，或有没有指定的那一条。"""
     if ledger is None:
@@ -246,6 +301,14 @@ def verify_handle(
             message=f"{output} 读登记表失败：{error}",
             severity="warn",
         )
+    # `entries()` 默认只给可用条目；失效、待重新验证的也要读一眼，
+    # 才能把「状态不对」说清楚，而不是报成「一条也没有」。
+    selector = getattr(ledger, "find", None)
+    if callable(selector):
+        merged = {str(getattr(entry, "handle", "")): entry for entry in entries}
+        for entry in selector(include_inactive=True):
+            merged.setdefault(str(getattr(entry, "handle", "")), entry)
+        entries = list(merged.values())
     if exact:
         hit = [
             entry
@@ -253,7 +316,7 @@ def verify_handle(
             if str(getattr(entry, "handle", "")) == exact
         ]
         if hit:
-            return None
+            return _usable_finding(output, hit[-1], ledger, site=site, frame=frame)
         return Finding(
             validator=NAME,
             code="missing_handle",
@@ -263,19 +326,27 @@ def verify_handle(
             ),
             severity="warn",
         )
-    hit = [
+    matched = [
         entry
         for entry in entries
         if getattr(getattr(entry, "handle", None), "kind", getattr(entry, "kind", "")) == kind
     ]
     if meta_kind:
-        hit = [
+        matched = [
             entry
-            for entry in hit
+            for entry in matched
             if str((getattr(entry, "meta", None) or {}).get("kind") or "") == meta_kind
         ]
+    hit = [
+        entry
+        for entry in matched
+        if str(getattr(entry, "status", "active") or "active") in USABLE_STATUSES
+    ]
     if hit:
-        return None
+        return _usable_finding(output, hit[-1], ledger, site=site, frame=frame)
+    if matched:
+        # 条目还在、只是退出了可用状态：直接说状态，不报成「一条也没有」。
+        return _status_finding(output, matched[-1])
     wanted = kind or "条目"
     if meta_kind:
         wanted += f"（kind={meta_kind}）"
@@ -288,6 +359,109 @@ def verify_handle(
         ),
         severity="warn",
     )
+
+
+SITE_SPECIFICITY = ("established", "not_established")
+
+
+def _site_attribution_finding(output: str, entry: Any) -> Finding | None:
+    """模型的位点归属要自洽：计算位点与实验位点分开记，实验位点要有实验依据。
+
+    没有这四个字段的是旧模型，不据此拦；只有新模型才按这条规则验。
+    """
+    meta = getattr(entry, "meta", None) or {}
+    if str(meta.get("site_specificity") or "") not in SITE_SPECIFICITY:
+        if not str(meta.get("site_assignment_evidence") or "").strip():
+            return None
+        return Finding(
+            validator=NAME,
+            code="site_attribution",
+            message=(
+                f"{output} 的 {getattr(entry, 'handle', '')} 记了位点归属依据，"
+                f"但 site_specificity 不是 {'/'.join(SITE_SPECIFICITY)}"
+            ),
+            severity="warn",
+        )
+    computational = str(meta.get("computational_site") or "").strip()
+    if not computational:
+        return Finding(
+            validator=NAME,
+            code="site_attribution",
+            message=f"{output} 的 {getattr(entry, 'handle', '')} 没有记计算位点",
+            severity="warn",
+        )
+    experimental = str(meta.get("experimental_site") or "").strip()
+    evidence = str(meta.get("site_assignment_evidence") or "").strip()
+    if experimental and experimental != "unknown" and evidence != "experimental":
+        return Finding(
+            validator=NAME,
+            code="site_attribution",
+            message=(
+                f"{output} 的 {getattr(entry, 'handle', '')} 把实验位点写成 {experimental}，"
+                f"归属依据却是 {evidence or '空'}；先有实验位点归属审查再改这一项"
+            ),
+            severity="warn",
+        )
+    if str(meta.get("site_specificity")) == "established" and experimental in (
+        "",
+        "unknown",
+    ):
+        return Finding(
+            validator=NAME,
+            code="site_attribution",
+            message=(
+                f"{output} 的 {getattr(entry, 'handle', '')} 声称位点特异，"
+                "却没有实验位点"
+            ),
+            severity="warn",
+        )
+    return None
+
+
+def _usable_finding(
+    output: str,
+    entry: Any,
+    ledger: Any,
+    *,
+    site: str = "",
+    frame: str = "",
+) -> Finding | None:
+    """可用条目的细检查：文件、位点、坐标参照、位点归属与血缘。"""
+    file_state = str(getattr(entry, "file_state", "ok") or "ok")
+    if file_state != "ok":
+        return Finding(
+            validator=NAME,
+            code="artifact_invalidated",
+            message=(
+                f"{output} 对应的 {getattr(entry, 'handle', '')} 文件状态为 {file_state}"
+            ),
+            severity="warn",
+        )
+    actual_site = str(getattr(entry, "site", "") or "").strip()
+    if site and actual_site and actual_site != site:
+        return Finding(
+            validator=NAME,
+            code="site_mismatch",
+            message=(
+                f"{output} 属于位点 {actual_site}，这次任务要的是 {site}"
+            ),
+            severity="warn",
+        )
+    actual_frame = str(getattr(entry, "frame", "") or "").strip()
+    if frame and actual_frame and actual_frame != frame:
+        return Finding(
+            validator=NAME,
+            code="frame_mismatch",
+            message=(
+                f"{output} 的坐标参照是 {actual_frame}，这次任务用的是 {frame}；"
+                "先叠合到同一参照"
+            ),
+            severity="warn",
+        )
+    attribution = _site_attribution_finding(output, entry)
+    if attribution is not None:
+        return attribution
+    return _lineage_finding(output, entry, ledger)
 
 
 def verify_path(

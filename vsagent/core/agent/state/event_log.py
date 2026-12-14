@@ -435,6 +435,7 @@ _TOOL_LABELS = {
     "hypothesis": "记录假设",
     "task": "更新任务",
     "write_run": "写运行目录",
+    "record_view_page": "登记视图页",
     "write": "写文件",
     "read": "读文件",
     "bash": "运行命令",

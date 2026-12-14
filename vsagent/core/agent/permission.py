@@ -62,7 +62,7 @@ PLAN_DENY = frozenset(
      "validate_docking", "build_reference_set", "predict_admet", "sar",
      "record_assay",
      "build_pharmacophore", "align_ligands", "search_pocket_information",
-     "submit_dossier"}
+     "submit_dossier", "record_view_page"}
 )
 
 # 子 agent 与主 agent 的权限差别，现在只剩工具名单与 `PLAN_DENY`。

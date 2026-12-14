@@ -58,6 +58,7 @@ __all__ = [
     "MERGE_RADIUS",
     "ExportGeometryError",
     "OpenViewerTool",
+    "RecordViewPageTool",
     "WriteRunTool",
     "cluster_ligands",
     "contact_counts",
@@ -2030,6 +2031,198 @@ def _origin_label(origin: str) -> str:
     }.get(origin, origin)
 
 
+PAGE_FILE = "page.json"
+
+
+class RecordViewPageTool(Tool):
+    """把一次查看登记成可引用的产物，报告里用句柄引用。"""
+
+    spec = ToolSpec(
+        name="record_view_page",
+        description=(
+            "这个结构页面要作为交付物留下句柄吗？\n"
+            "输入：run 填运行或结构全景 artifact，pocket 与 molecule 最多给一个，view 取 local 或 whole。\n"
+            "输出：kind=view 的 artifact，里面记页面路由、地址与查看条件，报告引用它的句柄。\n"
+            "边界：只登记页面，不改运行目录与结构数据；服务没启动时地址留空，路由仍可查。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "run": {
+                    "type": "string",
+                    "description": "运行目录或结构全景的 artifact 句柄（artifact#3）",
+                },
+                "pocket": {
+                    "type": "string",
+                    "description": "口袋编号，例如 P2；与 molecule 最多给一个",
+                },
+                "molecule": {
+                    "type": "string",
+                    "description": "分子 id，例如 mol-7；与 pocket 最多给一个",
+                },
+                "view": {
+                    "type": "string",
+                    "enum": ["local", "whole"],
+                    "description": "口袋取景，默认 local（局部）；whole 是整份结构",
+                },
+            },
+            "required": ["run"],
+            "additionalProperties": False,
+        },
+    )
+    primary_argument = "run"
+    context_argument = "ledger"
+    viewer_argument = "viewer"
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        ledger = arguments.get("ledger")
+        viewer = arguments.get("viewer")
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="内核装配问题：record_view_page 需要一个会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+
+        raw = str(arguments.get("run") or "").strip()
+        if not raw:
+            return ToolResult(output="缺少参数 run：要登记的是哪一份产物的页面。", failed=True)
+        try:
+            entry = ledger.get(raw)
+            expect_handle(entry, ArtifactHandle, "run")
+        except Exception as error:
+            return ToolResult(output=str(error), failed=True)
+
+        pocket = str(arguments.get("pocket") or "").strip()
+        molecule = str(arguments.get("molecule") or "").strip()
+        if pocket and molecule:
+            return ToolResult(
+                output="pocket 与 molecule 最多给一个：一次页面只定位一处。",
+                failed=True,
+            )
+        view = str(arguments.get("view") or "local").strip().lower()
+        if view not in ("local", "whole"):
+            return ToolResult(
+                output=f"view 只能是 local / whole，收到 {view!r}", failed=True
+            )
+
+        meta = entry.meta or {}
+        run_id = str(meta.get("run_id") or (entry.path.name if entry.path else ""))
+        survey_id = str(meta.get("survey_id") or "")
+        if survey_id:
+            if pocket or molecule:
+                return ToolResult(
+                    output="结构全景没有口袋或分子坐标，不能带 pocket / molecule。",
+                    failed=True,
+                )
+            route = f"#/survey/{quote(survey_id, safe='')}"
+        elif run_id:
+            route = f"#/structure/{quote(run_id, safe='')}"
+            if molecule:
+                route += f"?molecule={quote(molecule, safe='')}"
+            elif pocket:
+                route += f"?pocket={quote(pocket, safe='')}&view={view}"
+        else:
+            return ToolResult(
+                output=f"{entry.handle} 没有网页视图：它不是运行目录或结构全景。",
+                failed=True,
+            )
+
+        port = _resolve_port(viewer)
+        url = f"http://127.0.0.1:{port}/{route}" if port else ""
+        params = {
+            "schema_version": 1,
+            "run": str(entry.handle),
+            "run_fingerprint": str(entry.fingerprint or ""),
+            "route": route,
+            "pocket": pocket,
+            "molecule": molecule,
+            "view": view,
+        }
+        root = runs_dir() / "views"
+        try:
+            target, reused = products.content_dir(
+                root,
+                f"{run_id or survey_id}-page",
+                params,
+                (PAGE_FILE, products.PARAMS_FILE),
+            )
+            if not reused:
+                page = {
+                    "schema_version": 1,
+                    "kind": "view",
+                    "run": str(entry.handle),
+                    "run_id": run_id,
+                    "survey_id": survey_id,
+                    "route": route,
+                    "url": url,
+                    "pocket": pocket,
+                    "molecule": molecule,
+                    "view": view,
+                    "session_id": ledger.session_id,
+                }
+                products.write_json_atomic(target / PAGE_FILE, page)
+                products.write_json_atomic(target / products.PARAMS_FILE, params)
+        except OSError as error:
+            return ToolResult(
+                output=f"登记视图页失败（{type(error).__name__}：{error}）",
+                failed=True,
+            )
+
+        fingerprint = fingerprint_path(target)
+        existing = ledger.find(
+            kind="artifact", fingerprint=fingerprint, include_archived=True
+        )
+        page_entry = next(
+            (
+                item
+                for item in existing
+                if str(item.meta.get("kind") or "") == "view"
+            ),
+            None,
+        )
+        if page_entry is None:
+            page_entry = ledger.add(
+                "artifact",
+                path=target,
+                summary=f"视图页 · {run_id or survey_id} · {route}",
+                fingerprint=fingerprint,
+                parents=[entry.handle],
+                meta={
+                    "kind": "view",
+                    "stage": "view",
+                    "tool": "record_view_page",
+                    "run": str(entry.handle),
+                    "run_id": run_id,
+                    "survey_id": survey_id,
+                    "route": route,
+                    "url": url,
+                    "pocket": pocket,
+                    "molecule": molecule,
+                    "view": view,
+                    "file": PAGE_FILE,
+                },
+            )
+        where = url or "服务未启动，地址暂时留空"
+        return ToolResult(
+            output=(
+                f"视图页已登记：{page_entry.handle}。\n"
+                f"地址：{where}\n"
+                f"路由：{route}\n"
+                "报告里引用这个句柄即可；它不改运行目录与结构数据。"
+            ),
+            meta={
+                "handle": str(page_entry.handle),
+                "reused": reused,
+                "run": str(entry.handle),
+                "route": route,
+                "url": url,
+                "pocket": pocket,
+                "molecule": molecule,
+                "view": view,
+            },
+        )
+
+
 class OpenViewerTool(Tool):
     """给一份运行目录一个网页地址。纯查询，不登记任何东西。"""
 
@@ -2211,7 +2404,7 @@ def _probe_port() -> int:
 
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
-    return [WriteRunTool(), OpenViewerTool()]
+    return [WriteRunTool(), OpenViewerTool(), RecordViewPageTool()]
 
 if __name__ == "__main__":
     from debug_tools import main

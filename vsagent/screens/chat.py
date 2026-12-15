@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from rich.cells import cell_len
+from rich.text import Text as RichText
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -68,39 +69,19 @@ def _short(text: str, width: int) -> str:
     return text + "…"
 
 
-def research_summary(session: Session, width: int) -> str:
-    """Compact inspector projection of persisted task state, never inferred evidence."""
+def research_rich_text(session: Session, width: int) -> RichText:
     task = session.task_state
-    lines: list[str] = []
-    if task.goal:
-        lines.append(_short("目标 " + task.goal, width))
-    lines.append(f"完成 {len(task.done)} · 待办 {len(task.todo)}")
-    open_count = sum(item.is_open() for item in task.hypotheses)
-    lines.append(f"阻塞 {len(task.blockers)} · 待检验 {open_count}")
-    if task.blockers:
-        lines.append(_short("! " + task.blockers[-1], width))
-    if task.hypotheses:
-        lines.append("")
-        lines.append(f"假设 ({len(task.hypotheses)})")
-        labels = {
-            "open": "○ 待检验", "supported": "✓ 支持",
-            "refuted": "✕ 否证", "inconclusive": "? 不确定",
-        }
-        # Prefer unresolved hypotheses, newest first within each status group.
-        ordered = sorted(reversed(task.hypotheses), key=lambda h: not h.is_open())
-        for hyp in ordered[:2]:
-            lines.append(_short(f"{hyp.id} · {labels.get(hyp.status, hyp.status)}", width))
-            lines.append(_short(hyp.claim, width))
-            if hyp.test and hyp.is_open():
-                lines.append(_short("检验 " + hyp.test, width))
-            if hyp.evidence_refs:
-                lines.append(_short(f"依据 {len(hyp.evidence_refs)} 项 · {hyp.evidence_refs[0]}", width))
-            if hyp.result_ref:
-                lines.append(_short("结果 " + hyp.result_ref, width))
-        if len(ordered) > 2:
-            lines.append(f"另有 {len(ordered) - 2} 条假设")
-    return "\n".join(lines)
+    text = RichText()
+    text.append("科研进展", style=f"bold {palette.ACCENT}")
+    text.append("\n")
+    text.append(f"{len(task.done)} 完成", style=palette.OK)
+    text.append(" · ")
+    text.append(f"{len(task.todo)} 待办", style=palette.ACCENT)
+    return text
 
+
+def research_summary(session: Session, width: int) -> str:
+    return research_rich_text(session, width).plain
 
 class SideOptionList(OptionList):
     """右栏的可点列表（产物、子 agent 各一个）。
@@ -192,12 +173,16 @@ class SidePanel(Vertical):
         task = session.task_state
         title = self.query_one("#side-research-title", Static)
         body = self.query_one("#side-research", Static)
-        visible = bool(task.goal or task.done or task.todo or task.blockers or task.hypotheses)
+        visible = bool(task.goal or task.constraints or task.done or task.todo or task.blockers or task.hypotheses or task.completed)
         title.display = body.display = visible
         if not visible:
             return
         width = max(16, self.content_size.width or 28)
-        self._write("#side-research", research_summary(session, width))
+        rendered = research_rich_text(session, width)
+        signature = rendered.plain
+        if self._written.get("#side-research") != signature:
+            self._written["#side-research"] = signature
+            body.update(rendered)
 
     @staticmethod
     def _artifact_handles(session: Session) -> list[str]:

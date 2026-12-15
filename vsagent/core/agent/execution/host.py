@@ -212,9 +212,9 @@ class AgentHost:
         agent_role: str = "",
         task_id: str = "",
         campaign_id: str = "",
-        task_dependencies: Iterable[str] | None = None,
         constraints: Iterable[str] | None = None,
         goal: str = "",
+        task_dependencies: Iterable[str] | None = None,
     ) -> Session:
         """从父会话 fork 一个子 agent，可选立刻开跑。
 

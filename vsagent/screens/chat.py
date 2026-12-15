@@ -229,6 +229,8 @@ class SidePanel(Vertical):
         # 那行「还没有产物」会被当成「名单没变」跳过。
         self._artifacts: list[str] | None = None
         self._agent_rows: list[tuple[str, str]] | None = None
+        self._research_expanded = False
+        self._research_session: Session | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("科研检查器", classes="side-title")
@@ -249,6 +251,9 @@ class SidePanel(Vertical):
         """
         if not self.has_class("-visible"):
             return
+        if self._research_session is None or self._research_session.id != session.id:
+            self._research_expanded = False
+        self._research_session = session
         stats = (
             f"{len(session.messages)} 条消息"
             f" · 总 {format_tokens(session.total_tokens())} tokens"
@@ -272,8 +277,16 @@ class SidePanel(Vertical):
         title.display = body.display = visible
         if not visible:
             return
+        if task.hypotheses:
+            mark = "▾" if self._research_expanded else "▸"
+            title.update(f"研究进展 · 假设 {len(task.hypotheses)} {mark}")
+            title.add_class("-interactive")
+        else:
+            self._research_expanded = False
+            title.update("研究进展")
+            title.remove_class("-interactive")
         width = max(16, self.content_size.width or 28)
-        rendered = research_rich_text(session, width)
+        rendered = research_rich_text(session, width, expanded=self._research_expanded)
         signature = rendered.plain
         if self._written.get("#side-research") != signature:
             self._written["#side-research"] = signature
@@ -383,6 +396,16 @@ class SidePanel(Vertical):
             if session_id == selected_id:
                 listing.highlighted = index
 
+    def on_click(self, event: events.Click) -> None:
+        """点击研究进展标题，展开或收起完整假设证据链。"""
+        if getattr(event.widget, "id", None) != "side-research-title":
+            return
+        session = self._research_session
+        if session is None or not session.task_state.hypotheses:
+            return
+        event.stop()
+        self._research_expanded = not self._research_expanded
+        self.refresh_research(session)
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """点中一行：产物交给应用去打开页面，子 agent 交给聊天界面去压栈。"""
         if not event.option.id:

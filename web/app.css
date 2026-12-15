@@ -2488,3 +2488,30 @@ body.focus-mode .pane-toggle { opacity: 0.4; }
   .knowledge { padding: var(--space-4); }
   .detail-panel { top: 0; width: 100vw; }
 }
+
+
+/* ---------- 研究进展与 Agent 依赖图 ---------- */
+.home-panel-note { color: var(--faint); font-size: var(--fs-meta); }
+.home-progress { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); }
+.home-metric { min-width: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); }
+.home-metric-label { color: var(--muted); font-size: var(--fs-small); }
+.home-metric-value { margin-top: 3px; font-size: var(--fs-title); font-weight: 650; font-variant-numeric: tabular-nums; }
+.home-progress-note { grid-column: 1 / -1; color: var(--faint); font-size: var(--fs-meta); }
+.campaign-group { margin-top: var(--space-4); padding-top: var(--space-3); border-top: 1px solid var(--line); }
+.campaign-group:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
+.campaign-group-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); margin-bottom: var(--space-2); }
+.campaign-group-head strong { font-size: var(--fs-small); }
+.campaign-group-meta { color: var(--faint); font-size: var(--fs-meta); }
+.campaign-flow { position: relative; display: flex; align-items: stretch; gap: var(--space-6); overflow-x: auto; padding: var(--space-3) var(--space-2) var(--space-4); }
+.campaign-edges { position: absolute; inset: 0; z-index: 0; overflow: visible; color: var(--line-strong); pointer-events: none; }
+.campaign-edge { fill: none; stroke: currentColor; stroke-width: 1.5; opacity: 0.85; }
+.campaign-column { position: relative; z-index: 1; display: flex; flex: 0 0 230px; flex-direction: column; gap: var(--space-2); }
+.campaign-column-label { color: var(--faint); font-size: var(--fs-meta); }
+.campaign-node { min-width: 0; padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); box-shadow: var(--shadow-sm); cursor: pointer; }
+.campaign-node:hover { border-color: var(--accent); }
+.campaign-node.is-placeholder { border-style: dashed; color: var(--muted); cursor: default; }
+.campaign-node-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.campaign-node-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-small); }
+.campaign-node-goal { margin-top: var(--space-2); color: var(--muted); font-size: var(--fs-meta); line-height: 1.5; }
+.campaign-node-deps { margin-top: var(--space-2); color: var(--faint); font-size: var(--fs-meta); }
+@media (max-width: 760px) { .home-progress { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

@@ -212,6 +212,7 @@ class AgentHost:
         agent_role: str = "",
         task_id: str = "",
         campaign_id: str = "",
+        task_dependencies: Iterable[str] | None = None,
         constraints: Iterable[str] | None = None,
         goal: str = "",
     ) -> Session:
@@ -253,6 +254,7 @@ class AgentHost:
         child.effort = parent.effort
         child.agent_role = agent_role
         child.task_id = task_id
+        child.task_dependencies = list(task_dependencies or ())
         child.campaign_id = campaign_id
 
         loop = self.loop_for(parent.id)

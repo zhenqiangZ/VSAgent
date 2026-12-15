@@ -22,6 +22,14 @@
           <p>查靶点、取结构、准备受体、对接、打分。过程按主题分段记录，产物留在右侧。</p>
         </section>
         <div id="home-composer" class="home-composer"></div>
+        <section class="home-panel home-progress-panel">
+          <div class="home-panel-head"><span>研究进展</span><span class="home-panel-note">来自任务状态记录</span></div>
+          <div id="home-progress" class="home-progress"></div>
+        </section>
+        <section class="home-panel home-campaign-panel">
+          <div class="home-panel-head"><span>Agent 任务依赖</span><span class="home-panel-note">结构化派发 · 任务 DAG</span></div>
+          <div id="home-campaigns"></div>
+        </section>
         <section class="home-panel">
           <div class="home-panel-head">
             <span>最近任务</span>
@@ -208,10 +216,213 @@
     box.appendChild(table);
   }
 
+  function renderProgress(list) {
+    const box = root.querySelector("#home-progress");
+    box.innerHTML = "";
+    const totals = list.reduce((sum, item) => {
+      const p = item.taskProgress || {};
+      sum.done += Number(p.done || 0);
+      sum.todo += Number(p.todo || 0);
+      sum.blockers += Number(p.blockers || 0);
+      sum.hypotheses += Number(p.openHypotheses || 0);
+      return sum;
+    }, { done: 0, todo: 0, blockers: 0, hypotheses: 0 });
+    const metrics = [
+      ["已完成事项", totals.done],
+      ["待办事项", totals.todo],
+      ["阻塞事项", totals.blockers],
+      ["待检验假设", totals.hypotheses],
+    ];
+    for (const [label, value] of metrics) {
+      const card = el("div", "home-metric");
+      card.appendChild(el("div", "home-metric-label", label));
+      card.appendChild(el("div", "home-metric-value", formatNumber(value)));
+      box.appendChild(card);
+    }
+    const active = list.filter((item) => item.status === "running").length;
+    const note = el("div", "home-progress-note",
+      `${list.length} 个研究任务 · ${active} 个正在执行`);
+    box.appendChild(note);
+  }
+
+  function taskKey(value) {
+    return String(value || "").replace(/#\\d+$/, "");
+  }
+
+  function drawCampaignEdges(flow, svg, edges, nodes, markerId) {
+    const bounds = flow.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    svg.setAttribute("viewBox", `0 0 ${bounds.width} ${bounds.height}`);
+    svg.setAttribute("width", String(bounds.width));
+    svg.setAttribute("height", String(bounds.height));
+    svg.innerHTML = "";
+    const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
+    const marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
+    marker.setAttribute("id", markerId);
+    marker.setAttribute("markerWidth", "7");
+    marker.setAttribute("markerHeight", "7");
+    marker.setAttribute("refX", "6");
+    marker.setAttribute("refY", "3");
+    marker.setAttribute("orient", "auto");
+    const tip = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    tip.setAttribute("d", "M0,0 L6,3 L0,6");
+    tip.setAttribute("fill", "none");
+    tip.setAttribute("stroke", "currentColor");
+    marker.appendChild(tip);
+    defs.appendChild(marker);
+    svg.appendChild(defs);
+    for (const edge of edges) {
+      const from = nodes.get(edge.from);
+      const to = nodes.get(edge.to);
+      if (!from || !to) continue;
+      const a = from.getBoundingClientRect();
+      const b = to.getBoundingClientRect();
+      const x1 = a.right - bounds.left;
+      const y1 = a.top + a.height / 2 - bounds.top;
+      const x2 = b.left - bounds.left;
+      const y2 = b.top + b.height / 2 - bounds.top;
+      const bend = Math.max(24, (x2 - x1) * 0.45);
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`);
+      path.setAttribute("class", "campaign-edge");
+      path.setAttribute("marker-end", `url(#${markerId})`);
+      svg.appendChild(path);
+    }
+  }
+
+  function renderCampaigns(list) {
+    const box = root.querySelector("#home-campaigns");
+    box.innerHTML = "";
+    const groups = [];
+    for (const parent of list) {
+      const children = sessions.filter((item) =>
+        item.parentId === parent.id && item.taskId
+      );
+      const byCampaign = new Map();
+      for (const child of children) {
+        const key = child.campaignId || parent.id;
+        if (!byCampaign.has(key)) byCampaign.set(key, []);
+        byCampaign.get(key).push(child);
+      }
+      for (const [campaignId, items] of byCampaign) {
+        groups.push({ parent, campaignId, items });
+      }
+    }
+    groups.sort((a, b) =>
+      Math.max(...b.items.map((item) => item.updatedAt || 0))
+      - Math.max(...a.items.map((item) => item.updatedAt || 0))
+    );
+    if (!groups.length) {
+      box.appendChild(el("p", "home-empty", "结构化派发后，任务之间的前置关系会显示在这里。"));
+      return;
+    }
+    for (const [groupIndex, group] of groups.slice(0, 4).entries()) {
+      const section = el("section", "campaign-group");
+      const heading = el("div", "campaign-group-head");
+      heading.appendChild(el("strong", "", group.parent.title || "研究任务"));
+      heading.appendChild(el("span", "campaign-group-meta",
+        `${group.items.length} 个 Agent · ${group.campaignId}`));
+      section.appendChild(heading);
+
+      const byKey = new Map();
+      for (const item of group.items) {
+        const key = taskKey(item.taskId);
+        const old = byKey.get(key);
+        if (!old || (item.updatedAt || 0) > (old.updatedAt || 0)) byKey.set(key, item);
+      }
+      const nodes = new Map();
+      for (const item of byKey.values()) {
+        const key = taskKey(item.taskId);
+        nodes.set(key, {
+          key, item, title: item.agentRole || item.title || item.taskId,
+          goal: item.taskProgress && item.taskProgress.goal || "",
+          status: item.status || "idle",
+          dependencies: (item.taskDependencies || []).map(taskKey).filter(Boolean),
+          placeholder: false,
+        });
+      }
+      for (const node of [...nodes.values()]) {
+        for (const dependency of node.dependencies) {
+          if (!nodes.has(dependency)) {
+            nodes.set(dependency, {
+              key: dependency, item: null, title: dependency,
+              goal: "等待前置任务派发", status: "idle",
+              dependencies: [], placeholder: true,
+            });
+          }
+        }
+      }
+      const levels = new Map();
+      const visiting = new Set();
+      const levelOf = (key) => {
+        if (levels.has(key)) return levels.get(key);
+        if (visiting.has(key)) return 0;
+        visiting.add(key);
+        const node = nodes.get(key);
+        const parents = node.dependencies.filter((id) => nodes.has(id));
+        const level = parents.length
+          ? 1 + Math.max(...parents.map(levelOf))
+          : 0;
+        visiting.delete(key);
+        levels.set(key, level);
+        return level;
+      };
+      for (const key of nodes.keys()) levelOf(key);
+
+      const flow = el("div", "campaign-flow");
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", "campaign-edges");
+      svg.setAttribute("aria-hidden", "true");
+      flow.appendChild(svg);
+      const nodeElements = new Map();
+      const maxLevel = Math.max(0, ...levels.values());
+      for (let level = 0; level <= maxLevel; level += 1) {
+        const column = el("div", "campaign-column");
+        column.appendChild(el("div", "campaign-column-label",
+          level === 0 ? "起始任务" : `第 ${level + 1} 层`));
+        const members = [...nodes.values()]
+          .filter((node) => levels.get(node.key) === level)
+          .sort((a, b) => a.title.localeCompare(b.title));
+        for (const node of members) {
+          const card = el("article", `campaign-node${node.placeholder ? " is-placeholder" : ""}`);
+          card.dataset.nodeId = node.key;
+          const head = el("div", "campaign-node-head");
+          head.appendChild(el("strong", "campaign-node-title", node.title));
+          head.appendChild(statusBadge(node.status));
+          card.appendChild(head);
+          if (node.goal) card.appendChild(el("div", "campaign-node-goal", node.goal));
+          if (node.dependencies.length) {
+            card.appendChild(el("div", "campaign-node-deps",
+              `依赖：${node.dependencies.join("、")}`));
+          }
+          if (node.item) {
+            card.tabIndex = 0;
+            card.addEventListener("click", () => openTask(node.item));
+          }
+          column.appendChild(card);
+          nodeElements.set(node.key, card);
+        }
+        flow.appendChild(column);
+      }
+      section.appendChild(flow);
+      box.appendChild(section);
+      const edges = [];
+      for (const node of nodes.values()) {
+        for (const dependency of node.dependencies) {
+          if (nodes.has(dependency)) edges.push({ from: dependency, to: node.key });
+        }
+      }
+      const markerId = `campaign-arrow-${groupIndex}`;
+      requestAnimationFrame(() => drawCampaignEdges(flow, svg, edges, nodeElements, markerId));
+    }
+  }
+
   function render() {
     const list = ordered();
     renderSide(list);
     renderTable(list);
+    renderProgress(list);
+    renderCampaigns(list);
   }
 
   // 只改运行中那几行的实时文字，不重画整页：重画会打断悬停与键盘焦点。

@@ -1348,6 +1348,8 @@ class Session:
     # 硬填一个反而会让「同一个任务只派一次」判错。
     agent_role: str = ""
     task_id: str = ""
+    # 结构化派发任务的直接前置任务 ID；写入子会话以便网页端复原 DAG。
+    task_dependencies: list[str] = field(default_factory=list)
     campaign_id: str = ""
     # 这件事走到哪一步（`agent.campaign_state.STATES`）。空串表示还没开始。
     # 与 `status` 分工：那里是"这个会话在不在跑"，这里是"这件事走到哪一格"。
@@ -1518,6 +1520,7 @@ class Session:
             "origin": self.origin,
             "agent_role": self.agent_role,
             "task_id": self.task_id,
+            "task_dependencies": list(self.task_dependencies),
             "campaign_id": self.campaign_id,
             "campaign_state": self.campaign_state,
             "campaign_task_id": self.campaign_task_id,
@@ -1568,6 +1571,9 @@ class Session:
             origin=str(data.get("origin") or "user"),
             agent_role=str(data.get("agent_role") or ""),
             task_id=str(data.get("task_id") or ""),
+            task_dependencies=[
+                str(item) for item in (data.get("task_dependencies") or []) if str(item)
+            ],
             campaign_id=str(data.get("campaign_id") or ""),
             campaign_state=str(data.get("campaign_state") or ""),
             campaign_task_id=str(data.get("campaign_task_id") or ""),

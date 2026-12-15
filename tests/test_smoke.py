@@ -1515,6 +1515,7 @@ async def run_async_persistence_checks() -> None:
     final = SessionManager(path)
     check(final.load_from_toml(), "并发保存之后状态文件仍可读")
     check(final.get_session(first.id).title == "newer sync snapshot", "旧后台快照不会覆盖更新的同步保存")
+    check(final.get_session(first.id).task_dependencies == [], "旧会话没有依赖字段时按空列表还原")
     path.unlink(missing_ok=True)
 
 

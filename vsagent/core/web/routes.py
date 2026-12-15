@@ -357,6 +357,23 @@ def session_summary(
         "statusNote": session.status_note,
         "seedStart": session.seed_start,
         "seedEnd": session.seed_end,
+        "agentRole": session.agent_role,
+        "taskId": session.task_id,
+        "taskDependencies": list(session.task_dependencies),
+        "campaignId": session.campaign_id,
+        "campaignState": session.campaign_state,
+        "taskProgress": task_progress_json(session.task_state),
+    }
+
+
+def task_progress_json(task_state) -> dict:
+    """首页任务摘要：只传计数与目标，不把完整假设正文塞进列表接口。"""
+    return {
+        "goal": task_state.goal,
+        "done": len(task_state.done),
+        "todo": len(task_state.todo),
+        "blockers": len(task_state.blockers),
+        "openHypotheses": sum(item.is_open() for item in task_state.hypotheses),
     }
 
 

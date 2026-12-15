@@ -221,9 +221,9 @@ class AgentHost:
         `prompt=False` 连任务书都不写（工具层校验失败之类的场景用）；
         `run=False` 写任务书但不立刻跑，留给用户在子 agent 界面里手动开始。
 
-        `agent_role` / `task_id` / `campaign_id` 只有结构化派发（`dispatcher.py`）
-        才给：它们写在**创建时**而不是创建之后补，因为 `run=True` 时子会话可能
-        在下一轮事件循环就开始跑，补写会与第一轮抢同一个会话。
+        `agent_role` / `task_id` / `campaign_id` / `task_dependencies` 只有结构化派发
+        （`dispatcher.py`）才给：它们写在**创建时**而不是创建之后补，因为 `run=True`
+        时子会话可能在下一轮事件循环就开始跑，补写会与第一轮抢同一个会话。
 
         `constraints` 与 `goal` 同样由结构化派发给出：约束写这个角色自己那几条，
         目标写这次任务要做什么。`constraints` 留 `None` 时沿用旧行为，复制父会话

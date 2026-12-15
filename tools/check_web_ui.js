@@ -1636,6 +1636,8 @@ async function checkLiveCard(page, sessionId) {
 async function checkResearchPage(page) {
   await openView(page, "#/research");
   await page.waitForSelector("#research-workspace", { timeout: 30000 });
+  await page.waitForSelector(".research-session-row", { timeout: 30000 });
+  await page.waitForSelector("#research-summary .research-metric", { timeout: 30000 });
   const sessions = await page.locator(".research-session-row").count();
   check("科研对象工作台列出可选根会话", sessions > 0, `${sessions} 个会话`);
   check("科研对象工作台显示对象类别统计",

@@ -248,15 +248,17 @@
   }
 
   function taskKey(value) {
-    return String(value || "").replace(/#\\d+$/, "");
+    return String(value || "").replace(/#[0-9]+$/, "");
   }
 
   function drawCampaignEdges(flow, svg, edges, nodes, markerId) {
     const bounds = flow.getBoundingClientRect();
-    if (!bounds.width || !bounds.height) return;
-    svg.setAttribute("viewBox", `0 0 ${bounds.width} ${bounds.height}`);
-    svg.setAttribute("width", String(bounds.width));
-    svg.setAttribute("height", String(bounds.height));
+    const width = Math.max(flow.clientWidth, flow.scrollWidth);
+    const height = Math.max(flow.clientHeight, flow.scrollHeight);
+    if (!width || !height) return;
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("width", String(width));
+    svg.setAttribute("height", String(height));
     svg.innerHTML = "";
     const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
     const marker = document.createElementNS("http://www.w3.org/2000/svg", "marker");
@@ -279,10 +281,10 @@
       if (!from || !to) continue;
       const a = from.getBoundingClientRect();
       const b = to.getBoundingClientRect();
-      const x1 = a.right - bounds.left;
-      const y1 = a.top + a.height / 2 - bounds.top;
-      const x2 = b.left - bounds.left;
-      const y2 = b.top + b.height / 2 - bounds.top;
+      const x1 = a.right - bounds.left + flow.scrollLeft;
+      const y1 = a.top + a.height / 2 - bounds.top + flow.scrollTop;
+      const x2 = b.left - bounds.left + flow.scrollLeft;
+      const y2 = b.top + b.height / 2 - bounds.top + flow.scrollTop;
       const bend = Math.max(24, (x2 - x1) * 0.45);
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
       path.setAttribute("d", `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`);

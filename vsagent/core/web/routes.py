@@ -1571,7 +1571,7 @@ def serve_live_stream(request: "WebHandler", matched: re.Match[str]) -> None:
         request.send_header("Connection", "keep-alive")
         request.send_header("X-Accel-Buffering", "no")
         request.end_headers()
-        request.wfile.write(b"retry: 2000\\n\\n")
+        request.wfile.write(b"retry: 2000\n\n")
         request.wfile.flush()
 
         deadline = time.monotonic() + SSE_MAX_DURATION
@@ -1594,13 +1594,13 @@ def serve_live_stream(request: "WebHandler", matched: re.Match[str]) -> None:
                 event_id = int(float(payload.get("updatedAt") or 0) * 1000)
                 body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 request.wfile.write(
-                    f"id: {event_id}\\nevent: live\\ndata: {body}\\n\\n".encode("utf-8")
+                    f"id: {event_id}\nevent: live\ndata: {body}\n\n".encode("utf-8")
                 )
                 request.wfile.flush()
                 previous = signature
             now = time.monotonic()
             if now - heartbeat_at >= SSE_HEARTBEAT_INTERVAL:
-                request.wfile.write(b": keep-alive\\n\\n")
+                request.wfile.write(b": keep-alive\n\n")
                 request.wfile.flush()
                 heartbeat_at = now
             time.sleep(SSE_POLL_INTERVAL)

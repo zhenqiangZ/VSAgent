@@ -1626,6 +1626,9 @@ async function checkHomePage(page, listing) {
   await openView(page, "");
   await page.waitForSelector(".home", { timeout: 30000 });
 
+  check("研究进展摘要展示四项指标",
+    (await page.locator("#home-progress .home-metric").count()) === 4,
+    "完成、待办、阻塞、待检验假设");
   const active = await page.locator(".nav-link.is-active").innerText();
   check("默认页是工作空间", active.includes("工作空间"), `高亮的是「${active}」`);
 

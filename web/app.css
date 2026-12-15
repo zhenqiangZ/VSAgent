@@ -2515,3 +2515,6 @@ body.focus-mode .pane-toggle { opacity: 0.4; }
 .campaign-node-goal { margin-top: var(--space-2); color: var(--muted); font-size: var(--fs-meta); line-height: 1.5; }
 .campaign-node-deps { margin-top: var(--space-2); color: var(--faint); font-size: var(--fs-meta); }
 @media (max-width: 760px) { .home-progress { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.home-progress { padding: var(--space-4); }
+#home-campaigns { padding: var(--space-4); }

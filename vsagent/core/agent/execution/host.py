@@ -558,13 +558,16 @@ class AgentHost:
         finally:
             self._tasks.pop(session.id, None)
             self._set_status(session, status, note)
-            await self._persist_state()
-            # 状态文件写完才标「不跑了」：页面看到这一句就去重取主题清单，
-            # 反过来的话它会拉到还不含刚封存那一段的旧状态。
-            live.write(self.manager.state_path, session, running=False)
-            self._live_at.pop(session.id, None)
-            for unsubscribe in self._live_subs.pop(session.id, []):
-                unsubscribe()
+            try:
+                await self._persist_state()
+            finally:
+                # 即使磁盘不可写，也必须结束实时状态并退订事件，不能让 UI 永久显示运行中。
+                try:
+                    live.write(self.manager.state_path, session, running=False)
+                finally:
+                    self._live_at.pop(session.id, None)
+                    for unsubscribe in self._live_subs.pop(session.id, []):
+                        unsubscribe()
 
     # ------------------------------------------------------------------
     # 中断与查询

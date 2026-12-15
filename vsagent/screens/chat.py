@@ -4,6 +4,9 @@ import time
 from pathlib import Path
 
 from rich.cells import cell_len
+from rich.text import Text as RichText
+
+from textual import events
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -16,6 +19,7 @@ from textual.widget import Widget
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
+from .. import palette
 from ..core.models import Message, Part, PartType, Session, ToolStatus
 from ..core.agent.search_reasoning import events as sar_events
 from ..core.session_manager import RAIL_MAX, RAIL_MIN, SIDE_MAX, SIDE_MIN
@@ -68,6 +72,112 @@ def _short(text: str, width: int) -> str:
     return text + "…"
 
 
+def research_rich_text(
+    session: Session, width: int, expanded: bool = False
+) -> RichText:
+    """Render research state; expanded mode exposes the full hypothesis evidence chain."""
+    task = session.task_state
+    text = RichText()
+
+    def line(
+        label: str,
+        value: str,
+        value_style: str | None = None,
+        indent: str = "  ",
+    ) -> None:
+        prefix = indent + label
+        text.append(indent + label, style=palette.TEXT_3)
+        shown = value if expanded else _short(value, max(1, width - cell_len(prefix)))
+        text.append(shown, style=value_style or palette.TEXT_2)
+        text.append("\n")
+
+    if task.goal:
+        line("目标 ", task.goal, palette.TEXT_1, indent="")
+    text.append("✓ ", style=palette.OK)
+    text.append(f"{len(task.done)} 完成", style=palette.TEXT_2)
+    text.append("   ", style=palette.TEXT_4)
+    text.append(
+        f"{len(task.todo)} 待办",
+        style=palette.ACCENT if task.todo else palette.TEXT_3,
+    )
+    text.append("\n")
+    if task.blockers:
+        line("阻塞 ", task.blockers[-1], palette.ERROR, indent="")
+    if task.constraints:
+        constraints = task.constraints if expanded else task.constraints[:1]
+        for constraint in constraints:
+            line("约束 ", constraint, palette.TEXT_2, indent="")
+        if not expanded and len(task.constraints) > 1:
+            text.append(
+                f"  另有 {len(task.constraints) - 1} 条约束\n",
+                style=palette.TEXT_3,
+            )
+
+    if task.hypotheses:
+        text.append("假设 ", style=f"bold {palette.ACCENT}")
+        text.append(f"({len(task.hypotheses)})", style=palette.TEXT_3)
+        text.append("\n")
+        labels = {
+            "open": ("○", "待检验", palette.ACCENT),
+            "supported": ("✓", "支持", palette.OK),
+            "refuted": ("✕", "否证", palette.ERROR),
+            "inconclusive": ("?", "不确定", palette.WARN),
+        }
+        ordered = sorted(reversed(task.hypotheses), key=lambda h: not h.is_open())
+        visible = ordered if expanded else ordered[:2]
+        for hyp in visible:
+            mark, label, status_style = labels.get(
+                hyp.status, ("○", hyp.status, palette.TEXT_3)
+            )
+            text.append(hyp.id, style=f"bold {palette.ACCENT}")
+            text.append(f"  {mark} {label}", style=status_style)
+            kind = "策略" if hyp.kind == "strategy" else "机制"
+            if hyp.mode == "expand":
+                kind += "·组外"
+            elif hyp.mode == "narrow":
+                kind += "·组内"
+            text.append(f" · {kind}\n", style=palette.TEXT_3)
+            if hyp.claim:
+                line("主张 ", hyp.claim, palette.TEXT_1)
+            if hyp.mechanism:
+                line("机制 ", hyp.mechanism)
+            if expanded and hyp.evidence:
+                line("已有证据 ", hyp.evidence, palette.TEXT_2)
+            if hyp.test:
+                line("检验 ", hyp.test, palette.TEXT_2)
+            if hyp.expected:
+                line("预期 ", hyp.expected, palette.TEXT_2)
+            if expanded and hyp.discriminator:
+                line("判别标准 ", hyp.discriminator, palette.WARN)
+            if hyp.evidence_refs:
+                refs = "、".join(hyp.evidence_refs)
+                line("依据引用 ", refs, palette.ACCENT)
+            if expanded and hyp.origin_refs:
+                line("来源 ", "、".join(hyp.origin_refs), palette.TEXT_2)
+            if expanded and hyp.revision_of:
+                line("修订自 ", hyp.revision_of, palette.TEXT_2)
+            if hyp.rivals:
+                line("竞争假设 ", "、".join(hyp.rivals), palette.WARN)
+            if hyp.result_ref:
+                line("结果引用 ", hyp.result_ref, palette.OK)
+            if expanded and hyp.created_at:
+                stamp = time.strftime(
+                    "%Y-%m-%d %H:%M", time.localtime(hyp.created_at)
+                )
+                line("创建时间 ", stamp, palette.TEXT_3)
+        if not expanded and len(ordered) > 2:
+            text.append(
+                f"另有 {len(ordered) - 2} 条假设",
+                style=palette.TEXT_3,
+            )
+            text.append("\n")
+    return text
+
+
+def research_summary(session: Session, width: int) -> str:
+    """Plain-text projection retained for tests and cache comparisons."""
+    return research_rich_text(session, width).plain
+
 class SideOptionList(OptionList):
     """右栏的可点列表（产物、子 agent 各一个）。
 
@@ -85,8 +195,19 @@ class SideOptionList(OptionList):
             editor.focus_input()
 
 
+class ResearchTitle(Static):
+    """可点击的研究进展标题，独立发出展开/收起消息。"""
+
+    class Clicked(TextualMessage):
+        """用户点击了研究进展标题。"""
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Clicked())
+
+
 class SidePanel(Vertical):
-    """会话右栏：产物在上，子 agent 与用量在下。
+    """科研检查器：产物在上，子 agent、研究进展与用量在下。
 
     产物排第一：这一栏最常被打开的时刻是「这一段做出了什么」。
     子 agent 段只在有子会话时出现；没有时不占任何高度，/sidebar 的行为与以前一致。
@@ -119,13 +240,16 @@ class SidePanel(Vertical):
         # 那行「还没有产物」会被当成「名单没变」跳过。
         self._artifacts: list[str] | None = None
         self._agent_rows: list[tuple[str, str]] | None = None
+        self._research_expanded = False
+        self._research_session: Session | None = None
 
     def compose(self) -> ComposeResult:
-        yield Static("产物", classes="side-section -first")
+        yield Static("科研检查器", classes="side-title")
+        yield Static("产物", id="side-artifacts-title", classes="side-section -first")
         yield SideOptionList(id="side-artifacts")
         yield Static("子 AGENT", id="side-agents-title", classes="side-section")
         yield SideOptionList(id="side-agents")
-        yield Static("研究进展", id="side-research-title", classes="side-section")
+        yield ResearchTitle("研究进展", id="side-research-title", classes="side-section")
         yield Static("", id="side-research", classes="side-line", markup=False)
         yield Static("用量", id="side-context-title", classes="side-section")
         yield Static("", id="side-stats", classes="side-line", markup=False)
@@ -138,6 +262,9 @@ class SidePanel(Vertical):
         """
         if not self.has_class("-visible"):
             return
+        if self._research_session is None or self._research_session.id != session.id:
+            self._research_expanded = False
+        self._research_session = session
         stats = (
             f"{len(session.messages)} 条消息"
             f" · 总 {format_tokens(session.total_tokens())} tokens"
@@ -157,21 +284,32 @@ class SidePanel(Vertical):
         task = session.task_state
         title = self.query_one("#side-research-title", Static)
         body = self.query_one("#side-research", Static)
-        visible = bool(task.goal or task.done or task.todo or task.blockers or task.hypotheses)
+        visible = bool(
+            task.goal
+            or task.constraints
+            or task.done
+            or task.todo
+            or task.blockers
+            or task.hypotheses
+            or task.completed
+        )
         title.display = body.display = visible
         if not visible:
             return
+        if task.hypotheses:
+            mark = "▾" if self._research_expanded else "▸"
+            title.update(f"研究进展 · 假设 {len(task.hypotheses)} {mark}")
+            title.add_class("-interactive")
+        else:
+            self._research_expanded = False
+            title.update("研究进展")
+            title.remove_class("-interactive")
         width = max(16, self.content_size.width or 28)
-        open_count = sum(item.is_open() for item in task.hypotheses)
-        lines = [
-            f"完成 {len(task.done)} · 待办 {len(task.todo)}",
-            f"阻塞 {len(task.blockers)} · 待检验 {open_count}",
-        ]
-        if task.goal:
-            lines.insert(0, _short(task.goal, width))
-        if task.blockers:
-            lines.append(_short(task.blockers[-1], width))
-        self._write("#side-research", "\n".join(lines))
+        rendered = research_rich_text(session, width, expanded=self._research_expanded)
+        signature = rendered.plain
+        if self._written.get("#side-research") != signature:
+            self._written["#side-research"] = signature
+            body.update(rendered)
 
     @staticmethod
     def _artifact_handles(session: Session) -> list[str]:
@@ -205,6 +343,7 @@ class SidePanel(Vertical):
         if handles == self._artifacts:
             return
         self._artifacts = handles
+        self.query_one("#side-artifacts-title", Static).update(f"产物 ({len(handles)})")
         listing.clear_options()
         if not handles:
             listing.add_option(Option("还没有产物", disabled=True))
@@ -275,6 +414,14 @@ class SidePanel(Vertical):
             listing.add_option(Option(label, id=session_id))
             if session_id == selected_id:
                 listing.highlighted = index
+
+    def on_research_title_clicked(self, event: ResearchTitle.Clicked) -> None:
+        """切换完整假设证据链的展开状态。"""
+        session = self._research_session
+        if session is None or not session.task_state.hypotheses:
+            return
+        self._research_expanded = not self._research_expanded
+        self.refresh_research(session)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """点中一行：产物交给应用去打开页面，子 agent 交给聊天界面去压栈。"""

@@ -59,6 +59,7 @@ from vsagent.core.file_refs import resolve_file_refs  # noqa: E402
 from vsagent.core.models import (  # noqa: E402
     EFFORTS,
     Event,
+    Hypothesis,
     Message,
     Part,
     PartType,
@@ -72,7 +73,7 @@ from vsagent.core.session_manager import (  # noqa: E402
     SIDE_MIN,
     SessionManager,
 )
-from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel  # noqa: E402
+from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel, research_rich_text, research_summary  # noqa: E402
 from vsagent.screens.connection_form import ConnectionFormScreen  # noqa: E402
 from vsagent.screens.context_usage import ContextUsageScreen  # noqa: E402
 from vsagent.screens.forward_guard import ForwardGuard  # noqa: E402
@@ -1552,7 +1553,9 @@ async def run_tool_card_checks() -> None:
     async with app.run_test(size=(90, 30)) as pilot:
         await pilot.pause(0.2)
         card = app.card
+        header_rich = card._header_text()
         header = str(card.query_one(".tool-header").render())
+        check(isinstance(header_rich, Text) and bool(header_rich.spans), "工具标题使用分段富文本样式")
         check("✓ bash" in header, f"卡片头上有状态字形与工具名：{header}")
         check("$" not in header, f"卡片头不再按工具类别挑图标：{header}")
         check("完成" not in header, f"状态只用字形表达，不另写一遍中文：{header}")
@@ -1650,7 +1653,9 @@ async def run_tool_card_checks() -> None:
         await pilot.pause()
         params = card.query_one(".tool-params")
         files = card.query_one(".tool-files")
+        params_rich = card._params_text()
         params_text = str(params.render())
+        check(isinstance(params_rich, Text) and bool(params_rich.spans), "参数键和值使用分层富文本样式")
         check(str(params.styles.display) == "block", "展开之后参数段占位置")
         check(
             "receptor: receptor#1" in params_text and "scoring: vina" in params_text,
@@ -1658,7 +1663,10 @@ async def run_tool_card_checks() -> None:
         )
         check("box: [20, 20, 20]" in params_text, f"非字符串按 JSON 写：{params_text}")
         check(params_text.startswith("参数"), f"参数段带标题：{params_text.splitlines()[:1]}")
-        check(str(files.render()) == "产物 docking#2", f"产物从 tool_meta 取：{files.render()}")
+        files_rich = card._files_text()
+        files_render = files.render()
+        check(str(files_render) == "产物 docking#2", f"产物从 tool_meta 取：{files_render}")
+        check(isinstance(files_rich, Text) and bool(files_rich.spans), "产物引用使用强调色富文本")
 
         # 失败那一刻卡片自己展开：标题行变红只说明出事了，错误原文才可用。
         card.set_output_visible(False)
@@ -3424,6 +3432,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         # 免得长输出把消息区刷过去，同时不让末尾的报错与退出码被切掉。
         card = tool_cards[0]
         original_output = card._part.tool_output
+        card.set_output_visible(True)
+        await pilot.pause()
         card._part.tool_output = "只有一行输出"
         card.sync(card._part)
         check(
@@ -3450,6 +3460,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         )
         card._part.tool_output = original_output
         card.sync(card._part)
+        card.set_output_visible(False)
+        await pilot.pause()
 
         # 工具输入输出默认收起：先点开，再点标题行把这一条单独收起、点回来。
         # 点的是屏幕坐标，先把头部滚进视野。这时思考块刚被点过，焦点在消息区里，
@@ -3879,8 +3891,52 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "侧栏用量行按当前会话的消息条数统计",
         )
         research = session_now.task_state
-        research_visible = bool(research.goal or research.done or research.todo or research.blockers or research.hypotheses)
+        research_visible = bool(research.goal or research.constraints or research.done or research.todo or research.blockers or research.hypotheses or research.completed)
         check(panel.query_one("#side-research").display == research_visible, "研究进展按真实任务状态显示")
+        # Pure projection: display genuine recorded state, not a model-generated verdict.
+        inspector_session = Session.from_dict(session_now.to_dict())
+        inspector_session.task_state.hypotheses = [
+            Hypothesis(id="hyp#1", claim="old result", status="refuted", result_ref="artifact#8"),
+            Hypothesis(
+                id="hyp#2",
+                claim="active claim",
+                mechanism="shared pocket recognition",
+                evidence="Prior enrichment in round 2",
+                test="compare A and B",
+                expected="A outperforms B",
+                discriminator="A binds in competition while B does not",
+                evidence_refs=["artifact#2"],
+                origin_refs=["mechanism_report#1"],
+                revision_of="hyp#0",
+                created_at=time.time(),
+            ),
+            Hypothesis(id="hyp#3", claim="new result", status="supported", result_ref="artifact#9"),
+        ]
+        inspector_text = research_summary(inspector_session, 28)
+        inspector_rich = research_rich_text(inspector_session, 28)
+        check(inspector_rich.plain == inspector_text and bool(inspector_rich.spans), "科研检查器使用语义着色且保持纯文本内容一致")
+        check("hyp#2" in inspector_text and "hyp#3" in inspector_text, "检查器优先未检验假设并保留最新结论")
+        check("artifact#2" in inspector_text and "artifact#9" in inspector_text, "检查器显示登记的证据和结果引用")
+        check("另有 1 条假设" in inspector_text and "hyp#1" not in inspector_text, "检查器限制摘要条数")
+        check(all(cell_len(line) <= 28 for line in inspector_text.splitlines()), "检查器按终端显示格截断")
+        inspector_full = research_rich_text(inspector_session, 28, expanded=True)
+        check(
+            all(token in inspector_full.plain for token in ("已有证据", "判别标准", "来源", "修订自", "创建时间")),
+            "展开视图呈现完整假设证据链与来源信息",
+        )
+        panel.update_context(inspector_session)
+        research_title = panel.query_one("#side-research-title")
+        await pilot.click(research_title)
+        await pilot.pause()
+        check(panel._research_expanded, "点击研究进展标题展开假设详情")
+        check(
+            "Prior enrichment in round 2" in str(panel.query_one("#side-research").render()),
+            "展开后的侧栏显示完整证据描述",
+        )
+        await pilot.click(research_title)
+        await pilot.pause()
+        check(not panel._research_expanded, "再次点击研究进展标题收起假设详情")
+
         stats_now = str(chat.query_one("#side-stats").content)
         check(
             "缓存命中" in stats_now and "未命中" in stats_now and "输出" in stats_now,
@@ -4292,7 +4348,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         # 光标行原来是整行铺满主题的主色蓝，与「当前会话」那条蓝色标题撞在一起
         body_style = app.screen.query_one("#session-picker").styles
         check(
-            body_style.background.rgb == (0x1A, 0x1A, 0x1A)
+            body_style.background.rgb == tuple(bytes.fromhex(ui_palette.LAYER[1:]))
             and round(body_style.background.a, 2) == 0.92,
             f"弹窗本体取分层底：{body_style.background.hex} / {body_style.background.a}",
         )

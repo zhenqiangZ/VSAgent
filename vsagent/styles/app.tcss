@@ -344,6 +344,10 @@ ModalScreen {
     background: $vsa-rail;
     padding: 0 1;
     display: none;
+    overflow-y: auto;
+    scrollbar-size-vertical: 1;
+    scrollbar-background: $vsa-rail;
+    scrollbar-color: $vsa-line-strong;
 }
 
 #side-panel.-visible {
@@ -354,6 +358,10 @@ ModalScreen {
     height: 1;
     color: $vsa-accent;
     text-style: bold;
+}
+
+#side-panel .side-section.-interactive:hover {
+    color: $vsa-accent;
 }
 
 #side-panel .side-section {

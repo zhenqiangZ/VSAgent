@@ -37,13 +37,13 @@ NODE_PATH=viz/node_modules node tools/check_web_ui.js
 
 ```bash
 # PR #2 合入前的 main：这是 UI 优化的真实代码基线（不是当前 main）
-git worktree add /tmp/vsa-baseline 7ec8f524135bdc6213a55535a4709af5225e2daf
+git worktree add .worktrees/vsa-baseline 7ec8f524135bdc6213a55535a4709af5225e2daf
 # 将当前版本的采集器复制到基线工作树；被测 MessagesPane 仍从该工作树导入旧实现
-cp tools/bench_ui.py /tmp/vsa-baseline/tools/bench_ui.py
-(cd /tmp/vsa-baseline && python tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10 --label pre-ui-optimization --output /tmp/vsa-baseline.json)
-# 当前 main 已包含 UI 优化；使用同一状态文件、会话、尺寸和解释器
-python tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10 --label optimized --compare /tmp/vsa-baseline.json --output /tmp/vsa-optimized.json
-git worktree remove --force /tmp/vsa-baseline
+python -c "import shutil; shutil.copy2('tools/bench_ui.py', '.worktrees/vsa-baseline/tools/bench_ui.py')"
+# 两次都使用默认的同一用户状态文件、同一会话、尺寸、重复次数和 Python 环境
+python .worktrees/vsa-baseline/tools/bench_ui.py --session ses_0001 --repeats 10 --label pre-ui-optimization --output .bench-baseline.json
+python tools/bench_ui.py --session ses_0001 --repeats 10 --label optimized --compare .bench-baseline.json --output .bench-optimized.json
+git worktree remove --force .worktrees/vsa-baseline
 ```
 
 测试使用已有真实会话，不调用模型、不执行科学工具、不保存会话状态。输出消息与组件数、首次读取与重复读取耗时、主题投影耗时，以及 Textual 无头消息区重建、刷新、滚动到空闲的 p50/p95。`--compare` 会列出每项指标的基线值、当前值、绝对变化和改善百分比；正数表示当前值更低。比较器还会核对会话、消息/部件规模、终端尺寸、重复次数、Python/平台和状态文件 SHA-256；任何不一致都会标记 `comparable: false`，状态文件在测量期间发生变化也会警告。结果 JSON 只包含会话标识、规模、运行环境、源码 revision、状态文件指纹和计时，不包含消息正文；比较结果同时记录基线与当前源码 revision。两次测量必须使用同一机器、同一静止状态副本、同一会话、尺寸和重复次数。界面测量包含测试驱动等待，不等同于真实终端帧耗时。新版输出还把 rebuild、主题刷新和滚动拆成同步调用（call）与等待挂载/布局（settle）两段，并报告 Part 类型和实际 Part 视图类数量。首次界面构建作为预热，不计入稳态 P50/P95。

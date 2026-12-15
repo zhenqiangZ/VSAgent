@@ -1,26 +1,102 @@
-# VSAgent
+<div align="center">
 
-跑在终端里的虚拟筛选 Agent。用户交办一件事，模型自己决定查靶点、取结构、准备受体、算口袋、
-准备配体、对接、打分、写运行目录、打开结构查看器，过程与推理实时流回界面。
+<img src="assets/banner.svg" alt="VSAgent — From Molecule Ranking to Scientific Discovery" width="100%">
 
-产出单位是**一组能被实验检验的判断**：每条带主张、机制、证据、检验方法、预期与否证条件。
-分子排名是原料，排名之后必须写清「这批为什么活」。
+**An Agentic Framework for Hypothesis-Orchestrated Virtual Screening**
 
-```mermaid
-graph LR
-  T["终端界面<br/>会话 · 主题 · 工具过程"] --> K["内核<br/>装配上下文 · 调工具 · 记流水"]
-  K --> D["领域工具<br/>54 个 · 23 个模块"]
-  K --> W["网页端<br/>结构与运行目录"]
-  K --> C["本地语料<br/>检索 · 文献"]
-```
+[简体中文](README_CN.md) · [Architecture](#system-architecture) · [Quick Start](#quick-start) · [Documentation](#documentation)
 
-## 要求
+</div>
+
+> **Status:** Research software under active development. The available workflow depends on the configured model provider, installed optional dependencies, external scientific programs and input data. Computational predictions are not experimental validation.
+
+## Overview
+
+Virtual screening is often implemented as a fixed sequence: prepare a target, choose a ligand library, run docking or scoring, rank candidates and select compounds for testing. This can automate calculations, but it leaves a central research question largely to the investigator:
+
+**Given the evidence available now, which screening strategy should be tried next—and what would make that strategy worth testing?**
+
+VSAgent is designed to organize virtual screening as an adaptive scientific investigation. It coordinates specialized agent roles and domain tools, maintains traceable computational artifacts, evaluates evidence and supports the formulation of testable hypotheses. The choice of **library, method and execution order** is treated as part of the research problem rather than assumed to be fixed in advance.
+
+The aim is not only to rank molecules, but to make the reasoning behind screening decisions inspectable: what information was used, which computations support a conclusion, where uncertainty remains and what should be examined next.
+
+## Why VSAgent?
+
+| Fixed screening workflow | VSAgent design direction |
+|---|---|
+| Uses a largely predefined sequence of methods | Selects and revises task sequences in response to the research question and available evidence |
+| Treats scores and rankings as the main output | Connects results to input quality, execution validity, provenance and uncertainty |
+| Often compares candidate scores without enough protocol context | Makes comparability and shared assumptions explicit when comparing computations |
+| Leaves mechanistic interpretation and experiment planning largely separate | Connects interaction analysis to testable binding-mode and SAR hypotheses |
+| Produces files that can be difficult to trace across steps | Maintains research artifacts and links between upstream inputs and downstream results |
+
+These are design principles, not a claim of demonstrated superiority over all conventional virtual-screening systems. Comparative discovery performance requires controlled benchmarks and experimental validation.
+
+## Scientific workflow
+
+<p align="center">
+  <img src="assets/scientific-workflow.svg" alt="VSAgent hypothesis-driven scientific workflow" width="96%">
+</p>
+
+1. **Define the question.** Specify the target, research objective, available information and practical constraints.
+2. **Investigate the target.** Examine structures, binding pockets and ligand information relevant to the question.
+3. **Choose a screening strategy.** Select the next library, method and task sequence based on the current information state.
+4. **Execute and evaluate.** Coordinate preparation, screening, affinity-related and candidate-analysis tasks where the required tools are available.
+5. **Integrate evidence.** Track input, execution, result and conclusion quality; preserve provenance and identify uncertainty.
+6. **Formulate a testable hypothesis.** Connect a proposed binding feature or SAR relationship to supporting evidence, a discriminating experiment and falsification criteria.
+7. **Refine the next step.** Use new computational results—and experimental measurements supplied by the researcher—to update the investigation.
+
+VSAgent orchestrates computational work. Wet-lab experiments are performed externally; their measurements must be supplied to the project before they can inform subsequent reasoning.
+
+## Current capabilities
+
+- **Multi-agent task orchestration:** A principal agent coordinates the documented specialist roles, task hand-offs and review of returned results. See [the ten-role design](docs/ten-agent-design.md).
+- **Stage-oriented research workflow:** The project organizes work around structure discovery, pocket analysis, ligand analysis, screening, evaluation, affinity training and affinity scoring.
+- **Structure and molecular workflows:** Supported tasks include structure and pocket investigation, molecular preparation, docking and pose/candidate analysis, subject to the installed toolchain.
+- **Affinity modelling:** The separate DTA environment supports affinity training and scoring workflows. Its applicability is target- and pocket-dependent.
+- **Interaction and cross-computation analysis:** Molecular interaction patterns and outputs from different computations can be inspected in context rather than treated as interchangeable scores.
+- **Local research retrieval:** The project can use user-provided files and a local corpus; semantic retrieval is optional. Compound-library sources currently include user files and ChEMBL neighbourhood retrieval.
+- **Traceable outputs:** Run outputs, metadata and project state are stored in structured locations so that intermediate results can be inspected.
+
+The generated [tool reference](docs/tools.md) is the source of truth for the current tool inventory, arguments and limitations. It is generated from the project and should not be edited manually.
+
+## System architecture
+
+<p align="center">
+  <img src="assets/agent-architecture.svg" alt="VSAgent agent and scientific-state architecture" width="96%">
+</p>
+
+The architecture separates three concerns:
+
+1. **Orchestration:** interpret the research request, plan work, dispatch specialist tasks and review results.
+2. **Scientific execution:** run the selected structure, ligand, screening, evaluation and affinity workflows through registered tools.
+3. **Research state:** preserve artifacts, metadata, logs, evidence and provenance so that results can be checked and reused.
+
+The detailed responsibilities and boundaries of the ten agent roles are documented in [docs/ten-agent-design.md](docs/ten-agent-design.md). The current system design is described in [docs/design.md](docs/design.md).
+
+### Evidence and quality discipline
+
+VSAgent's research logic distinguishes four quality layers:
+
+- **Input quality:** are the target, structure, ligand and other inputs suitable for the task?
+- **Execution quality:** did the selected method run under the intended protocol?
+- **Result quality:** are the generated poses, scores or predictions technically credible?
+- **Conclusion quality:** does the evidence actually support the stated interpretation?
+
+It also matters whether uncertainty comes from the model, the input or the underlying biology. Agreement between methods is not automatically independent confirmation: methods may share structures, assumptions or training data. Scores on incompatible scales should not be averaged or treated as votes.
+
+## Quick start
+
+### Requirements
 
 - Python 3.12
-- 一个 OpenAI 兼容的模型接口（地址、密钥、模型名在应用里填）
-- 可选：AutoDock Vina（对接）、AutoGrid4（AD4 力场）、`models/DTA` 环境（亲和力打分）
+- An OpenAI-compatible model API. Enter the endpoint, API key and model name in the application.
+- Optional scientific dependencies:
+  - AutoDock Vina for docking
+  - AutoGrid4 for the AD4 scoring function
+  - The separate `models/DTA` environment for affinity scoring and training
 
-## 安装
+### Install the base environment
 
 ```bash
 python -m venv .venv
@@ -28,109 +104,139 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-主依赖只有五个：textual、httpx、python-dotenv、tomli-w、pypdf。另外三份按需安装：
+The base installation includes the core application dependencies. Install optional groups only when the corresponding workflow is needed:
 
-| 文件 | 装什么 | 不装的后果 |
-| --- | --- | --- |
-| `requirements-chem.txt` | meeko、rdkit、gemmi、numpy、scipy、plip | 准备受体与配体、位姿转换不可用，其余功能照常 |
-| `requirements-embed.txt` | fastembed、onnxruntime、tokenizers | 检索只跑两路词法，语义召回不可用 |
-| `requirements-pack.txt` | pyinstaller、pywinpty、pyte | 打不出 exe，也跑不了打包验证 |
+| File | Provides | Without it |
+|---|---|---|
+| `requirements-chem.txt` | meeko, RDKit, gemmi, NumPy, SciPy and PLIP | Receptor/ligand preparation and pose conversion are unavailable; other application functions can still run |
+| `requirements-embed.txt` | fastembed, onnxruntime and tokenizers | Retrieval uses lexical search only; semantic retrieval is unavailable |
+| `requirements-pack.txt` | PyInstaller, pywinpty and pyte | Windows executable packaging and packaging verification are unavailable |
 
-语义检索还要显式下载模型（约 250 MB，不会自动下）：
+For semantic retrieval, download the embedding model explicitly (approximately 250 MB), then index the local corpus:
 
 ```bash
 python -m vsagent.core.embed download
-python -m vsagent.core.embed index     # 给已有语料补向量
+python -m vsagent.core.embed index
 ```
 
-亲和力打分（`score_affinity` / `fit_affinity`）用单独一套环境，装法见 `models/DTA/README.md`；
-没装时应用照常启动，只有这两个工具返回一条安装指引。
+Affinity tools (`score_affinity` and `fit_affinity`) use a separate environment. Follow [models/DTA/README.md](models/DTA/README.md). Without that environment, the main application can still start; the affinity tools return an installation instruction.
 
-## 配置模型
+### Configure the model
 
-模型接口不读 `.env`。启动应用后先用 `/model` 填地址、密钥与模型名，写进
-`~/.vsagent/connection.toml`（权限 0600）。没有这份文件时应用照常启动，发消息前会提示先配置。
+Start VSAgent and enter:
 
-`/model <名字>` 只换模型，连接参数不动。模型名决定上下文窗口与价格，换模型要重开一轮。
+```text
+/model
+```
 
-## 运行
+Provide the API endpoint, key and model name. The connection is stored in `~/.vsagent/connection.toml` with restrictive file permissions. The application can start before this file exists, but a model connection is required before sending a task. Use `/model <name>` to change the model name without changing the endpoint or key.
+
+### Run VSAgent
 
 ```bash
-python -m vsagent          # 或 python __main__.py
+python -m vsagent
+# or
+python __main__.py
 ```
 
-进入工作空间后，输入框里写任务，`Enter` 发送；`/` 打开 32 个斜杠命令，`@` 选文件。
-左栏是会话与主题，右栏是产物、子 agent 与用量，三条界线可拖动调宽。
+The terminal workspace supports task input, slash commands, file selection and panels for sessions, artifacts, sub-agents and usage.
 
-网页端是同一份数据的只读视图，语料可以在那里投递与整理：
+The web interface is a read-only view of the same project data; it also supports submitting and organizing corpus material:
 
 ```bash
-python -m vsagent.core.web     # 默认端口 8860，VSA_WEB_PORT 可改
+python -m vsagent.core.web
 ```
 
-## 目录
+The default port is `8860`; set `VSA_WEB_PORT` to use another port.
 
-运行时会在项目根或启动目录下用到这几处：
+## Outputs and project data
 
-| 路径 | 内容 |
-| --- | --- |
-| `~/.vsagent/` | 会话状态、模型连接、登记表、trace、口袋网格缓存 |
-| `runs/` | 运行目录，一份筛选的全部产物与 `meta.json` |
-| `corpus/` | 本地文献与网页，检索的数据来源 |
-| `logs/` | 项目根的文件读取日志；会话 trace 在 `~/.vsagent/logs/` |
-| `.probe/` | 脚本与测试的临时产物，已 gitignore |
+| Location | Contents |
+|---|---|
+| `~/.vsagent/` | Session state, model connection, registry, traces and pocket-grid cache |
+| `runs/` | Run-specific outputs and `meta.json` |
+| `corpus/` | Local papers and web material used for retrieval |
+| `logs/` | Project-level file-read logs; session traces are under `~/.vsagent/logs/` |
+| `.probe/` | Temporary scripts and test artifacts; ignored by Git |
 
-## 测试
+## Testing and development
 
-测试是直接跑的脚本，没有 pytest：
+Tests are script-based; the project does not use pytest as its primary test runner.
 
 ```bash
-python tests/test_agent.py        # 内核判据，打印通过项数
-python tests/test_agent.py --list # 列出检查组
-python tests/test_agent.py --only loop   # 只跑名字含该子串的组，秒级
-python tests/test_smoke.py        # 界面加内核超集
+python tests/test_agent.py
+python tests/test_agent.py --list
+python tests/test_agent.py --only loop
+python tests/test_smoke.py
 ```
 
-几个独立判据，CI 跑前三条（`check_prefix.py` 与内核判据同一个 job，界面判据单独一个 job）：
+Additional checks:
 
 ```bash
-python tools/check_prefix.py      # 前缀预算、首步可见性、字节稳定
-python tools/check_web_api.py     # 网页 API 形状、并发、边写边读
-python tools/check_retrieval.py   # 检索三路与组级指标
-python tools/check_demo_data.py   # 口袋残基是否真的接触共晶配体
+python tools/check_prefix.py
+python tools/check_web_api.py
+python tools/check_retrieval.py
+python tools/check_demo_data.py
 ```
 
-`tests/test_smoke.py` 会重跑 `test_agent` 的全部检查，改内核之后跑它一个就够。
-
-## 打包
+For Windows executable packaging:
 
 ```bash
 pip install -r requirements-pack.txt
-pyinstaller --clean vsagent.spec   # 产出 dist/VSAgent.exe
-python tests/verify_exe.py         # ConPTY 截图验证，需要 Windows
+pyinstaller --clean vsagent.spec
+python tests/verify_exe.py
 ```
 
-## 文档
+The executable verification requires Windows. `tests/test_smoke.py` includes the agent checks, so it is the broad smoke test after core changes.
 
-文档按读法分工：
+## Documentation
 
-| 文件 | 内容 |
-| --- | --- |
-| `docs/design.md` | 系统现在是什么样：分层、内核、上下文、工具清单、语料、界面、网页、状态、多 Agent |
-| `docs/tools.md` | 72 个工具的用途、参数与限制；由 `tools/gen_tools_doc.py` 生成，不要手改 |
-| `docs/ten-agent-design.md` | 十个角色各负责什么、交什么、不许做什么 |
-| `docs/history.md` | 每个决定当时的约束、做法与依据 |
-| `docs/review.md` | 实测读数与失败模式 |
-| `docs/reference.md` | 判据来源、外部服务与本机路径、环境变量 |
-| `dist/rules/` | 四档规则：不变式（`global/`）、每个角色交什么（`agents/`）、每一步做到什么算完成（`stages/`）、方法与阈值（`references/`，按需读取） |
-| `docs/archive/` | 做完的计划与过程稿，不随代码更新 |
+| Document | Purpose |
+|---|---|
+| [docs/design.md](docs/design.md) | Current system design: layers, kernel, context, tools, corpus, interfaces, state and multi-agent architecture |
+| [docs/tools.md](docs/tools.md) | Generated tool reference, including arguments and limitations |
+| [docs/ten-agent-design.md](docs/ten-agent-design.md) | Responsibilities, deliverables and boundaries of the ten agent roles |
+| [docs/history.md](docs/history.md) | Design decisions, constraints and rationale |
+| [docs/review.md](docs/review.md) | Observed behaviour, measurements and failure modes |
+| [docs/reference.md](docs/reference.md) | Evaluation references, external services, local paths and environment variables |
+| [dist/AGENTS.md](dist/AGENTS.md) | Project rules and task-confirmation criteria for the agents |
+| [dist/rules/](dist/rules/) | Global invariants, role deliverables, stage criteria and method references |
+| [docs/archive/](docs/archive/) | Historical plans and process notes |
 
-`dist/AGENTS.md` 是给模型看的项目规则与判据，每个确认点末尾指向 `dist/rules/` 里的一节。
+## Scientific scope and limitations
 
-## 边界
+The following boundaries are important when interpreting results:
 
-- 对接分数只在本受体、本盒子、本力场、本参数内可比，不是结合自由能。
-- 亲和力模型只对训练时的口袋有效，换受体或换口袋要重训。
-- 无实验结构时可以用 AlphaFold 顶替，口袋位置的解读要降一档。
-- 化合物库来源只有用户文件与 ChEMBL 邻域，没有 ZINC / Enamine。
-- 评测目前只有实现正确性，任务级成功率与脚本化基线还没有建。
+- **Docking scores are protocol-dependent.** They are comparable only within a suitably matched receptor, search box, force field and parameter setup; they are not binding free energies.
+- **Affinity models are pocket-dependent.** A model trained for one target pocket should not be assumed to transfer to another receptor or pocket without retraining and evaluation.
+- **Predicted structures carry additional uncertainty.** AlphaFold structures may be used when experimental structures are unavailable, but pocket interpretation should be treated with lower confidence.
+- **Compound-library coverage is limited.** Current sources are user-provided files and ChEMBL neighbourhood retrieval; ZINC and Enamine are not currently integrated as built-in sources.
+- **Software tests are not discovery benchmarks.** Current evaluation establishes implementation correctness and checks selected workflow behaviours. A systematic task-level success-rate benchmark and scripted baseline comparison have not yet been established.
+- **Experimental validation remains external.** A computational hit or mechanistic explanation should be treated as a hypothesis until tested experimentally.
+
+For current measured behaviour and known failure modes, see [docs/review.md](docs/review.md).
+
+## Roadmap
+
+The research direction is to evaluate whether evidence-aware strategy selection and hypothesis-guided follow-up improve the efficiency of hit discovery. Important next evaluations include:
+
+- controlled task-level comparisons against fixed screening workflows and scripted baselines;
+- ablations of planning, evidence-quality assessment, cross-method comparison and hypothesis generation;
+- prospective experiments that test whether proposed hypotheses improve candidate selection;
+- evaluation across targets, structures and ligand-library conditions.
+
+These are research objectives, not completed performance claims.
+
+## Citation and license
+
+If you use VSAgent in research, cite the repository and the exact commit or release used. Add a formal paper citation when the associated manuscript and bibliographic information are public.
+
+Check the repository's current license file and terms before redistributing or incorporating the software. This README does not imply a particular license.
+
+---
+
+<div align="center">
+
+**VSAgent — Hypothesis. Evidence. Discovery.**
+
+</div>

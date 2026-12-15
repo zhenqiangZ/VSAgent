@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="720" viewBox="0 0 1200 720" role="img" aria-labelledby="title desc">
+<title id="title">VSAgent hypothesis-driven virtual screening workflow</title>
+<desc id="desc">Research question leads to strategy selection, seven computational stages, evidence and quality assessment, a testable hypothesis, and external experimental feedback.</desc>
+<defs>
+  <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6 Z" fill="#668394"/></marker>
+  <marker id="fb" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6 Z" fill="#B18A4D"/></marker>
+  <style>
+    .h{font:600 21px Inter,Arial,sans-serif}.s{font:15px Inter,Arial,sans-serif}.stage{font:600 16px Inter,Arial,sans-serif}.code{font:13px ui-monospace,monospace}
+    .line{fill:none;stroke:#668394;stroke-width:3;marker-end:url(#arr)}
+  </style>
+</defs>
+<rect width="1200" height="720" rx="24" fill="#F7F9FB"/>
+<rect x="395" y="24" width="410" height="72" rx="13" fill="#203D55"/>
+<text class="h" x="600" y="54" text-anchor="middle" fill="#FFFFFF">Research question</text>
+<text class="s" x="600" y="78" text-anchor="middle" fill="#D5E2EA">Target · Objective · Information · Constraints</text>
+<path class="line" d="M600 96 V126"/>
+<rect x="330" y="132" width="540" height="76" rx="13" fill="#E6EEF5" stroke="#829EB5" stroke-width="2"/>
+<text class="h" x="600" y="164" text-anchor="middle" fill="#29445E">Screening strategy hypothesis</text>
+<text class="s" x="600" y="188" text-anchor="middle" fill="#526D84">Which library, method and execution order should be tested?</text>
+<path d="M600 208 V239 M150 239 H1050" fill="none" stroke="#668394" stroke-width="3"/>
+<path class="line" d="M150 239 V270 M450 239 V270 M750 239 V270 M1050 239 V270"/>
+<g>
+  <rect x="45" y="276" width="210" height="76" rx="11" fill="#E3F0EB" stroke="#81AA9D" stroke-width="2"/>
+  <text class="stage" x="150" y="306" text-anchor="middle" fill="#315E53">Structure discovery</text><text class="code" x="150" y="331" text-anchor="middle" fill="#52786E">structure_discovery</text>
+  <rect x="345" y="276" width="210" height="76" rx="11" fill="#E3F0EB" stroke="#81AA9D" stroke-width="2"/>
+  <text class="stage" x="450" y="306" text-anchor="middle" fill="#315E53">Pocket analysis</text><text class="code" x="450" y="331" text-anchor="middle" fill="#52786E">pocket_analysis</text>
+  <rect x="645" y="276" width="210" height="76" rx="11" fill="#E3F0EB" stroke="#81AA9D" stroke-width="2"/>
+  <text class="stage" x="750" y="306" text-anchor="middle" fill="#315E53">Ligand analysis</text><text class="code" x="750" y="331" text-anchor="middle" fill="#52786E">ligand_analysis</text>
+  <rect x="945" y="276" width="210" height="76" rx="11" fill="#E3F0EB" stroke="#81AA9D" stroke-width="2"/>
+  <text class="stage" x="1050" y="306" text-anchor="middle" fill="#315E53">Screening &amp; evaluation</text><text class="code" x="1050" y="331" text-anchor="middle" fill="#52786E">screening · evaluation</text>
+</g>
+<path class="line" d="M600 352 V382"/>
+<rect x="250" y="388" width="700" height="78" rx="12" fill="#E9EDF3" stroke="#91A7B8" stroke-width="2"/>
+<text class="h" x="600" y="420" text-anchor="middle" fill="#29445E">Affinity training &amp; scoring (when configured)</text>
+<text class="code" x="600" y="446" text-anchor="middle" fill="#587187">affinity_training · affinity_scoring</text>
+<path class="line" d="M600 466 V494"/>
+<rect x="170" y="500" width="860" height="76" rx="12" fill="#F1EBDD" stroke="#B9A477" stroke-width="2"/>
+<text class="h" x="600" y="532" text-anchor="middle" fill="#725D39">Evidence and quality assessment</text>
+<text class="s" x="600" y="557" text-anchor="middle" fill="#8A744E">Input · Execution · Result · Conclusion  |  Provenance · Uncertainty · Comparability</text>
+<path class="line" d="M600 576 V604"/>
+<rect x="330" y="610" width="540" height="72" rx="12" fill="#203D55"/>
+<text class="h" x="600" y="640" text-anchor="middle" fill="#FFFFFF">Testable hypothesis &amp; next experiment</text>
+<text class="s" x="600" y="663" text-anchor="middle" fill="#D5E2EA">Human-reviewed · Externally validated · Iteratively refined</text>
+<path d="M870 646 H1130 V170 H875" fill="none" stroke="#B18A4D" stroke-width="3" stroke-dasharray="9 7" marker-end="url(#fb)"/>
+<text x="1156" y="410" transform="rotate(-90 1156 410)" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="16" font-weight="600" fill="#98743D">New evidence informs the next strategy</text>
+</svg>

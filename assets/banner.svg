@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="360" viewBox="0 0 1400 360" role="img" aria-labelledby="title desc">
+<title id="title">VSAgent — From Molecule Ranking to Scientific Discovery</title>
+<desc id="desc">A scientific molecular network motif with the VSAgent project title.</desc>
+<defs>
+  <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#102033"/><stop offset="1" stop-color="#1D3D52"/></linearGradient>
+  <radialGradient id="glow"><stop offset="0" stop-color="#4CA995" stop-opacity=".25"/><stop offset="1" stop-color="#4CA995" stop-opacity="0"/></radialGradient>
+</defs>
+<rect width="1400" height="360" rx="24" fill="url(#bg)"/>
+<circle cx="1110" cy="175" r="270" fill="url(#glow)"/>
+<g stroke="#86B8B0" stroke-opacity=".55" stroke-width="2" fill="none">
+<path d="M1010 90 L1100 52 L1190 100 L1260 70 L1320 130 L1240 205 L1150 250 L1060 205 L980 245 L930 165 Z"/>
+<path d="M1010 90 L1060 205 L1100 52 M1100 52 L1150 250 M1190 100 L1150 250 M1260 70 L1240 205 M1320 130 L1240 205 M930 165 L1060 205"/>
+</g>
+<g fill="#6CC2B1"><circle cx="1010" cy="90" r="9"/><circle cx="1100" cy="52" r="12"/><circle cx="1190" cy="100" r="8"/><circle cx="1260" cy="70" r="7"/><circle cx="1320" cy="130" r="9"/><circle cx="1240" cy="205" r="11"/><circle cx="1150" cy="250" r="8"/><circle cx="1060" cy="205" r="10"/><circle cx="980" cy="245" r="7"/><circle cx="930" cy="165" r="8"/></g>
+<g fill="#D5B477"><circle cx="1100" cy="52" r="4"/><circle cx="1240" cy="205" r="4"/><circle cx="1060" cy="205" r="4"/></g>
+<text x="92" y="145" fill="#FFFFFF" font-family="Inter,Arial,sans-serif" font-size="76" font-weight="750" letter-spacing="1">VSAgent</text>
+<text x="96" y="202" fill="#C0D5E1" font-family="Inter,Arial,sans-serif" font-size="25" font-weight="500">An Agentic Framework for Hypothesis-Orchestrated Virtual Screening</text>
+<text x="98" y="260" fill="#78C3B2" font-family="Inter,Arial,sans-serif" font-size="22" font-weight="600" letter-spacing="2">FROM MOLECULE RANKING TO SCIENTIFIC DISCOVERY</text>
+<path d="M98 290 H620" stroke="#6CC2B1" stroke-opacity=".6" stroke-width="2"/>
+</svg>

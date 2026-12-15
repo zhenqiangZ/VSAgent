@@ -360,6 +360,10 @@ ModalScreen {
     text-style: bold;
 }
 
+#side-panel .side-section.-interactive:hover {
+    color: $vsa-accent;
+}
+
 #side-panel .side-section {
     height: 1;
     margin-top: 1;

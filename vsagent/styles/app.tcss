@@ -60,7 +60,7 @@ ModalScreen {
 #home-recent .rail-title {
     width: 1fr;
     height: 1;
-    color: $vsa-text-4;
+    color: $vsa-text-2;
 }
 
 /* 入口按内容宽度排，剩下的列全给标题。不写这一条时它按默认 `1fr` 抢满整行，
@@ -117,6 +117,8 @@ ModalScreen {
 
 .rail-row.-current {
     background: $vsa-layer;
+    color: $vsa-text-1;
+    text-style: bold;
 }
 
 /* 最近任务的两行卡片：标题与状态词一行，附加信息一行。 */
@@ -132,6 +134,7 @@ ModalScreen {
 
 .topic-row:hover {
     background: $vsa-layer;
+    color: $vsa-text-1;
 }
 
 /* 字标：与输入框同宽、逐行居中。`home.py` 把每行补齐到同一宽度再拼，
@@ -349,7 +352,7 @@ ModalScreen {
 
 #side-panel .side-title {
     height: 1;
-    color: $vsa-text-1;
+    color: $vsa-accent;
     text-style: bold;
 }
 

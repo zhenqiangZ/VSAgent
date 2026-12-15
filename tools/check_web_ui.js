@@ -1432,6 +1432,19 @@ async function checkDockingOrder(page) {
     `接触表是「${contactText}」`
   );
 
+  await page.click("#detail-back");
+  await page.locator("#select-top3").click();
+  await page.waitForTimeout(250);
+  const representationCount = await page.evaluate(() => window.__snapshot().representationTotal);
+  await page.locator("#select-top3").click();
+  await page.waitForTimeout(250);
+  const repeatedRepresentationCount = await page.evaluate(() => window.__snapshot().representationTotal);
+  check(
+    `${runId}：重复选择同一组配体不重复创建表示`,
+    representationCount === repeatedRepresentationCount,
+    `首次 ${representationCount}，重复 ${repeatedRepresentationCount}`
+  );
+
   // 没有 `provenance.poses` 的运行仍按「高分在前」。默认方向写反的话，
   // 所有旧运行的第一行都会变成最差的那个分子。
   const demoMeta = await getJson(`/runs/demo/meta.json`);
@@ -1620,12 +1633,31 @@ async function checkLiveCard(page, sessionId) {
   fs.unlinkSync(target);
 }
 
+async function checkResearchPage(page) {
+  await openView(page, "#/research");
+  await page.waitForSelector("#research-workspace", { timeout: 30000 });
+  await page.waitForSelector(".research-session-row", { timeout: 30000 });
+  await page.waitForSelector("#research-summary .research-metric", { timeout: 30000 });
+  const sessions = await page.locator(".research-session-row").count();
+  check("科研对象工作台列出可选根会话", sessions > 0, `${sessions} 个会话`);
+  check("科研对象工作台显示对象类别统计",
+    (await page.locator("#research-summary .research-metric").count()) === 7,
+    "总数、靶点、结构、口袋、配体、证据与假设对象计数");
+  check("科研对象列表容器已挂载",
+    await page.locator("#research-object-list").count() === 1,
+    "对象清单可供筛选与查看");
+}
+
+
 async function checkHomePage(page, listing) {
   // 地址不带哈希：默认页就是工作空间。这一条同时盯着「默认页改回 history」
   // 这种回退——导航高亮与表格都得在这一页上。
   await openView(page, "");
   await page.waitForSelector(".home", { timeout: 30000 });
 
+  check("研究进展摘要展示四项指标",
+    (await page.locator("#home-progress .home-metric").count()) === 4,
+    "完成、待办、阻塞、待检验假设");
   const active = await page.locator(".nav-link.is-active").innerText();
   check("默认页是工作空间", active.includes("工作空间"), `高亮的是「${active}」`);
 
@@ -1684,6 +1716,7 @@ async function checkScrollKeeper(page, sessionId) {
   // 等默认展开的那一段正文到位再量：占位行与正文的高度差会把位置读偏。
   await page.waitForSelector("#conversation .topic-card.is-open .run-block", { timeout: 60000 });
 
+  const preservedCard = await page.locator("#conversation .topic-card[data-event]").first().elementHandle();
   const before = await page.evaluate(() => {
     const box = document.querySelector("#conversation");
     box.scrollTop = Math.floor((box.scrollHeight - box.clientHeight) / 2);
@@ -1697,6 +1730,9 @@ async function checkScrollKeeper(page, sessionId) {
     () => document.querySelector("#conversation").scrollTop
   );
   check("刷新之后阅读位置不变", Math.abs(after - before) <= 4, `${before} → ${after}`);
+  check("未变化的封存主题继续使用原节点",
+    Boolean(preservedCard && await preservedCard.evaluate((node) => node.isConnected)),
+    "刷新前的主题节点仍在页面中");
 
   await page.evaluate(() => {
     const box = document.querySelector("#conversation");
@@ -2382,6 +2418,7 @@ async function main() {
     page.on("pageerror", (error) => consoleErrors.push(String(error)));
 
     await checkHomePage(page, listing);
+    await checkResearchPage(page);
     await checkComposer(page, biggest.id, consoleErrors);
     await checkHistoryPage(page, listing, biggest.id);
     await checkLiveCard(page, biggest.id);

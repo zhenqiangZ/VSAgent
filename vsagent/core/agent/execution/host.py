@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Awaitable, Callable, Iterable
 
 from vsagent.core.file_refs import resolve_file_refs
 from vsagent.core.models import Message, Part, PartType, Session
@@ -42,6 +42,9 @@ MAX_DEPTH = 1
 LIVE_THROTTLE = 0.5
 """实时快照两次写之间的最短间隔，单位秒。"""
 
+STATE_AUTOSAVE_INTERVAL = 5.0
+"""运行中会话的完整状态自动保存间隔；实时 UI 快照仍按 LIVE_THROTTLE 更新。"""
+
 
 class AgentHost:
     """会话 → 循环层、后台任务、登记表的唯一持有者。
@@ -58,12 +61,17 @@ class AgentHost:
         bus: Any,
         workspace_root: Any,
         save_state: Callable[[], None] | None = None,
+        save_state_async: Callable[[set[str] | None], Awaitable[Any]] | None = None,
     ) -> None:
         self.manager = manager
         self.factory = factory
         self.bus = bus
         self.workspace_root = workspace_root
         self.save_state = save_state
+        self.save_state_async = save_state_async
+        self._autosave_at: dict[str, float] = {}
+        self._autosave_session_ids: set[str] = set()
+        self._autosave_task: asyncio.Task[None] | None = None
         self._loops: dict[str, AgentLoop] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         # 按根会话共享：子 agent 的 handle 与父会话是同一份。
@@ -206,15 +214,16 @@ class AgentHost:
         campaign_id: str = "",
         constraints: Iterable[str] | None = None,
         goal: str = "",
+        task_dependencies: Iterable[str] | None = None,
     ) -> Session:
         """从父会话 fork 一个子 agent，可选立刻开跑。
 
         `prompt=False` 连任务书都不写（工具层校验失败之类的场景用）；
         `run=False` 写任务书但不立刻跑，留给用户在子 agent 界面里手动开始。
 
-        `agent_role` / `task_id` / `campaign_id` 只有结构化派发（`dispatcher.py`）
-        才给：它们写在**创建时**而不是创建之后补，因为 `run=True` 时子会话可能
-        在下一轮事件循环就开始跑，补写会与第一轮抢同一个会话。
+        `agent_role` / `task_id` / `campaign_id` / `task_dependencies` 只有结构化派发
+        （`dispatcher.py`）才给：它们写在**创建时**而不是创建之后补，因为 `run=True`
+        时子会话可能在下一轮事件循环就开始跑，补写会与第一轮抢同一个会话。
 
         `constraints` 与 `goal` 同样由结构化派发给出：约束写这个角色自己那几条，
         目标写这次任务要做什么。`constraints` 留 `None` 时沿用旧行为，复制父会话
@@ -245,6 +254,7 @@ class AgentHost:
         child.effort = parent.effort
         child.agent_role = agent_role
         child.task_id = task_id
+        child.task_dependencies = list(task_dependencies or ())
         child.campaign_id = campaign_id
 
         loop = self.loop_for(parent.id)
@@ -443,6 +453,40 @@ class AgentHost:
         self._start(session, self.loop_for(session.id).resume_pending(session))
         return True
 
+    async def _persist_state(self, session_ids: set[str] | None = None) -> None:
+        if self.save_state_async is not None:
+            await self.save_state_async(session_ids)
+        elif self.save_state is not None:
+            self.save_state()
+
+    def _request_autosave(self, session_id: str, *, force: bool = False) -> None:
+        if self.save_state_async is None:
+            return
+        now = time.monotonic()
+        if not force and now - self._autosave_at.get(session_id, 0.0) < STATE_AUTOSAVE_INTERVAL:
+            return
+        self._autosave_at[session_id] = now
+        self._autosave_session_ids.add(session_id)
+        if self._autosave_task is None or self._autosave_task.done():
+            self._autosave_task = asyncio.create_task(self._drain_autosaves())
+
+    async def _drain_autosaves(self) -> None:
+        while self._autosave_session_ids:
+            batch = set(self._autosave_session_ids)
+            self._autosave_session_ids.difference_update(batch)
+            try:
+                await self.save_state_async(batch)  # type: ignore[misc]
+            except asyncio.CancelledError:
+                self._autosave_session_ids.update(batch)
+                raise
+            except Exception as error:
+                self._autosave_session_ids.update(batch)
+                self.bus.publish(
+                    "state.save_error",
+                    {"error": f"{type(error).__name__}: {error}", "session_ids": sorted(batch)},
+                )
+                return
+
     def _start(self, session: Session, coroutine: Any) -> None:
         """起一条后台任务，并把它记在会话名下。"""
         self._set_status(session, "running")
@@ -456,6 +500,9 @@ class AgentHost:
             ]
         task = asyncio.create_task(self._run(session, coroutine))
         self._tasks[session.id] = task
+        # Persist the prompt and running marker immediately; token updates are coalesced
+        # into periodic partial snapshots instead of synchronous disk writes.
+        self._request_autosave(session.id, force=True)
 
     def _on_live_update(self, data: dict[str, Any]) -> None:
         """把当前主题的进展写一份快照，页面按两秒一次来取。
@@ -474,6 +521,7 @@ class AgentHost:
             return
         self._live_at[session_id] = now
         live.write(self.manager.state_path, session, running=True)
+        self._request_autosave(session_id)
 
     async def _run(self, session: Session, coroutine: Any) -> None:
         """跑完一轮之后落状态。异常也要落，否则右栏会一直显示运行中。"""
@@ -510,14 +558,16 @@ class AgentHost:
         finally:
             self._tasks.pop(session.id, None)
             self._set_status(session, status, note)
-            if self.save_state is not None:
-                self.save_state()
-            # 状态文件写完才标「不跑了」：页面看到这一句就去重取主题清单，
-            # 反过来的话它会拉到还不含刚封存那一段的旧状态。
-            live.write(self.manager.state_path, session, running=False)
-            self._live_at.pop(session.id, None)
-            for unsubscribe in self._live_subs.pop(session.id, []):
-                unsubscribe()
+            try:
+                await self._persist_state()
+            finally:
+                # 即使磁盘不可写，也必须结束实时状态并退订事件，不能让 UI 永久显示运行中。
+                try:
+                    live.write(self.manager.state_path, session, running=False)
+                finally:
+                    self._live_at.pop(session.id, None)
+                    for unsubscribe in self._live_subs.pop(session.id, []):
+                        unsubscribe()
 
     # ------------------------------------------------------------------
     # 中断与查询
@@ -700,8 +750,7 @@ class AgentHost:
                     "pending": list(getattr(campaign, "pending", ()) or ()),
                 },
             )
-            if self.save_state is not None:
-                self.save_state()
+            await self._persist_state()
             outcome = (campaign, "", False)
         finally:
             # 只删自己那一条：收尾晚到的旧任务不能把后来那场的条目一起删掉。
@@ -741,7 +790,9 @@ class AgentHost:
         return stopped
 
     def shutdown(self) -> None:
-        """退出时取消全部后台任务。"""
+        """退出时取消全部后台任务与未完成的节流保存。"""
+        if self._autosave_task is not None and not self._autosave_task.done():
+            self._autosave_task.cancel()
         for session_id, task in list(self._campaigns.items()):
             if not task.done():
                 task.cancel()

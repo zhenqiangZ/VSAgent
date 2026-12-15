@@ -213,6 +213,7 @@ class VSAgentApp(App[None]):
             self.event_bus,
             self.root,
             save_state=self.save_state,
+            save_state_async=self.save_state_async,
         )
         # 结构化派发：按 AgentTask 建子会话、按任务号判重、按角色收报告。
         # 这是模型唯一的派发入口——它按能力计划派，不再有自由文本那条路。
@@ -568,9 +569,14 @@ class VSAgentApp(App[None]):
         端口要等进程真正退出才释放。不显式停的话，下一次启动会归到
         「上次没退干净」那条路上（靠端口避让兜着，但那是兜底不是常态）。
         """
-        self.web_service.stop()
-        self.host.shutdown()
-        self.trace.stop()
+        # Final synchronous flush: shutdown may cancel the autosave task while a model
+        # turn is active. Atomic replacement ensures readers see either complete version.
+        try:
+            self.save_state()
+        finally:
+            self.web_service.stop()
+            self.host.shutdown()
+            self.trace.stop()
 
     @property
     def current_model_label(self) -> str:
@@ -622,10 +628,16 @@ class VSAgentApp(App[None]):
         return True
 
     def save_state(self) -> None:
-        """把会话与显示设定写入磁盘。"""
+        """把会话与显示设定同步写入磁盘（显式用户操作需要立即可见）。"""
         self.session_manager.last_model_id = self.agent.config.model
         self.session_manager.theme = self.theme
         self.session_manager.save_to_toml()
+
+    async def save_state_async(self, session_ids: set[str] | None = None) -> None:
+        """把已复制的会话快照交给后台线程序列化与原子写盘。"""
+        self.session_manager.last_model_id = self.agent.config.model
+        self.session_manager.theme = self.theme
+        await self.session_manager.save_to_toml_async(session_ids)
 
     def _submit_task(self, text: str, session_id: str = "") -> dict[str, object]:
         """网页端提交任务：把全部动作交回事件循环线程。

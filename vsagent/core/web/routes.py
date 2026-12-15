@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, unquote, urlsplit, urlparse
 
 from .. import corpus, knowledge_refs, live
 from vsagent.core.agent.execution.report import build as build_report
+from vsagent.core.agent.research.research_workspace import workspace_for
 from vsagent.core.agent.execution.report import read_trace
 from vsagent.core.agent.search_reasoning.answer_state import latest_answer
 from vsagent.core.agent.state.trace import log_directory_for
@@ -131,6 +132,12 @@ LEDGER_DIRECTORY = "ledgers"
 
 LIVE_SESSION = re.compile(r"^[A-Za-z0-9_-]+$")
 """实时快照的文件名用会话编号拼，先按字符集挡一道路径穿越。"""
+
+LIVE_STREAM_PATTERN = re.compile(r"^/api/sessions/([A-Za-z0-9_-]+)/live/stream$")
+SSE_POLL_INTERVAL = 0.5
+SSE_HEARTBEAT_INTERVAL = 15.0
+SSE_MAX_DURATION = 55.0
+MAX_LIVE_STREAMS = 12
 
 
 class HttpError(Exception):
@@ -357,6 +364,23 @@ def session_summary(
         "statusNote": session.status_note,
         "seedStart": session.seed_start,
         "seedEnd": session.seed_end,
+        "agentRole": session.agent_role,
+        "taskId": session.task_id,
+        "taskDependencies": list(session.task_dependencies),
+        "campaignId": session.campaign_id,
+        "campaignState": session.campaign_state,
+        "taskProgress": task_progress_json(session.task_state),
+    }
+
+
+def task_progress_json(task_state) -> dict:
+    """首页任务摘要：只传计数与目标，不把完整假设正文塞进列表接口。"""
+    return {
+        "goal": task_state.goal,
+        "done": len(task_state.done),
+        "todo": len(task_state.todo),
+        "blockers": len(task_state.blockers),
+        "openHypotheses": sum(item.is_open() for item in task_state.hypotheses),
     }
 
 
@@ -1465,6 +1489,19 @@ def _session_segment(request: "WebHandler", session) -> dict:
     }
 
 
+def _session_research_workspace(request: "WebHandler", session) -> dict:
+    """读取根会话共享的科研对象表；对象只保存引用，不读取坐标等大文件。"""
+    workspace = workspace_for(session)
+    objects = [item.to_dict() for item in workspace.find()]
+    return {
+        "sessionId": session.id,
+        "familyId": session.family_id,
+        "counts": workspace.counts(),
+        "total": len(objects),
+        "objects": objects,
+    }
+
+
 def _session_artifacts(request: "WebHandler", session) -> dict:
     """会话产物：登记表里的条目，加这个会话产出的运行目录。"""
     payload = ledger_payload(request.server.ledgers_root, session.id)
@@ -1518,12 +1555,7 @@ def serve_artifact(request: "WebHandler", matched) -> None:
 
 
 def _session_live(request: "WebHandler", session_id: str) -> dict:
-    """当前主题的实时快照。**不读状态文件**。
-
-    页面两秒拉一次，而 `state.toml` 有几 MB，解析一遍的时间比这一条要回答的问题
-    还长。快照文件由装配根在每一步写、轮末标成不跑；没有这个文件就说明这一轮
-    没在跑（独立服务、刚启动、或者上一次没跑过）。
-    """
+    """当前主题的实时快照。**不读状态文件**。"""
     if not LIVE_SESSION.match(session_id):
         raise HttpError(404, f"会话编号不合法：{session_id}")
     data = live.read(request.server.state_path, session_id)
@@ -1535,6 +1567,63 @@ def _session_live(request: "WebHandler", session_id: str) -> dict:
             "stale": False,
         }
     return {**data, "present": True}
+
+
+def serve_live_stream(request: "WebHandler", matched: re.Match[str]) -> None:
+    """SSE 实时流：只轮询小型 live 快照文件，状态变化时才向浏览器推送。"""
+    session_id = matched.group(1)
+    if not LIVE_SESSION.fullmatch(session_id):
+        raise HttpError(404, f"会话编号不合法：{session_id}")
+    slots = request.server.live_stream_slots
+    if not slots.acquire(blocking=False):
+        request.send_json({"error": "实时连接已满，请使用轮询回退"}, 503)
+        return
+    try:
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        request.send_header("Cache-Control", "no-cache, no-transform")
+        request.send_header("Connection", "keep-alive")
+        request.send_header("X-Accel-Buffering", "no")
+        request.end_headers()
+        request.wfile.write(b"retry: 2000\n\n")
+        request.wfile.flush()
+
+        deadline = time.monotonic() + SSE_MAX_DURATION
+        heartbeat_at = time.monotonic()
+        previous = None
+        while time.monotonic() < deadline:
+            data = live.read(request.server.state_path, session_id)
+            payload = (
+                {**data, "present": True}
+                if data is not None
+                else {
+                    "sessionId": session_id,
+                    "present": False,
+                    "running": False,
+                    "stale": False,
+                }
+            )
+            signature = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            if signature != previous:
+                event_id = int(float(payload.get("updatedAt") or 0) * 1000)
+                body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                request.wfile.write(
+                    f"id: {event_id}\nevent: live\ndata: {body}\n\n".encode("utf-8")
+                )
+                request.wfile.flush()
+                previous = signature
+            now = time.monotonic()
+            if now - heartbeat_at >= SSE_HEARTBEAT_INTERVAL:
+                request.wfile.write(b": keep-alive\n\n")
+                request.wfile.flush()
+                heartbeat_at = now
+            time.sleep(SSE_POLL_INTERVAL)
+    except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+        # 浏览器切页或断网时只结束这一条流，不影响服务线程池。
+        return
+    finally:
+        request.close_connection = True
+        slots.release()
 
 
 ANALYSIS_TEXT_LIMIT = 600
@@ -1615,6 +1704,8 @@ def _session_detail(request: "WebHandler", rest: str) -> dict:
             return _session_segment(request, session)
         if action == "artifacts":
             return _session_artifacts(request, session)
+        if action == "research-workspace":
+            return _session_research_workspace(request, session)
         if action == "analysis":
             return _session_analysis(request, session, manager)
         if action == "answer":
@@ -2235,6 +2326,7 @@ SPEC = RouteSpec(
         JsonRoute("/api/tasks", _create_task, method="POST", writes=True),
     ),
     raw_routes=(
+        RawRoute(LIVE_STREAM_PATTERN, serve_live_stream),
         RawRoute(ARTIFACT_PATTERN, serve_artifact),
     ),
 )
@@ -2275,6 +2367,7 @@ class WebServer(ThreadingHTTPServer):
         self.runs_dir = runs_dir
         self.web_root = web_root
         self.spec = spec
+        self.live_stream_slots = threading.BoundedSemaphore(MAX_LIVE_STREAMS)
         self.corpus_root = Path(corpus_root) if corpus_root is not None else corpus.corpus_root()
         # 记忆挂在项目根下（`.vsmemory/`），与语料根不是同一个位置：`--corpus`
         # 指向别处时，记忆仍然属于这个项目。判据把两者一起指到临时目录。
@@ -2325,6 +2418,7 @@ class WebHandler(BaseHTTPRequestHandler):
     """只读接口、语料投递与管理、静态文件。"""
 
     server_version = "vsagent-web"
+    protocol_version = "HTTP/1.1"
     server: WebServer
 
     def do_GET(self) -> None:

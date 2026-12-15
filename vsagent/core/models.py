@@ -1373,6 +1373,8 @@ class Session:
     # 等待用户批准的调用。`hold` 之后这一轮以 awaiting_approval 收尾，
     # 调用参数与位置留在这里，重启后仍能恢复。
     pending_approval: dict[str, Any] = field(default_factory=dict)
+    # 结构化派发任务的直接前置任务 ID；放在末尾以保持旧版 Session 位置参数兼容。
+    task_dependencies: list[str] = field(default_factory=list)
 
     @property
     def family_id(self) -> str:
@@ -1518,6 +1520,7 @@ class Session:
             "origin": self.origin,
             "agent_role": self.agent_role,
             "task_id": self.task_id,
+            "task_dependencies": list(self.task_dependencies),
             "campaign_id": self.campaign_id,
             "campaign_state": self.campaign_state,
             "campaign_task_id": self.campaign_task_id,
@@ -1568,6 +1571,9 @@ class Session:
             origin=str(data.get("origin") or "user"),
             agent_role=str(data.get("agent_role") or ""),
             task_id=str(data.get("task_id") or ""),
+            task_dependencies=[
+                str(item) for item in (data.get("task_dependencies") or []) if str(item)
+            ],
             campaign_id=str(data.get("campaign_id") or ""),
             campaign_state=str(data.get("campaign_state") or ""),
             campaign_task_id=str(data.get("campaign_task_id") or ""),

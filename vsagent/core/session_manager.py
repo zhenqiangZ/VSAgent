@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
+import threading
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -118,6 +120,11 @@ class SessionManager:
         # 改动过的那几份，不再把全部历史重写一遍。
         self._written: dict[str, str] = {}
         self._written_base: Path | None = None
+        # Session objects stay on the event loop. These locks order worker writes against
+        # synchronous user-initiated saves and serialize async snapshots from this loop.
+        self._save_lock = threading.Lock()
+        self._async_save_lock = asyncio.Lock()
+        self._save_revision = 0
 
     @property
     def current(self) -> Session:
@@ -259,45 +266,120 @@ class SessionManager:
     def _session_path(self, base: Path, session_id: str) -> Path:
         return base / SESSIONS_DIRECTORY / f"{session_id}.toml"
 
-    def save_to_toml(self, path: str | Path | None = None) -> Path:
-        """把状态写入磁盘，返回索引文件路径。
-
-        索引里只有全局设置与会话编号，每份正文写到 `sessions/<编号>.toml`。
-        只重写内容变过的那几份：原先每次把全部会话序列化一遍，历史越长
-        保存越慢，而这一步是在界面线程里同步做的。
-
-        两份都用原子换名写：读的人要么拿到旧的、要么拿到新的，看不到写
-        了一半的内容。
-        """
+    def _save_snapshot(
+        self,
+        path: str | Path | None = None,
+        session_ids: set[str] | None = None,
+    ) -> tuple[Path, Path, dict[str, Any], list[dict[str, Any]], list[tuple[str, dict[str, Any]]], dict[str, str], int]:
+        """Capture plain dictionaries on the owner thread before handing work to a thread."""
         target = Path(path) if path else self.state_path
         base = target.parent
         if self._written_base != base:
-            # 换了一个目录写：之前记的「已写过」对这里不成立。
             self._written.clear()
             self._written_base = base
-        folder = base / SESSIONS_DIRECTORY
+        requested = None if session_ids is None else set(session_ids)
         entries: list[dict[str, Any]] = []
+        bodies: list[tuple[str, dict[str, Any]]] = []
         for session in self.list_sessions():
-            body = session.to_dict()
             if not SESSION_FILE_ID.match(session.id):
-                # 手工改过的编号不能拼文件名：整份放回索引，照旧读得回来。
-                entries.append(body)
+                entries.append(session.to_dict())
                 continue
-            digest = _digest(body)
-            if self._written.get(session.id) != digest:
-                folder.mkdir(parents=True, exist_ok=True)
-                atomic.write_text(
-                    folder / f"{session.id}.toml",
-                    tomli_w.dumps(body),
-                    newline="",
-                    mode=0o600,
-                )
-                self._written[session.id] = digest
             entries.append({"id": session.id})
-        payload = {**self._globals(), "sessions": entries}
-        # 0600：工具输出里可能带密钥、令牌与绝对路径，这份文件只有本用户该读。
+            if (
+                requested is None
+                or session.id in requested
+                or session.id not in self._written
+            ):
+                bodies.append((session.id, session.to_dict()))
+        self._save_revision += 1
+        return (
+            target,
+            base,
+            self._globals(),
+            entries,
+            bodies,
+            dict(self._written),
+            self._save_revision,
+        )
+
+    @staticmethod
+    def _write_snapshot(
+        snapshot: tuple[Path, Path, dict[str, Any], list[dict[str, Any]], list[tuple[str, dict[str, Any]]], dict[str, str], int],
+    ) -> dict[str, str]:
+        """Serialize and atomically write an immutable snapshot; safe to run in a worker."""
+        target, base, globals_state, entries, bodies, written, _revision = snapshot
+        folder = base / SESSIONS_DIRECTORY
+        for session_id, body in bodies:
+            digest = _digest(body)
+            if written.get(session_id) == digest:
+                continue
+            folder.mkdir(parents=True, exist_ok=True)
+            atomic.write_text(
+                folder / f"{session_id}.toml",
+                tomli_w.dumps(body),
+                newline="",
+                mode=0o600,
+            )
+            written[session_id] = digest
+        payload = {**globals_state, "sessions": entries}
         atomic.write_text(target, tomli_w.dumps(payload), newline="", mode=0o600)
-        return target
+        return written
+
+    def _write_snapshot_and_release(self, snapshot: tuple) -> dict[str, str]:
+        """Worker entry point: release the cross-thread write lock even on failure."""
+        try:
+            return self._write_snapshot(snapshot)
+        finally:
+            self._save_lock.release()
+
+    def _apply_save_result(self, snapshot: tuple, written: dict[str, str]) -> None:
+        # A synchronous save may have run after the worker released the file lock but
+        # before this coroutine resumed. Never let that older completion overwrite its cache.
+        if snapshot[-1] == self._save_revision:
+            self._written = written
+            self._written_base = snapshot[1]
+
+    def save_to_toml(self, path: str | Path | None = None) -> Path:
+        """Synchronously save a complete state snapshot (for explicit user actions)."""
+        with self._save_lock:
+            snapshot = self._save_snapshot(path)
+            written = self._write_snapshot(snapshot)
+            self._apply_save_result(snapshot, written)
+        return snapshot[0]
+
+    async def save_to_toml_async(
+        self,
+        session_ids: set[str] | None = None,
+        path: str | Path | None = None,
+    ) -> Path:
+        """Persist a detached snapshot off the event loop.
+
+        Partial saves are for periodic autosave: refresh the index, but serialize only
+        named dirty sessions (plus any session lacking a saved digest). Explicit saves
+        and turn completion continue to save the full session set.
+        """
+        async with self._async_save_lock:
+            self._save_lock.acquire()
+            try:
+                snapshot = self._save_snapshot(path, session_ids)
+                worker = asyncio.create_task(
+                    asyncio.to_thread(self._write_snapshot_and_release, snapshot)
+                )
+            except BaseException:
+                self._save_lock.release()
+                raise
+            try:
+                written = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A worker thread cannot be cancelled. Wait for atomic writes and lock
+                # release before propagating cancellation to prevent a stale-write race.
+                try:
+                    await worker
+                except Exception:
+                    pass
+                raise
+            self._apply_save_result(snapshot, written)
+            return snapshot[0]
 
     def load_from_toml(self, path: str | Path | None = None) -> bool:
         """从 TOML 文件载入状态，文件不存在时返回 False。"""
@@ -334,7 +416,6 @@ class SessionManager:
         # 会话从此在界面上消失。
         try:
             info = path.stat()
-            text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             # 正文没了：跳过这一条，不编一个空会话出来。
             return None
@@ -344,6 +425,10 @@ class SessionManager:
             session = Session.from_dict(cached[1])
             self._written[session_id] = cached[2]
             return session
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
         data = tomllib.loads(text)
         session = Session.from_dict(data)
         digest = _digest(data)

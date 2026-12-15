@@ -100,6 +100,10 @@ LOAD_MORE_MARGIN = 3
 # 于是有上限，翻阅多长的历史都一样流畅。
 MAX_MOUNTED = 90
 
+# Message count alone misses histories where one assistant turn contains many tool calls or
+# very large Markdown parts. Keep a second, weighted component budget for the mounted window.
+MAX_MOUNTED_UNITS = 1800
+
 
 class CoalescedText:
     """流式文本的合并窗口。
@@ -159,14 +163,50 @@ class TextPartView(CoalescedText, Markdown):
         super().__init__(part.text, classes="part part-text")
         self.part_id = part.id
         self._start_window(part.text)
+        self._render_target = part.text
+        self._render_scheduled = False
+        self._final_render = False
+        self._incremental = False
 
     def sync(self, part: Part) -> None:
-        """收到新文本，等这个窗口结束再重解析。"""
+        """合并连续文本更新，保持已完成的 Markdown 组件。"""
         self.queue_text(part.text)
 
     def write_text(self, text: str) -> None:
-        """把文本写进 Markdown。"""
-        self.update(text)
+        self._render_target = text
+        if not self._render_scheduled:
+            self._render_scheduled = True
+            self.call_later(self._render_pending)
+
+    async def _render_pending(self) -> None:
+        # append 与 update 都会改变解析位置，必须等待上一次完成。
+        try:
+            while self.is_attached:
+                target = self._render_target
+                final = self._final_render
+                self._final_render = False
+                source = self.source
+                if final and self._incremental:
+                    # 引用定义等 Markdown 语义可能影响前文，结束时完整解析一次。
+                    await self.update(target)
+                    self._incremental = False
+                elif target != source:
+                    if not final and target.startswith(source):
+                        await self.append(target[len(source):])
+                        self._incremental = True
+                    else:
+                        await self.update(target)
+                        self._incremental = False
+                if target == self._render_target and not self._final_render:
+                    break
+        finally:
+            self._render_scheduled = False
+
+    def finish_text(self) -> None:
+        self.flush_text()
+        if self._incremental or self._render_scheduled:
+            self._final_render = True
+            self.write_text(self._latest_text)
 
 
 class FoldBlock(CoalescedText, Container):
@@ -215,11 +255,24 @@ class FoldBlock(CoalescedText, Container):
             return
         self._expanded = not self._expanded
         self.query_one(".fold-header", Static).update(self._header_text())
+        if self._expanded:
+            self.flush_text()
         self._body.set_class(not self._expanded, "-hidden")
 
     def set_body(self, text: str) -> None:
-        """收到新正文，等这个窗口结束再重排。"""
-        self.queue_text(text)
+        """折叠状态只保存最新正文，展开之后才需要排版。"""
+        if self._expanded:
+            self.queue_text(text)
+        else:
+            self._latest_text = text
+
+    def flush_text(self) -> None:
+        if not self._expanded:
+            if self._refresh_timer is not None:
+                self._refresh_timer.stop()
+                self._refresh_timer = None
+            return
+        super().flush_text()
 
     def write_text(self, text: str) -> None:
         """把正文真的画进折叠块。"""
@@ -844,6 +897,9 @@ class MessagesPane(ScrollableContainer):
         self._artifact_rows: dict[str, ArtifactRow] = {}
         self._step_rows: dict[tuple[int, int], StepRow] = {}
         self._step_spans: list[tuple[tuple[int, int], tuple[int, int], Step]] = []
+        self._step_index: dict[tuple[int, int], Step] = {}
+        self._scroll_scheduled = False
+        self._live_timer: Timer | None = None
         self._open: dict[str, bool] = {}
         self._manual_open: set[str] = set()
         self._step_open: dict[tuple[int, int], bool] = {}
@@ -865,6 +921,9 @@ class MessagesPane(ScrollableContainer):
         协程可能正好从 `await` 里醒过来发一次事件，处理函数按类型去找消息区就会抛
         `NoMatches`，被记成 worker 失败。实测在生成中途退出，四十轮里能碰上两次。
         """
+        if self._live_timer is not None:
+            self._live_timer.stop()
+            self._live_timer = None
         if self._on_removed is not None:
             self._on_removed()
 
@@ -917,6 +976,7 @@ class MessagesPane(ScrollableContainer):
             self._topics = []
             self._topic_by_key = {}
             self._step_spans = []
+            self._step_index.clear()
             return
         self._topics = topic_views(self._session, running=self._running)
         self._topic_by_key = {topic.key: topic for topic in self._topics}
@@ -930,6 +990,7 @@ class MessagesPane(ScrollableContainer):
             for step in (*topic.steps, topic.live_step)
             if step is not None
         ]
+        self._step_index = {start: step for start, _end, step in self._step_spans}
         if reset:
             self._open.clear()
             self._manual_open.clear()
@@ -960,8 +1021,15 @@ class MessagesPane(ScrollableContainer):
         self._sync_step_rows()
 
     def refresh_live(self) -> None:
-        """步被记下来时调用：主题头跟着变，新的一步补一行。"""
+        """步被记下来时立即同步；状态更新可共用一次界面刷新。"""
+        if self._live_timer is not None:
+            self._live_timer.stop()
+            self._live_timer = None
         self.refresh_topics()
+
+    def queue_live_refresh(self) -> None:
+        if self._live_timer is None:
+            self._live_timer = self.set_timer(TEXT_REFRESH_SECONDS, self.refresh_live)
 
     def set_running(self, running: bool) -> None:
         """宿主在不在跑这个会话。
@@ -991,10 +1059,7 @@ class MessagesPane(ScrollableContainer):
         return None
 
     def _step_starting_at(self, position: tuple[int, int]) -> Step | None:
-        for start, _end, step in self._step_spans:
-            if start == position:
-                return step
-        return None
+        return self._step_index.get(position)
 
     def _step_for(self, position: tuple[int, int]) -> Step | None:
         for start, end, step in self._step_spans:
@@ -1003,10 +1068,7 @@ class MessagesPane(ScrollableContainer):
         return None
 
     def _step_by_key(self, key: tuple[int, int]) -> Step | None:
-        for start, _end, step in self._step_spans:
-            if start == key:
-                return step
-        return None
+        return self._step_index.get(key)
 
     def _step_seconds(self, step: Step) -> float:
         """这一步的耗时。运行中的那一步不写。
@@ -1583,7 +1645,9 @@ class MessagesPane(ScrollableContainer):
         要等到下一次有更新才补上。正文与思考块用的是同一个窗口，这里一并收尾。
         """
         for widget in self._part_views.values():
-            if isinstance(widget, CoalescedText):
+            if isinstance(widget, TextPartView):
+                widget.finish_text()
+            elif isinstance(widget, CoalescedText):
                 widget.flush_text()
 
     def rebuild(
@@ -1603,7 +1667,17 @@ class MessagesPane(ScrollableContainer):
         self._messages = messages
         self.refresh_topics(reset=True)
         total = len(messages)
-        self._mounted_start = max(0, total - HISTORY_PAGE)
+        start = total
+        units = 0
+        count = 0
+        while start > 0 and count < HISTORY_PAGE:
+            weight = self._message_units(messages[start - 1])
+            if count and units + weight > MAX_MOUNTED_UNITS:
+                break
+            units += weight
+            count += 1
+            start -= 1
+        self._mounted_start = start
         self._mounted_end = total
         self._update_history_hint()
         widgets = self._build_views(self._mounted_start, self._mounted_end)
@@ -1634,6 +1708,10 @@ class MessagesPane(ScrollableContainer):
         self._topics = []
         self._topic_by_key = {}
         self._step_spans = []
+        self._step_index.clear()
+        if self._live_timer is not None:
+            self._live_timer.stop()
+            self._live_timer = None
         self._open.clear()
         self._manual_open.clear()
         self._step_open.clear()
@@ -1785,6 +1863,42 @@ class MessagesPane(ScrollableContainer):
             if start <= key[0] < end:
                 self._step_rows.pop(key, None)
 
+    @staticmethod
+    def _message_units(message: Message) -> int:
+        """Estimate component cost without mounting the message.
+
+        Tool cards and Markdown trees are more expensive than simple status parts; large
+        text/tool outputs also receive a bounded size surcharge.
+        """
+        units = 0
+        for part in message.parts:
+            if part.type is PartType.TEXT:
+                units += 6 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.TOOL:
+                units += 5 + min(8, len(str(part.tool_output or "")) // 4000)
+            elif part.type is PartType.PATCH:
+                units += 4 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.ROUTE:
+                units += 3 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.REASONING:
+                units += 1
+            else:
+                units += 2
+        return max(1, units)
+
+    def _mounted_units(self) -> int:
+        return sum(
+            self._message_units(message)
+            for message in self._messages[self._mounted_start:self._mounted_end]
+        )
+
+    def _over_budget(self) -> bool:
+        count = self._mounted_end - self._mounted_start
+        # One exceptionally large message must remain readable; it cannot be trimmed away.
+        return count > MAX_MOUNTED or (
+            count > 1 and self._mounted_units() > MAX_MOUNTED_UNITS
+        )
+
     def _maintain_window_up(self) -> None:
         """向上滚动：接近窗口顶就补上端，挂载超上限就裁下端。
 
@@ -1795,7 +1909,7 @@ class MessagesPane(ScrollableContainer):
         if self.scroll_y <= LOAD_MORE_MARGIN and self._mounted_start > 0:
             self._grow_up()
             return
-        if self._mounted_end - self._mounted_start > MAX_MOUNTED:
+        if self._over_budget():
             self._trim_down()
 
     def _maintain_window_down(self) -> None:
@@ -1809,7 +1923,7 @@ class MessagesPane(ScrollableContainer):
         if self.scroll_y >= self.max_scroll_y - LOAD_MORE_MARGIN and self._mounted_end < total:
             self._grow_down()
             return
-        if self._mounted_end - self._mounted_start > MAX_MOUNTED:
+        if self._over_budget():
             self._trim_up()
 
     def _grow_up(self) -> None:
@@ -1921,7 +2035,20 @@ class MessagesPane(ScrollableContainer):
 
         裁掉的在上方，下方内容整体上移，视口跟着上移同样多行，画面才不跳。
         """
-        end = min(self._mounted_end, self._mounted_start + HISTORY_PAGE)
+        end = self._mounted_start
+        remaining_units = self._mounted_units()
+        removed = 0
+        while end < self._mounted_end - 1:
+            remaining_count = self._mounted_end - end
+            if (
+                removed >= HISTORY_PAGE
+                and remaining_count <= MAX_MOUNTED
+                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+            ):
+                break
+            remaining_units -= self._message_units(self._messages[end])
+            end += 1
+            removed += 1
         if end == self._mounted_start:
             return
         self._loading = True
@@ -1954,7 +2081,20 @@ class MessagesPane(ScrollableContainer):
 
     def _trim_down(self) -> None:
         """裁掉窗口最后面的一批消息。视口在上方，末尾被裁不影响画面位置。"""
-        start = max(self._mounted_start, self._mounted_end - HISTORY_PAGE)
+        start = self._mounted_end
+        remaining_units = self._mounted_units()
+        removed = 0
+        while start > self._mounted_start + 1:
+            remaining_count = start - self._mounted_start
+            if (
+                removed >= HISTORY_PAGE
+                and remaining_count <= MAX_MOUNTED
+                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+            ):
+                break
+            start -= 1
+            remaining_units -= self._message_units(self._messages[start])
+            removed += 1
         if start == self._mounted_end:
             return
         self._loading = True
@@ -2083,9 +2223,19 @@ class MessagesPane(ScrollableContainer):
         但也不能一声不响：亮一条提示，让他知道下面长了东西、点一下就能回去。
         """
         if self._follow:
-            self.scroll_end(animate=False)
+            if not self._scroll_scheduled:
+                self._scroll_scheduled = True
+                self.call_after_refresh(self._flush_auto_scroll)
         else:
             self._show_new_hint()
+
+    def schedule_auto_scroll(self) -> None:
+        self._auto_scroll()
+
+    def _flush_auto_scroll(self) -> None:
+        self._scroll_scheduled = False
+        if self._follow and self.is_attached:
+            self.scroll_end(animate=False)
 
     def _set_follow(self, follow: bool) -> None:
         """统一写跟随状态：打开跟随就把「有新内容」提示收起来。

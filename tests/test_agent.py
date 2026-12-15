@@ -33573,6 +33573,7 @@ async def check_dispatch() -> None:
                 agent_role=str(kwargs.get("agent_role") or ""),
                 task_id=str(kwargs.get("task_id") or ""),
                 campaign_id=str(kwargs.get("campaign_id") or ""),
+                task_dependencies=list(kwargs.get("task_dependencies") or ()),
             )
             self.children.append(child)
             return child
@@ -33594,6 +33595,7 @@ async def check_dispatch() -> None:
         role="pocket",
         objective="找出 4HJO 的口袋，并按体积排序",
         campaign_id="camp_1",
+        dependencies=("prepare_receptor",),
         input_refs={"receptor": "receptor#1", "结构": "PDB 4HJO"},
         required_outputs=("PocketCatalog",),
         constraints=("只报体积最大的三个",),
@@ -33604,8 +33606,9 @@ async def check_dispatch() -> None:
     check(
         first.session.agent_role == "pocket"
         and first.session.task_id == "task_pocket"
-        and first.session.campaign_id == "camp_1",
-        f"角色与任务号写在子会话上：{first.session.agent_role}/{first.session.task_id}",
+        and first.session.campaign_id == "camp_1"
+        and first.session.task_dependencies == ["prepare_receptor"],
+        f"角色、任务号与依赖写在子会话上：{first.session.agent_role}/{first.session.task_id}/{first.session.task_dependencies}",
     )
     check(first.session.title == "口袋", f"默认标题取说明书：{first.session.title}")
 
@@ -37811,8 +37814,9 @@ async def check_embed() -> None:
             f"模型不可用时只跑词法两路：{result.meta.get('channels')}",
         )
         check(result.meta.get("vector_coverage") == 0.0, "meta 里如实写 0 覆盖")
-        embed_module.missing_reason = original_reason
-
+        # 三路融合的这一步是逻辑测试，不要求 CI 预装可选的 fastembed 依赖。
+        # 前面已经验证过「不可用」分支，这里把模型可用性与缺失原因一起模拟。
+        embed_module.missing_reason = lambda _model: ""
         result = await tool.run({"query": "cherry"})
         check(
             "vec" in (result.meta.get("channels") or {}),
@@ -37826,6 +37830,7 @@ async def check_embed() -> None:
         corpus_module.corpus_root = original_root
         embed_module.models_dir = original_models
         embed_module.available = original_available
+        embed_module.missing_reason = original_reason
         embed_module.encode_passages = original_passages
         embed_module.encode_query = original_query
         corpus_config_module.load = original_config

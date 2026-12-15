@@ -227,6 +227,7 @@ class AgentDispatcher:
             agent_role=task.role,
             task_id=run_task_id,
             campaign_id=task.campaign_id,
+            task_dependencies=task.dependencies,
             # 子会话的任务状态只写它自己那几条约束与自己的目标，不再整份复制
             # 父会话的任务状态。任务书与状态两层看到的是同一份东西。
             constraints=task.constraints,

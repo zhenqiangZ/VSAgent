@@ -102,6 +102,7 @@ from vsagent.widgets.editor_pane import (  # noqa: E402
 from vsagent.widgets.messages_pane import (  # noqa: E402
     HISTORY_PAGE,
     MAX_MOUNTED,
+    MAX_MOUNTED_UNITS,
     MessagesPane,
     ReasoningPartView,
     RoutePartView,
@@ -388,7 +389,15 @@ async def run_coalesce_checks() -> None:
 
         app.fold.write_text = counting  # type: ignore[method-assign]
 
-        part = Part(type=PartType.REASONING)
+        part = Part(type=PartType.REASONING, text="折叠时新增的正文。")
+        app.fold.sync(part)
+        await pilot.pause(0.15)
+        app.fold.flush_text()
+        check(not writes, "折叠的思考块不重排新增正文")
+        await pilot.click(app.fold.query_one(".fold-header"))
+        await pilot.pause()
+        check(writes == [part.text], "展开时显示最新正文")
+        writes.clear()
         # 一口气推 20 段、中间不让出事件循环：合并窗口还没到点，一次都不该写。
         for index in range(20):
             part.text += f"第 {index} 句。"
@@ -411,6 +420,19 @@ async def run_coalesce_checks() -> None:
             str(app.fold._body.render()).endswith("收尾。"),
             f"收尾那段也写出来了：{str(app.fold._body.render())!r}",
         )
+        text = Part(type=PartType.TEXT, text="# 标题\n\n第一段\n\n")
+        app.text.sync(text)
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "增量 Markdown 已显示首段")
+        text.text += "第二段 **加粗**\n"
+        app.text.sync(text)
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "增量 Markdown 保留完整文本")
+        text.text += "\n[参考][ref]\n\n[ref]: https://example.org\n"
+        app.text.sync(text)
+        app.text.finish_text()
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "结束时完整渲染最新 Markdown")
 
 
 async def run_tools_panel_checks() -> None:
@@ -1410,6 +1432,7 @@ def run_input_decode_checks() -> None:
 
 async def run() -> None:
     run_input_decode_checks()
+    await run_async_persistence_checks()
     server = FakeModelServer()
     server.start()
     # 接口参数写进与状态文件同目录的 connection.toml：所有测试应用的 state_path
@@ -1441,6 +1464,64 @@ async def run() -> None:
         await run_interface_checks(server)
     finally:
         server.stop()
+
+
+async def run_async_persistence_checks() -> None:
+    """后台保存：部分自动保存、完整收尾保存，以及异步旧快照不能覆盖新同步保存。"""
+    import threading
+
+    path = ROOT / ".probe" / "async-persistence" / "state.toml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.unlink(missing_ok=True)
+    manager = SessionManager(path)
+    first = manager.create_session("first")
+    second = manager.create_session("second")
+    first.task_dependencies = ["prepare_receptor"]
+    manager.current_session_id = first.id
+    manager.save_to_toml()
+
+    manager.rename_session(first.id, "first autosaved")
+    manager.rename_session(second.id, "second still dirty")
+    await manager.save_to_toml_async({first.id})
+    partial = SessionManager(path)
+    check(partial.load_from_toml(), "部分后台保存之后状态文件可读")
+    check(partial.get_session(first.id).title == "first autosaved", "部分后台保存写入指定会话")
+    check(partial.get_session(second.id).title == "second", "部分后台保存不误写其它脏会话")
+
+    await manager.save_to_toml_async()
+    complete = SessionManager(path)
+    check(complete.load_from_toml(), "完整后台保存之后状态文件可读")
+    check(complete.get_session(second.id).title == "second still dirty", "完整后台保存收齐其余脏会话")
+
+    # Hold the worker after it has captured its snapshot. A newer synchronous save must
+    # wait for the worker, then win on disk; the older coroutine must not roll back _written.
+    started = threading.Event()
+    release = threading.Event()
+    original = manager._write_snapshot_and_release
+
+    def delayed(snapshot):
+        started.set()
+        release.wait(3)
+        return original(snapshot)
+
+    manager._write_snapshot_and_release = delayed
+    manager.rename_session(first.id, "older async snapshot")
+    pending = asyncio.create_task(manager.save_to_toml_async())
+    check(await asyncio.to_thread(started.wait, 3), "后台保存在线程中开始执行")
+    manager.rename_session(first.id, "newer sync snapshot")
+    release.set()
+    manager.save_to_toml()
+    await pending
+    manager._write_snapshot_and_release = original
+
+    final = SessionManager(path)
+    check(final.load_from_toml(), "并发保存之后状态文件仍可读")
+    check(final.get_session(first.id).title == "newer sync snapshot", "旧后台快照不会覆盖更新的同步保存")
+    check(
+        final.get_session(first.id).task_dependencies == ["prepare_receptor"],
+        "结构化派发的前置任务关系随会话持久化",
+    )
+    path.unlink(missing_ok=True)
 
 
 async def run_tool_card_checks() -> None:
@@ -3765,7 +3846,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "侧栏不重复显示会话标题（它已经在底部状态栏最左端）",
         )
         check(
-            sorted(panel._written) == ["#side-stats"],
+            "#side-stats" in panel._written,
             f"打开侧栏时把用量补齐：{sorted(panel._written)}",
         )
         check(
@@ -3782,6 +3863,9 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"{len(session_now.messages)} 条消息" in str(chat.query_one("#side-stats").content),
             "侧栏用量行按当前会话的消息条数统计",
         )
+        research = session_now.task_state
+        research_visible = bool(research.goal or research.done or research.todo or research.blockers or research.hypotheses)
+        check(panel.query_one("#side-research").display == research_visible, "研究进展按真实任务状态显示")
         stats_now = str(chat.query_one("#side-stats").content)
         check(
             "缓存命中" in stats_now and "未命中" in stats_now and "输出" in stats_now,
@@ -5212,7 +5296,13 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             message = Message(
                 role="user" if index % 2 == 0 else "assistant", session_id=session.id
             )
-            message.add_part(Part(type=PartType.TEXT, text=f"第 {index} 条消息的正文，占上两行。"))
+            for part_index in range(4):
+                message.add_part(
+                    Part(
+                        type=PartType.TEXT,
+                        text=f"第 {index} 条消息的第 {part_index} 段正文，占上两行。",
+                    )
+                )
             session.messages.append(message)
         chat.rebuild()
         await pilot.pause(0.3)
@@ -5267,6 +5357,10 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             check(
                 mounted_count() <= MAX_MOUNTED,
                 f"第 {rounds + 1} 轮之后挂载条数不超上界：{mounted_count()} 条（上限 {MAX_MOUNTED}）",
+            )
+            check(
+                pane._mounted_units() <= MAX_MOUNTED_UNITS or mounted_count() == 1,
+                f"第 {rounds + 1} 轮之后组件预算受控：{pane._mounted_units()} units",
             )
             check(
                 abs(anchor.region.y - hint_height) <= 1,

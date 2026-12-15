@@ -85,7 +85,7 @@
     artifact: "产物",
   };
 
-  const LIVE_INTERVAL = 2000;
+  const LIVE_INTERVAL = 15000;
 
   let sessions = [];
   let activeId = "";
@@ -117,6 +117,9 @@
   let activeTopic = "";
   let live = null;
   let liveTimer = null;
+  let liveStream = null;
+  let liveApplyQueue = Promise.resolve();
+  let liveRequest = null;
   const segmentLoads = new Map();
   // 换会话时旧请求可能还在路上；回来时页码对不上就不画，免得把上一个会话的
   // 内容画到这一个上。
@@ -1187,7 +1190,7 @@
     // 同一段被两处同时要（正文与左栏跳转）时只发一次请求：并发取同一段时
     // 后回来的那一份会覆盖先回来的，滚动位置跟着跳。
     const pending = segmentLoads.get(event.id);
-    if (pending) return pending;
+    if (pending && pending.token === loadToken) return pending.promise;
 
     const token = loadToken;
     const promise = fetchJson(
@@ -1209,9 +1212,9 @@
         return null;
       })
       .finally(() => {
-        segmentLoads.delete(event.id);
+        if (segmentLoads.get(event.id)?.promise === promise) segmentLoads.delete(event.id);
       });
-    segmentLoads.set(event.id, promise);
+    segmentLoads.set(event.id, { token, promise });
     return promise;
   }
 
@@ -1234,16 +1237,47 @@
   function renderConversation() {
     const box = root.querySelector("#conversation");
     const scroll = captureScroll(box);
-    box.innerHTML = "";
-    box.appendChild(taskCard());
+    const old = new Map(
+      Array.from(box.querySelectorAll(":scope > .topic-card[data-event]"), (card) => [card.dataset.event, card])
+    );
+    const wanted = new Set(events.map((event) => event.id));
+    const oldTask = box.querySelector(":scope > [data-task-key]");
+    const taskKey = JSON.stringify(task);
+    for (const node of Array.from(box.children)) {
+      if (node === oldTask) continue;
+      if (!node.matches(".topic-card[data-event]") || !wanted.has(node.dataset.event)) node.remove();
+    }
+    if (!oldTask || oldTask.dataset.taskKey !== taskKey) {
+      const nextTask = taskCard();
+      nextTask.dataset.taskKey = taskKey;
+      const details = nextTask.querySelector(".task-hypotheses");
+      if (details && oldTask?.querySelector(".task-hypotheses")?.open) details.open = true;
+      if (oldTask) oldTask.replaceWith(nextTask);
+      else box.prepend(nextTask);
+    }
     if (!events.length && !(live && live.running)) {
       box.appendChild(el("p", "empty-hint", "这个会话还没有封存的主题。"));
       restoreScroll(box, scroll);
       return;
     }
+    let previous = box.firstElementChild;
     for (const event of events) {
-      box.appendChild(topicCard(event));
-      fillTopicBody(event);
+      const signature = JSON.stringify([event, compactUpto, topicArtifactEntries(event)]);
+      let card = old.get(event.id);
+      const changed = !card || card.dataset.renderKey !== signature;
+      if (changed) {
+        const fresh = topicCard(event);
+        fresh.dataset.renderKey = signature;
+        if (card) card.replaceWith(fresh);
+        card = fresh;
+      }
+      if (previous.nextElementSibling !== card) previous.after(card);
+      const open = topicOpen(event.id);
+      if (changed || card.classList.contains("is-open") !== open ||
+          (open && !segments.has(event.id))) {
+        fillTopicBody(event);
+      }
+      previous = card;
     }
     if (live && live.running) box.appendChild(liveCard());
     restoreScroll(box, scroll);
@@ -1254,6 +1288,7 @@
     const empty =
       !task.goal &&
       !task.constraints.length &&
+      !(task.done || []).length &&
       !task.todo.length &&
       !task.blockers.length &&
       !task.hypotheses.length;
@@ -1261,14 +1296,20 @@
 
     const card = el("div", "task-card");
     const head = el("div", "task-head");
-    head.appendChild(el("span", "task-label", "任务"));
+    head.appendChild(el("span", "task-label", "研究目标"));
     head.appendChild(el("span", "task-goal", task.goal || "（没有写下目标）"));
     card.appendChild(head);
 
+    const pending = task.hypotheses.filter((item) => item.status === "open").length;
+    const summary = el("div", "task-row task-line",
+      `完成 ${(task.done || []).length} 项 · 待办 ${task.todo.length} 项 · 阻塞 ${task.blockers.length} 项 · 待检验假设 ${pending} 条`);
+    card.appendChild(summary);
+
     const rows = [
-      ["约束", task.constraints],
-      ["待办", task.todo],
       ["阻塞", task.blockers],
+      ["待办", task.todo],
+      ["已完成", task.done || []],
+      ["约束", task.constraints],
     ];
     for (const [label, items] of rows) {
       if (!items.length) continue;
@@ -1281,12 +1322,21 @@
 
     if (task.hypotheses.length) {
       const details = el("details", "task-hypotheses");
-      details.appendChild(el("summary", "", `假设（${task.hypotheses.length}）`));
+      details.appendChild(el("summary", "", `科研假设（${task.hypotheses.length}，待检验 ${pending}）`));
       for (const item of task.hypotheses) {
-        const line = el("div", "task-line");
+        const hypothesis = el("details", "task-row");
+        const line = el("summary", "task-line");
         line.appendChild(el("span", "chip", item.id || "hyp"));
-        line.append(` ${item.statement || ""}`, el("span", "task-status", item.status || ""));
-        details.appendChild(line);
+        const label = { open: "待检验", supported: "获得支持", refuted: "被否证" }[item.status] || item.status || "";
+        line.append(` ${item.claim || item.statement || ""}`, el("span", "task-status", label));
+        hypothesis.appendChild(line);
+        for (const [name, value] of [
+          ["机制", item.mechanism], ["证据", item.evidence], ["检验方法", item.test],
+          ["预期结果", item.expected], ["结果来源", item.result_ref],
+        ]) {
+          if (value) hypothesis.appendChild(el("div", "task-line", `${name}：${value}`));
+        }
+        details.appendChild(hypothesis);
       }
       card.appendChild(details);
     }
@@ -1541,26 +1591,34 @@
     if (currentRow) refreshCurrentRow(currentRow, live.current);
   }
 
-  async function pollLive() {
-    if (!activeId || document.visibilityState !== "visible") return;
+  function pollLive() {
+    if (!root || !activeId || document.visibilityState !== "visible") return Promise.resolve();
     const token = loadToken;
-    let next = null;
-    try {
-      const data = await fetchJson(`/api/sessions/${encodeURIComponent(activeId)}/live`);
-      if (token !== loadToken) return;
-      next = data && data.present ? data : null;
-    } catch (error) {
-      // 轮询失败不打断阅读：下一轮再试，页面上保留上一帧。
-      return;
-    }
-    if (token !== loadToken) return;
+    if (liveRequest && liveRequest.token === token) return liveRequest.promise;
+    const request = { token, promise: null };
+    request.promise = readLive(token).finally(() => {
+      if (liveRequest === request) liveRequest = null;
+    });
+    liveRequest = request;
+    return request.promise;
+  }
+
+  function queueLiveSnapshot(data, token) {
+    liveApplyQueue = liveApplyQueue
+      .then(() => applyLiveSnapshot(data, token))
+      .catch(() => {});
+    return liveApplyQueue;
+  }
+
+  async function applyLiveSnapshot(data, token) {
+    if (!root || token !== loadToken) return;
+    const next = data && data.present ? data : null;
     const wasRunning = Boolean(live && live.running);
     const wasCount = live ? live.eventCount : 0;
     live = next;
 
     if (live && live.running) {
       if (wasRunning && wasCount !== live.eventCount) {
-        // 轮中途封了一个主题：把新的那一段接进来，再更新实时块。
         await refreshSession();
         return;
       }
@@ -1569,24 +1627,49 @@
       return;
     }
     if (wasRunning) {
-      // 这一轮结束了：状态文件这时候已经写完，重取主题清单就能看到刚封的那一段。
-      // 左栏的「N 个主题」也要跟着变，所以连列表一起重取。
-      await loadSessions();
-      await refreshSession();
+      await loadSessions(token);
+      if (token === loadToken) await refreshSession();
       return;
     }
     const card = root.querySelector('[data-live="1"]');
     if (card) card.remove();
   }
 
+  async function readLive(token) {
+    try {
+      const data = await fetchJson(`/api/sessions/${encodeURIComponent(activeId)}/live`);
+      await queueLiveSnapshot(data, token);
+    } catch (error) {
+      // 轮询失败不打断阅读：SSE 仍会自动重连，页面保留上一帧。
+    }
+  }
+
   function startLive() {
     stopLive();
+    if (!root || !activeId || document.visibilityState !== "visible") return;
+    if (typeof EventSource !== "undefined") {
+      const token = loadToken;
+      liveStream = new EventSource(
+        `/api/sessions/${encodeURIComponent(activeId)}/live/stream`
+      );
+      liveStream.addEventListener("live", (event) => {
+        if (token !== loadToken) return;
+        try {
+          queueLiveSnapshot(JSON.parse(event.data), token);
+        } catch (error) {
+          // 坏帧不终止连接；下一帧会继续更新。
+        }
+      });
+    }
+    // EventSource 是主通道；低频轮询作为代理/连接失败时的回退。
     liveTimer = window.setInterval(pollLive, LIVE_INTERVAL);
   }
 
   function stopLive() {
     if (liveTimer) window.clearInterval(liveTimer);
     liveTimer = null;
+    if (liveStream) liveStream.close();
+    liveStream = null;
   }
 
   // ------------------------------------------------------------------
@@ -2466,7 +2549,7 @@
     seenSteps.clear();
     live = null;
     activeTopic = "";
-    startLive();
+    stopLive();
     loadOpenState();
     renderList();
 
@@ -2488,9 +2571,11 @@
     try {
       const ok = await loadDetail(sessionId, token);
       if (!ok) return;
+      startLive();
       // 先问一次实时快照：正在跑的时候会整块重画，重画之后再定位深链接，
       // 滚动位置才留得住。
       await pollLive();
+      if (!root || activeId !== sessionId) return;
       // 深链接点名的那一条优先：它既不看本地存的展开状态，也不等默认规则。
       if (focusEvent && events.some((item) => item.id === focusEvent)) {
         manualOpen.add(focusEvent);
@@ -2503,6 +2588,7 @@
         if (card) card.scrollIntoView({ block: "start" });
       }
       await pollLive();
+      if (!root || activeId !== sessionId) return;
       setDetailView(detailView);
     } catch (error) {
       if (token !== loadToken) return;
@@ -2531,12 +2617,14 @@
     }
   }
 
-  async function loadSessions() {
+  async function loadSessions(token = loadToken) {
     try {
       const payload = await fetchJson("/api/sessions");
+      if (!root || token !== loadToken) return;
       sessions = payload.sessions || [];
       renderList();
     } catch (error) {
+      if (!root || token !== loadToken) return;
       sessions = [];
       showListError(error.message);
     }
@@ -2554,7 +2642,9 @@
     artifacts = null;
     segments.clear();
     live = null;
-    loadToken = 0;
+    loadToken += 1;
+    liveRequest = null;
+    segmentLoads.clear();
     detailView = "conversation";
     analysisCache.clear();
     analysisLoadToken = 0;
@@ -2570,7 +2660,12 @@
       if (activeId) await refreshSession();
     });
     const onVisible = () => {
-      if (document.visibilityState === "visible") pollLive();
+      if (document.visibilityState === "visible") {
+        startLive();
+        pollLive();
+      } else {
+        stopLive();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
 
@@ -2596,6 +2691,8 @@
         document.removeEventListener("visibilitychange", onVisible);
         document.removeEventListener("keydown", onKeydown);
         stopLive();
+        liveRequest = null;
+        segmentLoads.clear();
         // 这几项挂在 body 上，离开这一页必须摘掉：否则工作空间也会少一栏。
         document.body.classList.remove(
           "artifacts-open",

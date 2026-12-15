@@ -1639,8 +1639,8 @@ async function checkResearchPage(page) {
   const sessions = await page.locator(".research-session-row").count();
   check("科研对象工作台列出可选根会话", sessions > 0, `${sessions} 个会话`);
   check("科研对象工作台显示对象类别统计",
-    (await page.locator("#research-summary .research-metric").count()) === 5,
-    "靶点、结构、口袋、配体与证据等对象计数");
+    (await page.locator("#research-summary .research-metric").count()) === 7,
+    "总数、靶点、结构、口袋、配体、证据与假设对象计数");
   check("科研对象列表容器已挂载",
     await page.locator("#research-object-list").count() === 1,
     "对象清单可供筛选与查看");

@@ -2,7 +2,6 @@
 // 对象身份与持久化完全由 ResearchWorkspace 管理；网页只读对象快照，不自行创建 ID。
 (function () {
   const { fetchJson, formatTime, formatNumber } = window.vsWeb;
-  const { statusBadge } = window.vsComponents;
   const KIND_LABEL = {
     target: "靶点", structure: "结构", pocket: "口袋", ligand: "配体",
     pose: "位姿", score: "评分", evidence: "证据", hypothesis: "假设", report: "报告",
@@ -79,11 +78,15 @@
     const retired = payload.objects.length - active;
     const metrics = [
       ["全部对象", payload.objects.length],
-      ["使用中", active],
-      ["已退役", retired],
-      ["证据对象", counts.evidence || 0],
-      ["假设对象", counts.hypothesis || 0],
+      ["靶点", counts.target || 0],
+      ["结构", counts.structure || 0],
+      ["口袋", counts.pocket || 0],
+      ["配体", counts.ligand || 0],
+      ["证据", counts.evidence || 0],
+      ["假设", counts.hypothesis || 0],
     ];
+    box.dataset.active = String(active);
+    box.dataset.retired = String(retired);
     for (const [label, value] of metrics) {
       const card = el("div", "research-metric");
       card.appendChild(el("div", "research-metric-label", label));
@@ -107,7 +110,7 @@
   }
 
   function refNode(ref) {
-    if (/^(receptor|ligandset|artifact)#\\d+$/.test(ref)) {
+    if (/^(receptor|ligandset|artifact)#[0-9]+$/.test(ref)) {
       const link = el("a", "research-ref", ref);
       link.href = `#/history/${encodeURIComponent(selectedSession)}`;
       return link;
@@ -157,6 +160,8 @@
       renderDetail(null);
       return;
     }
+    const chosen = items.find((item) => item.id === selectedObject) || items[0];
+    selectedObject = chosen.id;
     const table = el("table", "research-object-table");
     table.innerHTML = "<thead><tr><th>对象</th><th>类别</th><th>来源</th><th>引用</th><th>状态</th><th>版本</th></tr></thead>";
     const body = el("tbody");
@@ -176,8 +181,6 @@
     }
     table.appendChild(body);
     box.appendChild(table);
-    const chosen = items.find((item) => item.id === selectedObject) || items[0];
-    selectedObject = chosen.id;
     renderDetail(chosen);
   }
 
@@ -225,7 +228,13 @@
       const payload = await fetchJson("/api/sessions");
       sessions = (payload.sessions || []).filter((item) => !item.parentId);
       renderSessions();
-      const requested = sessions.some((item) => item.id === param) ? param : (sessions[0] && sessions[0].id);
+      const requestedSession = (payload.sessions || []).find((item) => item.id === param);
+      const requestedId = requestedSession && requestedSession.parentId
+        ? requestedSession.parentId
+        : requestedSession && requestedSession.id;
+      const requested = sessions.some((item) => item.id === requestedId)
+        ? requestedId
+        : (sessions[0] && sessions[0].id);
       if (requested) await loadWorkspace(requested);
       else {
         renderSummary({ objects: [], counts: {} });

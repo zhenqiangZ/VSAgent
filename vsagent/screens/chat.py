@@ -273,7 +273,15 @@ class SidePanel(Vertical):
         task = session.task_state
         title = self.query_one("#side-research-title", Static)
         body = self.query_one("#side-research", Static)
-        visible = bool(task.goal or task.constraints or task.done or task.todo or task.blockers or task.hypotheses or task.completed)
+        visible = bool(
+            task.goal
+            or task.constraints
+            or task.done
+            or task.todo
+            or task.blockers
+            or task.hypotheses
+            or task.completed
+        )
         title.display = body.display = visible
         if not visible:
             return
@@ -406,6 +414,7 @@ class SidePanel(Vertical):
         event.stop()
         self._research_expanded = not self._research_expanded
         self.refresh_research(session)
+
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """点中一行：产物交给应用去打开页面，子 agent 交给聊天界面去压栈。"""
         if not event.option.id:

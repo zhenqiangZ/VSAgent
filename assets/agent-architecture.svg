@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="690" viewBox="0 0 1200 690" role="img" aria-labelledby="title desc">
+<title id="title">VSAgent multi-agent architecture and scientific state</title>
+<desc id="desc">User interfaces connect to the principal agent, which coordinates ten documented roles and scientific tools. Results are stored as research state, artifacts, evidence and provenance.</desc>
+<defs>
+  <marker id="arr" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto"><path d="M0 0 L9 3 L0 6 Z" fill="#71899A"/></marker>
+  <style>.h{font:600 21px Inter,Arial,sans-serif}.s{font:15px Inter,Arial,sans-serif}.role{font:600 16px Inter,Arial,sans-serif}.line{fill:none;stroke:#71899A;stroke-width:2.5;marker-end:url(#arr)}</style>
+</defs>
+<rect width="1200" height="690" rx="24" fill="#F7F9FB"/>
+<rect x="80" y="22" width="1040" height="58" rx="12" fill="#E7EEF4" stroke="#91A7B8" stroke-width="2"/>
+<text class="h" x="600" y="48" text-anchor="middle" fill="#29445E">User interaction</text>
+<text class="s" x="600" y="69" text-anchor="middle" fill="#587187">Terminal workspace · Read-only web view · Session and task input</text>
+<path class="line" d="M600 80 V110"/>
+<rect x="270" y="116" width="660" height="82" rx="13" fill="#203D55"/>
+<text class="h" x="600" y="151" text-anchor="middle" fill="#FFFFFF">Principal agent</text>
+<text class="s" x="600" y="178" text-anchor="middle" fill="#D5E2EA">Interpret · Plan · Dispatch · Review · Re-plan</text>
+<path d="M600 198 V225 H170 M600 225 H1030" fill="none" stroke="#71899A" stroke-width="2.5"/>
+<g stroke="#71899A" stroke-width="2.5" fill="none"><path d="M170 225 V248 M385 225 V248 M600 225 V248 M815 225 V248 M1030 225 V248"/></g>
+<g>
+  <rect x="70" y="252" width="200" height="66" rx="10" fill="#E2EFEA" stroke="#83AA9D" stroke-width="2"/>
+  <text class="role" x="170" y="280" text-anchor="middle" fill="#315E53">Research roles</text><text class="s" x="170" y="302" text-anchor="middle" fill="#52786E">Target &amp; information</text>
+  <rect x="285" y="252" width="200" height="66" rx="10" fill="#E2EFEA" stroke="#83AA9D" stroke-width="2"/>
+  <text class="role" x="385" y="280" text-anchor="middle" fill="#315E53">Structure roles</text><text class="s" x="385" y="302" text-anchor="middle" fill="#52786E">Structure &amp; pocket</text>
+  <rect x="500" y="252" width="200" height="66" rx="10" fill="#E2EFEA" stroke="#83AA9D" stroke-width="2"/>
+  <text class="role" x="600" y="280" text-anchor="middle" fill="#315E53">Molecule roles</text><text class="s" x="600" y="302" text-anchor="middle" fill="#52786E">Ligand &amp; preparation</text>
+  <rect x="715" y="252" width="200" height="66" rx="10" fill="#E2EFEA" stroke="#83AA9D" stroke-width="2"/>
+  <text class="role" x="815" y="280" text-anchor="middle" fill="#315E53">Screening roles</text><text class="s" x="815" y="302" text-anchor="middle" fill="#52786E">Docking &amp; evaluation</text>
+  <rect x="930" y="252" width="200" height="66" rx="10" fill="#E2EFEA" stroke="#83AA9D" stroke-width="2"/>
+  <text class="role" x="1030" y="280" text-anchor="middle" fill="#315E53">Analysis roles</text><text class="s" x="1030" y="302" text-anchor="middle" fill="#52786E">Affinity &amp; interpretation</text>
+</g>
+<text x="600" y="343" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="14" fill="#587187">Ten role definitions and their boundaries are maintained in docs/ten-agent-design.md</text>
+<path class="line" d="M600 354 V382"/>
+<rect x="80" y="388" width="1040" height="72" rx="12" fill="#E7EDF2" stroke="#91A7B8" stroke-width="2"/>
+<text class="h" x="600" y="418" text-anchor="middle" fill="#29445E">Registered scientific tools and domain knowledge</text>
+<text class="s" x="600" y="443" text-anchor="middle" fill="#587187">Structure · Cheminformatics · Docking · Affinity · Retrieval · Interaction analysis</text>
+<path class="line" d="M600 460 V490"/>
+<g>
+  <rect x="55" y="496" width="250" height="92" rx="11" fill="#F1EBDD" stroke="#B9A477" stroke-width="2"/>
+  <text class="role" x="180" y="530" text-anchor="middle" fill="#725D39">Research state</text>
+  <text class="s" x="180" y="556" text-anchor="middle" fill="#8A744E">Targets · Structures · Ligands</text>
+  <rect x="330" y="496" width="250" height="92" rx="11" fill="#F1EBDD" stroke="#B9A477" stroke-width="2"/>
+  <text class="role" x="455" y="530" text-anchor="middle" fill="#725D39">Evidence &amp; quality</text>
+  <text class="s" x="455" y="556" text-anchor="middle" fill="#8A744E">Input · Execution · Result · Conclusion</text>
+  <rect x="605" y="496" width="250" height="92" rx="11" fill="#F1EBDD" stroke="#B9A477" stroke-width="2"/>
+  <text class="role" x="730" y="530" text-anchor="middle" fill="#725D39">Hypotheses</text>
+  <text class="s" x="730" y="556" text-anchor="middle" fill="#8A744E">Claims · Tests · Uncertainty</text>
+  <rect x="880" y="496" width="265" height="92" rx="11" fill="#F1EBDD" stroke="#B9A477" stroke-width="2"/>
+  <text class="role" x="1012" y="530" text-anchor="middle" fill="#725D39">Artifacts &amp; provenance</text>
+  <text class="s" x="1012" y="556" text-anchor="middle" fill="#8A744E">Files · Metadata · Trace links</text>
+</g>
+<text x="600" y="635" text-anchor="middle" font-family="Inter,Arial,sans-serif" font-size="16" fill="#526D84">Persistent project state supports inspection and reproducibility</text>
+</svg>

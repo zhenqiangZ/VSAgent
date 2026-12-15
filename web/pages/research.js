@@ -14,7 +14,7 @@
   const TEMPLATE = `
     <div id="research-workspace" class="research-workspace">
       <aside class="research-sessions">
-        <div class="research-panel-head"><span>研究任务</span><button id="research-refresh" type="button">刷新</button></div>
+        <div class="research-panel-head"><span>研究任务</span><button id="research-refresh" class="link-button" type="button">刷新</button></div>
         <div id="research-session-list" class="research-session-list"></div>
       </aside>
       <main class="research-main">
@@ -24,7 +24,7 @@
             <input id="research-search" type="search" placeholder="搜索 ID、标签、来源或引用">
             <select id="research-kind"><option value="">全部类别</option></select>
             <select id="research-status"><option value="">全部状态</option><option value="active">使用中</option><option value="retired">已退役</option></select>
-            <a id="research-open-session" class="btn" href="#/history">打开会话</a>
+            <a id="research-open-session" class="link-button" href="#/history">打开会话</a>
           </div>
         </header>
         <div id="research-summary" class="research-summary"></div>
@@ -197,7 +197,9 @@
       const payload = await fetchJson(`/api/sessions/${encodeURIComponent(sessionId)}/research-workspace`);
       if (!root || token !== requestToken || selectedSession !== sessionId) return;
       objects = payload.objects || [];
-      root.querySelector("#research-subtitle").textContent = `家族 ${payload.familyId} · ${payload.total} 个科研对象 · 只读对象快照`;
+      const active = objects.filter((item) => item.status === "active").length;
+      root.querySelector("#research-subtitle").textContent =
+        `家族 ${payload.familyId} · ${payload.total} 个对象 · ${active} 个使用中 · ${payload.total - active} 个已退役 · 只读快照`;
       renderSummary(payload);
       renderObjects();
     } catch (error) {

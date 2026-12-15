@@ -3418,6 +3418,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         # 免得长输出把消息区刷过去，同时不让末尾的报错与退出码被切掉。
         card = tool_cards[0]
         original_output = card._part.tool_output
+        card.set_output_visible(True)
+        await pilot.pause()
         card._part.tool_output = "只有一行输出"
         card.sync(card._part)
         check(
@@ -3444,6 +3446,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         )
         card._part.tool_output = original_output
         card.sync(card._part)
+        card.set_output_visible(False)
+        await pilot.pause()
 
         # 工具输入输出默认收起：先点开，再点标题行把这一条单独收起、点回来。
         # 点的是屏幕坐标，先把头部滚进视野。这时思考块刚被点过，焦点在消息区里，

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import time
+
+from rich.text import Text as RichText
 from typing import TYPE_CHECKING, Callable, cast
 
 from textual import events
@@ -422,14 +424,30 @@ class ToolCard(Container):
         yield self._tail
         yield self._files
 
-    def _header_text(self) -> str:
+    def _header_text(self) -> RichText:
         status = self._part.tool_status or ToolStatus.PENDING
-        mark = "▾" if self._show_output else "▸"
-        return (
-            f"{mark} {STATUS_ICON[status]} {self._part.tool_name or 'tool'}"
-            f"{self._elapsed_text()}"
-            f"{self._permission_text()}{self._detail_text()}"
-        )
+        styles = {
+            ToolStatus.PENDING: palette.TEXT_3,
+            ToolStatus.AWAITING: palette.WARN,
+            ToolStatus.RUNNING: palette.ACCENT,
+            ToolStatus.COMPLETED: palette.OK,
+            ToolStatus.FAILED: palette.ERROR,
+        }
+        line = RichText()
+        line.append(("▾" if self._show_output else "▸") + " ", style=palette.TEXT_3)
+        line.append(STATUS_ICON[status], style=styles[status])
+        line.append(" ")
+        line.append(self._part.tool_name or "tool", style=f"bold {palette.TEXT_1}")
+        elapsed = self._elapsed_text()
+        if elapsed:
+            line.append(elapsed, style=palette.TEXT_3)
+        permission = self._permission_text()
+        if permission:
+            line.append(permission, style=palette.WARN if status is ToolStatus.AWAITING else palette.TEXT_3)
+        detail = self._detail_text()
+        if detail:
+            line.append(detail, style=palette.TEXT_3)
+        return line
 
     def _elapsed_text(self) -> str:
         """执行耗时。执行中跟着秒表走，结束后停在最终值。"""
@@ -465,31 +483,34 @@ class ToolCard(Container):
             value = value[:37] + "..."
         return f"  {first_key}={value}{badge}"
 
-    def _params_text(self) -> str:
-        """展开之后的参数清单，一行一个键。
-
-        标题行只装得下第一个键；盒子、模型名、配体集这些参数决定了这次调用
-        究竟做了什么，缺了它们只能去翻 trace。
-        """
+    def _params_text(self) -> RichText | str:
+        """展开之后的参数清单：键名、值分层着色，仍复用一个 Static。"""
         given = self._part.tool_input if isinstance(self._part.tool_input, dict) else {}
         if not given:
             return ""
-        lines = ["参数"]
+        lines = RichText("参数", style=f"bold {palette.TEXT_1}")
         for key, value in given.items():
             if isinstance(value, str):
-                text = value
+                rendered = value
             else:
-                text = json.dumps(value, ensure_ascii=False)
-            text = " ".join(text.split())
-            if len(text) > PARAM_LIMIT:
-                text = text[: PARAM_LIMIT - 3] + "..."
-            lines.append(f"  {key}: {text}")
-        return "\n".join(lines)
+                rendered = json.dumps(value, ensure_ascii=False)
+            rendered = " ".join(rendered.split())
+            if len(rendered) > PARAM_LIMIT:
+                rendered = rendered[: PARAM_LIMIT - 3] + "..."
+            lines.append("\n  ")
+            lines.append(f"{key}", style=palette.ACCENT)
+            lines.append(": ", style=palette.TEXT_3)
+            lines.append(rendered, style=palette.TEXT_2)
+        return lines
 
-    def _files_text(self) -> str:
-        """这次调用登记下来的产物。读数从 `tool_meta` 取，与步的流水同一份口径。"""
+    def _files_text(self) -> RichText | str:
+        """这次调用登记下来的产物：引用值使用强调色，名称保持次要层级。"""
         refs = artifact_refs(self._part.tool_meta)
-        return f"产物 {'、'.join(refs)}" if refs else ""
+        if not refs:
+            return ""
+        line = RichText("产物 ", style=palette.TEXT_3)
+        line.append("、".join(refs), style=palette.ACCENT)
+        return line
 
     def _split_output(self) -> tuple[str, str, int]:
         """把输出拆成「开头、末尾、被省略的行数」。

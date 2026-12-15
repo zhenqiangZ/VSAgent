@@ -22,6 +22,7 @@ os.environ.setdefault("VSA_ROUTE", "off")
 os.environ.setdefault("VSA_SAR", "off")
 
 import vsagent  # noqa: E402
+from vsagent import palette as ui_palette  # noqa: E402
 import re  # noqa: E402
 from rich.cells import cell_len  # noqa: E402
 from rich.text import Text  # noqa: E402
@@ -644,7 +645,7 @@ async def run_rail_checks() -> None:
             f"{[(str(row.render()), row.content_size.width) for row in topics]}",
         )
         check(
-            span_style(topics[0].render(), " ✓").lower() == "#4caf50",
+            span_style(topics[0].render(), " ✓").lower() == ui_palette.OK.lower(),
             f"主题的完成标记用绿色：{span_style(topics[0].render(), ' ✓')}",
         )
         # 每一步都会刷新左栏，内容没变就不要再建一遍：重建一次等于把滚动位置推回顶部。
@@ -1044,19 +1045,19 @@ async def run_home_recent_checks() -> None:
         check(len(rows) == 4, f"最近任务列出四条：{len(rows)}")
         # 完成是低饱和绿；失败、运行中、空闲各自保持原来的颜色。
         check(
-            span_style(rows[done.id].render(), "完成").lower() == "#4caf50",
+            span_style(rows[done.id].render(), "完成").lower() == ui_palette.OK.lower(),
             f"完成态用绿色：{span_style(rows[done.id].render(), '完成')}",
         )
         check(
-            span_style(rows[failed.id].render(), "失败").lower() == "#c62828",
+            span_style(rows[failed.id].render(), "失败").lower() == ui_palette.ERROR.lower(),
             f"失败仍是红色：{span_style(rows[failed.id].render(), '失败')}",
         )
         check(
-            span_style(rows[running.id].render(), "运行中").lower() == "#4a9eff",
+            span_style(rows[running.id].render(), "运行中").lower() == ui_palette.ACCENT.lower(),
             f"运行中仍是蓝色：{span_style(rows[running.id].render(), '运行中')}",
         )
         check(
-            span_style(rows[empty.id].render(), "空闲").lower() == "#5a5a5a",
+            span_style(rows[empty.id].render(), "空闲").lower() == ui_palette.TEXT_3.lower(),
             f"空闲仍是灰色：{span_style(rows[empty.id].render(), '空闲')}",
         )
 
@@ -2005,17 +2006,17 @@ def run_topic_state_checks() -> None:
     check(running.status == "running", "还在一轮里时标题写进行中")
     detail = detail_text(running, True)
     check(detail.startswith("失败："), f"说明行先写失败再写当前动作：{detail}")
-    check(detail_color(running) == "#C62828", f"失败过的说明行是红色：{detail_color(running)}")
+    check(detail_color(running) == ui_palette.ERROR, f"失败过的说明行是红色：{detail_color(running)}")
 
     running_ok = topic_views(
         build("running", ToolStatus.COMPLETED, "ok"), running=True
     )[-1]
     check(
-        detail_color(running_ok) == "#4A9EFF",
+        detail_color(running_ok) == ui_palette.ACCENT,
         f"正常进行中的说明行是蓝色：{detail_color(running_ok)}",
     )
     check(
-        detail_color(unsealed) == "#8B949E",
+        detail_color(unsealed) == ui_palette.TEXT_2,
         f"停下来的主题说明行用次要文字色：{detail_color(unsealed)}",
     )
 
@@ -2029,7 +2030,7 @@ def run_topic_state_checks() -> None:
     text = row.render()
     check(str(text).endswith(" ◐"), f"左栏主题行的等待字形是半圆：{str(text)}")
     check(
-        span_style(text, " ◐").lower() == "#ffb300",
+        span_style(text, " ◐").lower() == ui_palette.WARN.lower(),
         f"等待字形用琥珀色：{span_style(text, ' ◐')}",
     )
     check(
@@ -2626,10 +2627,10 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         check(bar.region.width == 1, "左侧竖条宽度为 1 列")
         check(bar.region.x == box.x, "左侧竖条贴在文本框最左边缘")
         check(bar.region.height == box.height, "左侧竖条贯穿文本框整个高度")
-        check(bar.rich_style.bgcolor.name == "#4a9eff", "输入框聚焦时竖条为亮蓝色")
+        check(bar.rich_style.bgcolor.name == ui_palette.ACCENT.lower(), "输入框聚焦时竖条为亮蓝色")
         check(
-            home.query_one("#home-input").rich_style.bgcolor.name == "#1a1a1a"
-            and home.query_one("#home-box").rich_style.bgcolor.name == "#1a1a1a",
+            home.query_one("#home-input").rich_style.bgcolor.name == ui_palette.LAYER.lower()
+            and home.query_one("#home-box").rich_style.bgcolor.name == ui_palette.LAYER.lower(),
             "输入区与区块同底色，焦点进出不改变它（焦点只点亮左侧竖条）",
         )
         check(
@@ -2639,15 +2640,15 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         home.query_one("#home-input", HomeInput).blur()
         await pilot.pause()
         await pilot.pause()
-        check(bar.rich_style.bgcolor.name == "#2a2a2a", "输入框失焦后竖条变暗")
+        check(bar.rich_style.bgcolor.name == ui_palette.LINE_SOFT.lower(), "输入框失焦后竖条变暗")
         check(
-            home.query_one("#home-box").rich_style.bgcolor.name == "#1a1a1a",
+            home.query_one("#home-box").rich_style.bgcolor.name == ui_palette.LAYER.lower(),
             "失焦后区块底色不变",
         )
         home.query_one("#home-input", HomeInput).focus()
         await pilot.pause()
         await pilot.pause()
-        check(bar.rich_style.bgcolor.name == "#4a9eff", "重新聚焦后竖条恢复亮蓝色")
+        check(bar.rich_style.bgcolor.name == ui_palette.ACCENT.lower(), "重新聚焦后竖条恢复亮蓝色")
 
         field = home.query_one("#home-input", HomeInput)
         row = home.query_one("#home-prompt-row")
@@ -2777,30 +2778,30 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "输入区块与状态栏同一层底色（底部四行连成一条，与消息区只差一档明度）",
         )
         check(
-            accent.rich_style.bgcolor.name == "#4a9eff",
+            accent.rich_style.bgcolor.name == ui_palette.ACCENT.lower(),
             f"输入框聚焦时指示线为亮蓝：{accent.rich_style.bgcolor.name}",
         )
         editor.input.blur()
         await pilot.pause()
         await pilot.pause()
         check(
-            accent.rich_style.bgcolor.name == "#2a2a2a",
+            accent.rich_style.bgcolor.name == ui_palette.LINE_SOFT.lower(),
             f"输入框失焦后指示线转暗：{accent.rich_style.bgcolor.name}",
         )
         editor.focus_input()
         await pilot.pause()
         await pilot.pause()
-        check(accent.rich_style.bgcolor.name == "#4a9eff", "重新聚焦后指示线恢复亮蓝")
+        check(accent.rich_style.bgcolor.name == ui_palette.ACCENT.lower(), "重新聚焦后指示线恢复亮蓝")
 
         # 光标是白底深字的方块。光标落在空格上时只有底色看得见，蓝底会和强调色混在一起，
         # 看不出现在打到哪一格。
         cursor_style = editor.input.get_component_rich_style("text-area--cursor")
         check(
-            cursor_style.bgcolor.name == "#ffffff",
+            cursor_style.bgcolor.name == ui_palette.CURSOR.lower(),
             f"输入光标为白色方块：{cursor_style.bgcolor.name}",
         )
         check(
-            cursor_style.color.name == "#0a0a0a",
+            cursor_style.color.name == ui_palette.RAIL.lower(),
             f"光标下的字用深色，白底上才看得清：{cursor_style.color.name}",
         )
         # 消息区右侧的滚动条收成一列、取灰阶里最暗的几档：只回答「还能往哪滚」，
@@ -2811,12 +2812,12 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"消息区滚动条收成一列：{pane.styles.scrollbar_size_vertical}",
         )
         check(
-            pane.styles.scrollbar_color.hex.lower() == "#3a3a3a",
+            pane.styles.scrollbar_color.hex.lower() == ui_palette.LINE_STRONG.lower(),
             f"消息区滚动条取最暗的灰：{pane.styles.scrollbar_color.hex}",
         )
         check(
-            pane.styles.scrollbar_color_hover.hex.lower() == "#4a4a4a"
-            and pane.styles.scrollbar_color_active.hex.lower() == "#5a5a5a",
+            pane.styles.scrollbar_color_hover.hex.lower() == ui_palette.TEXT_4.lower()
+            and pane.styles.scrollbar_color_active.hex.lower() == ui_palette.TEXT_3.lower(),
             f"滚动条悬停与拖动各提一档：{pane.styles.scrollbar_color_hover.hex}"
             f" / {pane.styles.scrollbar_color_active.hex}",
         )
@@ -2929,18 +2930,18 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"状态行 {agent_label.region.y}",
         )
         check(
-            agent_label.rich_style.color.name == "#8b949e",
+            agent_label.rich_style.color.name == ui_palette.TEXT_2.lower(),
             f"Agent 标签取次要文字那一档：{agent_label.rich_style.color.name}",
         )
         check(str(effort_label.render()) == "low", f"状态行显示推理强度：{effort_label.render()}")
         check(
-            effort_label.rich_style.color.name == "#8b949e",
+            effort_label.rich_style.color.name == ui_palette.TEXT_2.lower(),
             f"推理强度与 Agent 同一档颜色：{effort_label.rich_style.color.name}",
         )
         check(len(editor.query("#editor-model")) == 0, "模型名不在输入框状态行上（底部状态栏已经有）")
         check(str(hint_label.render()) == "chat", f"状态行右端显示输入模式：{hint_label.render()}")
         check(
-            hint_label.rich_style.color.name == "#5a5a5a",
+            hint_label.rich_style.color.name == ui_palette.TEXT_3.lower(),
             f"模式提示为暗灰：{hint_label.rich_style.color.name}",
         )
         # 状态行只在输入框有焦点时出现：失焦时用户是在读消息，这一行占的是消息区的高度。
@@ -3005,7 +3006,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"状态栏左端同时写着项目路径：{left.render()}",
         )
         check(
-            left.rich_style.color.name == "#5a5a5a",
+            left.rich_style.color.name == ui_palette.TEXT_3.lower(),
             f"路径为暗灰：{left.rich_style.color.name}",
         )
         check(
@@ -3184,7 +3185,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             # 所以这里量的是刚发出去的那一条，不是会话里的第一条。
             user_view = pane.query(".message-user").last()
             check(
-                user_view.styles.background.hex.lower() == "#1a1a1a",
+                user_view.styles.background.hex.lower() == ui_palette.LAYER.lower(),
                 f"用户消息带浅灰底色：{user_view.styles.background}",
             )
             check(
@@ -4283,7 +4284,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         )
         picked = app.screen.query("ListItem.-highlight").first()
         check(
-            picked.styles.background.hex.lower() == "#2a2a2a",
+            picked.styles.background.hex.lower() == ui_palette.LINE_SOFT.lower(),
             f"光标行取装饰线那一档灰：{picked.styles.background.hex}",
         )
 

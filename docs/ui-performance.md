@@ -36,11 +36,16 @@ NODE_PATH=viz/node_modules node tools/check_web_ui.js
 ## 历史会话基准
 
 ```bash
-python tools/bench_ui.py --state ~/.vsagent/state.toml --repeats 10
-python tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10
+# 在优化分支根目录执行：用 main 工作树中的代码跑基线，但复用当前版本的基准采集器
+git worktree add /tmp/vsa-main main
+cp tools/bench_ui.py /tmp/vsa-main/tools/bench_ui.py
+python /tmp/vsa-main/tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10 --label main --output /tmp/vsa-main.json
+# 当前工作树仍是优化分支，使用相同的状态文件、会话、尺寸和解释器
+python tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10 --label optimized --compare /tmp/vsa-main.json --output /tmp/vsa-optimized.json
+git worktree remove --force /tmp/vsa-main
 ```
 
-测试使用已有真实会话，不调用模型、不执行科学工具、不保存会话状态。输出消息与组件数、首次读取与重复读取耗时、主题投影耗时，以及 Textual 无头消息区重建、刷新、滚动到空闲的 p50/p95。界面测量包含测试驱动等待，不等同于真实终端帧耗时；只有相同机器、状态副本、尺寸和重复次数的结果才适合比较。应在计算任务停止时使用一致的状态副本。
+测试使用已有真实会话，不调用模型、不执行科学工具、不保存会话状态。输出消息与组件数、首次读取与重复读取耗时、主题投影耗时，以及 Textual 无头消息区重建、刷新、滚动到空闲的 p50/p95。`--compare` 会列出每项指标的基线值、当前值、绝对变化和改善百分比；正数表示当前值更低。比较器还会核对会话、消息/部件规模、终端尺寸、重复次数、Python/平台和状态文件 SHA-256；任何不一致都会标记 `comparable: false`，状态文件在测量期间发生变化也会警告。结果 JSON 只包含会话标识、规模、运行环境、状态文件指纹和计时，不包含消息正文。两次测量必须使用同一机器、同一静止状态副本、同一会话、尺寸和重复次数。界面测量包含测试驱动等待，不等同于真实终端帧耗时。新版输出还把 rebuild、主题刷新和滚动拆成同步调用（call）与等待挂载/布局（settle）两段，并报告 Part 类型和实际 Part 视图类数量。首次界面构建作为预热，不计入稳态 P50/P95。
 
 
 ## 持久化与长历史窗口

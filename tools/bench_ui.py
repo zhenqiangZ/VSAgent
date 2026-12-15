@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
+import platform
 import statistics
 import sys
 import time
@@ -35,6 +37,86 @@ def elapsed(start: float) -> float:
     return (time.perf_counter() - start) * 1000
 
 
+_COMPARISON_METRICS = (
+    ("initial_load_ms", ("initial_load_ms",), "ms"),
+    ("cached_load.p50_ms", ("cached_load", "p50_ms"), "ms"),
+    ("cached_load.p95_ms", ("cached_load", "p95_ms"), "ms"),
+    ("topic_projection.p50_ms", ("topic_projection", "p50_ms"), "ms"),
+    ("topic_projection.p95_ms", ("topic_projection", "p95_ms"), "ms"),
+    ("pane.rebuild.call.p50_ms", ("headless_pane", "rebuild_call", "p50_ms"), "ms"),
+    ("pane.rebuild.call.p95_ms", ("headless_pane", "rebuild_call", "p95_ms"), "ms"),
+    ("pane.rebuild.settle.p50_ms", ("headless_pane", "rebuild_settle", "p50_ms"), "ms"),
+    ("pane.rebuild.settle.p95_ms", ("headless_pane", "rebuild_settle", "p95_ms"), "ms"),
+    ("pane.rebuild.p50_ms", ("headless_pane", "rebuild_to_idle", "p50_ms"), "ms"),
+    ("pane.rebuild.p95_ms", ("headless_pane", "rebuild_to_idle", "p95_ms"), "ms"),
+    ("pane.refresh.call.p50_ms", ("headless_pane", "topic_refresh_call", "p50_ms"), "ms"),
+    ("pane.refresh.call.p95_ms", ("headless_pane", "topic_refresh_call", "p95_ms"), "ms"),
+    ("pane.refresh.settle.p50_ms", ("headless_pane", "topic_refresh_settle", "p50_ms"), "ms"),
+    ("pane.refresh.settle.p95_ms", ("headless_pane", "topic_refresh_settle", "p95_ms"), "ms"),
+    ("pane.refresh.p50_ms", ("headless_pane", "topic_refresh_to_idle", "p50_ms"), "ms"),
+    ("pane.refresh.p95_ms", ("headless_pane", "topic_refresh_to_idle", "p95_ms"), "ms"),
+    ("pane.scroll.call.p50_ms", ("headless_pane", "scroll_call", "p50_ms"), "ms"),
+    ("pane.scroll.call.p95_ms", ("headless_pane", "scroll_call", "p95_ms"), "ms"),
+    ("pane.scroll.settle.p50_ms", ("headless_pane", "scroll_settle", "p50_ms"), "ms"),
+    ("pane.scroll.settle.p95_ms", ("headless_pane", "scroll_settle", "p95_ms"), "ms"),
+    ("pane.scroll.p50_ms", ("headless_pane", "scroll_to_idle", "p50_ms"), "ms"),
+    ("pane.scroll.p95_ms", ("headless_pane", "scroll_to_idle", "p95_ms"), "ms"),
+    ("pane.mounted_messages", ("headless_pane", "mounted_messages"), "count"),
+    ("pane.mounted_widgets", ("headless_pane", "mounted_widgets"), "count"),
+)
+
+
+def _at_path(payload: dict, path: tuple[str, ...]):
+    value = payload
+    for key in path:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def compare_payloads(baseline: dict, current: dict) -> dict:
+    """Compare benchmark outputs; lower latency and fewer mounted widgets are better."""
+    rows = []
+    for name, path, unit in _COMPARISON_METRICS:
+        before = _at_path(baseline, path)
+        after = _at_path(current, path)
+        if not isinstance(before, (int, float)) or not isinstance(after, (int, float)):
+            continue
+        delta = after - before
+        improvement = ((before - after) / before * 100) if before > 0 else None
+        rows.append({
+            "metric": name,
+            "unit": unit,
+            "baseline": before,
+            "current": after,
+            "delta": round(delta, 3),
+            "improvement_percent": round(improvement, 2) if improvement is not None else None,
+        })
+    warnings = []
+    for key in ("session", "messages", "parts", "events", "terminal_size", "repeats", "state_fingerprint"):
+        before = baseline.get(key)
+        after = current.get(key)
+        if before is not None and after is not None and before != after:
+            warnings.append(f"{key} 不一致")
+    for key in ("python", "platform"):
+        before = _at_path(baseline, ("environment", key))
+        after = _at_path(current, ("environment", key))
+        if before is not None and after is not None and before != after:
+            warnings.append(f"environment.{key} 不一致")
+    if baseline.get("state_changed_during_run") or current.get("state_changed_during_run"):
+        warnings.append("基线或本次测量期间状态文件发生变化")
+
+    return {
+        "baseline_label": baseline.get("label", "baseline"),
+        "current_label": current.get("label", "current"),
+        "comparable": not warnings,
+        "warnings": warnings,
+        "lower_is_better": True,
+        "metrics": rows,
+    }
+
+
 class BenchApp(App):
     def compose(self) -> ComposeResult:
         self.pane = MessagesPane()
@@ -43,34 +125,69 @@ class BenchApp(App):
 
 async def measure_pane(session: Session, width: int, height: int, repeats: int) -> dict:
     app = BenchApp()
-    rebuild: list[float] = []
-    refresh: list[float] = []
-    scroll: list[float] = []
+    rebuild_call: list[float] = []
+    rebuild_settle: list[float] = []
+    refresh_call: list[float] = []
+    refresh_settle: list[float] = []
+    scroll_call: list[float] = []
+    scroll_settle: list[float] = []
+    rebuild_total: list[float] = []
+    refresh_total: list[float] = []
+    scroll_total: list[float] = []
     async with app.run_test(size=(width, height)) as pilot:
+        await pilot.pause()
+        # Warm up CSS and component caches; do not include the first build in steady-state samples.
+        app.pane.rebuild(session.messages, session)
         await pilot.pause()
         for _ in range(repeats):
             started = time.perf_counter()
             app.pane.rebuild(session.messages, session)
+            call_ms = elapsed(started)
+            rebuild_call.append(call_ms)
+            started = time.perf_counter()
             await pilot.pause()
-            rebuild.append(elapsed(started))
+            settle_ms = elapsed(started)
+            rebuild_settle.append(settle_ms)
+            rebuild_total.append(call_ms + settle_ms)
+
             started = time.perf_counter()
             app.pane.refresh_topics()
+            call_ms = elapsed(started)
+            refresh_call.append(call_ms)
+            started = time.perf_counter()
             await pilot.pause()
-            refresh.append(elapsed(started))
+            settle_ms = elapsed(started)
+            refresh_settle.append(settle_ms)
+            refresh_total.append(call_ms + settle_ms)
+
             if app.pane.max_scroll_y > 1:
                 started = time.perf_counter()
                 app.pane.scroll_to(
                     y=max(0, app.pane.scroll_y - 5), animate=False, immediate=True
                 )
+                call_ms = elapsed(started)
+                scroll_call.append(call_ms)
+                started = time.perf_counter()
                 await pilot.pause()
-                scroll.append(elapsed(started))
+                settle_ms = elapsed(started)
+                scroll_settle.append(settle_ms)
+                scroll_total.append(call_ms + settle_ms)
         mounted = len(app.pane._message_views)
+        part_views = list(app.pane._part_views.values())
         widgets = len(app.pane.query("*"))
     return {
-        "rebuild_to_idle": metrics(rebuild),
-        "topic_refresh_to_idle": metrics(refresh),
-        "scroll_to_idle": metrics(scroll),
+        "rebuild_call": metrics(rebuild_call),
+        "rebuild_settle": metrics(rebuild_settle),
+        "rebuild_to_idle": metrics(rebuild_total),
+        "topic_refresh_call": metrics(refresh_call),
+        "topic_refresh_settle": metrics(refresh_settle),
+        "topic_refresh_to_idle": metrics(refresh_total),
+        "scroll_call": metrics(scroll_call),
+        "scroll_settle": metrics(scroll_settle),
+        "scroll_to_idle": metrics(scroll_total),
         "mounted_messages": mounted,
+        "mounted_parts": len(part_views),
+        "part_views_by_class": dict(Counter(type(view).__name__ for view in part_views)),
         "mounted_widgets": widgets,
     }
 
@@ -82,6 +199,9 @@ def main() -> None:
     parser.add_argument("--width", type=int, default=120)
     parser.add_argument("--height", type=int, default=40)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--label", default="current", help="本次测量标签，例如 main 或 optimized")
+    parser.add_argument("--output", type=Path, help="将本次 JSON 结果写入文件")
+    parser.add_argument("--compare", type=Path, help="与此前保存的基准 JSON 对比")
     args = parser.parse_args()
     if args.repeats < 1 or args.width < 40 or args.height < 10:
         parser.error("重复次数至少为 1，界面至少为 40×10")
@@ -90,6 +210,7 @@ def main() -> None:
     if not manager.load_from_toml():
         parser.error("状态文件不存在")
     cold = elapsed(started)
+    state_fingerprint_before = hashlib.sha256(args.state.read_bytes()).hexdigest()
     if args.session:
         session = manager.get_session(args.session)
     else:
@@ -111,10 +232,21 @@ def main() -> None:
         started = time.perf_counter()
         topic_views(session, running=False)
         projections.append(elapsed(started))
+    state_fingerprint_after = hashlib.sha256(args.state.read_bytes()).hexdigest()
+    parts = [part for message in session.messages for part in message.parts]
     payload = {
+        "label": args.label,
+        "repeats": args.repeats,
+        "state_fingerprint": state_fingerprint_after,
+        "state_changed_during_run": state_fingerprint_before != state_fingerprint_after,
+        "environment": {
+            "python": sys.version.split()[0],
+            "platform": platform.platform(),
+        },
         "session": session.id,
         "messages": len(session.messages),
-        "parts": sum(len(message.parts) for message in session.messages),
+        "parts": len(parts),
+        "parts_by_type": dict(Counter(part.type.value for part in parts)),
         "events": len(session.events),
         "terminal_size": [args.width, args.height],
         "initial_load_ms": round(cold, 3),
@@ -122,8 +254,21 @@ def main() -> None:
         "topic_projection": metrics(projections),
         "headless_pane": asyncio.run(measure_pane(session, args.width, args.height, args.repeats)),
     }
+    if args.compare:
+        try:
+            baseline = json.loads(args.compare.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            parser.error(f"无法读取比较基准 {args.compare}: {error}")
+        if not isinstance(baseline, dict):
+            parser.error(f"比较基准不是 JSON 对象：{args.compare}")
+        payload["comparison"] = compare_payloads(baseline, payload)
+
+    rendered = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(rendered + "\n", encoding="utf-8")
     # 只输出计数与时间，避免把工具正文和科研数据写进评测报告。
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    print(rendered)
 
 
 if __name__ == "__main__":

@@ -55,6 +55,8 @@ jobs:
       # 样式判据：终端色值只在 palette.py，网页字号六档、间距八档，变量声明与引用两边都有。
       # 只读源码与 palette.py，不装依赖也能跑；挂在这个 job 上省一次 checkout 与 setup。
       - run: python tools/check_style.py
+      # 基准比较逻辑的纯函数判据，不需要真实会话或调用模型。
+      - run: python tests/test_bench_ui.py
 
   ui:
     name: 界面 + 内核

@@ -781,6 +781,18 @@ def run_live_checks(base, state_path, session_id):
         f"{status} {content_type} topic={stream_body.get('topicIndex')}",
     )
 
+    status, research = request(
+        f"{base}/api/sessions/{session_id}/research-workspace"
+    )
+    check(
+        "科研对象工作区接口返回会话级对象清单",
+        status == 200
+        and research.get("sessionId") == session_id
+        and isinstance(research.get("objects"), list)
+        and isinstance(research.get("counts"), dict),
+        f"{status} objects={research.get('total')}",
+    )
+
     status, body = request(f"{base}/api/sessions/{session_id}/live")
     check(
         "正在跑的时候带出主题号、当前工具与首行结果",

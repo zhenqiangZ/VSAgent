@@ -41,6 +41,7 @@ from urllib.parse import parse_qs, unquote, urlsplit, urlparse
 
 from .. import corpus, knowledge_refs, live
 from vsagent.core.agent.execution.report import build as build_report
+from vsagent.core.agent.research.research_workspace import workspace_for
 from vsagent.core.agent.execution.report import read_trace
 from vsagent.core.agent.search_reasoning.answer_state import latest_answer
 from vsagent.core.agent.state.trace import log_directory_for
@@ -1488,6 +1489,19 @@ def _session_segment(request: "WebHandler", session) -> dict:
     }
 
 
+def _session_research_workspace(request: "WebHandler", session) -> dict:
+    """读取根会话共享的科研对象表；对象只保存引用，不读取坐标等大文件。"""
+    workspace = workspace_for(session)
+    objects = [item.to_dict() for item in workspace.find()]
+    return {
+        "sessionId": session.id,
+        "familyId": session.family_id,
+        "counts": workspace.counts(),
+        "total": len(objects),
+        "objects": objects,
+    }
+
+
 def _session_artifacts(request: "WebHandler", session) -> dict:
     """会话产物：登记表里的条目，加这个会话产出的运行目录。"""
     payload = ledger_payload(request.server.ledgers_root, session.id)
@@ -1690,6 +1704,8 @@ def _session_detail(request: "WebHandler", rest: str) -> dict:
             return _session_segment(request, session)
         if action == "artifacts":
             return _session_artifacts(request, session)
+        if action == "research-workspace":
+            return _session_research_workspace(request, session)
         if action == "analysis":
             return _session_analysis(request, session, manager)
         if action == "answer":

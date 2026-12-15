@@ -1633,6 +1633,20 @@ async function checkLiveCard(page, sessionId) {
   fs.unlinkSync(target);
 }
 
+async function checkResearchPage(page) {
+  await openView(page, "#/research");
+  await page.waitForSelector("#research-workspace", { timeout: 30000 });
+  const sessions = await page.locator(".research-session-row").count();
+  check("科研对象工作台列出可选根会话", sessions > 0, `${sessions} 个会话`);
+  check("科研对象工作台显示对象类别统计",
+    (await page.locator("#research-summary .research-metric").count()) === 5,
+    "靶点、结构、口袋、配体与证据等对象计数");
+  check("科研对象列表容器已挂载",
+    await page.locator("#research-object-list").count() === 1,
+    "对象清单可供筛选与查看");
+}
+
+
 async function checkHomePage(page, listing) {
   // 地址不带哈希：默认页就是工作空间。这一条同时盯着「默认页改回 history」
   // 这种回退——导航高亮与表格都得在这一页上。
@@ -2402,6 +2416,7 @@ async function main() {
     page.on("pageerror", (error) => consoleErrors.push(String(error)));
 
     await checkHomePage(page, listing);
+    await checkResearchPage(page);
     await checkComposer(page, biggest.id, consoleErrors);
     await checkHistoryPage(page, listing, biggest.id);
     await checkLiveCard(page, biggest.id);

@@ -1348,8 +1348,6 @@ class Session:
     # 硬填一个反而会让「同一个任务只派一次」判错。
     agent_role: str = ""
     task_id: str = ""
-    # 结构化派发任务的直接前置任务 ID；写入子会话以便网页端复原 DAG。
-    task_dependencies: list[str] = field(default_factory=list)
     campaign_id: str = ""
     # 这件事走到哪一步（`agent.campaign_state.STATES`）。空串表示还没开始。
     # 与 `status` 分工：那里是"这个会话在不在跑"，这里是"这件事走到哪一格"。
@@ -1375,6 +1373,8 @@ class Session:
     # 等待用户批准的调用。`hold` 之后这一轮以 awaiting_approval 收尾，
     # 调用参数与位置留在这里，重启后仍能恢复。
     pending_approval: dict[str, Any] = field(default_factory=dict)
+    # 结构化派发任务的直接前置任务 ID；放在末尾以保持旧版 Session 位置参数兼容。
+    task_dependencies: list[str] = field(default_factory=list)
 
     @property
     def family_id(self) -> str:

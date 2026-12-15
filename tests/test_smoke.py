@@ -3879,7 +3879,19 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         inspector_session = Session.from_dict(session_now.to_dict())
         inspector_session.task_state.hypotheses = [
             Hypothesis(id="hyp#1", claim="old result", status="refuted", result_ref="artifact#8"),
-            Hypothesis(id="hyp#2", claim="active claim", test="compare A and B", evidence_refs=["artifact#2"]),
+            Hypothesis(
+                id="hyp#2",
+                claim="active claim",
+                mechanism="shared pocket recognition",
+                evidence="Prior enrichment in round 2",
+                test="compare A and B",
+                expected="A outperforms B",
+                discriminator="A binds in competition while B does not",
+                evidence_refs=["artifact#2"],
+                origin_refs=["mechanism_report#1"],
+                revision_of="hyp#0",
+                created_at=time.time(),
+            ),
             Hypothesis(id="hyp#3", claim="new result", status="supported", result_ref="artifact#9"),
         ]
         inspector_text = research_summary(inspector_session, 28)
@@ -3889,6 +3901,23 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         check("artifact#2" in inspector_text and "artifact#9" in inspector_text, "检查器显示登记的证据和结果引用")
         check("另有 1 条假设" in inspector_text and "hyp#1" not in inspector_text, "检查器限制摘要条数")
         check(all(cell_len(line) <= 28 for line in inspector_text.splitlines()), "检查器按终端显示格截断")
+        inspector_full = research_rich_text(inspector_session, 28, expanded=True)
+        check(
+            all(token in inspector_full.plain for token in ("已有证据", "判别标准", "来源", "修订自", "创建时间")),
+            "展开视图呈现完整假设证据链与来源信息",
+        )
+        panel.update_context(inspector_session)
+        research_title = panel.query_one("#side-research-title")
+        await pilot.click(research_title)
+        await pilot.pause()
+        check(panel._research_expanded, "点击研究进展标题展开假设详情")
+        check(
+            "Prior enrichment in round 2" in str(panel.query_one("#side-research").render()),
+            "展开后的侧栏显示完整证据描述",
+        )
+        await pilot.click(research_title)
+        await pilot.pause()
+        check(not panel._research_expanded, "再次点击研究进展标题收起假设详情")
 
         stats_now = str(chat.query_one("#side-stats").content)
         check(

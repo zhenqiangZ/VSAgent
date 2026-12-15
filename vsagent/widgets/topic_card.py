@@ -189,8 +189,10 @@ class TopicHeader(Container):
         height: auto;
         padding: 0 2;
         margin: 1 0 0 0;
-        background: $vsa-screen;
+        background: $vsa-rail;
     }
+    TopicHeader.-active { background: $vsa-layer; }
+    TopicHeader .topic-title:hover { background: $vsa-layer; }
     /* 挂在消息区那一层的行要自己补上助手消息的左内边距：消息里的行本来就在
        两列之后，两种挂法都从同一列开始，主题头才不会一深一浅。 */
     TopicHeader.-pane-row { margin-left: 2; }
@@ -224,6 +226,7 @@ class TopicHeader(Container):
         self._write(topic, open_now, tools_open)
 
     def _write(self, topic: TopicView, open_now: bool, tools_open: bool) -> None:
+        self.set_class(topic.status == "running", "-active")
         self._title.update(self.render_topic(open_now))
         detail = self.detail_text(open_now)
         self._detail.update(detail)
@@ -248,8 +251,8 @@ class TopicHeader(Container):
         topic = self.topic
         line = Text()
         line.append("▾ " if open_now else "▸ ", style=palette.TEXT_3)
-        line.append(f"{topic.index:02d} ", style=palette.ACCENT)
-        line.append(short(topic.title, TITLE_LIMIT) or "新主题", style="bold")
+        line.append(f"{topic.index:02d} ", style=palette.ACCENT if topic.status == "running" else palette.TEXT_3)
+        line.append(short(topic.title, TITLE_LIMIT) or "新主题", style=f"bold {palette.TEXT_1}")
         status = topic_state(topic)
         line.append(f"  {STATUS_MARK[status]} {STATUS_LABEL[status]}", style=STATUS_COLOR[status])
         if topic.steps:
@@ -374,6 +377,7 @@ class StepRow(Static):
         color: $vsa-text-2;
     }
     StepRow.-pane-row { margin-left: 4; }
+    StepRow:hover { background: $vsa-rail; }
     """)
 
     def __init__(

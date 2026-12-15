@@ -4278,7 +4278,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         # 光标行原来是整行铺满主题的主色蓝，与「当前会话」那条蓝色标题撞在一起
         body_style = app.screen.query_one("#session-picker").styles
         check(
-            body_style.background.rgb == (0x1A, 0x1A, 0x1A)
+            body_style.background.rgb == tuple(bytes.fromhex(ui_palette.LAYER[1:]))
             and round(body_style.background.a, 2) == 0.92,
             f"弹窗本体取分层底：{body_style.background.hex} / {body_style.background.a}",
         )

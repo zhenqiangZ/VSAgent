@@ -195,6 +195,17 @@ class SideOptionList(OptionList):
             editor.focus_input()
 
 
+class ResearchTitle(Static):
+    """可点击的研究进展标题，独立发出展开/收起消息。"""
+
+    class Clicked(TextualMessage):
+        """用户点击了研究进展标题。"""
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.post_message(self.Clicked())
+
+
 class SidePanel(Vertical):
     """科研检查器：产物在上，子 agent、研究进展与用量在下。
 
@@ -238,7 +249,7 @@ class SidePanel(Vertical):
         yield SideOptionList(id="side-artifacts")
         yield Static("子 AGENT", id="side-agents-title", classes="side-section")
         yield SideOptionList(id="side-agents")
-        yield Static("研究进展", id="side-research-title", classes="side-section")
+        yield ResearchTitle("研究进展", id="side-research-title", classes="side-section")
         yield Static("", id="side-research", classes="side-line", markup=False)
         yield Static("用量", id="side-context-title", classes="side-section")
         yield Static("", id="side-stats", classes="side-line", markup=False)
@@ -404,14 +415,11 @@ class SidePanel(Vertical):
             if session_id == selected_id:
                 listing.highlighted = index
 
-    def on_click(self, event: events.Click) -> None:
-        """点击研究进展标题，展开或收起完整假设证据链。"""
-        if getattr(event.widget, "id", None) != "side-research-title":
-            return
+    def on_research_title_clicked(self, event: ResearchTitle.Clicked) -> None:
+        """切换完整假设证据链的展开状态。"""
         session = self._research_session
         if session is None or not session.task_state.hypotheses:
             return
-        event.stop()
         self._research_expanded = not self._research_expanded
         self.refresh_research(session)
 

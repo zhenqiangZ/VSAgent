@@ -334,7 +334,6 @@ class SessionManager:
         # 会话从此在界面上消失。
         try:
             info = path.stat()
-            text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             # 正文没了：跳过这一条，不编一个空会话出来。
             return None
@@ -344,6 +343,10 @@ class SessionManager:
             session = Session.from_dict(cached[1])
             self._written[session_id] = cached[2]
             return session
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
         data = tomllib.loads(text)
         session = Session.from_dict(data)
         digest = _digest(data)

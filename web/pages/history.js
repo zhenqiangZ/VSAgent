@@ -117,6 +117,7 @@
   let activeTopic = "";
   let live = null;
   let liveTimer = null;
+  let liveRequest = null;
   const segmentLoads = new Map();
   // 换会话时旧请求可能还在路上；回来时页码对不上就不画，免得把上一个会话的
   // 内容画到这一个上。
@@ -1187,7 +1188,7 @@
     // 同一段被两处同时要（正文与左栏跳转）时只发一次请求：并发取同一段时
     // 后回来的那一份会覆盖先回来的，滚动位置跟着跳。
     const pending = segmentLoads.get(event.id);
-    if (pending) return pending;
+    if (pending && pending.token === loadToken) return pending.promise;
 
     const token = loadToken;
     const promise = fetchJson(
@@ -1209,9 +1210,9 @@
         return null;
       })
       .finally(() => {
-        segmentLoads.delete(event.id);
+        if (segmentLoads.get(event.id)?.promise === promise) segmentLoads.delete(event.id);
       });
-    segmentLoads.set(event.id, promise);
+    segmentLoads.set(event.id, { token, promise });
     return promise;
   }
 
@@ -1234,16 +1235,37 @@
   function renderConversation() {
     const box = root.querySelector("#conversation");
     const scroll = captureScroll(box);
-    box.innerHTML = "";
-    box.appendChild(taskCard());
+    const old = new Map(
+      Array.from(box.querySelectorAll(":scope > .topic-card[data-event]"), (card) => [card.dataset.event, card])
+    );
+    const wanted = new Set(events.map((event) => event.id));
+    for (const node of Array.from(box.children)) {
+      if (!node.matches(".topic-card[data-event]") || !wanted.has(node.dataset.event)) node.remove();
+    }
+    box.prepend(taskCard());
     if (!events.length && !(live && live.running)) {
       box.appendChild(el("p", "empty-hint", "这个会话还没有封存的主题。"));
       restoreScroll(box, scroll);
       return;
     }
+    let previous = box.firstElementChild;
     for (const event of events) {
-      box.appendChild(topicCard(event));
-      fillTopicBody(event);
+      const signature = JSON.stringify([event, compactUpto, topicArtifactEntries(event)]);
+      let card = old.get(event.id);
+      const changed = !card || card.dataset.renderKey !== signature;
+      if (changed) {
+        const fresh = topicCard(event);
+        fresh.dataset.renderKey = signature;
+        if (card) card.replaceWith(fresh);
+        card = fresh;
+      }
+      if (previous.nextElementSibling !== card) previous.after(card);
+      const open = topicOpen(event.id);
+      if (changed || card.classList.contains("is-open") !== open ||
+          (open && !segments.has(event.id))) {
+        fillTopicBody(event);
+      }
+      previous = card;
     }
     if (live && live.running) box.appendChild(liveCard());
     restoreScroll(box, scroll);
@@ -1541,9 +1563,19 @@
     if (currentRow) refreshCurrentRow(currentRow, live.current);
   }
 
-  async function pollLive() {
-    if (!activeId || document.visibilityState !== "visible") return;
+  function pollLive() {
+    if (!root || !activeId || document.visibilityState !== "visible") return Promise.resolve();
     const token = loadToken;
+    if (liveRequest && liveRequest.token === token) return liveRequest.promise;
+    const request = { token, promise: null };
+    request.promise = readLive(token).finally(() => {
+      if (liveRequest === request) liveRequest = null;
+    });
+    liveRequest = request;
+    return request.promise;
+  }
+
+  async function readLive(token) {
     let next = null;
     try {
       const data = await fetchJson(`/api/sessions/${encodeURIComponent(activeId)}/live`);
@@ -1571,8 +1603,8 @@
     if (wasRunning) {
       // 这一轮结束了：状态文件这时候已经写完，重取主题清单就能看到刚封的那一段。
       // 左栏的「N 个主题」也要跟着变，所以连列表一起重取。
-      await loadSessions();
-      await refreshSession();
+      await loadSessions(token);
+      if (token === loadToken) await refreshSession();
       return;
     }
     const card = root.querySelector('[data-live="1"]');
@@ -2491,6 +2523,7 @@
       // 先问一次实时快照：正在跑的时候会整块重画，重画之后再定位深链接，
       // 滚动位置才留得住。
       await pollLive();
+      if (!root || activeId !== sessionId) return;
       // 深链接点名的那一条优先：它既不看本地存的展开状态，也不等默认规则。
       if (focusEvent && events.some((item) => item.id === focusEvent)) {
         manualOpen.add(focusEvent);
@@ -2503,6 +2536,7 @@
         if (card) card.scrollIntoView({ block: "start" });
       }
       await pollLive();
+      if (!root || activeId !== sessionId) return;
       setDetailView(detailView);
     } catch (error) {
       if (token !== loadToken) return;
@@ -2531,12 +2565,14 @@
     }
   }
 
-  async function loadSessions() {
+  async function loadSessions(token = loadToken) {
     try {
       const payload = await fetchJson("/api/sessions");
+      if (!root || token !== loadToken) return;
       sessions = payload.sessions || [];
       renderList();
     } catch (error) {
+      if (!root || token !== loadToken) return;
       sessions = [];
       showListError(error.message);
     }
@@ -2554,7 +2590,9 @@
     artifacts = null;
     segments.clear();
     live = null;
-    loadToken = 0;
+    loadToken += 1;
+    liveRequest = null;
+    segmentLoads.clear();
     detailView = "conversation";
     analysisCache.clear();
     analysisLoadToken = 0;
@@ -2596,6 +2634,8 @@
         document.removeEventListener("visibilitychange", onVisible);
         document.removeEventListener("keydown", onKeydown);
         stopLive();
+        liveRequest = null;
+        segmentLoads.clear();
         // 这几项挂在 body 上，离开这一页必须摘掉：否则工作空间也会少一栏。
         document.body.classList.remove(
           "artifacts-open",

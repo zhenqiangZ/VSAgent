@@ -388,7 +388,15 @@ async def run_coalesce_checks() -> None:
 
         app.fold.write_text = counting  # type: ignore[method-assign]
 
-        part = Part(type=PartType.REASONING)
+        part = Part(type=PartType.REASONING, text="折叠时新增的正文。")
+        app.fold.sync(part)
+        await pilot.pause(0.15)
+        app.fold.flush_text()
+        check(not writes, "折叠的思考块不重排新增正文")
+        await pilot.click(app.fold.query_one(".fold-header"))
+        await pilot.pause()
+        check(writes == [part.text], "展开时显示最新正文")
+        writes.clear()
         # 一口气推 20 段、中间不让出事件循环：合并窗口还没到点，一次都不该写。
         for index in range(20):
             part.text += f"第 {index} 句。"
@@ -411,6 +419,19 @@ async def run_coalesce_checks() -> None:
             str(app.fold._body.render()).endswith("收尾。"),
             f"收尾那段也写出来了：{str(app.fold._body.render())!r}",
         )
+        text = Part(type=PartType.TEXT, text="# 标题\n\n第一段\n\n")
+        app.text.sync(text)
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "增量 Markdown 已显示首段")
+        text.text += "第二段 **加粗**\n"
+        app.text.sync(text)
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "增量 Markdown 保留完整文本")
+        text.text += "\n[参考][ref]\n\n[ref]: https://example.org\n"
+        app.text.sync(text)
+        app.text.finish_text()
+        await pilot.pause(0.3)
+        check(app.text.source == text.text, "结束时完整渲染最新 Markdown")
 
 
 async def run_tools_panel_checks() -> None:

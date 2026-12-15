@@ -756,7 +756,8 @@ class ChatScreen(ForwardGuard, Screen):
 
     def _find_message(self, message_id: str) -> Message | None:
         """在当前会话里按 ID 找消息。"""
-        for message in self.session.messages:
+        # 流式事件几乎都来自末尾的消息，历史消息仍然能按编号找到。
+        for message in reversed(self.session.messages):
             if message.id == message_id:
                 return message
         return None
@@ -813,7 +814,7 @@ class ChatScreen(ForwardGuard, Screen):
             # 工具状态变了才刷主题头。正文每来一小段都刷一遍，等于把同一份快照
             # 算几十次，而第二行里的「正在运行 X」只跟工具状态有关。
             if part.type is PartType.TOOL:
-                self.messages.refresh_live()
+                self.messages.queue_live_refresh()
 
     def _on_turn_done(self, data: dict[str, object]) -> None:
         """事件总线：一轮生成结束。"""

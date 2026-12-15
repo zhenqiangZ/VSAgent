@@ -30,3 +30,12 @@ NODE_PATH=viz/node_modules node tools/check_web_ui.js
 - 网页轮询在途数量、主题节点复用率、切换会话时的过期响应次数。
 
 以上为评测计划，尚无本次修改后的性能测量。会话后台写入、按组件预算的完整虚拟列表、SSE、独立科研对象页面、任务依赖图以及 Mol* 局部更新需要单独验证，未在此变更中引入。
+
+## 历史会话基准
+
+```bash
+python tools/bench_ui.py --state ~/.vsagent/state.toml --repeats 10
+python tools/bench_ui.py --state ~/.vsagent/state.toml --session ses_0001 --repeats 10
+```
+
+测试使用已有真实会话，不调用模型、不执行科学工具、不保存会话状态。输出消息与组件数、首次读取与重复读取耗时、主题投影耗时，以及 Textual 无头消息区重建、刷新、滚动到空闲的 p50/p95。界面测量包含测试驱动等待，不等同于真实终端帧耗时；只有相同机器、状态副本、尺寸和重复次数的结果才适合比较。应在计算任务停止时使用一致的状态副本。

@@ -73,7 +73,7 @@ from vsagent.core.session_manager import (  # noqa: E402
     SIDE_MIN,
     SessionManager,
 )
-from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel, research_summary  # noqa: E402
+from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel, research_rich_text, research_summary  # noqa: E402
 from vsagent.screens.connection_form import ConnectionFormScreen  # noqa: E402
 from vsagent.screens.context_usage import ContextUsageScreen  # noqa: E402
 from vsagent.screens.forward_guard import ForwardGuard  # noqa: E402
@@ -1553,7 +1553,9 @@ async def run_tool_card_checks() -> None:
     async with app.run_test(size=(90, 30)) as pilot:
         await pilot.pause(0.2)
         card = app.card
-        header = str(card.query_one(".tool-header").render())
+        header_render = card.query_one(".tool-header").render()
+        header = str(header_render)
+        check(isinstance(header_render, Text) and bool(header_render.spans), "工具标题使用分段富文本样式")
         check("✓ bash" in header, f"卡片头上有状态字形与工具名：{header}")
         check("$" not in header, f"卡片头不再按工具类别挑图标：{header}")
         check("完成" not in header, f"状态只用字形表达，不另写一遍中文：{header}")
@@ -1637,7 +1639,9 @@ async def run_tool_card_checks() -> None:
         await pilot.pause()
         params = card.query_one(".tool-params")
         files = card.query_one(".tool-files")
-        params_text = str(params.render())
+        params_render = params.render()
+        params_text = str(params_render)
+        check(isinstance(params_render, Text) and bool(params_render.spans), "参数键和值使用分层富文本样式")
         check(str(params.styles.display) == "block", "展开之后参数段占位置")
         check(
             "receptor: receptor#1" in params_text and "scoring: vina" in params_text,
@@ -1645,7 +1649,9 @@ async def run_tool_card_checks() -> None:
         )
         check("box: [20, 20, 20]" in params_text, f"非字符串按 JSON 写：{params_text}")
         check(params_text.startswith("参数"), f"参数段带标题：{params_text.splitlines()[:1]}")
-        check(str(files.render()) == "产物 docking#2", f"产物从 tool_meta 取：{files.render()}")
+        files_render = files.render()
+        check(str(files_render) == "产物 docking#2", f"产物从 tool_meta 取：{files_render}")
+        check(isinstance(files_render, Text) and bool(files_render.spans), "产物引用使用强调色富文本")
 
         # 失败那一刻卡片自己展开：标题行变红只说明出事了，错误原文才可用。
         card.set_output_visible(False)
@@ -3866,7 +3872,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "侧栏用量行按当前会话的消息条数统计",
         )
         research = session_now.task_state
-        research_visible = bool(research.goal or research.done or research.todo or research.blockers or research.hypotheses)
+        research_visible = bool(research.goal or research.constraints or research.done or research.todo or research.blockers or research.hypotheses or research.completed)
         check(panel.query_one("#side-research").display == research_visible, "研究进展按真实任务状态显示")
         # Pure projection: display genuine recorded state, not a model-generated verdict.
         inspector_session = Session.from_dict(session_now.to_dict())
@@ -3876,6 +3882,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             Hypothesis(id="hyp#3", claim="new result", status="supported", result_ref="artifact#9"),
         ]
         inspector_text = research_summary(inspector_session, 28)
+        inspector_rich = research_rich_text(inspector_session, 28)
+        check(inspector_rich.plain == inspector_text and bool(inspector_rich.spans), "科研检查器使用语义着色且保持纯文本内容一致")
         check("hyp#2" in inspector_text and "hyp#3" in inspector_text, "检查器优先未检验假设并保留最新结论")
         check("artifact#2" in inspector_text and "artifact#9" in inspector_text, "检查器显示登记的证据和结果引用")
         check("另有 1 条假设" in inspector_text and "hyp#1" not in inspector_text, "检查器限制摘要条数")

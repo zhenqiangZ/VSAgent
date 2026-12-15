@@ -170,7 +170,7 @@ def research_rich_text(
                 f"另有 {len(ordered) - 2} 条假设",
                 style=palette.TEXT_3,
             )
-            text.append(" · 点击标题查看完整证据链\n", style=palette.ACCENT)
+            text.append("\n")
     return text
 
 

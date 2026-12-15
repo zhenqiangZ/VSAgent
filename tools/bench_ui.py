@@ -7,6 +7,7 @@ import json
 import math
 import platform
 import statistics
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -110,6 +111,8 @@ def compare_payloads(baseline: dict, current: dict) -> dict:
     return {
         "baseline_label": baseline.get("label", "baseline"),
         "current_label": current.get("label", "current"),
+        "baseline_revision": baseline.get("source_revision"),
+        "current_revision": current.get("source_revision"),
         "comparable": not warnings,
         "warnings": warnings,
         "lower_is_better": True,
@@ -234,8 +237,19 @@ def main() -> None:
         projections.append(elapsed(started))
     state_fingerprint_after = hashlib.sha256(args.state.read_bytes()).hexdigest()
     parts = [part for message in session.messages for part in message.parts]
+    try:
+        source_revision = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        source_revision = None
     payload = {
         "label": args.label,
+        "source_revision": source_revision,
         "repeats": args.repeats,
         "state_fingerprint": state_fingerprint_after,
         "state_changed_during_run": state_fingerprint_before != state_fingerprint_after,

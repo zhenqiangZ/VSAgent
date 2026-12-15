@@ -70,6 +70,8 @@ class BenchComparisonTests(unittest.TestCase):
         )
         self.assertFalse(result["comparable"])
         self.assertIn("基线或本次测量期间状态文件发生变化", result["warnings"])
+        self.assertEqual(result["baseline_revision"], "old")
+        self.assertEqual(result["current_revision"], "new")
 
 
 if __name__ == "__main__":

@@ -1684,6 +1684,7 @@ async function checkScrollKeeper(page, sessionId) {
   // 等默认展开的那一段正文到位再量：占位行与正文的高度差会把位置读偏。
   await page.waitForSelector("#conversation .topic-card.is-open .run-block", { timeout: 60000 });
 
+  const preservedCard = await page.locator("#conversation .topic-card[data-event]").first().elementHandle();
   const before = await page.evaluate(() => {
     const box = document.querySelector("#conversation");
     box.scrollTop = Math.floor((box.scrollHeight - box.clientHeight) / 2);
@@ -1697,6 +1698,9 @@ async function checkScrollKeeper(page, sessionId) {
     () => document.querySelector("#conversation").scrollTop
   );
   check("刷新之后阅读位置不变", Math.abs(after - before) <= 4, `${before} → ${after}`);
+  check("未变化的封存主题继续使用原节点",
+    Boolean(preservedCard && await preservedCard.evaluate((node) => node.isConnected)),
+    "刷新前的主题节点仍在页面中");
 
   await page.evaluate(() => {
     const box = document.querySelector("#conversation");

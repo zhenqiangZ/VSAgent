@@ -1239,10 +1239,20 @@
       Array.from(box.querySelectorAll(":scope > .topic-card[data-event]"), (card) => [card.dataset.event, card])
     );
     const wanted = new Set(events.map((event) => event.id));
+    const oldTask = box.querySelector(":scope > [data-task-key]");
+    const taskKey = JSON.stringify(task);
     for (const node of Array.from(box.children)) {
+      if (node === oldTask) continue;
       if (!node.matches(".topic-card[data-event]") || !wanted.has(node.dataset.event)) node.remove();
     }
-    box.prepend(taskCard());
+    if (!oldTask || oldTask.dataset.taskKey !== taskKey) {
+      const nextTask = taskCard();
+      nextTask.dataset.taskKey = taskKey;
+      const details = nextTask.querySelector(".task-hypotheses");
+      if (details && oldTask?.querySelector(".task-hypotheses")?.open) details.open = true;
+      if (oldTask) oldTask.replaceWith(nextTask);
+      else box.prepend(nextTask);
+    }
     if (!events.length && !(live && live.running)) {
       box.appendChild(el("p", "empty-hint", "这个会话还没有封存的主题。"));
       restoreScroll(box, scroll);
@@ -1276,6 +1286,7 @@
     const empty =
       !task.goal &&
       !task.constraints.length &&
+      !(task.done || []).length &&
       !task.todo.length &&
       !task.blockers.length &&
       !task.hypotheses.length;
@@ -1283,14 +1294,20 @@
 
     const card = el("div", "task-card");
     const head = el("div", "task-head");
-    head.appendChild(el("span", "task-label", "任务"));
+    head.appendChild(el("span", "task-label", "研究目标"));
     head.appendChild(el("span", "task-goal", task.goal || "（没有写下目标）"));
     card.appendChild(head);
 
+    const pending = task.hypotheses.filter((item) => item.status === "open").length;
+    const summary = el("div", "task-row task-line",
+      `完成 ${(task.done || []).length} 项 · 待办 ${task.todo.length} 项 · 阻塞 ${task.blockers.length} 项 · 待检验假设 ${pending} 条`);
+    card.appendChild(summary);
+
     const rows = [
-      ["约束", task.constraints],
-      ["待办", task.todo],
       ["阻塞", task.blockers],
+      ["待办", task.todo],
+      ["已完成", task.done || []],
+      ["约束", task.constraints],
     ];
     for (const [label, items] of rows) {
       if (!items.length) continue;
@@ -1303,12 +1320,21 @@
 
     if (task.hypotheses.length) {
       const details = el("details", "task-hypotheses");
-      details.appendChild(el("summary", "", `假设（${task.hypotheses.length}）`));
+      details.appendChild(el("summary", "", `科研假设（${task.hypotheses.length}，待检验 ${pending}）`));
       for (const item of task.hypotheses) {
-        const line = el("div", "task-line");
+        const hypothesis = el("details", "task-row");
+        const line = el("summary", "task-line");
         line.appendChild(el("span", "chip", item.id || "hyp"));
-        line.append(` ${item.statement || ""}`, el("span", "task-status", item.status || ""));
-        details.appendChild(line);
+        const label = { open: "待检验", supported: "获得支持", refuted: "被否证" }[item.status] || item.status || "";
+        line.append(` ${item.claim || item.statement || ""}`, el("span", "task-status", label));
+        hypothesis.appendChild(line);
+        for (const [name, value] of [
+          ["机制", item.mechanism], ["证据", item.evidence], ["检验方法", item.test],
+          ["预期结果", item.expected], ["结果来源", item.result_ref],
+        ]) {
+          if (value) hypothesis.appendChild(el("div", "task-line", `${name}：${value}`));
+        }
+        details.appendChild(hypothesis);
       }
       card.appendChild(details);
     }

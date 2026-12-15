@@ -3786,7 +3786,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "侧栏不重复显示会话标题（它已经在底部状态栏最左端）",
         )
         check(
-            sorted(panel._written) == ["#side-stats"],
+            "#side-stats" in panel._written,
             f"打开侧栏时把用量补齐：{sorted(panel._written)}",
         )
         check(
@@ -3803,6 +3803,9 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"{len(session_now.messages)} 条消息" in str(chat.query_one("#side-stats").content),
             "侧栏用量行按当前会话的消息条数统计",
         )
+        research = session_now.task_state
+        research_visible = bool(research.goal or research.done or research.todo or research.blockers or research.hypotheses)
+        check(panel.query_one("#side-research").display == research_visible, "研究进展按真实任务状态显示")
         stats_now = str(chat.query_one("#side-stats").content)
         check(
             "缓存命中" in stats_now and "未命中" in stats_now and "输出" in stats_now,

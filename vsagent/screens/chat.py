@@ -118,12 +118,15 @@ class SidePanel(Vertical):
         # None 表示还没画过：空名单与「还没算过」要分开，否则第一次打开侧栏时
         # 那行「还没有产物」会被当成「名单没变」跳过。
         self._artifacts: list[str] | None = None
+        self._agent_rows: list[tuple[str, str]] | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("产物", classes="side-section -first")
         yield SideOptionList(id="side-artifacts")
         yield Static("子 AGENT", id="side-agents-title", classes="side-section")
         yield SideOptionList(id="side-agents")
+        yield Static("研究进展", id="side-research-title", classes="side-section")
+        yield Static("", id="side-research", classes="side-line", markup=False)
         yield Static("用量", id="side-context-title", classes="side-section")
         yield Static("", id="side-stats", classes="side-line", markup=False)
 
@@ -146,6 +149,29 @@ class SidePanel(Vertical):
         stats += f"\n输出 {format_tokens(session.total_output())} · ${session.total_cost():.2f}"
         self._write("#side-stats", stats)
         self._refresh_artifacts(session)
+        self.refresh_research(session)
+
+    def refresh_research(self, session: Session) -> None:
+        if not self.has_class("-visible"):
+            return
+        task = session.task_state
+        title = self.query_one("#side-research-title", Static)
+        body = self.query_one("#side-research", Static)
+        visible = bool(task.goal or task.done or task.todo or task.blockers or task.hypotheses)
+        title.display = body.display = visible
+        if not visible:
+            return
+        width = max(16, self.content_size.width or 28)
+        open_count = sum(item.is_open() for item in task.hypotheses)
+        lines = [
+            f"完成 {len(task.done)} · 待办 {len(task.todo)}",
+            f"阻塞 {len(task.blockers)} · 待检验 {open_count}",
+        ]
+        if task.goal:
+            lines.insert(0, _short(task.goal, width))
+        if task.blockers:
+            lines.append(_short(task.blockers[-1], width))
+        self._write("#side-research", "\n".join(lines))
 
     @staticmethod
     def _artifact_handles(session: Session) -> list[str]:
@@ -203,10 +229,11 @@ class SidePanel(Vertical):
         title.styles.display = "block" if visible else "none"
         listing.styles.display = "block" if visible else "none"
         if not visible:
-            listing.clear_options()
+            if self._agent_rows != []:
+                listing.clear_options()
+                self._agent_rows = []
             return
-        title.update(f"子 AGENT ({len(children)})")
-        listing.clear_options()
+        rows: list[tuple[str, str]] = []
         # 标题按栏宽截：把右栏拖宽之后还按 12 字截，多出来的地方就白空着。
         width = max(16, self.content_size.width or 28)
         for child in children:
@@ -232,12 +259,22 @@ class SidePanel(Vertical):
                 detail += f" · {_short(note, max(6, width - 18))}"
             else:
                 detail += f" · {len(child.messages)} 条"
-            listing.add_option(
-                Option(
-                    f"{marker} {_short(child.title, max(8, width - 16))}{now} · {stamp}\n  {detail}",
-                    id=child.id,
-                )
-            )
+            rows.append((child.id, f"{marker} {_short(child.title, max(8, width - 16))}{now} · {stamp}\n  {detail}"))
+        if rows == self._agent_rows:
+            return
+        self._agent_rows = rows
+        selected = listing.highlighted
+        selected_id = (
+            listing.options[selected].id
+            if selected is not None and 0 <= selected < len(listing.options)
+            else None
+        )
+        title.update(f"子 AGENT ({len(children)})")
+        listing.clear_options()
+        for index, (session_id, label) in enumerate(rows):
+            listing.add_option(Option(label, id=session_id))
+            if session_id == selected_id:
+                listing.highlighted = index
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         """点中一行：产物交给应用去打开页面，子 agent 交给聊天界面去压栈。"""
@@ -789,6 +826,7 @@ class ChatScreen(ForwardGuard, Screen):
             return
         self.messages.refresh_live()
         self.refresh_rail()
+        self.side_panel.refresh_research(self.session)
 
     def _on_part_add(self, data: dict[str, object]) -> None:
         """事件总线：新增 Part。"""
@@ -827,7 +865,8 @@ class ChatScreen(ForwardGuard, Screen):
         self.refresh_rail()
         self.refresh_status()
         # 最后一个 token 之后虚拟高度还没重算，立刻滚会停在差几行的位置，等这次刷新结束再滚
-        self.call_after_refresh(self.messages.scroll_to_bottom)
+        if self.messages.following:
+            self.messages.schedule_auto_scroll()
 
     def _on_status_update(self, data: dict[str, object]) -> None:
         """事件总线：状态刷新。"""

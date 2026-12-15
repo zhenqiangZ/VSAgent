@@ -200,8 +200,9 @@ class TextPartView(CoalescedText, Markdown):
 
     def finish_text(self) -> None:
         self.flush_text()
-        self._final_render = True
-        self.write_text(self._latest_text)
+        if self._incremental or self._render_scheduled:
+            self._final_render = True
+            self.write_text(self._latest_text)
 
 
 class FoldBlock(CoalescedText, Container):
@@ -2151,6 +2152,9 @@ class MessagesPane(ScrollableContainer):
                 self.call_after_refresh(self._flush_auto_scroll)
         else:
             self._show_new_hint()
+
+    def schedule_auto_scroll(self) -> None:
+        self._auto_scroll()
 
     def _flush_auto_scroll(self) -> None:
         self._scroll_scheduled = False

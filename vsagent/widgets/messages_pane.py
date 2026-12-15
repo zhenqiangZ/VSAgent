@@ -1873,7 +1873,7 @@ class MessagesPane(ScrollableContainer):
         units = 0
         for part in message.parts:
             if part.type is PartType.TEXT:
-                units += 3 + min(8, len(part.text) // 4000)
+                units += 6 + min(8, len(part.text) // 4000)
             elif part.type is PartType.TOOL:
                 units += 5 + min(8, len(str(part.tool_output or "")) // 4000)
             elif part.type is PartType.PATCH:

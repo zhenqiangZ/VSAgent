@@ -5296,7 +5296,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             message = Message(
                 role="user" if index % 2 == 0 else "assistant", session_id=session.id
             )
-            for part_index in range(10):
+            for part_index in range(4):
                 message.add_part(
                     Part(
                         type=PartType.TEXT,

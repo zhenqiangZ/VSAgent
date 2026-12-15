@@ -50,11 +50,13 @@
     cancelled: "已中断",
   };
 
-  const POLL_INTERVAL = 5000;
+  const POLL_INTERVAL = 15000;
+  const MAX_HOME_STREAMS = 8;
 
   let root = null;
   let sessions = [];
   let timer = null;
+  const liveStreams = new Map();
   // 换页时旧请求可能还在路上；回来时页面对不上就不画。
   let token = 0;
 
@@ -423,6 +425,7 @@
     renderTable(list);
     renderProgress(list);
     renderCampaigns(list);
+    syncLiveStreams();
   }
 
   // 只改运行中那几行的实时文字，不重画整页：重画会打断悬停与键盘焦点。
@@ -431,6 +434,53 @@
     const text = `第 ${data.topicIndex || 0} 个主题 · ${data.title || "正在进行的主题"} · 第 ${step} 步`;
     for (const node of root.querySelectorAll(`[data-live-for="${data.sessionId}"]`)) {
       node.textContent = text;
+    }
+  }
+
+  function stopLiveStreams() {
+    for (const stream of liveStreams.values()) stream.close();
+    liveStreams.clear();
+  }
+
+  function syncLiveStreams() {
+    if (!root || document.visibilityState !== "visible" || typeof EventSource === "undefined") {
+      return;
+    }
+    const wanted = sessions
+      .filter((item) => item.status === "running")
+      .slice(0, MAX_HOME_STREAMS);
+    const ids = new Set(wanted.map((item) => item.id));
+    for (const [id, stream] of liveStreams) {
+      if (!ids.has(id)) {
+        stream.close();
+        liveStreams.delete(id);
+      }
+    }
+    for (const item of wanted) {
+      if (liveStreams.has(item.id)) continue;
+      const pageToken = token;
+      const stream = new EventSource(
+        `/api/sessions/${encodeURIComponent(item.id)}/live/stream`
+      );
+      stream.addEventListener("live", (event) => {
+        if (!root || pageToken !== token) return;
+        let data;
+        try {
+          data = JSON.parse(event.data);
+        } catch (error) {
+          return;
+        }
+        if (!data.present) return;
+        const current = sessions.find((entry) => entry.id === item.id);
+        if (!current) return;
+        if (data.running) {
+          current.live = data;
+          patchLive(data);
+        } else if (current.status === "running") {
+          loadSessions().catch(() => {});
+        }
+      });
+      liveStreams.set(item.id, stream);
     }
   }
 
@@ -461,7 +511,10 @@
 
   function startPolling() {
     stopPolling();
-    timer = window.setInterval(pollRunning, POLL_INTERVAL);
+    timer = window.setInterval(
+      pollRunning,
+      typeof EventSource === "undefined" ? 5000 : POLL_INTERVAL
+    );
   }
 
   function stopPolling() {
@@ -473,6 +526,7 @@
     const current = token;
     const payload = await fetchJson("/api/sessions");
     if (current !== token) return;
+    stopLiveStreams();
     sessions = payload.sessions || [];
     render();
   }
@@ -503,7 +557,12 @@
     startPolling();
 
     const onVisible = () => {
-      if (document.visibilityState === "visible") pollRunning();
+      if (document.visibilityState === "visible") {
+        syncLiveStreams();
+        pollRunning();
+      } else {
+        stopLiveStreams();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
 
@@ -511,6 +570,7 @@
       unmount() {
         document.removeEventListener("visibilitychange", onVisible);
         stopPolling();
+        stopLiveStreams();
         root = null;
         token += 1;
       },

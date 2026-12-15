@@ -37811,8 +37811,9 @@ async def check_embed() -> None:
             f"模型不可用时只跑词法两路：{result.meta.get('channels')}",
         )
         check(result.meta.get("vector_coverage") == 0.0, "meta 里如实写 0 覆盖")
-        embed_module.missing_reason = original_reason
-
+        # 三路融合的这一步是逻辑测试，不要求 CI 预装可选的 fastembed 依赖。
+        # 前面已经验证过「不可用」分支，这里把模型可用性与缺失原因一起模拟。
+        embed_module.missing_reason = lambda _model: ""
         result = await tool.run({"query": "cherry"})
         check(
             "vec" in (result.meta.get("channels") or {}),
@@ -37826,6 +37827,7 @@ async def check_embed() -> None:
         corpus_module.corpus_root = original_root
         embed_module.models_dir = original_models
         embed_module.available = original_available
+        embed_module.missing_reason = original_reason
         embed_module.encode_passages = original_passages
         embed_module.encode_query = original_query
         corpus_config_module.load = original_config

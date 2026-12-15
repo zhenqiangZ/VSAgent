@@ -85,7 +85,7 @@
     artifact: "产物",
   };
 
-  const LIVE_INTERVAL = 2000;
+  const LIVE_INTERVAL = 15000;
 
   let sessions = [];
   let activeId = "";
@@ -117,6 +117,8 @@
   let activeTopic = "";
   let live = null;
   let liveTimer = null;
+  let liveStream = null;
+  let liveApplyQueue = Promise.resolve();
   let liveRequest = null;
   const segmentLoads = new Map();
   // 换会话时旧请求可能还在路上；回来时页码对不上就不画，免得把上一个会话的
@@ -1601,24 +1603,22 @@
     return request.promise;
   }
 
-  async function readLive(token) {
-    let next = null;
-    try {
-      const data = await fetchJson(`/api/sessions/${encodeURIComponent(activeId)}/live`);
-      if (token !== loadToken) return;
-      next = data && data.present ? data : null;
-    } catch (error) {
-      // 轮询失败不打断阅读：下一轮再试，页面上保留上一帧。
-      return;
-    }
-    if (token !== loadToken) return;
+  function queueLiveSnapshot(data, token) {
+    liveApplyQueue = liveApplyQueue
+      .then(() => applyLiveSnapshot(data, token))
+      .catch(() => {});
+    return liveApplyQueue;
+  }
+
+  async function applyLiveSnapshot(data, token) {
+    if (!root || token !== loadToken) return;
+    const next = data && data.present ? data : null;
     const wasRunning = Boolean(live && live.running);
     const wasCount = live ? live.eventCount : 0;
     live = next;
 
     if (live && live.running) {
       if (wasRunning && wasCount !== live.eventCount) {
-        // 轮中途封了一个主题：把新的那一段接进来，再更新实时块。
         await refreshSession();
         return;
       }
@@ -1627,8 +1627,6 @@
       return;
     }
     if (wasRunning) {
-      // 这一轮结束了：状态文件这时候已经写完，重取主题清单就能看到刚封的那一段。
-      // 左栏的「N 个主题」也要跟着变，所以连列表一起重取。
       await loadSessions(token);
       if (token === loadToken) await refreshSession();
       return;
@@ -1637,14 +1635,41 @@
     if (card) card.remove();
   }
 
+  async function readLive(token) {
+    try {
+      const data = await fetchJson(`/api/sessions/${encodeURIComponent(activeId)}/live`);
+      await queueLiveSnapshot(data, token);
+    } catch (error) {
+      // 轮询失败不打断阅读：SSE 仍会自动重连，页面保留上一帧。
+    }
+  }
+
   function startLive() {
     stopLive();
+    if (!root || !activeId || document.visibilityState !== "visible") return;
+    if (typeof EventSource !== "undefined") {
+      const token = loadToken;
+      liveStream = new EventSource(
+        `/api/sessions/${encodeURIComponent(activeId)}/live/stream`
+      );
+      liveStream.addEventListener("live", (event) => {
+        if (token !== loadToken) return;
+        try {
+          queueLiveSnapshot(JSON.parse(event.data), token);
+        } catch (error) {
+          // 坏帧不终止连接；下一帧会继续更新。
+        }
+      });
+    }
+    // EventSource 是主通道；低频轮询作为代理/连接失败时的回退。
     liveTimer = window.setInterval(pollLive, LIVE_INTERVAL);
   }
 
   function stopLive() {
     if (liveTimer) window.clearInterval(liveTimer);
     liveTimer = null;
+    if (liveStream) liveStream.close();
+    liveStream = null;
   }
 
   // ------------------------------------------------------------------
@@ -2524,7 +2549,7 @@
     seenSteps.clear();
     live = null;
     activeTopic = "";
-    startLive();
+    stopLive();
     loadOpenState();
     renderList();
 
@@ -2546,6 +2571,7 @@
     try {
       const ok = await loadDetail(sessionId, token);
       if (!ok) return;
+      startLive();
       // 先问一次实时快照：正在跑的时候会整块重画，重画之后再定位深链接，
       // 滚动位置才留得住。
       await pollLive();
@@ -2634,7 +2660,12 @@
       if (activeId) await refreshSession();
     });
     const onVisible = () => {
-      if (document.visibilityState === "visible") pollLive();
+      if (document.visibilityState === "visible") {
+        startLive();
+        pollLive();
+      } else {
+        stopLive();
+      }
     };
     document.addEventListener("visibilitychange", onVisible);
 

@@ -75,6 +75,23 @@ def request(url):
         return error.code, json.loads(body) if body else {}
 
 
+def request_stream_event(url):
+    """读取 SSE 的第一帧，返回状态、内容类型与 JSON 负载。"""
+    with urllib.request.urlopen(url, timeout=8) as response:
+        content_type = response.headers.get("Content-Type", "")
+        data_line = ""
+        while True:
+            raw = response.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8").strip()
+            if line.startswith("data:"):
+                data_line = line[5:].strip()
+            elif not line and data_line:
+                return response.status, content_type, json.loads(data_line)
+    return 0, content_type, {}
+
+
 def request_status(url):
     """只要状态码。结构文件不是 JSON，不能按上面那样解析。"""
     try:
@@ -751,6 +768,18 @@ def run_live_checks(base, state_path, session_id):
     }
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    status, content_type, stream_body = request_stream_event(
+        f"{base}/api/sessions/{session_id}/live/stream"
+    )
+    check(
+        "SSE 首帧推送当前实时快照",
+        status == 200
+        and content_type.startswith("text/event-stream")
+        and stream_body.get("present") is True
+        and stream_body.get("topicIndex") == 5,
+        f"{status} {content_type} topic={stream_body.get('topicIndex')}",
+    )
 
     status, body = request(f"{base}/api/sessions/{session_id}/live")
     check(

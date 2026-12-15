@@ -1475,6 +1475,7 @@ async def run_async_persistence_checks() -> None:
     manager = SessionManager(path)
     first = manager.create_session("first")
     second = manager.create_session("second")
+    first.task_dependencies = ["prepare_receptor"]
     manager.current_session_id = first.id
     manager.save_to_toml()
 
@@ -1515,7 +1516,10 @@ async def run_async_persistence_checks() -> None:
     final = SessionManager(path)
     check(final.load_from_toml(), "并发保存之后状态文件仍可读")
     check(final.get_session(first.id).title == "newer sync snapshot", "旧后台快照不会覆盖更新的同步保存")
-    check(final.get_session(first.id).task_dependencies == [], "旧会话没有依赖字段时按空列表还原")
+    check(
+        final.get_session(first.id).task_dependencies == ["prepare_receptor"],
+        "结构化派发的前置任务关系随会话持久化",
+    )
     path.unlink(missing_ok=True)
 
 

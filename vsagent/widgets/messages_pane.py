@@ -224,6 +224,7 @@ class FoldBlock(CoalescedText, Container):
         padding: 0 1;
     }
     FoldBlock .fold-header { color: $vsa-text-3; }
+    FoldBlock .fold-header:hover { color: $vsa-text-1; background: $vsa-rail; }
     FoldBlock .fold-body { color: $vsa-text-2; }
     FoldBlock .fold-body.-hidden { display: none; }
     """)
@@ -372,12 +373,17 @@ class ToolCard(Container):
     /* 状态只用字形与标题那一档颜色表达，不另加左侧竖线：
        一条彩色的竖线在整屏里比卡片本身的正文还显眼。 */
     ToolCard .tool-header { color: $vsa-text-2; }
+    ToolCard .tool-header:hover { background: $vsa-layer; }
+    ToolCard.-running .tool-header,
+    ToolCard.-awaiting .tool-header,
+    ToolCard.-failed .tool-header { text-style: bold; }
+    ToolCard .tool-more:hover { color: $vsa-accent; }
     ToolCard.-running .tool-header { color: $vsa-accent; }
     ToolCard.-awaiting .tool-header { color: $vsa-warn; }
     ToolCard.-failed .tool-header { color: $vsa-error; }
     ToolCard .tool-params { color: $vsa-text-2; }
-    ToolCard .tool-output { color: $vsa-text-3; }
-    ToolCard .tool-tail { color: $vsa-text-3; }
+    ToolCard .tool-output { color: $vsa-text-2; }
+    ToolCard .tool-tail { color: $vsa-text-2; }
     ToolCard .tool-files { color: $vsa-accent; }
     ToolCard .tool-more { color: $vsa-text-2; height: 1; }
     ToolCard .tool-params.-hidden,

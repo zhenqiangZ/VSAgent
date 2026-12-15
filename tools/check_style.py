@@ -30,6 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from vsagent import palette
 from vsagent.palette import CSS_VARIABLES  # noqa: E402
 
 WEB_DIR = ROOT / "web"
@@ -240,10 +241,37 @@ def check_tui(failures: list[str]) -> int:
     return hexes
 
 
+def contrast_ratio(foreground: str, background: str) -> float:
+    """WCAG relative luminance contrast for opaque sRGB tokens."""
+    def luminance(value: str) -> float:
+        channels = [int(value[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [
+            v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+            for v in channels
+        ]
+        return sum(v * w for v, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    light, dark = sorted((luminance(foreground), luminance(background)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+def check_contrast(failures: list[str]) -> None:
+    """Require at least 4.5:1 for text/status tokens on standard surfaces."""
+    for name in ("TEXT_1", "TEXT_2", "TEXT_3", "TEXT_4", "ACCENT", "OK", "WARN", "ERROR"):
+        for surface in ("SCREEN", "RAIL", "SUNKEN", "LAYER"):
+            ratio = contrast_ratio(getattr(palette, name), getattr(palette, surface))
+            if ratio < 4.5:
+                failures.append(f"终端对比度：{name}/{surface} {ratio:.2f}:1 < 4.5:1")
+    ratio = contrast_ratio(palette.ON_SOLID, palette.OK_SOLID)
+    if ratio < 4.5:
+        failures.append(f"终端对比度：ON_SOLID/OK_SOLID {ratio:.2f}:1 < 4.5:1")
+
+
 def main() -> int:
     failures: list[str] = []
     sheets, fonts, spaces = check_web(failures)
     hexes = check_tui(failures)
+    check_contrast(failures)
     print(
         f"网页：{sheets} 份样式，字号 {fonts} 处、间距 {spaces} 处，"
         f"档位 {len(FONT_TOKENS)} + {SPACE_STEPS}"

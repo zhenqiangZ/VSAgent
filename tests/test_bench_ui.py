@@ -65,8 +65,8 @@ class BenchComparisonTests(unittest.TestCase):
 
     def test_rejects_a_baseline_that_changed_during_measurement(self) -> None:
         result = compare_payloads(
-            {"state_fingerprint": "same", "state_changed_during_run": True},
-            {"state_fingerprint": "same", "state_changed_during_run": False},
+            {"state_fingerprint": "same", "state_changed_during_run": True, "source_revision": "old"},
+            {"state_fingerprint": "same", "state_changed_during_run": False, "source_revision": "new"},
         )
         self.assertFalse(result["comparable"])
         self.assertIn("基线或本次测量期间状态文件发生变化", result["warnings"])

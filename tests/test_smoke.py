@@ -102,6 +102,7 @@ from vsagent.widgets.editor_pane import (  # noqa: E402
 from vsagent.widgets.messages_pane import (  # noqa: E402
     HISTORY_PAGE,
     MAX_MOUNTED,
+    MAX_MOUNTED_UNITS,
     MessagesPane,
     ReasoningPartView,
     RoutePartView,
@@ -5295,7 +5296,13 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             message = Message(
                 role="user" if index % 2 == 0 else "assistant", session_id=session.id
             )
-            message.add_part(Part(type=PartType.TEXT, text=f"第 {index} 条消息的正文，占上两行。"))
+            for part_index in range(10):
+                message.add_part(
+                    Part(
+                        type=PartType.TEXT,
+                        text=f"第 {index} 条消息的第 {part_index} 段正文，占上两行。",
+                    )
+                )
             session.messages.append(message)
         chat.rebuild()
         await pilot.pause(0.3)
@@ -5350,6 +5357,10 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             check(
                 mounted_count() <= MAX_MOUNTED,
                 f"第 {rounds + 1} 轮之后挂载条数不超上界：{mounted_count()} 条（上限 {MAX_MOUNTED}）",
+            )
+            check(
+                pane._mounted_units() <= MAX_MOUNTED_UNITS or mounted_count() == 1,
+                f"第 {rounds + 1} 轮之后组件预算受控：{pane._mounted_units()} units",
             )
             check(
                 abs(anchor.region.y - hint_height) <= 1,

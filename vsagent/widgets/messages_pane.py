@@ -100,6 +100,10 @@ LOAD_MORE_MARGIN = 3
 # 于是有上限，翻阅多长的历史都一样流畅。
 MAX_MOUNTED = 90
 
+# Message count alone misses histories where one assistant turn contains many tool calls or
+# very large Markdown parts. Keep a second, weighted component budget for the mounted window.
+MAX_MOUNTED_UNITS = 1800
+
 
 class CoalescedText:
     """流式文本的合并窗口。
@@ -1663,7 +1667,17 @@ class MessagesPane(ScrollableContainer):
         self._messages = messages
         self.refresh_topics(reset=True)
         total = len(messages)
-        self._mounted_start = max(0, total - HISTORY_PAGE)
+        start = total
+        units = 0
+        count = 0
+        while start > 0 and count < HISTORY_PAGE:
+            weight = self._message_units(messages[start - 1])
+            if count and units + weight > MAX_MOUNTED_UNITS:
+                break
+            units += weight
+            count += 1
+            start -= 1
+        self._mounted_start = start
         self._mounted_end = total
         self._update_history_hint()
         widgets = self._build_views(self._mounted_start, self._mounted_end)
@@ -1849,6 +1863,42 @@ class MessagesPane(ScrollableContainer):
             if start <= key[0] < end:
                 self._step_rows.pop(key, None)
 
+    @staticmethod
+    def _message_units(message: Message) -> int:
+        """Estimate component cost without mounting the message.
+
+        Tool cards and Markdown trees are more expensive than simple status parts; large
+        text/tool outputs also receive a bounded size surcharge.
+        """
+        units = 0
+        for part in message.parts:
+            if part.type is PartType.TEXT:
+                units += 3 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.TOOL:
+                units += 5 + min(8, len(str(part.tool_output or "")) // 4000)
+            elif part.type is PartType.PATCH:
+                units += 4 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.ROUTE:
+                units += 3 + min(8, len(part.text) // 4000)
+            elif part.type is PartType.REASONING:
+                units += 1
+            else:
+                units += 2
+        return max(1, units)
+
+    def _mounted_units(self) -> int:
+        return sum(
+            self._message_units(message)
+            for message in self._messages[self._mounted_start:self._mounted_end]
+        )
+
+    def _over_budget(self) -> bool:
+        count = self._mounted_end - self._mounted_start
+        # One exceptionally large message must remain readable; it cannot be trimmed away.
+        return count > MAX_MOUNTED or (
+            count > 1 and self._mounted_units() > MAX_MOUNTED_UNITS
+        )
+
     def _maintain_window_up(self) -> None:
         """向上滚动：接近窗口顶就补上端，挂载超上限就裁下端。
 
@@ -1859,7 +1909,7 @@ class MessagesPane(ScrollableContainer):
         if self.scroll_y <= LOAD_MORE_MARGIN and self._mounted_start > 0:
             self._grow_up()
             return
-        if self._mounted_end - self._mounted_start > MAX_MOUNTED:
+        if self._over_budget():
             self._trim_down()
 
     def _maintain_window_down(self) -> None:
@@ -1873,7 +1923,7 @@ class MessagesPane(ScrollableContainer):
         if self.scroll_y >= self.max_scroll_y - LOAD_MORE_MARGIN and self._mounted_end < total:
             self._grow_down()
             return
-        if self._mounted_end - self._mounted_start > MAX_MOUNTED:
+        if self._over_budget():
             self._trim_up()
 
     def _grow_up(self) -> None:
@@ -1985,7 +2035,20 @@ class MessagesPane(ScrollableContainer):
 
         裁掉的在上方，下方内容整体上移，视口跟着上移同样多行，画面才不跳。
         """
-        end = min(self._mounted_end, self._mounted_start + HISTORY_PAGE)
+        end = self._mounted_start
+        remaining_units = self._mounted_units()
+        removed = 0
+        while end < self._mounted_end - 1:
+            remaining_count = self._mounted_end - end
+            if (
+                removed >= HISTORY_PAGE
+                and remaining_count <= MAX_MOUNTED
+                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+            ):
+                break
+            remaining_units -= self._message_units(self._messages[end])
+            end += 1
+            removed += 1
         if end == self._mounted_start:
             return
         self._loading = True
@@ -2018,7 +2081,20 @@ class MessagesPane(ScrollableContainer):
 
     def _trim_down(self) -> None:
         """裁掉窗口最后面的一批消息。视口在上方，末尾被裁不影响画面位置。"""
-        start = max(self._mounted_start, self._mounted_end - HISTORY_PAGE)
+        start = self._mounted_end
+        remaining_units = self._mounted_units()
+        removed = 0
+        while start > self._mounted_start + 1:
+            remaining_count = start - self._mounted_start
+            if (
+                removed >= HISTORY_PAGE
+                and remaining_count <= MAX_MOUNTED
+                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+            ):
+                break
+            start -= 1
+            remaining_units -= self._message_units(self._messages[start])
+            removed += 1
         if start == self._mounted_end:
             return
         self._loading = True

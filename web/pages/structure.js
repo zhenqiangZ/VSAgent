@@ -821,6 +821,7 @@
 
   async function selectPocket(pocketId, scope = pocketScope) {
     const token = loadSeq;
+    await window.vsViewer.clearInteractions();
     await hideLigands();
     if (stale(token)) return;
     activePocketId = pocketId;
@@ -959,6 +960,7 @@
   async function drawStructure() {
     const token = loadSeq;
     activePocketId = null;
+    await window.vsViewer.clearInteractions();
     await hideLigands();
     if (stale(token)) return;
     await paintReceptor(null);

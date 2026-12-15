@@ -571,10 +571,12 @@ class VSAgentApp(App[None]):
         """
         # Final synchronous flush: shutdown may cancel the autosave task while a model
         # turn is active. Atomic replacement ensures readers see either complete version.
-        self.save_state()
-        self.web_service.stop()
-        self.host.shutdown()
-        self.trace.stop()
+        try:
+            self.save_state()
+        finally:
+            self.web_service.stop()
+            self.host.shutdown()
+            self.trace.stop()
 
     @property
     def current_model_label(self) -> str:

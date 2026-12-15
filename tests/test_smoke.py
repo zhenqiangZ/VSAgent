@@ -1553,9 +1553,9 @@ async def run_tool_card_checks() -> None:
     async with app.run_test(size=(90, 30)) as pilot:
         await pilot.pause(0.2)
         card = app.card
-        header_render = card.query_one(".tool-header").render()
-        header = str(header_render)
-        check(isinstance(header_render, Text) and bool(header_render.spans), "工具标题使用分段富文本样式")
+        header_rich = card._header_text()
+        header = str(card.query_one(".tool-header").render())
+        check(isinstance(header_rich, Text) and bool(header_rich.spans), "工具标题使用分段富文本样式")
         check("✓ bash" in header, f"卡片头上有状态字形与工具名：{header}")
         check("$" not in header, f"卡片头不再按工具类别挑图标：{header}")
         check("完成" not in header, f"状态只用字形表达，不另写一遍中文：{header}")
@@ -1639,9 +1639,9 @@ async def run_tool_card_checks() -> None:
         await pilot.pause()
         params = card.query_one(".tool-params")
         files = card.query_one(".tool-files")
-        params_render = params.render()
-        params_text = str(params_render)
-        check(isinstance(params_render, Text) and bool(params_render.spans), "参数键和值使用分层富文本样式")
+        params_rich = card._params_text()
+        params_text = str(params.render())
+        check(isinstance(params_rich, Text) and bool(params_rich.spans), "参数键和值使用分层富文本样式")
         check(str(params.styles.display) == "block", "展开之后参数段占位置")
         check(
             "receptor: receptor#1" in params_text and "scoring: vina" in params_text,
@@ -1649,9 +1649,10 @@ async def run_tool_card_checks() -> None:
         )
         check("box: [20, 20, 20]" in params_text, f"非字符串按 JSON 写：{params_text}")
         check(params_text.startswith("参数"), f"参数段带标题：{params_text.splitlines()[:1]}")
+        files_rich = card._files_text()
         files_render = files.render()
         check(str(files_render) == "产物 docking#2", f"产物从 tool_meta 取：{files_render}")
-        check(isinstance(files_render, Text) and bool(files_render.spans), "产物引用使用强调色富文本")
+        check(isinstance(files_rich, Text) and bool(files_rich.spans), "产物引用使用强调色富文本")
 
         # 失败那一刻卡片自己展开：标题行变红只说明出事了，错误原文才可用。
         card.set_output_visible(False)

@@ -6,6 +6,8 @@ from pathlib import Path
 from rich.cells import cell_len
 from rich.text import Text as RichText
 
+from textual import events
+
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -17,6 +19,7 @@ from textual.widget import Widget
 from textual.widgets import OptionList, Static
 from textual.widgets.option_list import Option
 
+from .. import palette
 from ..core.models import Message, Part, PartType, Session, ToolStatus
 from ..core.agent.search_reasoning import events as sar_events
 from ..core.session_manager import RAIL_MAX, RAIL_MIN, SIDE_MAX, SIDE_MIN
@@ -69,16 +72,23 @@ def _short(text: str, width: int) -> str:
     return text + "…"
 
 
-def research_rich_text(session: Session, width: int) -> RichText:
-    """Render persisted research state with semantic hierarchy in one Static widget."""
+def research_rich_text(
+    session: Session, width: int, expanded: bool = False
+) -> RichText:
+    """Render research state; expanded mode exposes the full hypothesis evidence chain."""
     task = session.task_state
     text = RichText()
 
-    def line(label: str, value: str, value_style: str | None = None, indent: str = "  ") -> None:
+    def line(
+        label: str,
+        value: str,
+        value_style: str | None = None,
+        indent: str = "  ",
+    ) -> None:
         prefix = indent + label
-        text.append(indent, style=palette.TEXT_3)
-        text.append(label, style=palette.TEXT_3)
-        text.append(_short(value, max(1, width - cell_len(prefix))), style=value_style or palette.TEXT_2)
+        text.append(indent + label, style=palette.TEXT_3)
+        shown = value if expanded else _short(value, max(1, width - cell_len(prefix)))
+        text.append(shown, style=value_style or palette.TEXT_2)
         text.append("\n")
 
     if task.goal:
@@ -86,14 +96,22 @@ def research_rich_text(session: Session, width: int) -> RichText:
     text.append("✓ ", style=palette.OK)
     text.append(f"{len(task.done)} 完成", style=palette.TEXT_2)
     text.append("   ", style=palette.TEXT_4)
-    text.append(f"{len(task.todo)} 待办", style=palette.ACCENT if task.todo else palette.TEXT_3)
+    text.append(
+        f"{len(task.todo)} 待办",
+        style=palette.ACCENT if task.todo else palette.TEXT_3,
+    )
     text.append("\n")
     if task.blockers:
         line("阻塞 ", task.blockers[-1], palette.ERROR, indent="")
     if task.constraints:
-        line("约束 ", task.constraints[0], palette.TEXT_2, indent="")
-        if len(task.constraints) > 1:
-            text.append(f"  另有 {len(task.constraints) - 1} 条约束\n", style=palette.TEXT_3)
+        constraints = task.constraints if expanded else task.constraints[:1]
+        for constraint in constraints:
+            line("约束 ", constraint, palette.TEXT_2, indent="")
+        if not expanded and len(task.constraints) > 1:
+            text.append(
+                f"  另有 {len(task.constraints) - 1} 条约束\n",
+                style=palette.TEXT_3,
+            )
 
     if task.hypotheses:
         text.append("假设 ", style=f"bold {palette.ACCENT}")
@@ -106,7 +124,8 @@ def research_rich_text(session: Session, width: int) -> RichText:
             "inconclusive": ("?", "不确定", palette.WARN),
         }
         ordered = sorted(reversed(task.hypotheses), key=lambda h: not h.is_open())
-        for hyp in ordered[:2]:
+        visible = ordered if expanded else ordered[:2]
+        for hyp in visible:
             mark, label, status_style = labels.get(
                 hyp.status, ("○", hyp.status, palette.TEXT_3)
             )
@@ -122,21 +141,36 @@ def research_rich_text(session: Session, width: int) -> RichText:
                 line("主张 ", hyp.claim, palette.TEXT_1)
             if hyp.mechanism:
                 line("机制 ", hyp.mechanism)
-            if hyp.test and hyp.is_open():
+            if expanded and hyp.evidence:
+                line("已有证据 ", hyp.evidence, palette.TEXT_2)
+            if hyp.test:
                 line("检验 ", hyp.test, palette.TEXT_2)
-            if hyp.expected and hyp.is_open():
+            if hyp.expected:
                 line("预期 ", hyp.expected, palette.TEXT_2)
+            if expanded and hyp.discriminator:
+                line("判别标准 ", hyp.discriminator, palette.WARN)
             if hyp.evidence_refs:
-                refs = "、".join(hyp.evidence_refs[:2])
-                if len(hyp.evidence_refs) > 2:
-                    refs += f" 等 {len(hyp.evidence_refs)} 项"
-                line("依据 ", refs, palette.ACCENT)
+                refs = "、".join(hyp.evidence_refs)
+                line("依据引用 ", refs, palette.ACCENT)
+            if expanded and hyp.origin_refs:
+                line("来源 ", "、".join(hyp.origin_refs), palette.TEXT_2)
+            if expanded and hyp.revision_of:
+                line("修订自 ", hyp.revision_of, palette.TEXT_2)
             if hyp.rivals:
-                line("竞争 ", "、".join(hyp.rivals), palette.WARN)
+                line("竞争假设 ", "、".join(hyp.rivals), palette.WARN)
             if hyp.result_ref:
-                line("结果 ", hyp.result_ref, palette.OK)
-        if len(ordered) > 2:
-            text.append(f"另有 {len(ordered) - 2} 条假设\n", style=palette.TEXT_3)
+                line("结果引用 ", hyp.result_ref, palette.OK)
+            if expanded and hyp.created_at:
+                stamp = time.strftime(
+                    "%Y-%m-%d %H:%M", time.localtime(hyp.created_at)
+                )
+                line("创建时间 ", stamp, palette.TEXT_3)
+        if not expanded and len(ordered) > 2:
+            text.append(
+                f"另有 {len(ordered) - 2} 条假设",
+                style=palette.TEXT_3,
+            )
+            text.append(" · 点击标题查看完整证据链\n", style=palette.ACCENT)
     return text
 
 

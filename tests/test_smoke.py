@@ -59,6 +59,7 @@ from vsagent.core.file_refs import resolve_file_refs  # noqa: E402
 from vsagent.core.models import (  # noqa: E402
     EFFORTS,
     Event,
+    Hypothesis,
     Message,
     Part,
     PartType,
@@ -72,7 +73,7 @@ from vsagent.core.session_manager import (  # noqa: E402
     SIDE_MIN,
     SessionManager,
 )
-from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel  # noqa: E402
+from vsagent.screens.chat import ChatScreen, SideOptionList, SidePanel, research_summary  # noqa: E402
 from vsagent.screens.connection_form import ConnectionFormScreen  # noqa: E402
 from vsagent.screens.context_usage import ContextUsageScreen  # noqa: E402
 from vsagent.screens.forward_guard import ForwardGuard  # noqa: E402
@@ -3867,6 +3868,19 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         research = session_now.task_state
         research_visible = bool(research.goal or research.done or research.todo or research.blockers or research.hypotheses)
         check(panel.query_one("#side-research").display == research_visible, "研究进展按真实任务状态显示")
+        # Pure projection: display genuine recorded state, not a model-generated verdict.
+        inspector_session = Session.from_dict(session_now.to_dict())
+        inspector_session.task_state.hypotheses = [
+            Hypothesis(id="hyp#1", claim="old result", status="refuted", result_ref="artifact#8"),
+            Hypothesis(id="hyp#2", claim="active claim", test="compare A and B", evidence_refs=["artifact#2"]),
+            Hypothesis(id="hyp#3", claim="new result", status="supported", result_ref="artifact#9"),
+        ]
+        inspector_text = research_summary(inspector_session, 28)
+        check("hyp#2" in inspector_text and "hyp#3" in inspector_text, "检查器优先未检验假设并保留最新结论")
+        check("artifact#2" in inspector_text and "artifact#9" in inspector_text, "检查器显示登记的证据和结果引用")
+        check("另有 1 条假设" in inspector_text and "hyp#1" not in inspector_text, "检查器限制摘要条数")
+        check(all(cell_len(line) <= 28 for line in inspector_text.splitlines()), "检查器按终端显示格截断")
+
         stats_now = str(chat.query_one("#side-stats").content)
         check(
             "缓存命中" in stats_now and "未命中" in stats_now and "输出" in stats_now,

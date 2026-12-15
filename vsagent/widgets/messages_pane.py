@@ -528,12 +528,24 @@ class ToolCard(Container):
 
     def _refresh(self) -> None:
         """按当前状态把几块内容与可见性一起写好。"""
-        params = self._params_text()
-        output = self._output_text()
-        tail = self._tail_text()
-        more = self._more_text()
-        files = self._files_text()
         self._header.update(self._header_text())
+        if not self._show_output:
+            # Historical and streaming cards are usually collapsed. Keep the
+            # latest Part, but defer formatting its body until it is visible.
+            for widget in (self._params, self._output, self._tail, self._more, self._files):
+                widget.set_class(True, "-hidden")
+            return
+
+        params = self._params_text()
+        output, tail, hidden = self._split_output()
+        more = ""
+        if hidden:
+            if self._expanded:
+                tail = "\n".join(self._part.tool_output.splitlines()[OUTPUT_HEAD_LINES:])
+                more = "▴ 收起"
+            else:
+                more = f"▾ 中间省略 {hidden} 行 · 点开看全文"
+        files = self._files_text()
         self._params.update(params)
         self._output.update(output)
         self._tail.update(tail)

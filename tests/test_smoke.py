@@ -1574,6 +1574,20 @@ async def run_tool_card_checks() -> None:
         check(str(more.styles.display) == "none", "默认收起时省略行也不显示")
         check(header.startswith("▸"), f"收起时标题行是合上的箭头：{header}")
 
+        # Collapsed updates must not format the body, but opening must show
+        # the newest Part rather than the original historical snapshot.
+        check(not str(output.render()), "折叠时不预先渲染工具输出")
+        latest = make_part(ToolStatus.COMPLETED)
+        latest.tool_output = "temporary output"
+        card.sync(latest)
+        check(not str(output.render()), "折叠状态更新不渲染正文")
+        card.set_output_visible(True)
+        check(str(output.render()) == "temporary output", "展开时渲染最新输出")
+        card.set_output_visible(False)
+        card.sync(make_part(ToolStatus.COMPLETED))
+        await pilot.pause()
+
+
         # 点标题行展开：开头三行、末尾三行、中间折成一行。
         await pilot.click(card.query_one(".tool-header"))
         await pilot.pause()

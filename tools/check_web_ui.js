@@ -1432,6 +1432,19 @@ async function checkDockingOrder(page) {
     `接触表是「${contactText}」`
   );
 
+  await page.click("#detail-back");
+  await page.locator("#select-top3").click();
+  await page.waitForTimeout(250);
+  const representationCount = await page.evaluate(() => window.__snapshot().representationTotal);
+  await page.locator("#select-top3").click();
+  await page.waitForTimeout(250);
+  const repeatedRepresentationCount = await page.evaluate(() => window.__snapshot().representationTotal);
+  check(
+    `${runId}：重复选择同一组配体不重复创建表示`,
+    representationCount === repeatedRepresentationCount,
+    `首次 ${representationCount}，重复 ${repeatedRepresentationCount}`
+  );
+
   // 没有 `provenance.poses` 的运行仍按「高分在前」。默认方向写反的话，
   // 所有旧运行的第一行都会变成最差的那个分子。
   const demoMeta = await getJson(`/runs/demo/meta.json`);

@@ -189,6 +189,10 @@
   let allChains = [];
   let visibleChains = new Set();
   let ligandIndexes = [];
+  // Reuse unchanged Mol* representations. A key is invalidated whenever another draw path
+  // mutates the receptor; ligand keys are independent per pose structure.
+  let receptorRenderKey = "";
+  const ligandRenderKeys = new Map();
 
   // 卸载或换运行之后，停在 await 里的绘制链不能再碰视口：插件已经销毁，
   // 再调会抛「视口还没有初始化」。每个绘制函数进来时领一次号，await 回来核一次。
@@ -759,6 +763,13 @@
   async function paintReceptor(highlight) {
     const token = loadSeq;
     const chains = shownChains();
+    const key = JSON.stringify([
+      chains,
+      highlight
+        ? [highlight.color, Boolean(highlight.surface), highlight.residues]
+        : null,
+    ]);
+    if (key === receptorRenderKey) return;
     await window.vsViewer.showChains([], BASE_COLOR, "cartoon", {}, 0);
     if (stale(token)) return;
     if (chains.length) {
@@ -779,6 +790,17 @@
         color: POCKET_SURFACE_COLOR,
         alpha: 0.45,
       }, 0);
+      if (stale(token)) return;
+    }
+    receptorRenderKey = key;
+  }
+
+  async function hideLigands() {
+    for (const item of ligandIndexes) {
+      if (ligandRenderKeys.get(item.moleculeId) === "hidden") continue;
+      await window.vsViewer.clearRepresentations(item.structureIndex);
+      if (stale(loadSeq)) return;
+      ligandRenderKeys.set(item.moleculeId, "hidden");
     }
   }
 
@@ -799,6 +821,8 @@
 
   async function selectPocket(pocketId, scope = pocketScope) {
     const token = loadSeq;
+    await hideLigands();
+    if (stale(token)) return;
     activePocketId = pocketId;
     pocketScope = scope;
     renderPocketScope();
@@ -854,10 +878,14 @@
 
     // 配体位姿：逐个给表示或抹掉。每个位姿都是一个独立结构。
     const ranked = rankedMolecules();
+    const rankById = new Map(ranked.map((item, index) => [item.id, index]));
     for (const item of ligandIndexes) {
-      const index = ranked.findIndex((m) => m.id === item.moleculeId);
-      const color = colorOfMolecule(index < 0 ? 0 : index);
-      if (visible.has(item.moleculeId)) {
+      const index = rankById.get(item.moleculeId) ?? 0;
+      const color = colorOfMolecule(index);
+      const isVisible = visible.has(item.moleculeId);
+      const renderKey = isVisible ? `visible:${color}` : "hidden";
+      if (ligandRenderKeys.get(item.moleculeId) === renderKey) continue;
+      if (isVisible) {
         await window.vsViewer.setRepresentation("ball-and-stick", {
           color,
           ...LIGAND_STICK,
@@ -866,6 +894,7 @@
         await window.vsViewer.clearRepresentations(item.structureIndex);
       }
       if (stale(token)) return;
+      ligandRenderKeys.set(item.moleculeId, renderKey);
     }
 
     if (detail && contacts.length) {
@@ -921,12 +950,17 @@
       );
       if (stale(token)) return;
     }
+    // Interaction overlays are not part of the receptor cache. Force a clean receptor
+    // rebuild before the next mode/detail change so overlays cannot accumulate.
+    receptorRenderKey = "";
   }
 
   // 结构总览：不挂口袋高亮，只按链上色。
   async function drawStructure() {
     const token = loadSeq;
     activePocketId = null;
+    await hideLigands();
+    if (stale(token)) return;
     await paintReceptor(null);
     if (stale(token)) return;
     await focusShownChains();
@@ -1070,6 +1104,8 @@
 
     // 换运行时把上一份彻底清掉。视口与结构都重建，避免残留的表示混进来。
     window.vsViewer.disposeViewer();
+    receptorRenderKey = "";
+    ligandRenderKeys.clear();
     const viewerEl = root.querySelector("#viewer");
     viewerEl.innerHTML = "";
     root.querySelector("#loading").classList.remove("is-hidden");
@@ -1120,6 +1156,7 @@
       });
       ligandIndexes.push({ moleculeId: molecule.id, structureIndex: index });
       await window.vsViewer.clearRepresentations(index);
+      ligandRenderKeys.set(molecule.id, "hidden");
     }
     if (token !== loadSeq || !root) return;
 

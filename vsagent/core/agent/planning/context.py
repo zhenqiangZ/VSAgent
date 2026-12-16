@@ -128,6 +128,12 @@ EVENT_LIMIT_MAX = 6000
 EVENT_LIMIT_MIN = 200
 # 事件摘要进索引行时的长度上限。完整的摘要留在 `recall_event` 里。
 EVENT_SUMMARY_LIMIT = 160
+# 最近两个封存主题保留高细节输出，更早的主题只留一行引用。
+EVENT_RECENT_DETAIL = 2
+# 单个主题在事件层的 token 上限。超出时先压叙述，再只留路径与 handle 引用。
+EVENT_TOPIC_TOKENS = 700
+EVENT_REF_ITEMS = 4
+EVENT_REF_CHARS = 120
 # 一个主题铺多少步。超过 12 步只留「前 3 + 后 3」，中间那些用
 # `recall_event evt_0003 step=7` 取——流水的作用是看出「怎么走到这里的」，
 # 不是把三十步原样列一遍。
@@ -985,7 +991,35 @@ class ContextAssembler:
         # 事件块按可用额度的六分之一封顶：它比 RECENT 稳定，但也只是索引，
         # 不该把「最近发生了什么」挤掉。上限 6000 是量出来的——六七个主题的流水。
         event_limit = min(EVENT_LIMIT_MAX, max(EVENT_LIMIT_MIN, available // 6))
-        events, event_block = self._cap_events(archived, event_limit)
+        from vsagent.core.models import matched_completion_rows
+
+        task_refs: set[str] = set()
+        for row in matched_completion_rows(
+            getattr(session.task_state, "completed", ()),
+            getattr(session, "task_spec", None),
+        ):
+            if str(row.get("stale_reason") or "").strip():
+                continue
+            for field in ("report_path",):
+                value = str(row.get(field) or "").strip()
+                if value:
+                    task_refs.add(value)
+            for field in ("outputs", "artifact_refs", "handles"):
+                for value in row.get(field) or ():
+                    text = str(value).strip()
+                    if text:
+                        task_refs.add(text)
+            for rows in (row.get("input_bindings") or {}).values():
+                if not isinstance(rows, list):
+                    continue
+                for item in rows:
+                    if isinstance(item, dict):
+                        handle = str(item.get("handle") or "").strip()
+                        if handle:
+                            task_refs.add(handle)
+        events, event_block = self._cap_events(
+            archived, event_limit, task_paths=task_refs
+        )
         # 阶段规则进动态上下文，不进稳定前缀：阶段会随子目标推进而变，
         # 放进前缀每变一次就把整段 prompt cache 打掉。
         stage_text = self._stage_block(session)
@@ -1081,7 +1115,9 @@ class ContextAssembler:
         # 主题流水先压成「一主题一行」：标题与结论还在，丢的是过程。
         # 它比整块丢掉事件温和，所以排在 `event_layer` 之前。
         if total > available and any(event.steps for event in events):
-            events, event_block = self._cap_events(archived, event_limit, detail=False)
+            events, event_block = self._cap_events(
+                archived, event_limit, detail=False, task_paths=task_refs
+            )
             degraded.append("event_step_detail")
             messages, usage = compose()
             total = sum(usage.values())
@@ -1089,7 +1125,9 @@ class ContextAssembler:
         # 比一行占位贵，所以排在工具结果清理之后、记忆之前。
         while total > available and events:
             events.pop(0)
-            event_block = self._event_block(events, len(archived) - len(events))
+            event_block = self._event_block(
+                events, len(archived) - len(events), task_paths=task_refs
+            )
             degraded.append("event_layer")
             messages, usage = compose()
             total = sum(usage.values())
@@ -1629,14 +1667,42 @@ class ContextAssembler:
             return "、".join(names)
         return "用户消息" if turn.messages[0].get("role") == "user" else "助手回复"
 
-    def _event_lines(self, event: Event, detail: bool = True) -> list[str]:
-        """一个主题铺成几行：标题、流水、结论、交接、未决。
+    def _event_ref_lines(self, event: Event, item_limit: int = EVENT_REF_ITEMS) -> list[str]:
+        lines: list[str] = []
+        if event.handles:
+            lines.append(
+                "  产物：" + one_line("、".join(event.handles[:item_limit]), EVENT_REF_CHARS)
+            )
+        if event.paths:
+            lines.append(
+                "  路径：" + one_line("、".join(event.paths[:item_limit]), EVENT_REF_CHARS)
+            )
+        if not event.handles and not event.paths:
+            produced = artifacts_line(event, prefix="  产物：")
+            if produced:
+                lines.append(produced)
+        if event.metrics:
+            lines.append(
+                "  数字：" + one_line("、".join(event.metrics[:item_limit]), EVENT_REF_CHARS)
+            )
+        if event.failed_tools:
+            lines.append("  失败工具：" + "、".join(event.failed_tools[:item_limit]))
+        pending = list(dict.fromkeys([*event.open_issues, *event.issues]))
+        if pending:
+            lines.append("  未决：" + one_line("；".join(pending[:3]), EVENT_REF_CHARS))
+        return lines
 
-        `detail=False` 时只剩标题与结论——那是 `event_step_detail` 那一档，
-        丢掉的是「怎么走到的」，留下的是「走到了哪」。
-        """
+    def _render_event_lines(
+        self,
+        event: Event,
+        *,
+        detail: bool,
+        summary_limit: int,
+        step_detail: bool,
+        refs_only: bool,
+    ) -> list[str]:
         lines = [event_head(event)]
-        if detail and event.steps:
+        if step_detail and event.steps:
             steps = event.steps
             if len(steps) <= STEPS_INLINE:
                 lines.extend(render_step_line(step) for step in steps)
@@ -1648,22 +1714,72 @@ class ContextAssembler:
                 )
                 lines.extend(render_step_line(step) for step in steps[-STEPS_TAIL:])
         if event.summary:
-            lines.append("  结论：" + one_line(event.summary, EVENT_SUMMARY_LIMIT))
-        # 产物由内核从每一步算好，放在 detail 判断之外：事件被压成一行时，
-        # 「这一段产出了什么」比「怎么走到的」更该留下。
-        produced = artifacts_line(event, prefix="  产物：")
-        if produced:
-            lines.append(produced)
+            lines.append("  结论：" + one_line(event.summary, summary_limit))
+        if event.limits and not refs_only:
+            lines.append("  限制：" + one_line(event.limits, summary_limit))
+        lines.extend(
+            self._event_ref_lines(event, 2 if refs_only else EVENT_REF_ITEMS)
+        )
         if event.handoff:
-            # 交接是「下一个主题依赖什么」，说的是后续怎么用这些结果，只有模型知道；
-            # 未决同理，都由模型写，内核算不出来。
-            lines.append("  交接：" + one_line(event.handoff, EVENT_SUMMARY_LIMIT))
-        if detail and event.issues:
-            lines.append("  未决：" + one_line("；".join(event.issues[:3]), EVENT_SUMMARY_LIMIT))
+            lines.append("  交接：" + one_line(event.handoff, summary_limit))
+        if refs_only:
+            lines.append(f"  （细节见 recall_event {event.id}）")
         return lines
 
+    def _event_lines(
+        self,
+        event: Event,
+        detail: bool = True,
+        *,
+        compact: bool = False,
+        task_seen: bool = False,
+    ) -> list[str]:
+        """一个主题铺成几行：标题、流水、结构化结论与引用。
+
+        最近两个主题保留高细节；更早主题只给一行引用。单主题超出 token 上限时
+        先压叙述文字，仍超出就只留路径与 handle 引用，完整记录仍在事件里。
+        """
+        if task_seen:
+            return []
+        if compact:
+            line = event_line(event)
+            refs = [*event.handles[:2], *event.paths[:2]]
+            if refs:
+                line += "（" + "、".join(refs) + "）"
+            return [line]
+        step_detail = detail
+        lines = self._render_event_lines(
+            event,
+            detail=detail,
+            summary_limit=EVENT_SUMMARY_LIMIT,
+            step_detail=step_detail,
+            refs_only=False,
+        )
+        if estimate_tokens("\n".join(lines)) <= EVENT_TOPIC_TOKENS:
+            return lines
+        lines = self._render_event_lines(
+            event,
+            detail=detail,
+            summary_limit=60,
+            step_detail=step_detail,
+            refs_only=False,
+        )
+        if estimate_tokens("\n".join(lines)) <= EVENT_TOPIC_TOKENS:
+            return lines
+        return self._render_event_lines(
+            event,
+            detail=detail,
+            summary_limit=48,
+            step_detail=False,
+            refs_only=True,
+        )
+
     def _event_block(
-        self, events: list[Event], dropped: int = 0, detail: bool = True
+        self,
+        events: list[Event],
+        dropped: int = 0,
+        detail: bool = True,
+        task_paths: set[str] | None = None,
     ) -> str:
         """事件层：每个主题一块，从旧到新。空列表时是空串。
 
@@ -1673,9 +1789,23 @@ class ContextAssembler:
         """
         if not events:
             return ""
+        seen = task_paths or set()
         lines = [EVENT_NOTICE]
-        for event in events:
-            lines.extend(self._event_lines(event, detail))
+        recent_from = len(events) - EVENT_RECENT_DETAIL
+        visible = 0
+        for index, event in enumerate(events):
+            task_seen = bool(seen) and any(
+                ref in seen for ref in (*event.paths, *event.handles)
+            )
+            if task_seen:
+                continue
+            visible += 1
+            if detail and index < recent_from:
+                lines.extend(self._event_lines(event, detail, compact=True))
+            else:
+                lines.extend(self._event_lines(event, detail))
+        if visible == 0 and not dropped:
+            return ""
         if dropped:
             lines.append(
                 f"（更早还有 {dropped} 个主题没放下；recall_event 不带参数可以列清单）"
@@ -1683,23 +1813,45 @@ class ContextAssembler:
         return "\n".join(lines)
 
     def _cap_events(
-        self, events: list[Event], limit: int, detail: bool = True
+        self,
+        events: list[Event],
+        limit: int,
+        detail: bool = True,
+        task_paths: set[str] | None = None,
     ) -> tuple[list[Event], str]:
         """按 token 上限保留事件，从新往旧留。
 
         丢掉的是**最旧的**：它们离当前最远，而 `recall_event` 仍然取得回来。
         第一条无论多大都留下——一条都不给的话，事件层就成了「说有事件却看不见」。
         """
+        seen = task_paths or set()
         kept: list[Event] = []
         used = 0
-        for event in reversed(events):
-            cost = estimate_tokens("\n".join(self._event_lines(event, detail))) + 1
+        total = len(events)
+        for position in range(total - 1, -1, -1):
+            event = events[position]
+            recent = position >= total - EVENT_RECENT_DETAIL
+            task_seen = bool(seen) and any(
+                ref in seen for ref in (*event.paths, *event.handles)
+            )
+            lines = self._event_lines(
+                event,
+                detail,
+                compact=detail and not recent and not task_seen,
+                task_seen=task_seen,
+            )
+            cost = estimate_tokens("\n".join(lines)) + 1
             if kept and used + cost > limit:
                 break
             kept.append(event)
             used += cost
         kept.reverse()
-        return kept, self._event_block(kept, len(events) - len(kept), detail)
+        return kept, self._event_block(
+            kept,
+            len(events) - len(kept),
+            detail,
+            task_paths=task_paths,
+        )
 
     def _evidence_block(self, evidence: list[Evidence]) -> str:
         """证据层：先给 summary，再按剩余额度展开 detail。"""

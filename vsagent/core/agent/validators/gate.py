@@ -54,6 +54,8 @@ def _records(session: Any) -> list[dict[str, Any]]:
         if isinstance(row, dict)
         and str(row.get("status") or "done") == "done"
         and not str(row.get("stale_reason") or "").strip()
+        and str(row.get("report_status") or "")
+        not in ("partial", "failed", "cancelled")
     ]
 
 
@@ -82,6 +84,7 @@ def _covers(
     goal: str,
     task: TaskSpec,
     ledger: Any = None,
+    goal_id: str = "",
 ) -> bool:
     if str(record.get("role") or "") != agent:
         return False
@@ -105,22 +108,30 @@ def _covers(
         return False
     if _record_inputs(record, ledger):
         return False
+    record_id = str(record.get("goal_id") or "").strip()
+    if goal_id and record_id and record_id == goal_id:
+        return True
     return wanted in _goal_texts(record)
 
 
-def _subgoals(task: TaskSpec) -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
+def _subgoals(task: TaskSpec) -> list[tuple[str, str, str]]:
+    out: list[tuple[str, str, str]] = []
     for row in task.subgoals:
         agent = str(row.get("agent") or "").strip()
         goal = str(row.get("goal") or "").strip()
         if agent and goal:
-            out.append((agent, goal))
+            out.append((agent, goal, str(row.get("goal_id") or "").strip()))
     return out
 
 
-def _same_item(record: dict[str, Any], agent: str, goal: str) -> bool:
+def _same_item(
+    record: dict[str, Any], agent: str, goal: str, goal_id: str = ""
+) -> bool:
     if str(record.get("role") or "") != agent:
         return False
+    record_id = str(record.get("goal_id") or "").strip()
+    if goal_id and record_id and record_id == goal_id:
+        return True
     return goal.strip() in _goal_texts(record)
 
 
@@ -174,12 +185,12 @@ def check(
     used: set[int] = set()
     missing: list[str] = []
     findings: list[Finding] = []
-    for agent, goal in _subgoals(task):
+    for agent, goal, goal_id in _subgoals(task):
         found = None
         for index, record in enumerate(records):
             if index in used:
                 continue
-            if _covers(record, agent, goal, task, ledger):
+            if _covers(record, agent, goal, task, ledger, goal_id=goal_id):
                 found = index
                 break
         if found is not None:
@@ -189,7 +200,7 @@ def check(
             (
                 record
                 for record in records
-                if _same_item(record, agent, goal)
+                if _same_item(record, agent, goal, goal_id)
                 and _record_inputs(record, ledger)
             ),
             None,
@@ -212,7 +223,7 @@ def check(
             (
                 record
                 for record in records
-                if _same_item(record, agent, goal) and _unbacked(record)
+                if _same_item(record, agent, goal, goal_id) and _unbacked(record)
             ),
             None,
         )

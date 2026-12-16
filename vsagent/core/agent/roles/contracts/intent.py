@@ -104,7 +104,11 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, row in enumerate(
-        _plan_rows(value, "IntentSpec.subgoals", ("agent", "goal", "stage", "scope", "inputs"))
+        _plan_rows(
+            value,
+            "IntentSpec.subgoals",
+            ("agent", "goal", "stage", "scope", "inputs", "goal_id"),
+        )
     ):
         agent = choice(row.get("agent"), AGENTS, f"IntentSpec.subgoals[{index}].agent")
         goal = text(row.get("goal"), f"IntentSpec.subgoals[{index}].goal")
@@ -129,6 +133,9 @@ def _subgoals(value: Any) -> tuple[dict[str, Any], ...]:
             continue
         seen.add(key)
         item: dict[str, Any] = {"agent": agent, "goal": goal}
+        goal_id = str(row.get("goal_id") or "").strip()
+        if goal_id:
+            item["goal_id"] = goal_id
         if stage:
             item["stage"] = stage
         if scope:

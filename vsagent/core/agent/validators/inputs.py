@@ -37,6 +37,9 @@ def unusable(
     """返回（句柄, 原因）。空元组表示这些引用都还能用。"""
     if ledger is None:
         return ()
+    reconcile = getattr(ledger, "reconcile", None)
+    if callable(reconcile):
+        reconcile()
     known = dict(fingerprints or {})
     table = {str(entry.handle): entry for entry in ledger.entries()}
     found: list[tuple[str, str]] = []

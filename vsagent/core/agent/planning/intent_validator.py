@@ -64,14 +64,35 @@ CONFIRM_OPERATIONS: frozenset[str] = frozenset({"prepare", "docking", "affinity"
 """这些操作会改共享状态或花较长时间，计划里应当有确认点。"""
 
 
+STATUS_WORDS: dict[str, str] = {
+    "invalidated": "已失效",
+    "superseded": "已被替代",
+    "needs_revalidation": "待重新验证",
+    "archived": "已归档",
+}
+"""仍在登记表里、但不能直接使用的状态；缺键表示从未登记。"""
+
+
 @dataclass(frozen=True)
 class Reason:
     code: str
     field: str
     message: str
+    handle: str = ""
+    status: str = ""
+    candidates: tuple[str, ...] = ()
+    action: str = ""
 
-    def to_dict(self) -> dict[str, str]:
-        return {"code": self.code, "field": self.field, "message": self.message}
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "field": self.field,
+            "message": self.message,
+            "handle": self.handle,
+            "status": self.status,
+            "candidates": list(self.candidates),
+            "action": self.action,
+        }
 
 
 @dataclass(frozen=True)
@@ -158,6 +179,41 @@ class IntentValidator:
                 if item.ref in bundle.refs:
                     continue
                 if HANDLE_REF.match(item.ref):
+                    status = str(bundle.states.get(item.ref) or "")
+                    if status in STATUS_WORDS:
+                        kind = item.ref.split("#", 1)[0]
+                        candidates = tuple(
+                            ref
+                            for ref in bundle.candidates.get(kind, ())
+                            if ref != item.ref
+                        )[:5]
+                        candidate_text = (
+                            "可用候选为 " + "、".join(candidates)
+                            if candidates
+                            else "同类目前没有可用候选"
+                        )
+                        action = (
+                            f"改用 {candidates[0]} 重新调用 route_intent"
+                            if candidates
+                            else f"先重新产出可用的 {kind}，或请用户确认替代对象"
+                        )
+                        message = (
+                            f"{item.label} 指向的 {item.ref} {STATUS_WORDS[status]}，"
+                            f"{candidate_text}；{action}。"
+                        )
+                        reasons.append(
+                            Reason(
+                                "unavailable_reference",
+                                field,
+                                message,
+                                handle=item.ref,
+                                status=status,
+                                candidates=candidates,
+                                action=action,
+                            )
+                        )
+                        questions.append(message)
+                        continue
                     questions.append(
                         f"{item.label} 指向的 {item.ref} 在已有对象里找不到，"
                         "请确认是哪一个。"

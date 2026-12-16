@@ -31,6 +31,7 @@ STALE_CODES = frozenset(
 CAPABILITY_MARKERS = ("不支持", "能力改造", "增加 pocket", "需要能力")
 
 _HANDLE = re.compile(r"(?:receptor|ligandset|artifact)#\d+")
+_PROBLEM_CODE = re.compile(r"^验收未通过（([a-z_]+)）：")
 
 
 @dataclass(frozen=True)
@@ -107,15 +108,6 @@ def handle_tokens(text: str) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _handles(texts: Iterable[str]) -> tuple[str, ...]:
-    found: list[str] = []
-    for text in texts:
-        for handle in handle_tokens(text):
-            if handle not in found:
-                found.append(handle)
-    return tuple(found)
-
-
 def _artifact_fingerprints(
     handles: Iterable[str], ledger: Any
 ) -> tuple[str, ...]:
@@ -165,11 +157,16 @@ def plan_from_outcomes(
         item_codes = tuple(getattr(item, "codes", ()) or ())
         codes.update(item_codes)
         texts = list(getattr(item, "problems", ()) or ())
-        handles = _handles(texts)
-        if any(code in INVALID_CODES for code in item_codes):
-            invalid.extend(handle for handle in handles if handle not in invalid)
-        if any(code in STALE_CODES for code in item_codes):
-            stale.extend(handle for handle in handles if handle not in stale)
+        # 验收问题带各自代码前缀，按条取句柄，免得一条失效把同批另一条里的
+        # 无关上游句柄一起拉进失效清单。没有前缀的旧消息退回整项代码。
+        for text in texts:
+            match = _PROBLEM_CODE.match(str(text))
+            row_codes = (match.group(1),) if match else item_codes
+            handles = handle_tokens(str(text))
+            if any(code in INVALID_CODES for code in row_codes):
+                invalid.extend(handle for handle in handles if handle not in invalid)
+            if any(code in STALE_CODES for code in row_codes):
+                stale.extend(handle for handle in handles if handle not in stale)
         gap = next(
             (text for text in texts if any(mark in text for mark in CAPABILITY_MARKERS)),
             "",

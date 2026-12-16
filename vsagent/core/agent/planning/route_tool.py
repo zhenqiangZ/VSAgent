@@ -277,9 +277,29 @@ class RouteRuntime:
     workspace: Any
     apply: Callable[[Any], str]
     active: bool = True
+    _last_payload: str = ""
+    _last_failure: str = ""
+
+    def payload_key(self, payload: dict[str, Any]) -> str:
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True)
+
+    def duplicate_failure(self, key: str) -> str:
+        return self._last_failure if key and key == self._last_payload else ""
+
+    def remember_failure(self, key: str, text: str) -> None:
+        self._last_payload = key
+        self._last_failure = text
+
+    def clear_failure(self) -> None:
+        self._last_payload = ""
+        self._last_failure = ""
 
     async def wire(self, payload: dict[str, Any]) -> str:
         raw = dict(payload)
+        key = self.payload_key(payload)
+        cached = self.duplicate_failure(key)
+        if cached:
+            return cached + "\n这次调用与上一次完全相同，没有改动字段；先修改无效引用或参数再重试。"
         if not str(raw.get("intent_id") or "").strip():
             body = json.dumps(raw, ensure_ascii=False, sort_keys=True)
             digest = hashlib.sha1(f"{self.text}\n{body}".encode("utf-8")).hexdigest()
@@ -298,7 +318,20 @@ class RouteRuntime:
         if not decision.error:
             self.active = False
         note = self.apply(decision) or ""
-        return _result_text(decision, note)
+        output = _result_text(decision, note)
+        retryable_clarify = bool(
+            decision.clarification
+            and decision.verdict is not None
+            and any(
+                item.code == "unavailable_reference"
+                for item in decision.verdict.reasons
+            )
+        )
+        if decision.error or retryable_clarify:
+            self.remember_failure(key, output)
+        else:
+            self.clear_failure()
+        return output
 
 
 class RouteIntentTool(Tool):
@@ -320,11 +353,18 @@ class RouteIntentTool(Tool):
                 failed=True,
             )
         payload = {key: value for key, value in arguments.items() if key != "route"}
+        key = runtime.payload_key(payload)
+        cached = runtime.duplicate_failure(key)
+        if cached:
+            return ToolResult(
+                output=cached
+                + "\n这次调用与上一次完全相同，没有改动字段；先修改无效引用或参数再重试。",
+                failed=True,
+            )
         try:
             output = await runtime.wire(payload)
         except (ContractError, ValueError) as error:
-            return ToolResult(
-                output=f"意图字段不合法：{error}\n按工具定义补全后，再调用一次 route_intent。",
-                failed=True,
-            )
+            output = f"意图字段不合法：{error}\n按工具定义补全后，再调用一次 route_intent。"
+            runtime.remember_failure(key, output)
+            return ToolResult(output=output, failed=True)
         return ToolResult(output=output, meta={"intent": 1})

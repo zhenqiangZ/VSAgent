@@ -38,10 +38,14 @@ ENV = "VSA_TOOLSET"
 
 @dataclass(frozen=True)
 class Entry:
-    """一个角色的配置：基础档 + 额外的工具名。"""
+    """一个角色的配置：基础档 + 额外的工具名 + 机器可读能力字段。"""
 
     core: str = "worker"
     tools: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+    prerequisites: tuple[str, ...] = ()
+    limits: tuple[str, ...] = ()
 
 
 class ConfigError(ValueError):
@@ -94,6 +98,15 @@ def _names(section: object, where: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _text_list(section: object, key: str, where: str) -> tuple[str, ...]:
+    if not isinstance(section, dict):
+        raise ConfigError(f"{where} 应当是一张表")
+    raw = section.get(key, [])
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ConfigError(f"{where}.{key} 应当是字符串数组")
+    return tuple(dict.fromkeys(item.strip() for item in raw if item.strip()))
+
+
 @lru_cache(maxsize=8)
 def _table(root: str) -> tuple[dict[str, tuple[str, ...]], dict[str, Entry]]:
     merged = _merged(Path(root) if root else None)
@@ -122,7 +135,14 @@ def _table(root: str) -> tuple[dict[str, tuple[str, ...]], dict[str, Entry]]:
                 f"agents.{role}.core 写的是 {tier!r}，[core] 里没有这一档；"
                 f"现有：{available}"
             )
-        agents[role] = Entry(core=tier, tools=_names(section, f"agents.{role}"))
+        agents[role] = Entry(
+            core=tier,
+            tools=_names(section, f"agents.{role}"),
+            inputs=_text_list(section, "inputs", f"agents.{role}"),
+            outputs=_text_list(section, "outputs", f"agents.{role}"),
+            prerequisites=_text_list(section, "prerequisites", f"agents.{role}"),
+            limits=_text_list(section, "limits", f"agents.{role}"),
+        )
     return core, agents
 
 
@@ -160,6 +180,21 @@ def entry(role: str, root: Path | None = None) -> Entry:
     """一个角色的配置。没写过的角色只拿基础档，不报错。"""
     _core, agents = _table(str(_project_root(root)))
     return agents.get(role, Entry())
+
+
+def capability(role: str, root: Path | None = None) -> dict[str, tuple[str, ...]]:
+    """角色的能力声明；配置里没写时退回角色目录。"""
+    from vsagent.core.agent.roles import catalog
+
+    item = entry(role, root)
+    fallback = catalog.ROLE_CAPABILITIES.get(role, {})
+    return {
+        "inputs": item.inputs or tuple(fallback.get("inputs", ())),
+        "outputs": item.outputs or tuple(fallback.get("outputs", ())),
+        "prerequisites": item.prerequisites
+        or tuple(fallback.get("prerequisites", ())),
+        "limits": item.limits or tuple(fallback.get("limits", ())),
+    }
 
 
 def role_tools(role: str, root: Path | None = None) -> tuple[str, ...]:

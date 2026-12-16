@@ -269,6 +269,63 @@ INPUT_KINDS: dict[str, str] = {
 MULTI_INPUT_KEYS: tuple[str, ...] = ("pocket", "docking_result")
 """允许一次绑定多个对象的输入键。其余键只取第一个可用句柄。"""
 
+ROLE_CAPABILITIES: dict[str, dict[str, tuple[str, ...]]] = {
+    "research": {
+        "inputs": (),
+        "outputs": ("ligand_set", "pocket"),
+        "prerequisites": (),
+        "limits": ("literature_evidence_only",),
+    },
+    "pocket": {
+        "inputs": (),
+        "outputs": ("pocket",),
+        "prerequisites": (),
+        "limits": ("structure_and_pocket_only",),
+    },
+    "prepare": {
+        "inputs": ("pocket", "ligand_set"),
+        "outputs": ("prepared_receptor", "prepared_ligand_set"),
+        "prerequisites": ("pocket",),
+        "limits": ("ligand_pdb_required_for_cocrystal_tasks",),
+    },
+    "docking": {
+        "inputs": ("prepared_receptor", "prepared_ligand_set"),
+        "outputs": ("docking_result",),
+        "prerequisites": ("prepare",),
+        "limits": ("prepared_inputs_required",),
+    },
+    "affinity": {
+        "inputs": ("prepared_receptor", "prepared_ligand_set", "ligand_set"),
+        "outputs": ("affinity_scores",),
+        "prerequisites": ("prepare",),
+        "limits": ("model_applicability_checked", "training_needs_cocrystal_or_pocket"),
+    },
+    "analysis": {
+        "inputs": ("docking_result", "affinity_scores"),
+        "outputs": (),
+        "prerequisites": (),
+        "limits": ("no_redocking",),
+    },
+    "mechanism": {
+        "inputs": ("docking_result", "ligand_set"),
+        "outputs": (),
+        "prerequisites": (),
+        "limits": ("inference_needs_evidence",),
+    },
+    "visualization": {
+        "inputs": (),
+        "outputs": (),
+        "prerequisites": (),
+        "limits": ("display_only",),
+    },
+}
+"""角色与工具的机器可读能力信息：输入种类、输出种类、前置角色与限制。
+
+路由与预检直接读这张表，不从工具名称或描述文本推断输入输出。字段与
+`agents.toml` 里对应角色的 `inputs` / `outputs` / `prerequisites` / `limits`
+保持一致，`validate()` 会核对。
+"""
+
 ROLE_ACCEPTS_PROVISIONAL: dict[str, bool] = {
     "research": True,
     "pocket": True,
@@ -354,4 +411,24 @@ def validate() -> list[str]:
                 problems.append(f"{role} 的阶段不认识：{stage}")
     for role in sorted(set(ROLE_STAGES) - set(AGENTS)):
         problems.append(f"阶段表里有不存在的角色：{role}")
+    for role in AGENTS:
+        capability = ROLE_CAPABILITIES.get(role)
+        if capability is None:
+            problems.append(f"{role} 没有能力声明")
+            continue
+        for field in ("inputs", "outputs", "prerequisites", "limits"):
+            values = capability.get(field)
+            if not isinstance(values, tuple):
+                problems.append(f"{role} 的能力字段 {field} 应当是元组")
+        for key in capability.get("inputs", ()):
+            if key not in INPUT_KINDS:
+                problems.append(f"{role} 的能力输入不认识：{key}")
+        for key in capability.get("outputs", ()):
+            if key not in INPUT_PRODUCERS:
+                problems.append(f"{role} 的能力输出不认识：{key}")
+        for name in capability.get("prerequisites", ()):
+            if name not in AGENTS:
+                problems.append(f"{role} 的能力前置不存在：{name}")
+    for role in sorted(set(ROLE_CAPABILITIES) - set(AGENTS)):
+        problems.append(f"能力表里有不存在的角色：{role}")
     return problems

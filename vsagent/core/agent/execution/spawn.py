@@ -23,6 +23,7 @@ from vsagent.core.agent.execution import campaign_state
 from vsagent.core.agent.execution.projection import RolePlan
 from vsagent.core.agent.planning.decision import active_roles, completed_roles
 from vsagent.core.agent.planning.input_binding import bind as bind_inputs
+from vsagent.core.agent.planning.input_binding import prune_task_inputs
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts.task import (
     ACCEPTANCE_KINDS,
@@ -192,6 +193,16 @@ def _reusable_records(
 
     out: list[dict[str, Any]] = []
     for record in records:
+        if str(record.get("status") or "done") != "done":
+            continue
+        if str(record.get("stale_reason") or "").strip():
+            continue
+        if str(record.get("report_status") or "") in (
+            "partial",
+            "failed",
+            "cancelled",
+        ):
+            continue
         values = list((record.get("inputs") or {}).values())
         if input_check.unusable(
             values, ledger, fingerprints=record.get("fingerprints") or {}
@@ -589,17 +600,49 @@ class DispatchCampaignTool(Tool):
             affected = compiled.affected_roles
 
         state = getattr(session, "task_state", None)
+        # 预检要看用户请求里的原始输入；裁剪会把失效或缺失的句柄提前丢掉，
+        # 后面就查不出这类问题。计划与绑定仍使用裁剪后的规格。
+        precheck_spec = spec
+        spec = prune_task_inputs(spec, ledger)
         records = list(getattr(state, "completed", ()) or ())
         relation = str(getattr(session, "route_relation", "") or "")
-        if relation in ("new", "modify"):
-            # 目标或对象换了，旧工作的产物不能算这一轮的已有上游。
+        if relation == "new":
+            # 新任务不再复用任何旧工作项。
             records = []
+        elif relation == "modify":
+            # 修改任务只保留仍匹配当前子目标的记录。
+            from vsagent.core.agent.planning.decision import record_covers_subgoal
+
+            records = [
+                row
+                for row in records
+                if any(record_covers_subgoal(row, goal) for goal in spec.subgoals)
+            ]
         elif affected:
-            # 同一角色追加了子目标：旧记录代表的是上一批工作，这一轮要重新跑。
-            records = [row for row in records if row.get("role") not in affected]
+            from vsagent.core.agent.planning.decision import record_covers_subgoal
+
+            affected_goals = tuple(getattr(compiled, "affected_goals", ()) or ())
+            if affected_goals:
+                records = [
+                    row
+                    for row in records
+                    if str(row.get("goal_id") or "") not in affected_goals
+                ]
+            else:
+                records = [
+                    row
+                    for row in records
+                    if not (
+                        row.get("role") in affected
+                        and not any(
+                            record_covers_subgoal(row, goal)
+                            for goal in spec.subgoals
+                        )
+                    )
+                ]
         records = _reusable_records(records, ledger)
-        satisfied = completed_roles(records)
-        active = active_roles(spec.roles, records, relation)
+        satisfied = completed_roles(records, spec)
+        active = active_roles(spec.roles, records, relation, task=spec)
         reused = [role for role in spec.roles if role not in active and role in satisfied]
         provided = _existing_inputs(ledger, spec)
         bindings = bind_inputs(spec, ledger, provided)
@@ -757,6 +800,43 @@ class DispatchCampaignTool(Tool):
                     meta={"confirm": False, "agents": len(tasks), "blocked": True},
                 )
             raise ToolError(blocked)
+        from vsagent.core.agent.validators.precheck import precheck
+
+        checked = precheck(
+            precheck_spec,
+            ledger,
+            bindings=bindings,
+            roles=[task.role for task in tasks],
+            planned_roles=routing.plan.selected_agents,
+            provided=provided,
+        )
+        if checked.issues:
+            lines = checked.blockers()
+            if isinstance(state, TaskState):
+                kept = [
+                    item
+                    for item in state.blockers
+                    if not str(item).startswith("预检：")
+                ]
+                state.apply(blockers=[*lines, *kept])
+                session.touch()
+            blocked_text = (
+                "**不可派发：输入预检未通过**\n- "
+                + "\n- ".join(lines)
+                + "\n按每条的处理建议修正输入后再预览或确认。"
+            )
+            preview = preview + "\n\n" + blocked_text
+            if not arguments.get("confirm"):
+                return ToolResult(
+                    output=preview,
+                    meta={
+                        "confirm": False,
+                        "agents": len(tasks),
+                        "blocked": True,
+                        "issues": checked.as_dict()["issues"],
+                    },
+                )
+            raise ToolError(blocked_text)
         # 计划编出来了：这一步就是「排计划」。预演也算——它确实排了一遍。
         _advance_state(session, campaign_state.PLANNING)
         if not arguments.get("confirm"):
@@ -790,7 +870,7 @@ class DispatchCampaignTool(Tool):
                 "这个会话已经有一场多角色执行在跑：等它结束，不要重复发起。"
             )
 
-        if raw_patch is not None:
+        if raw_patch is not None or spec.to_dict() != base_spec.to_dict():
             # 预览不写盘；过了「已经有一场在跑」这道检查才写规格，免得预演一次版本就涨。
             # 失效标注放在启动之前：子会话跑完后会追加新的完成记录，之后再标就误伤了。
             session.task_spec = spec.to_dict()
@@ -1499,20 +1579,31 @@ async def _auto_repair(
         )
         if current is None:
             break
-        state.record_repair(current.to_dict())
-        if ledger is not None:
-            from vsagent.core.agent.state.ledger import LedgerError
+        fresh = state.record_repair(current.to_dict())
+        if fresh and not current.user_decisions:
+            if ledger is not None:
+                from vsagent.core.agent.state.ledger import LedgerError
 
-            for handle in current.invalid_artifacts:
-                try:
-                    ledger.invalidate(handle, current.reason, cascade=True)
-                except LedgerError as error:
-                    notes.append(f"{handle} 没能标失效：{error}")
-        state.invalidate_for_artifacts(
-            [*current.invalid_artifacts, *current.stale_artifacts],
-            current.reason or "上游产物失效",
-        )
-        session.touch()
+                for handle in current.invalid_artifacts:
+                    try:
+                        ledger.invalidate(handle, current.reason, cascade=False)
+                    except LedgerError as error:
+                        notes.append(f"{handle} 没能标失效：{error}")
+            state.invalidate_for_artifacts(
+                [*current.invalid_artifacts, *current.stale_artifacts],
+                current.reason or "上游产物失效",
+            )
+            session.touch()
+        if current.user_decisions:
+            current_blockers = list(state.blockers)
+            fresh_notes = [
+                f"待用户决定：{item}"
+                for item in current.user_decisions
+                if f"待用户决定：{item}" not in current_blockers
+            ]
+            if fresh_notes:
+                state.apply(blockers=current_blockers + fresh_notes)
+                session.touch()
         notes.append(f"第 {current.round} 轮：{current.summary()}")
         if not current.executable():
             break
@@ -1589,6 +1680,25 @@ def _record_campaign(
     if pending:
         # 没派的角色要进待办：不然下一轮看任务状态，会以为整份计划都跑过了。
         todo = [*todo, f"计划里还没派：{'、'.join(pending)}（要跑就单独派一次）"]
+    schedule = getattr(campaign, "schedule", None)
+    tasks: dict[str, Any] = {}
+    if schedule is not None:
+        tasks = {task.task_id: task for task in campaign.tasks}
+        for task_id, outcome in schedule.outcomes.items():
+            task = tasks.get(task_id)
+            report = getattr(schedule.reports.get(task_id), "report", None)
+            if task is None or report is None or outcome.status == "done":
+                continue
+            detail = "；".join(
+                str(item).strip()
+                for item in (*report.limitations[:2], *report.unresolved_questions[:2])
+                if str(item).strip()
+            )
+            line = f"{task.role}：报告{report.status}"
+            if detail:
+                line += f"；{detail}"
+            if line not in blocked:
+                blocked.append(line)
     state = session.task_state
     updates: dict[str, list[str]] = {}
     for name, fresh in (("done", done), ("todo", todo), ("blockers", blocked)):
@@ -1599,24 +1709,29 @@ def _record_campaign(
     if updates:
         state.apply(**updates)
 
-    schedule = getattr(campaign, "schedule", None)
     if schedule is not None:
-        tasks = {task.task_id: task for task in campaign.tasks}
         fingerprints: dict[str, str] = {}
         if ledger is not None:
+            ledger.reconcile()
             fingerprints = {
                 str(entry.handle): entry.fingerprint
                 for entry in ledger.entries()
                 if entry.fingerprint
             }
+        from vsagent.core.agent.execution.reports import report_root
+
         for task_id, outcome in schedule.outcomes.items():
             if outcome.status != "done":
                 continue
             task = tasks.get(task_id)
-            built = schedule.reports.get(task_id)
-            report = getattr(built, "report", None)
+            report = getattr(schedule.reports.get(task_id), "report", None)
             if task is None or report is None:
                 continue
+            path = (
+                str(report_root() / session.id / f"{outcome.session_id}.md")
+                if outcome.session_id
+                else ""
+            )
             record = _completion_record(
                 task,
                 report,
@@ -1625,6 +1740,7 @@ def _record_campaign(
                 spec=spec,
                 ledger=ledger,
                 bindings=bindings,
+                report_path=path,
             )
             if record is not None:
                 state.record_completion(record)
@@ -1640,6 +1756,7 @@ def _completion_record(
     spec: Any = None,
     ledger: Any = None,
     bindings: Any = None,
+    report_path: str = "",
 ) -> dict[str, Any] | None:
     """把一份跑完的任务收成可复用的完成记录。
 
@@ -1696,10 +1813,34 @@ def _completion_record(
             key = token.strip()
             if key in fingerprints:
                 known[key] = fingerprints[key]
-    goal_id = hashlib.sha1(
-        f"{role}\n{objective}".encode("utf-8")
-    ).hexdigest()[:10]
-    goals = [part.strip() for part in objective.split("；") if part.strip()]
+    goals = [
+        str(item).strip()
+        for item in getattr(task, "goals", ()) or ()
+        if str(item).strip()
+    ] or [part.strip() for part in objective.split("；") if part.strip()]
+    goal_id = ""
+    for row in getattr(spec, "subgoals", ()) or ():
+        if str(row.get("agent") or "").strip() != role:
+            continue
+        row_goal = str(row.get("goal") or "").strip()
+        if row_goal and (row_goal in goals or row_goal == objective):
+            goal_id = str(row.get("goal_id") or "").strip()
+            if goal_id:
+                break
+    if not goal_id:
+        from vsagent.core.agent.roles.contracts.task import stable_goal_id
+
+        goal_id = stable_goal_id(role, goals[0] if goals else objective)
+    from vsagent.core.agent.execution.reports import digest as report_digest
+
+    summary = _cap_report(
+        report_digest(report), limit=COMPLETION_SUMMARY_TOKENS
+    )
+    followups = [
+        str(row.get("action") or "").strip()
+        for row in getattr(report, "suggested_followups", ()) or ()
+        if isinstance(row, dict) and str(row.get("action") or "").strip()
+    ]
     return {
         "role": role,
         "goal_id": goal_id,
@@ -1719,9 +1860,31 @@ def _completion_record(
         "outputs": outputs,
         "stale_refs": stale_refs,
         "fingerprints": known,
+        "report_path": report_path,
+        "summary": summary,
+        "limitations": [
+            str(item).strip()
+            for item in getattr(report, "limitations", ())[:COMPLETION_LIST_LIMIT]
+            if str(item).strip()
+        ],
+        "unresolved_questions": [
+            str(item).strip()
+            for item in getattr(report, "unresolved_questions", ())[
+                :COMPLETION_LIST_LIMIT
+            ]
+            if str(item).strip()
+        ],
+        "suggested_followups": followups[:COMPLETION_LIST_LIMIT],
+        "report_status": str(getattr(report, "status", "") or "").strip(),
+        "report_revision": int(getattr(spec, "revision", 0) or 0),
         "status": "done",
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+
+
+# 一条完成记录里报告摘要的预算：四条合计一千二百 token，单条按 _cap_report 截断。
+COMPLETION_SUMMARY_TOKENS = 300
+COMPLETION_LIST_LIMIT = 5
 
 
 # 一次报告里最多写几个子 agent、每个写多长。取小值：这份报告进的是父会话

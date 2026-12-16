@@ -233,6 +233,13 @@ class Entry:
     不该让它重算。
     """
 
+    content_fingerprint: str = ""
+    """登记当时按磁盘内容算出的校验指纹。
+
+    与 `fingerprint` 分开：`fingerprint` 可能来自输入参数等逻辑键，不能拿来
+    判断文件有没有被改写；这一字段只记写入那一刻的真实内容。
+    """
+
     file_state: str = "ok"
     """产物文件的当前状态，由 `reconcile()` 现算。
 
@@ -299,6 +306,7 @@ class Entry:
             "path": str(self.path) if self.path is not None else "",
             "summary": self.summary,
             "fingerprint": self.fingerprint,
+            "content_fingerprint": self.content_fingerprint,
             "file_state": self.file_state,
             "status": self.status,
             "supersedes": self.supersedes,
@@ -348,6 +356,7 @@ def entry_from_dict(raw: dict[str, Any], *, default_status: str = STATUS_ACTIVE)
         path=Path(str(raw_path)) if raw_path else None,
         summary=str(raw.get("summary") or ""),
         fingerprint=str(raw.get("fingerprint") or ""),
+        content_fingerprint=str(raw.get("content_fingerprint") or ""),
         file_state=_coerce_file_state(raw.get("file_state")),
         status=status,
         supersedes=str(raw.get("supersedes") or ""),
@@ -537,11 +546,18 @@ class SessionLedger:
                 resolved.append(self._current_receptor)
 
             payload = dict(meta or {})
+            content_fingerprint = ""
+            if path is not None:
+                try:
+                    content_fingerprint = fingerprint_path(path)
+                except OSError:
+                    content_fingerprint = ""
             entry = Entry(
                 handle=handle,
                 path=Path(path) if path is not None else None,
                 summary=summary,
                 fingerprint=fingerprint,
+                content_fingerprint=content_fingerprint,
                 status=status,
                 supersedes=supersedes,
                 invalid_reason=invalid_reason,
@@ -1031,13 +1047,14 @@ class SessionLedger:
         except OSError:
             # 路径非法到连存在性都问不出来（超长、非法字符）——当作找不到
             return "missing"
-        if not entry.fingerprint:
+        expected = entry.content_fingerprint or entry.fingerprint
+        if not expected:
             return "ok"
         try:
             actual = fingerprint_path(entry.path)
         except OSError:
             return "missing"
-        return "ok" if actual == entry.fingerprint else "stale"
+        return "ok" if actual == expected else "stale"
 
     # ------------------------------------------------------------------
     # 写盘

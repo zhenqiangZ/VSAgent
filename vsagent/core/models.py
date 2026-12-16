@@ -355,7 +355,6 @@ TASK_FIELD_ALIASES: dict[str, str] = {
 
 # 列表型字段，顺序即渲染顺序。goal 是单值，不在这里。
 TASK_LIST_FIELDS: tuple[str, ...] = ("constraints", "done", "todo", "blockers")
-
 # 渲染时每个列表字段最多显示多少条。
 #
 # 这一段是 pinned 的、每一步都原样进上下文，模型一直往「已完成」里追加的话，
@@ -522,6 +521,143 @@ class Hypothesis:
         )
 
 
+REPORT_SUMMARY_LIMIT = 4
+REPORT_SUMMARY_TOKENS = 1200
+TASK_CLOSED_STATUSES = ("done", "failed", "cancelled")
+
+
+def matched_completion_rows(
+    completed: Any, task_spec: Any = None
+) -> list[dict[str, Any]]:
+    """与当前任务子目标匹配的完成记录，失效标记由调用方按用途处理。"""
+    rows = [row for row in completed or () if isinstance(row, dict)]
+    subgoals = task_spec.get("subgoals") if isinstance(task_spec, dict) else None
+    if not subgoals:
+        return rows
+    kept = []
+    for row in rows:
+        role = str(row.get("role") or "").strip()
+        record_id = str(row.get("goal_id") or "").strip()
+        goals = [str(item).strip() for item in row.get("goals") or ()]
+        objective = str(row.get("objective") or "").strip()
+        matched = False
+        for subgoal in subgoals:
+            if not isinstance(subgoal, dict):
+                continue
+            if str(subgoal.get("agent") or "").strip() != role:
+                continue
+            goal_id = str(subgoal.get("goal_id") or "").strip()
+            if goal_id and record_id and goal_id == record_id:
+                matched = True
+                break
+            wanted = str(subgoal.get("goal") or "").strip()
+            if wanted and (wanted in goals or wanted == objective):
+                matched = True
+                break
+        if matched:
+            kept.append(row)
+    return kept
+
+
+def _report_details(
+    rows: list[dict[str, Any]], *, refs_only: bool = False
+) -> dict[int, list[str]]:
+    """按最近优先给有效完成记录补报告摘要；超预算时降为路径引用或略去。
+
+    同一角色同一工作项只保留排在最后的一条，旧摘要留在状态里，不再进入上下文。
+    """
+    from vsagent.core.agent.roles.prompt import estimate_tokens
+
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        if str(row.get("report_status") or "completed") in (
+            "partial",
+            "failed",
+            "cancelled",
+        ):
+            continue
+        if not refs_only and not str(row.get("summary") or "").strip():
+            continue
+        latest[(str(row.get("role") or ""), str(row.get("goal_id") or ""))] = row
+    chosen = list(latest.values())[-REPORT_SUMMARY_LIMIT:]
+    chosen.reverse()
+    details: dict[int, list[str]] = {}
+    left = REPORT_SUMMARY_TOKENS
+    for row in chosen:
+        path = str(row.get("report_path") or "").strip()
+        if refs_only:
+            if path:
+                ref = [f"  报告：{path}"]
+                ref_cost = estimate_tokens(ref[0])
+                if ref_cost <= left:
+                    details[id(row)] = ref
+                    left -= ref_cost
+            continue
+        lines = _report_summary_lines(row)
+        cost = estimate_tokens("\n".join(lines))
+        if cost <= left:
+            details[id(row)] = lines
+            left -= cost
+            continue
+        if not path:
+            continue
+        ref = [f"  报告：{path}"]
+        ref_cost = estimate_tokens(ref[0])
+        if ref_cost > left:
+            continue
+        details[id(row)] = ref
+        left -= ref_cost
+    return details
+
+
+def _report_blocked_lines(row: dict[str, Any]) -> list[str]:
+    """失败或部分完成报告只保留阻塞与下一步，不让正文结论继续被引用。"""
+    status = str(row.get("report_status") or "completed").strip()
+    if status not in ("partial", "failed", "cancelled"):
+        return []
+    lines = [f"  报告状态：{status}"]
+    limits = [str(item).strip() for item in row.get("limitations") or () if str(item).strip()]
+    if limits:
+        lines.append("  限制：" + "；".join(limits[:2]))
+    pending = [
+        str(item).strip()
+        for item in row.get("unresolved_questions") or ()
+        if str(item).strip()
+    ]
+    if pending:
+        lines.append("  未决：" + "；".join(pending[:3]))
+    followups = [
+        str(item).strip()
+        for item in row.get("suggested_followups") or ()
+        if str(item).strip()
+    ]
+    if followups:
+        lines.append("  下一步：" + "；".join(followups[:2]))
+    path = str(row.get("report_path") or "").strip()
+    if path:
+        lines.append(f"  报告：{path}")
+    return lines
+
+
+def _report_summary_lines(row: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    summary = str(row.get("summary") or "").strip()
+    if summary:
+        lines.append("  摘要：")
+        lines.extend(f"    {line}" for line in summary.splitlines() if line.strip())
+    pending = [
+        str(item).strip()
+        for item in row.get("unresolved_questions") or ()
+        if str(item).strip()
+    ]
+    if pending:
+        lines.append("  未决：" + "；".join(pending[:3]))
+    path = str(row.get("report_path") or "").strip()
+    if path:
+        lines.append(f"  报告：{path}")
+    return lines
+
+
 def _completion_rows(raw: Any) -> list[dict[str, Any]]:
     """完成记录只读回认得的部分：坏一条不能把整份进度带坏。
 
@@ -596,6 +732,13 @@ def _completion_rows(raw: Any) -> list[dict[str, Any]]:
                 "at": str(item.get("at") or "").strip(),
                 "stale_reason": str(item.get("stale_reason") or "").strip(),
                 "stale_refs": strings("stale_refs"),
+                "report_path": str(item.get("report_path") or "").strip(),
+                "summary": str(item.get("summary") or "").strip(),
+                "limitations": strings("limitations"),
+                "unresolved_questions": strings("unresolved_questions"),
+                "suggested_followups": strings("suggested_followups"),
+                "report_status": str(item.get("report_status") or "").strip(),
+                "report_revision": int(item.get("report_revision") or 0),
             }
         )
     return out
@@ -653,7 +796,7 @@ class TaskState:
             index += 1
         return f"hyp#{index}"
 
-    def render(self) -> str:
+    def render(self, task_spec: Any = None, *, closed: bool = False) -> str:
         """渲染成给模型看的一段文字。空字段整段不出现。
 
         每个列表字段有条数上限：这一段每一步都进上下文，模型一直往「已完成」
@@ -678,25 +821,46 @@ class TaskState:
                 block += f"\n- （另有 {len(items) - len(shown)} 条未列出）"
             blocks.append(block)
         if self.completed:
-            shown = self.completed[: TASK_RENDER_LIMITS["completed"]]
-            lines = []
-            for row in shown:
-                outputs = "、".join(row.get("outputs") or ()) or "无产物"
-                goal = (row.get("goals") or [""])[0]
-                if len(goal) > 60:
-                    goal = goal[:59] + "…"
-                line = f"- {row['role']}：{outputs}"
-                if goal:
-                    line += f"（{goal}）"
-                stale = str(row.get("stale_reason") or "").strip()
-                if stale:
-                    line += f"；已失效：{stale}"
-                lines.append(line)
-            block = "已完成工作（可复用）：\n" + "\n".join(lines)
-            hidden = len(self.completed) - len(shown)
-            if hidden:
-                block += f"\n- （另有 {hidden} 条未列出）"
-            blocks.append(block)
+            matched_rows = matched_completion_rows(self.completed, task_spec)
+            valid_rows = [
+                row
+                for row in matched_rows
+                if not str(row.get("stale_reason") or "").strip()
+            ]
+            stale_rows = [
+                row
+                for row in matched_rows
+                if str(row.get("stale_reason") or "").strip()
+            ]
+            rich_rows = _report_details(valid_rows, refs_only=closed)
+            for title, rows in (
+                ("已完成工作（可复用）：", valid_rows),
+                ("失效记录（不可复用）：", stale_rows),
+            ):
+                if not rows:
+                    continue
+                shown = rows[: TASK_RENDER_LIMITS["completed"]]
+                lines = []
+                for row in shown:
+                    outputs = "、".join(row.get("outputs") or ()) or "无产物"
+                    goal = (row.get("goals") or [""])[0]
+                    if len(goal) > 60:
+                        goal = goal[:59] + "…"
+                    line = f"- {row['role']}：{outputs}"
+                    if goal:
+                        line += f"（{goal}）"
+                    stale = str(row.get("stale_reason") or "").strip()
+                    if stale:
+                        line += f"；已失效：{stale}"
+                    lines.append(line)
+                    if title.startswith("已完成"):
+                        lines.extend(rich_rows.get(id(row), ()))
+                        lines.extend(_report_blocked_lines(row))
+                block = title + "\n" + "\n".join(lines)
+                hidden = len(rows) - len(shown)
+                if hidden:
+                    block += f"\n- （另有 {hidden} 条未列出）"
+                blocks.append(block)
         # 假设只铺未结的：已结的留着是给导出与复盘用的，每一步都看一遍没有意义。
         # 配额按粒度分开，合并后仍按提出顺序——先给每一类各留位置，再还原顺序，
         # 读起来不会突然按类型跳。
@@ -780,6 +944,8 @@ class TaskState:
                 setattr(self, name, items)
                 changed = True
 
+        if done is not None and self._sync_done():
+            changed = True
         if changed:
             self.version += 1
         return changed
@@ -807,22 +973,38 @@ class TaskState:
         if not clean:
             raise ValueError("完成记录缺少 role 或 goal_id")
         item = clean[0]
+        changed = False
         for index, old in enumerate(self.completed):
             if old["role"] == item["role"] and old["goal_id"] == item["goal_id"]:
                 if old == item:
                     return False
                 self.completed[index] = item
-                self.version += 1
-                return True
-        self.completed.append(item)
-        self.version += 1
-        return True
+                changed = True
+                break
+        else:
+            self.completed.append(item)
+            changed = True
+        if self._sync_done():
+            changed = True
+        if changed:
+            self.version += 1
+        return changed
 
     def clear_completed(self) -> bool:
         """丢掉全部完成记录。换目标或换对象时，旧记录不能继续当有效完成。"""
         if not self.completed:
             return False
         self.completed.clear()
+        self._sync_done()
+        self.version += 1
+        return True
+
+    def replace_completed(self, rows: Iterable[dict[str, Any]]) -> bool:
+        clean = _completion_rows(list(rows))
+        if clean == self.completed:
+            return False
+        self.completed = clean
+        self._sync_done()
         self.version += 1
         return True
 
@@ -837,6 +1019,7 @@ class TaskState:
         if not targets or not detail:
             return False
         changed = False
+        marked_roles: set[str] = set()
         for row in self.completed:
             used: set[str] = set()
             used.update(str(item).strip() for item in row.get("artifact_refs") or ())
@@ -852,10 +1035,45 @@ class TaskState:
                 used.update(str(item.get("handle") or "").strip() for item in rows)
             if targets & used and str(row.get("stale_reason") or "").strip() != detail:
                 row["stale_reason"] = detail
+                marked_roles.add(str(row.get("role") or ""))
                 changed = True
+        if marked_roles and self._drop_stale_done(marked_roles):
+            changed = True
         if changed:
             self.version += 1
         return changed
+
+    def _sync_done(self) -> bool:
+        """让角色完成短句与完成记录一致，自定义条目保持原样。"""
+        from vsagent.core.agent.roles import catalog
+        from vsagent.core.agent.roles.profiles import role_label
+
+        active = {
+            str(row.get("role") or "")
+            for row in self.completed
+            if not str(row.get("stale_reason") or "").strip()
+            and str(row.get("status") or "done") == "done"
+        }
+        labels = {
+            role: f"{role_label(role)}：完成"
+            for role in catalog.AGENTS
+        }
+        managed = set(labels.values())
+        kept = [item for item in self.done if item not in managed]
+        ordered = list(catalog.AGENTS)
+        for role in sorted(active - set(ordered)):
+            ordered.append(role)
+        for role in ordered:
+            if role in active:
+                kept.append(labels.get(role, f"{role_label(role)}：完成"))
+        if kept == self.done:
+            return False
+        self.done = kept
+        return True
+
+    def _drop_stale_done(self, roles: Iterable[str]) -> bool:
+        """失效角色不再留在自由文本的「已完成」里，免得与完成记录各说一套。"""
+        return self._sync_done()
 
     def record_repair(self, attempt: dict[str, Any]) -> bool:
         """记一次自动修复尝试。同一指纹只记一次，轮次只增不减。"""
@@ -896,10 +1114,14 @@ class TaskState:
         if not names or not detail:
             return False
         changed = False
+        marked_roles: set[str] = set()
         for row in self.completed:
             if row.get("role") in names and str(row.get("stale_reason") or "").strip() != detail:
                 row["stale_reason"] = detail
+                marked_roles.add(str(row.get("role") or ""))
                 changed = True
+        if marked_roles and self._drop_stale_done(marked_roles):
+            changed = True
         if changed:
             self.version += 1
         return changed
@@ -1077,6 +1299,12 @@ class Event:
     title: str = ""
     summary: str = ""
     handoff: str = ""        # 后续主题依赖什么，模型写；空串表示没写
+    limits: str = ""         # 本主题的适用边界与放弃过的方法
+    open_issues: list[str] = field(default_factory=list)
+    handles: list[str] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)
+    metrics: list[str] = field(default_factory=list)
+    failed_tools: list[str] = field(default_factory=list)
     topic_index: int = 0
     steps: list[Step] = field(default_factory=list)
     cut_message: int = 0
@@ -1179,6 +1407,12 @@ class Event:
             "title": self.title,
             "summary": self.summary,
             "handoff": self.handoff,
+            "limits": self.limits,
+            "open_issues": list(self.open_issues),
+            "handles": list(self.handles),
+            "paths": list(self.paths),
+            "metrics": list(self.metrics),
+            "failed_tools": list(self.failed_tools),
             "topic_index": self.topic_index,
             "steps": [step.to_dict() for step in self.steps],
             "cut_message": self.cut_message,
@@ -1246,6 +1480,12 @@ class Event:
             title=str(data.get("title") or ""),
             summary=str(data.get("summary") or ""),
             handoff=str(data.get("handoff") or ""),
+            limits=str(data.get("limits") or ""),
+            open_issues=strings("open_issues"),
+            handles=strings("handles"),
+            paths=strings("paths"),
+            metrics=strings("metrics"),
+            failed_tools=strings("failed_tools"),
             topic_index=int(data.get("topic_index") or data.get("phase_index") or 0),
             steps=steps,
             cut_message=cut_message,
@@ -1296,6 +1536,8 @@ class Session:
     topic_title: str = ""
     topic_summary: str = ""
     topic_handoff: str = ""
+    topic_limits: str = ""
+    topic_open_issues: list[str] = field(default_factory=list)
     # 上一条主题封存时留下的最后一段助手正文与它的位置。只在内存里，与
     # `topic_title` 同一种生命周期。轮次内封存主题后原文不再随请求发出，
     # 模型会忘记自己已经答过；装配器按位置把它带回下一段，用户消息一到就清空。

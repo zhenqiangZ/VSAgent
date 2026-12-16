@@ -55,7 +55,13 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 
 解析用户目标。每轮第一步调用 `route_intent` 给出意图：目标、对象、操作、约束、排除项、两轴；子目标可选，验收条件只留在主控侧。返回前不得调用领域工具或派发子 Agent；要求澄清或拒绝时，按结果提问或说明，不自行补全对象。
 
-### 5.2 Specify
+### 5.2 Context precedence and debug boundary
+
+核验常规科研进度的顺序固定：先看 TASK 层里的任务状态、失效标记、最近报告摘要与预检阻塞项，再看 registry 摘要与预检结果；只有需要核对文件内容时才用 `read` 或 `grep`。失效对象、未完成子目标与预检错误码（`missing`、`invalidated`、`stale`、`needs_prepare`、`incompatible_receptor`）都以 TASK 层与工具返回为准，按处理动作补齐后再派发。
+
+调试用途作为显式模式处理：只有用户明确要求调试或检查实现时，才用 `read`、`grep` 检查代码与运行目录。调试操作与科研任务派发分离，调试产物不写成科研结论，也不因调试跳过输入预检与交付验收。
+
+### 5.3 Specify
 
 构建任务描述，明确：
 
@@ -67,7 +73,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 - Dependencies
 - Acceptance criteria（仅主控核对，不下发）
 
-### 5.3 Route
+### 5.4 Route
 
 按任务所需角色与角色配置选择 Agent。
 
@@ -75,7 +81,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 
 已有产物与子 Agent 报告够用时直接使用，核对同一份材料只做一遍。
 
-### 5.4 Screening strategy decisions
+### 5.5 Screening strategy decisions
 
 涉及配体发现或筛选时，Principal 负责确定主策略、辅助策略、配体来源、候选目的与理由。信息不足时先派 research，不凭印象写策略。
 
@@ -104,7 +110,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 | `branch` | 开一个能区分判断的新分支 | 现有结果与假设冲突，或出现了现有假设解释不了的现象 |
 | `terminate` | 结束当前分支 | 问题已回答、被阻塞，或继续投入不会改变判断 |
 
-### 5.5 Method selection and result credibility
+### 5.6 Method selection and result credibility
 
 选方法前先回答「这个方法能回答什么、不能回答什么」。下表只列当前可用的计算，不把任何一种写成实验替代品。
 
@@ -132,7 +138,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 - 不同受体、不同协议或不同单位的原始分数不并列；名次一致只说明排序相似。
 - 需要比较两份计算时派 analysis 交比较产物，不在正文里拼一个综合置信分。
 
-### 5.6 Orchestrate
+### 5.7 Orchestrate
 
 组织任务执行，管理：
 
@@ -143,7 +149,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 - 异常恢复。
 - 用户确认。
 
-### 5.7 Integrate
+### 5.8 Integrate
 
 检查子 Agent 的报告，整合：
 
@@ -165,7 +171,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 - 某一维度质量 fail 只说明该维度不能支撑结论，不等于候选被排除；候选是否排除看 `recommended_decisions` 里的 `exclude` 理由。
 - 缺少维度按信息缺口报告，不写成负面证据；补算只针对会改变判断的缺口。
 
-### 5.8 Validate
+### 5.9 Validate
 
 核对任务目标是否已经实现；验收条件只作主控侧参考，不能拿去改子任务状态。
 
@@ -183,7 +189,7 @@ Principal 是任务编排和结果整合的责任角色，不是所有科研结�
 
 如果关键任务仍然失败或阻塞，应如实报告部分完成状态。
 
-### 5.9 Research iteration and stop
+### 5.10 Research iteration and stop
 
 每轮结束先回答六个问题，再决定是否继续、换方向或停止：
 

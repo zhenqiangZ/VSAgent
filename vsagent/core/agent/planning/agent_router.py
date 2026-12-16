@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.planning.notes import Note
-from vsagent.core.agent.roles import catalog
+from vsagent.core.agent.roles import agents, catalog
 from vsagent.core.agent.roles.contracts import AgentPlan, TaskSpec
 from vsagent.core.agent.roles.templates import APPROVAL_ORDER, TEMPLATES, template_for
 
@@ -62,6 +62,11 @@ AUTO_PREREQUISITES: dict[str, tuple[str, ...]] = {
 """硬前置角色：下游确实缺它产出的输入时，补成计划里的节点，不留成告警。"""
 
 
+def _capability(role: str) -> dict[str, tuple[str, ...]]:
+    """路由读配置里的能力声明，目录表只在配置缺字段时兜底。"""
+    return agents.capability(role)
+
+
 def _prerequisites_for(
     role: str,
     required_inputs: Iterable[str] | None = None,
@@ -73,7 +78,7 @@ def _prerequisites_for(
     任务根本不要那些键时，硬前置就没有补的理由。只做亲和力训练的任务不需要准备
     配体，就是这个判断的结果。
     """
-    needs = PREREQUISITES.get(role, ())
+    needs = _capability(role).get("prerequisites") or PREREQUISITES.get(role, ())
     if required_inputs is None:
         return needs
     supplied = {str(key) for key in supplied_inputs}
@@ -178,7 +183,7 @@ def missing_prerequisites(
         needed = (
             list(_prerequisites_for(role, keys, given))
             if task is not None
-            else list(PREREQUISITES.get(role, ()))
+            else list(_capability(role).get("prerequisites") or PREREQUISITES.get(role, ()))
         )
         lack = [item for item in needed if item not in available]
         missing_inputs: list[str] = []
@@ -200,8 +205,9 @@ def validate_prerequisites() -> list[str]:
     problems: list[str] = list(catalog.validate())
     known = set(catalog.AGENTS)
 
-    for role in sorted(known - set(PREREQUISITES)):
-        problems.append(f"{role} 没有前置条目：空也要写一行")
+    for role in known - set(PREREQUISITES):
+        if not _capability(role).get("prerequisites"):
+            problems.append(f"{role} 没有前置条目：空也要写一行")
     for role in sorted(set(PREREQUISITES) - known):
         problems.append(f"前置表里有不存在的角色：{role}")
     for role, needs in PREREQUISITES.items():

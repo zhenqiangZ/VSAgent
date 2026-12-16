@@ -13,8 +13,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Iterable
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.planning.task_context import context_line
 from vsagent.core.agent.roles.contracts import TaskSpec
@@ -48,6 +48,8 @@ class ContextBundle:
     objects: str = ""
     artifacts: str = ""
     pending: str = ""
+    states: Mapping[str, str] = field(default_factory=dict)
+    candidates: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 class ContextResolver:
@@ -64,7 +66,9 @@ class ContextResolver:
     ) -> ContextBundle:
         task_text = _clip(context_line(current), TASK_LIMIT)
         pending_text = _pending(session)
-        objects, artifacts, refs, recent = _entries(session, ledger, current)
+        objects, artifacts, refs, recent, states, candidates = _entries(
+            session, ledger, current
+        )
         blocks: list[str] = []
         if task_text:
             blocks.append(f"当前任务：\n{task_text}")
@@ -86,6 +90,8 @@ class ContextResolver:
             objects=objects,
             artifacts=artifacts,
             pending=pending_text,
+            states=states,
+            candidates=candidates,
         )
 
 
@@ -106,19 +112,26 @@ def _pending(session: Any) -> str:
 
 def _entries(
     session: Any, ledger: Any, current: TaskSpec | None
-) -> tuple[str, str, set[str], str]:
-    """从登记表取对象与产物两段，并返回所有可用引用与最近提到的对象。"""
+) -> tuple[str, str, set[str], str, dict[str, str], dict[str, tuple[str, ...]]]:
+    """从登记表取对象与产物两段，并返回可用引用、状态与同类候选。"""
     if ledger is None:
-        return "", "", set(), ""
+        return "", "", set(), "", {}, {}
     try:
-        rows: list[Any] = list(ledger.entries())
+        rows: list[Any] = list(ledger.entries(include_inactive=True))
+    except TypeError:
+        try:
+            rows = list(ledger.entries())
+        except Exception:  # noqa: BLE001 - 读登记表失败不该让解析起不来
+            return "", "", set(), "", {}, {}
     except Exception:  # noqa: BLE001 - 读登记表失败不该让解析起不来
-        return "", "", set(), ""
+        return "", "", set(), "", {}, {}
 
     objects: list[str] = []
     artifacts: list[str] = []
     refs: set[str] = set()
     counters: dict[str, int] = {}
+    states: dict[str, str] = {}
+    candidates: dict[str, list[str]] = {}
 
     for entry in rows:
         handle = getattr(entry, "handle", None)
@@ -128,7 +141,12 @@ def _entries(
         reference = str(handle)
         summary = str(getattr(entry, "summary", "") or "").strip()
         path = getattr(entry, "path", None)
+        status = str(getattr(entry, "status", "active") or "active")
+        states[reference] = status
+        if status not in ("active", "provisional"):
+            continue
         refs.add(reference)
+        candidates.setdefault(kind, []).append(reference)
         if kind in OBJECT_KINDS:
             counters[kind] = counters.get(kind, 0) + 1
             note = f"{kind}，第{counters[kind]}个"
@@ -141,20 +159,21 @@ def _entries(
             artifacts.append(f"- {reference}（{kind}，{note}）" if note else f"- {reference}（{kind}）")
 
     if current is not None:
-        # 只收形如 `kind#序号` 的引用；自由文本标签不能当成已存在的对象。
+        # 只收仍然可用、且形如 `kind#序号` 的引用；失效句柄不能借任务范围重新变成有效。
         for value in current.research_scope.values():
             text = str(value)
-            if "#" in text:
+            if "#" in text and (ledger is None or text in refs):
                 refs.add(text)
 
     objects_text = _clip("\n".join(objects[:OBJECT_ROWS]), OBJECT_LIMIT)
     artifacts_text = _clip("\n".join(artifacts[:ARTIFACT_ROWS]), ARTIFACT_LIMIT)
-    recent_text = _clip(_recent(session, rows), RECENT_LIMIT)
+    recent_text = _clip(_recent(session, [row for row in rows if str(getattr(row, "handle", "")) in refs]), RECENT_LIMIT)
     if len(objects) > OBJECT_ROWS:
         objects_text += f"\n（还有 {len(objects) - OBJECT_ROWS} 个对象，可按需查询）"
     if len(artifacts) > ARTIFACT_ROWS:
         artifacts_text += f"\n（还有 {len(artifacts) - ARTIFACT_ROWS} 个产物，可按需查询）"
-    return objects_text, artifacts_text, refs, recent_text
+    candidate_map = {kind: tuple(items) for kind, items in candidates.items()}
+    return objects_text, artifacts_text, refs, recent_text, states, candidate_map
 
 
 def _recent(session: Any, rows: list[Any]) -> str:

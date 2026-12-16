@@ -40,6 +40,17 @@ from vsagent.core.text import one_line as _short
 EVENT_TITLE_MAX = 40
 EVENT_SUMMARY_MAX = 1000
 EVENT_HANDOFF_MAX = 200
+EVENT_LIMITS_MAX = 400
+EVENT_OPEN_ISSUES_MAX = 8
+EVENT_METRIC_MAX = 6
+_EVENT_METRIC = re.compile(
+    r"(?:[A-Za-z_][\w-]{0,20}\s*[=:：]\s*-?\d+(?:\.\d+)?%?)"
+    r"|(?:\d+(?:\.\d+)?\s*(?:kcal/mol|%|个|条|项|步))"
+)
+_PATH_SUFFIXES = (
+    ".md", ".json", ".csv", ".pdb", ".sdf", ".mol2", ".pkl", ".pt",
+    ".toml", ".txt", ".html", ".png", ".jpg", ".svg", ".yaml", ".yml",
+)
 # 答复承接块的长度上限（字符）。封存后下一段只能看到这一段，
 # 太长会把每一步的 TASK 层撑大；太短则开头结论或结尾待决事项会被截掉，
 # 所以超限时保留头尾、丢掉中段。
@@ -548,6 +559,96 @@ def _carry_text(text: str) -> str:
     return text[:half].rstrip() + "\n……\n" + text[-half:].lstrip()
 
 
+def _string_items(value: Any, limit: int = EVENT_OPEN_ISSUES_MAX) -> list[str]:
+    if isinstance(value, (list, tuple)):
+        raw = [str(item).strip() for item in value]
+    else:
+        text = str(value or "").strip()
+        raw = [text] if text else []
+        if text and ("\n" in text or "；" in text or ";" in text):
+            raw = re.split(r"[\n；;]+", text)
+    out: list[str] = []
+    for item in raw:
+        clean = item.strip()
+        if clean and clean not in out:
+            out.append(clean)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _is_path(value: str) -> bool:
+    lowered = value.lower()
+    return (
+        "/" in value
+        or "\\" in value
+        or value.startswith(".")
+        or lowered.endswith(_PATH_SUFFIXES)
+    )
+
+
+def _step_facts(
+    steps: list[Step],
+) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
+    """从流水聚合产物、路径、关键数字、失败工具与未决项，零模型请求。"""
+    handles: list[str] = []
+    paths: list[str] = []
+    metrics: list[str] = []
+    failed_tools: list[str] = []
+    issues: list[str] = []
+    for step in steps:
+        for item in step.artifacts:
+            target = paths if _is_path(item) else handles
+            if item not in target:
+                target.append(item)
+        for match in _EVENT_METRIC.finditer(step.result or ""):
+            found = " ".join(match.group(0).split())
+            if found and found not in metrics:
+                metrics.append(found)
+        if step.issues:
+            for name in step.tools:
+                if name not in failed_tools:
+                    failed_tools.append(name)
+        for item in step.issues:
+            if item not in issues:
+                issues.append(item)
+    return (
+        handles[:8],
+        paths[:8],
+        metrics[:EVENT_METRIC_MAX],
+        failed_tools,
+        issues[:EVENT_OPEN_ISSUES_MAX],
+    )
+
+
+def _augment_conclusion(
+    summary: str,
+    *,
+    handles: list[str],
+    paths: list[str],
+    metrics: list[str],
+    open_issues: list[str],
+) -> str:
+    """模型结论漏掉产物、数字或未决项时由内核补齐，保留原文在前。"""
+    extra: list[str] = []
+    missing_handles = [item for item in handles if item not in summary]
+    if missing_handles:
+        extra.append("产物 " + "、".join(missing_handles[:5]))
+    missing_paths = [item for item in paths if item not in summary]
+    if missing_paths:
+        extra.append("路径 " + "、".join(missing_paths[:4]))
+    missing_metrics = [item for item in metrics if item not in summary]
+    if missing_metrics:
+        extra.append("数字 " + "、".join(missing_metrics[:4]))
+    missing_issues = [item for item in open_issues if item not in summary]
+    if missing_issues:
+        extra.append("未决 " + "；".join(missing_issues[:3]))
+    if not extra:
+        return summary
+    joined = "；".join(extra)
+    return f"{summary}；{joined}" if summary else joined
+
+
 def _last_reply_text(
     session: Session, start: tuple[int, int], end: tuple[int, int]
 ) -> tuple[str, tuple[int, int]]:
@@ -627,9 +728,13 @@ def seal_topic(
     title = title.strip() or session.topic_title.strip()
     summary = summary.strip() or session.topic_summary.strip()
     handoff = handoff.strip() or session.topic_handoff.strip()
+    limits = str(getattr(session, "topic_limits", "") or "").strip()[:EVENT_LIMITS_MAX]
+    model_issues = list(getattr(session, "topic_open_issues", ()) or ())
     session.topic_title = ""
     session.topic_summary = ""
     session.topic_handoff = ""
+    session.topic_limits = ""
+    session.topic_open_issues = []
     session_title = session.pending_session_title.strip()
     session.pending_session_title = ""
     written = bool(title)
@@ -639,8 +744,17 @@ def seal_topic(
         title = f"第 {start[0] + 1}–{end[0]} 条"
     if not written:
         title = _local_title(session, start, end, steps)
+    handles, paths, metrics, failed_tools, step_issues = _step_facts(steps)
+    open_issues = list(dict.fromkeys([*model_issues, *step_issues]))[:EVENT_OPEN_ISSUES_MAX]
     if not summary.strip():
         summary = _local_summary(steps, start, end)
+    summary = _augment_conclusion(
+        summary,
+        handles=handles,
+        paths=paths,
+        metrics=metrics,
+        open_issues=open_issues,
+    )
     # 封存会把这一段的原文从 RECENT 里拿走。把最后一条正文记在会话上，
     # 装配器在本段还没有新用户消息时把它带回去，模型就不会把同一件事重写。
     # 位置按 (消息, 部件) 记：只靠「新用户消息清空字段」不够，
@@ -656,6 +770,12 @@ def seal_topic(
         title=_short(title, EVENT_TITLE_MAX),
         summary=summary.strip()[:EVENT_SUMMARY_MAX],
         handoff=handoff.strip()[:EVENT_HANDOFF_MAX],
+        limits=limits,
+        open_issues=open_issues,
+        handles=handles,
+        paths=paths,
+        metrics=metrics,
+        failed_tools=failed_tools,
         topic_index=session.next_topic_index,
         steps=steps,
         cut_message=end[0],
@@ -833,13 +953,24 @@ def render_event_detail(
             tag += f"（子任务 {event.agent_task_id}）"
         lines.append(tag)
     lines.append(f"结论：{event.summary or '（没有结论）'}")
+    if event.limits:
+        lines.append(f"限制：{event.limits}")
+    if event.handles:
+        lines.append("产物：" + "、".join(event.handles[:8]))
+    if event.paths:
+        lines.append("路径：" + "、".join(event.paths[:8]))
+    if event.metrics:
+        lines.append("数字：" + "、".join(event.metrics[:EVENT_METRIC_MAX]))
+    if event.failed_tools:
+        lines.append("失败工具：" + "、".join(event.failed_tools))
     if event.handoff:
         lines.append(f"交接：{event.handoff}")
     if event.steps:
         lines.append("流水：")
         lines.extend(render_step_line(item) for item in event.steps)
-    if event.issues:
-        lines.append("未决：" + "；".join(event.issues[:5]))
+    pending = list(dict.fromkeys([*event.open_issues, *event.issues]))[:EVENT_OPEN_ISSUES_MAX]
+    if pending:
+        lines.append("未决：" + "；".join(pending))
     lines.append("原文：")
     rows = render_between(session, start, event.cut, with_reasoning).splitlines()
     page, next_offset, remaining = page_lines(
@@ -851,6 +982,28 @@ def render_event_detail(
     return "\n".join(lines)
 
 
+def _event_matches(event: Event, needles: list[str]) -> bool:
+    if not needles:
+        return True
+    parts: list[str] = [
+        event.id,
+        event.title,
+        event.summary,
+        event.handoff,
+        event.limits,
+        *event.open_issues,
+        *event.artifacts,
+        *event.handles,
+        *event.paths,
+        *event.metrics,
+        *event.failed_tools,
+    ]
+    for step in event.steps:
+        parts.extend([step.intent, step.result, *step.artifacts, *step.issues])
+    haystack = "\n".join(parts).lower()
+    return all(needle in haystack for needle in needles)
+
+
 class CloseTopicTool(Tool):
     """给当前主题起名字、写结论与交接。封存由内核在步末执行。"""
 
@@ -859,10 +1012,8 @@ class CloseTopicTool(Tool):
         description=(
             "一个主题做完、要转去做另一件不相干的事时调一次。"
             "本轮已经给用户写过正文时，这一步结束时封存，原文不再随请求发出，"
-            "只留标题、结论与流水；本轮还没有正文时只记账，封存留到轮末。\n"
-            "给用户的答复不是换主题：答复前调用只记账，不要靠它来交付。"
-            "同一轮里同一个目标只收一次；步数多不代表必须收。"
-            "还有未决事项或失败工具时，summary 要写明没做到的部分。\n"
+            "只留结构化输出与流水；本轮还没有正文时只记账，封存留到轮末。"
+            "答复前调用只记账，不要靠它交付。同一目标只收一次；步数多不代表必须收。\n"
             "它自己不算一步。要看细节用 recall_event；原文取不回来，依据写进结论。"
         ),
         parameters={
@@ -870,29 +1021,32 @@ class CloseTopicTool(Tool):
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": f"不超过 {EVENT_TITLE_MAX} 字，写**做成了什么**（「定口袋」），不写「调用了什么工具」",
+                    "description": f"不超过 {EVENT_TITLE_MAX} 字，写做成了什么（「定口袋」），不写调用了什么工具",
+                },
+                "conclusion": {
+                    "type": "string",
+                    "description": "这个主题的结论：做出了什么、关键数字、放弃过什么；写不准就写未产出，不要编",
                 },
                 "summary": {
                     "type": "string",
-                    "description": (
-                        f"不超过 {EVENT_SUMMARY_MAX} 字，这个主题的结论："
-                        "做出了什么（handle、路径、关键数字，写不准就写「未产出」，不要编）、"
-                        "放弃过什么、还差什么。不写就用本地拼的「N 步、产物、未决」。"
-                    ),
+                    "description": "旧字段，等价于 conclusion；新调用优先用 conclusion",
+                },
+                "limits": {
+                    "type": "string",
+                    "description": "适用边界、限制与放弃过的方法；没有就留空",
+                },
+                "open_issues": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "还没解决的事项或失败工具；没有就留空",
                 },
                 "handoff": {
                     "type": "string",
-                    "description": (
-                        f"不超过 {EVENT_HANDOFF_MAX} 字，后续依赖这个主题的什么："
-                        "哪个产物、哪个数字、哪条限制。没有依赖就写「无」。"
-                    ),
+                    "description": f"不超过 {EVENT_HANDOFF_MAX} 字，后续依赖这个主题的哪个产物、数字或限制；没有就写「无」",
                 },
                 "session_title": {
                     "type": "string",
-                    "description": (
-                        f"不超过 {SESSION_TITLE_MAX} 字，整个会话的名字；"
-                        "只在第一次封存时传，会话已经有名字就不传。"
-                    ),
+                    "description": f"不超过 {SESSION_TITLE_MAX} 字，整个会话的名字；只在第一次封存时传",
                 },
             },
             "required": ["title"],
@@ -954,9 +1108,14 @@ class CloseTopicTool(Tool):
                 ),
                 failed=True,
             )
+        conclusion = arguments.get("conclusion")
+        if conclusion is None:
+            conclusion = arguments.get("summary")
         session.topic_title = title
-        session.topic_summary = str(arguments.get("summary") or "").strip()[:EVENT_SUMMARY_MAX]
+        session.topic_summary = str(conclusion or "").strip()[:EVENT_SUMMARY_MAX]
         session.topic_handoff = str(arguments.get("handoff") or "").strip()[:EVENT_HANDOFF_MAX]
+        session.topic_limits = str(arguments.get("limits") or "").strip()[:EVENT_LIMITS_MAX]
+        session.topic_open_issues = _string_items(arguments.get("open_issues"))
         session.pending_session_title = (
             str(arguments.get("session_title") or "").strip()[:SESSION_TITLE_MAX]
         )
@@ -998,12 +1157,17 @@ class RecallEventTool(Tool):
             "默认读当前会话；session_id 指向别的会话，跨会话检索的命中行里带着它。"
             "默认不含思考过程，要当时的推演传 reasoning=true。"
             "原文按 offset / limit 分页，默认 120 行，每次最多 4000 token。"
-            "不知道编号时先用 `search_history` 找主题；文件内容用 `read`。"
+            "query 按 handle、路径或关键词检索主题；不知道编号时先用它。"
+            "文件内容用 `read`。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "event": {"type": "string", "description": "主题编号，例如 evt_0003"},
+                "query": {
+                    "type": "string",
+                    "description": "按 handle、路径或关键词检索主题，返回命中的主题与证据",
+                },
                 "session_id": {
                     "type": "string",
                     "description": "另一个会话的编号，例如 ses_0019；不带时读当前会话",
@@ -1054,10 +1218,21 @@ class RecallEventTool(Tool):
             where = f"{wanted_session} " if wanted_session else "这份会话"
             return ToolResult(output=f"{where}还没有主题记录。")
         wanted = str(arguments.get("event") or "").strip()
+        query = str(arguments.get("query") or "").strip()
         if not wanted:
             from vsagent.core.agent.planning.context import event_line
 
             title = f"{wanted_session} 的主题：" if wanted_session else "本会话的主题："
+            if query:
+                needles = [part.lower() for part in query.split() if part.strip()]
+                hits = [item for item in events if _event_matches(item, needles)]
+                if not hits:
+                    return ToolResult(
+                        output=f"没有匹配「{query}」的主题；{title}{'、'.join(item.id for item in events)}"
+                    )
+                lines = [f"{title}匹配「{query}」："]
+                lines.extend(event_line(item) for item in hits)
+                return ToolResult(output="\n".join(lines), meta={"events": [item.id for item in hits]})
             return ToolResult(
                 output="\n".join([title, *(event_line(item) for item in events)])
             )

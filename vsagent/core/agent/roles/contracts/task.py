@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -162,6 +163,12 @@ def _named_rows(rows: Any, field_name: str, keys: tuple[str, ...]) -> list[dict[
                 raise ContractError(f"{field_name}[{index}].{key} 不能为空")
             row[key] = value.strip()
     return out
+
+
+def stable_goal_id(agent: str, goal: str) -> str:
+    """子目标的稳定编号：角色与目标不变时编号不变，目标文字改写由编译器沿用旧号。"""
+    body = f"{agent.strip()}\n{goal.strip()}".encode("utf-8")
+    return "goal-" + hashlib.sha1(body).hexdigest()[:10]
 
 
 def prepare_scope(value: Any, field: str, agent: str) -> str:
@@ -409,6 +416,8 @@ class TaskSpec:
                 row["inputs"] = list(keys)
             else:
                 row.pop("inputs", None)
+            goal_id = str(row.get("goal_id") or "").strip()
+            row["goal_id"] = goal_id or stable_goal_id(agent.strip(), str(row.get("goal") or ""))
         raw_roles = self.roles
         if not raw_roles and self.subgoals:
             raw_roles = tuple(str(row.get("agent") or "") for row in self.subgoals)
@@ -523,6 +532,15 @@ class TaskSpec:
     def produced_inputs_for(self, role: str) -> tuple[str, ...]:
         """某个角色实际能产出哪些输入键；Prepare 只算这次范围里的产物。"""
         if role != "prepare":
+            from vsagent.core.agent.roles import agents
+
+            declared = agents.capability(role).get("outputs", ())
+            if declared:
+                return tuple(
+                    key
+                    for key in declared
+                    if key in INPUT_PRODUCERS and role in INPUT_PRODUCERS[key]
+                )
             return tuple(
                 key for key, producers in INPUT_PRODUCERS.items() if role in producers
             )

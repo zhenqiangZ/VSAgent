@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Any
 
 from vsagent.core.event_bus import EventBus
-from vsagent.core.models import Event, Message, Part, PartType, Session, ToolStatus
+from vsagent.core.models import (
+    TASK_CLOSED_STATUSES,
+    Event,
+    Message,
+    Part,
+    PartType,
+    Session,
+    ToolStatus,
+)
 from vsagent.core.agent.planning.context import (
     ContextAssembler,
     ContextAssemblyError,
@@ -1276,8 +1284,60 @@ class AgentLoop:
         self._route_pending = False
         if self._route_runtime is not None:
             self._route_runtime.active = False
+        state = getattr(session, "task_state", None)
+        if state is not None:
+            kept = [
+                item
+                for item in state.blockers
+                if not str(item).startswith("预检：")
+            ]
+            fresh = [
+                "预检："
+                + "｜".join(
+                    part
+                    for part in (
+                        str(item.get("code") or ""),
+                        str(item.get("subject") or ""),
+                        str(item.get("message") or ""),
+                    )
+                    if part
+                )
+                + (
+                    f"；处理：{item.get('action')}"
+                    if str(item.get("action") or "").strip()
+                    else ""
+                )
+                for item in decision.precheck
+            ]
+            if fresh or len(kept) != len(state.blockers):
+                state.apply(blockers=[*fresh, *kept])
+            if fresh and not session.route_note:
+                session.route_note = "输入预检有阻塞项：" + "；".join(fresh[:3])
         if decision.clarification:
-            if getattr(self.route_adapter, "mode", "shadow") == "enforce":
+            retryable = bool(
+                decision.verdict is not None
+                and any(
+                    item.code == "unavailable_reference"
+                    for item in decision.verdict.reasons
+                )
+            )
+            enforce = getattr(self.route_adapter, "mode", "shadow") == "enforce"
+            if retryable and enforce:
+                self._route_attempts += 1
+                left = ROUTE_INTENT_ATTEMPTS - self._route_attempts
+                if left > 0:
+                    self._route_pending = True
+                    if self._route_runtime is not None:
+                        self._route_runtime.active = True
+                    session.route_note = (
+                        "本轮对象引用不可用："
+                        + "；".join(decision.clarification)
+                        + f"。请改用可用引用后重新调用 route_intent；还可以重试 {left} 次。不要派发。"
+                    )
+                    session.route_state = "clarify"
+                    session.route_blocked_reason = "；".join(decision.clarification)
+                    return session.route_note
+            if enforce:
                 session.pending_intent = {
                     "intent": decision.intent.to_dict() if decision.intent else {},
                     "clarification": list(decision.clarification),
@@ -1329,9 +1389,23 @@ class AgentLoop:
                 session.route_blocked_reason = "本轮是闲聊或概念问答，不建任务"
             return session.route_note
         session.route_relation = decision.relation or ""
-        if decision.relation in ("new", "modify"):
+        if decision.relation == "new":
             # 换目标或换对象后，旧任务的完成记录不再能当作可复用产物。
             session.task_state.clear_completed()
+        elif decision.relation == "modify" and decision.task is not None:
+            from vsagent.core.agent.planning.decision import record_covers_subgoal
+
+            kept = [
+                row
+                for row in session.task_state.completed
+                if str(row.get("stale_reason") or "").strip()
+                or any(
+                    record_covers_subgoal(row, goal)
+                    for goal in decision.task.subgoals
+                )
+            ]
+            if len(kept) != len(session.task_state.completed):
+                session.task_state.replace_completed(kept)
         if decision.task is not None:
             previous = session.task_spec or {}
             session.task_spec = decision.task.to_dict()
@@ -2304,19 +2378,20 @@ class AgentLoop:
                 task_state=session.task_state,
             )
             if plan is not None:
-                session.task_state.record_repair(plan.to_dict())
-                if self.ledger is not None:
-                    from vsagent.core.agent.state.ledger import LedgerError
+                fresh = session.task_state.record_repair(plan.to_dict())
+                if fresh and plan.executable():
+                    if self.ledger is not None:
+                        from vsagent.core.agent.state.ledger import LedgerError
 
-                    for handle in plan.invalid_artifacts:
-                        try:
-                            self.ledger.invalidate(handle, plan.reason, cascade=True)
-                        except LedgerError:
-                            continue
-                session.task_state.invalidate_for_artifacts(
-                    [*plan.invalid_artifacts, *plan.stale_artifacts],
-                    plan.reason or "交付物失效",
-                )
+                        for handle in plan.invalid_artifacts:
+                            try:
+                                self.ledger.invalidate(handle, plan.reason, cascade=False)
+                            except LedgerError:
+                                continue
+                    session.task_state.invalidate_for_artifacts(
+                        [*plan.invalid_artifacts, *plan.stale_artifacts],
+                        plan.reason or "交付物失效",
+                    )
             if verdict.findings:
                 current = list(session.task_state.blockers)
                 fresh = [
@@ -2440,7 +2515,11 @@ class AgentLoop:
         白占额度还会让模型以为「这里本该有东西」。
         """
         state = session.task_state
-        return "" if state.is_empty() else state.render()
+        if state.is_empty():
+            return ""
+        spec = session.task_spec if isinstance(session.task_spec, dict) else None
+        status = str((spec or {}).get("status") or "").strip()
+        return state.render(spec, closed=status in TASK_CLOSED_STATUSES)
 
     def _task_with_answer(self, session: Session) -> str:
         """任务状态加上本轮回答状态，合成 TASK 层的一段。
@@ -2776,7 +2855,17 @@ class AgentLoop:
         if not calls:
             return False
         for part in calls:
+            if part.tool_name == "task":
+                if part.tool_status is ToolStatus.FAILED:
+                    if not (part.tool_meta or {}).get("duplicate"):
+                        return False
+                    continue
+                if (part.tool_meta or {}).get("version") is None:
+                    continue
+                return False
             if part.tool_name not in READ_ONLY_TOOLS:
+                if part.tool_status is ToolStatus.FAILED and (part.tool_meta or {}).get("duplicate"):
+                    continue
                 return False
             if part.tool_status is ToolStatus.FAILED:
                 if part.tool_failure != FailureKind.PERMISSION.value:
@@ -2948,6 +3037,14 @@ class AgentLoop:
         """
         if not calls:
             return ""
+        # 重复调用被内核跳过，模型改参数就能继续；它不消耗失败预算，
+        # 连续空转交给空闲保护收束。
+        effective = [
+            part for part in calls if not (part.tool_meta or {}).get("duplicate")
+        ]
+        if not effective:
+            return ""
+        calls = effective
         if any(part.tool_status is not ToolStatus.FAILED for part in calls):
             return ""
         known = RECOVERABLE_FAILURES | UNRECOVERABLE_FAILURES | {
@@ -3588,6 +3685,7 @@ class AgentLoop:
                 + "不要重复同一次调用：要改就改参数，或者换一个工具推进。",
                 FailureKind.ARGUMENT,
             )
+            part.tool_meta = {**(part.tool_meta or {}), "duplicate": True}
             return
         report = await self._run_hooks(PRE_TOOL_USE, tool.spec.name, part.tool_input)
         if report.blocked:

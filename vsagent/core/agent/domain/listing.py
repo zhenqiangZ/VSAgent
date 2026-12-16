@@ -119,6 +119,9 @@ def _read_product(entry: Any) -> tuple[Path, dict[str, Any], str] | None:
     产物有两种布局：目录里带 manifest.json / survey.json / pocket_intel.json /
     pockets.json / pocket.json，或直接是一张扁平 CSV 配体表。只认 manifest.json
     会把后两类条目在明细里判成「没有产物」，模型于是退回猜路径。
+
+    亲和力模型目录没有 manifest.json，自述信息全部在条目的 meta 里；
+    这类条目按 meta 合成 manifest，summary 才能读到模型与训练信息。
     """
     path = getattr(entry, "path", None)
     if path is None:
@@ -130,6 +133,11 @@ def _read_product(entry: Any) -> tuple[Path, dict[str, Any], str] | None:
         return target, {"kind": "ligandset", "format": "flat_csv"}, "ligandset"
     if not target.is_dir():
         return None
+    meta = getattr(entry, "meta", None) or {}
+    if str(meta.get("kind") or "") == "model":
+        manifest = dict(meta)
+        manifest.setdefault("kind", "model")
+        return target, manifest, "model"
     for filename, default_kind in PRODUCT_FILES:
         product = target / filename
         if not product.is_file():
@@ -392,6 +400,17 @@ def _summary_counts(
     kind: str, manifest: dict[str, Any], rows: Sequence[dict[str, Any]]
 ) -> dict[str, int]:
     """summary 该给哪些计数。每种产物的「总量」口径不同，不共用一份。"""
+    if kind == "model":
+        counts = manifest.get("counts")
+        counts = counts if isinstance(counts, dict) else {}
+        training = manifest.get("training")
+        training = training if isinstance(training, dict) else {}
+        out: dict[str, int] = {}
+        for key in ("train", "val", "unique", "scaffolds", "skipped"):
+            value = counts.get(key, training.get(key))
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = value
+        return out
     if kind == "survey":
         missing = sum(1 for row in rows if row.get("status") == "missing")
         counts = {
@@ -416,6 +435,31 @@ def _summary_counts(
         }
     counts = manifest.get("counts")
     return counts if isinstance(counts, dict) else {}
+
+
+def _model_lines(manifest: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    engine = manifest.get("engine")
+    engine = engine if isinstance(engine, dict) else {}
+    parts: list[str] = []
+    for key in ("name", "mode", "epochs", "lr", "seed", "device"):
+        value = engine.get(key)
+        if value is not None and str(value).strip() != "":
+            parts.append(f"{key}={value}")
+    if parts:
+        lines.append("模型：" + "、".join(parts))
+    checkpoint = str(manifest.get("checkpoint") or "").strip()
+    if checkpoint:
+        lines.append(f"检查点：{checkpoint}")
+    config = str(manifest.get("config") or "").strip()
+    if config:
+        lines.append(f"配置：{config}")
+    metrics = manifest.get("metrics")
+    if isinstance(metrics, dict) and metrics:
+        lines.append(
+            "指标：" + "、".join(f"{key}={value}" for key, value in metrics.items())
+        )
+    return lines
 
 
 def _format_structure(row: dict[str, Any]) -> str:
@@ -617,6 +661,7 @@ class RegistryTool(Tool):
         resolved = 0
         missing: list[str] = []
         overflow: list[str] = []
+        broken: list[str] = []
         for value in wanted:
             try:
                 entry = ledger.get(value)
@@ -627,7 +672,16 @@ class RegistryTool(Tool):
             if len(chunks) >= MAX_LOOKUP_ENTRIES:
                 overflow.append(value)
                 continue
-            chunks.append(render_entry_detail(entry, ledger, include_lineage=include_lineage))
+            chunk = render_entry_detail(entry, ledger, include_lineage=include_lineage)
+            if entry.file_state != "ok":
+                reason = (
+                    "登记后文件内容被改写"
+                    if entry.file_state == "stale"
+                    else "登记后产物文件不在了"
+                )
+                chunk += f"\n  产物完整性错误：{reason}，不能作为有效输入；重新产出一份或先查清磁盘变化。"
+                broken.append(str(entry.handle))
+            chunks.append(chunk)
 
         lines: list[str] = []
         if chunks:
@@ -643,9 +697,19 @@ class RegistryTool(Tool):
                 f"另有 {len(overflow)} 个编号在本次展开上限之外：{'、'.join(overflow)}；"
                 "分批再查即可。"
             )
+        if broken:
+            lines.append(
+                f"产物完整性错误：{('、'.join(broken))} 与登记时不一致，不能直接拿去用。"
+            )
         return ToolResult(
             output="\n".join(lines),
-            meta={"requested": len(wanted), "found": resolved, "missing": len(missing)},
+            failed=bool(broken),
+            meta={
+                "requested": len(wanted),
+                "found": resolved,
+                "missing": len(missing),
+                "broken": len(broken),
+            },
         )
 
     def _manifest_view(
@@ -655,28 +719,82 @@ class RegistryTool(Tool):
         arguments: dict[str, Any],
         detail: str,
     ) -> ToolResult:
-        note = ""
         if len(wanted) > 1:
+            ledger.reconcile()
+            statuses: list[str] = []
+            readable: list[tuple[str, Any, tuple[Path, dict[str, Any], str]]] = []
+            failed = 0
+            for value in wanted:
+                try:
+                    entry = ledger.get(value)
+                except Exception as error:  # LedgerError：编号没查到
+                    statuses.append(f"- {value}：没有查到：{error}")
+                    failed += 1
+                    continue
+                if entry.file_state != "ok":
+                    reason = (
+                        "产物完整性错误：登记后文件内容被改写"
+                        if entry.file_state == "stale"
+                        else "产物完整性错误：登记后产物文件不在了"
+                    )
+                    statuses.append(f"- {value}：{reason}")
+                    failed += 1
+                    continue
+                found = _read_product(entry)
+                if found is None:
+                    statuses.append(f"- {value}：产物读不出来")
+                    failed += 1
+                    continue
+                _, _, found_kind = found
+                statuses.append(f"- {value}：{found_kind or '未知类型'} · 文件状态一致")
+                readable.append((value, entry, found))
+            status_block = "批量状态：\n" + "\n".join(statuses) + "\n"
+            if not readable:
+                return ToolResult(
+                    output=status_block + "所有编号都不可用，无法展开明细。",
+                    failed=True,
+                    meta={"requested": len(wanted), "found": 0, "failed": failed},
+                )
+            handle, entry, found = readable[0]
             note = (
-                f"明细一次只看一个 handle，这里只展开 {wanted[0]}；"
-                f"其余 {len(wanted) - 1} 个请分别再查。\n"
+                f"明细一次只看一个 handle，这里只展开 {handle}；"
+                f"其余 {len(wanted) - 1} 个状态见上。\n"
             )
-        handle = wanted[0]
-        try:
+            prefix = status_block
+        else:
+            handle = wanted[0]
+            try:
+                entry = ledger.get(handle)
+            except Exception as error:  # LedgerError：编号没查到
+                return ToolResult(output=f"{handle}：{error}", failed=True)
+            ledger.reconcile()
             entry = ledger.get(handle)
-        except Exception as error:  # LedgerError：编号没查到
-            return ToolResult(output=f"{note}{handle}：{error}", failed=True)
-        found = _read_product(entry)
-        if found is None:
-            return ToolResult(
-                output=(
-                    f"{note}{handle} 的产物读不出来：既没有 "
-                    "manifest.json / survey.json / pocket_intel.json / "
-                    "pockets.json / pocket.json，也不是 CSV 配体表。"
-                    "可能还没写完或已被移走；用 registry 重新确认条目，再产出一份。"
-                ),
-                failed=True,
-            )
+            if entry.file_state != "ok":
+                reason = (
+                    "登记后文件内容被改写"
+                    if entry.file_state == "stale"
+                    else "登记后产物文件不在了"
+                )
+                return ToolResult(
+                    output=(
+                        f"产物完整性错误：{handle} {reason}，不能作为有效输入；"
+                        "重新产出一份，或先查清磁盘变化。"
+                    ),
+                    failed=True,
+                )
+            found = _read_product(entry)
+            if found is None:
+                return ToolResult(
+                    output=(
+                        f"{handle} 的产物读不出来：既没有 "
+                        "manifest.json / survey.json / pocket_intel.json / "
+                        "pockets.json / pocket.json，也不是 CSV 配体表。"
+                        "可能还没写完或已被移走；用 registry 重新确认条目，再产出一份。"
+                    ),
+                    failed=True,
+                )
+            note = ""
+            prefix = ""
         directory, manifest, kind = found
         try:
             schema = int(manifest.get("schema_version") or manifest.get("format") or 1)
@@ -686,15 +804,15 @@ class RegistryTool(Tool):
 
         if detail == "members" and kind not in MEMBER_KINDS:
             return ToolResult(
-                output=(
-                    f"{note}{handle} 是 {kind or '未知类型'}，members 只用于配体集、"
+                output=prefix + note + (
+                    f"{handle} 是 {kind or '未知类型'}，members 只用于配体集、"
                     "结构全景、口袋先验或口袋。"
                 ),
                 failed=True,
             )
         if detail == "rows" and kind != "docking":
             return ToolResult(
-                output=f"{note}{handle} 是 {kind or '未知类型'}，rows 只用于对接产物。",
+                output=prefix + note + f"{handle} 是 {kind or '未知类型'}，rows 只用于对接产物。",
                 failed=True,
             )
 
@@ -714,11 +832,14 @@ class RegistryTool(Tool):
         header = f"{handle} · {kind or '未知'}"
         if has_schema:
             header += f" · 产物格式 v{schema}"
-        head = [
-            header,
-            f"共 {len(rows)} 条；状态分布："
-            + ("、".join(f"{key}={value}" for key, value in sorted(distribution.items())) or "（空）"),
-        ]
+        if kind == "model":
+            head = [header]
+        else:
+            head = [
+                header,
+                f"共 {len(rows)} 条；状态分布："
+                + ("、".join(f"{key}={value}" for key, value in sorted(distribution.items())) or "（空）"),
+            ]
 
         if detail == "summary":
             counts = _summary_counts(kind, manifest, rows)
@@ -726,10 +847,13 @@ class RegistryTool(Tool):
                 head.append(
                     "计数：" + "、".join(f"{key}={value}" for key, value in counts.items())
                 )
-            output = note + "\n".join(head)
-            output += (
-                "\n看逐条用 detail=members（配体集、结构全景、口袋）或 detail=rows（对接）。"
-            )
+            if kind == "model":
+                head.extend(_model_lines(manifest))
+            output = prefix + note + "\n".join(head)
+            if kind != "model":
+                output += (
+                    "\n看逐条用 detail=members（配体集、结构全景、口袋）或 detail=rows（对接）。"
+                )
             return ToolResult(
                 output=output,
                 meta={
@@ -783,7 +907,7 @@ class RegistryTool(Tool):
         else:
             lines.append("已到最后一页。")
         return ToolResult(
-            output=note + "\n".join(lines),
+            output=prefix + note + "\n".join(lines),
             meta={
                 "handle": handle,
                 "kind": kind,

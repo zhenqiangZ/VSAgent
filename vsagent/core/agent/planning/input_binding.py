@@ -108,6 +108,39 @@ def handle_like(value: Any) -> bool:
     return isinstance(value, str) and bool(_HANDLE_LIKE.match(value.strip()))
 
 
+def prune_task_inputs(task: TaskSpec, ledger: SessionLedger | None) -> TaskSpec:
+    """去掉任务规格里已失效或查不到的句柄，失效产物不再作为可用输入展示。"""
+    if ledger is None:
+        return task
+
+    def usable(value: Any) -> bool:
+        text = str(value or "").strip()
+        if not handle_like(text):
+            return True
+        try:
+            entry = ledger.get(text)
+        except LedgerError:
+            return False
+        return entry.status in (STATUS_ACTIVE, STATUS_PROVISIONAL)
+
+    scope = {
+        key: value
+        for key, value in (task.research_scope or {}).items()
+        if usable(value)
+    }
+    inputs: dict[str, Any] = {}
+    for key, raw in (task.available_inputs or {}).items():
+        values = list(raw) if isinstance(raw, (list, tuple, set)) else [raw]
+        kept = [value for value in values if usable(value)]
+        if len(kept) == len(values):
+            inputs[key] = raw
+        elif kept:
+            inputs[key] = kept if isinstance(raw, (list, tuple, set)) else kept[0]
+    if scope == task.research_scope and inputs == task.available_inputs:
+        return task
+    return task.with_updates(research_scope=scope, available_inputs=inputs)
+
+
 def bind(
     task: TaskSpec,
     ledger: SessionLedger,

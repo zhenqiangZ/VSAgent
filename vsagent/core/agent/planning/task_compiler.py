@@ -31,6 +31,7 @@ from vsagent.core.agent.roles.contracts import IntentSpec, TaskSpec
 from vsagent.core.agent.roles.contracts.task import (
     prepare_scope,
     screening_plan,
+    stable_goal_id,
     subgoal_inputs,
 )
 from vsagent.core.agent.roles.contracts.base import (
@@ -70,6 +71,8 @@ class Compilation:
     uncovered: tuple[str, ...] = ()
     affected_roles: tuple[str, ...] = ()
     """这次修订新增了子目标的角色；派发时让它们的旧完成不再复用。"""
+    affected_goals: tuple[str, ...] = ()
+    """这次修订涉及的具体子目标编号；只剔除这些工作项的旧完成记录。"""
 
 
 @dataclass(frozen=True)
@@ -336,6 +339,7 @@ class TaskCompiler:
         }
         fresh: list[dict[str, Any]] = []
         merged: list[str] = []
+        affected_goals: list[str] = []
         for row in patch.add_subgoals:
             key = (str(row["agent"]), str(row["goal"]))
             if key in existing:
@@ -346,10 +350,19 @@ class TaskCompiler:
                     target["inputs"] = keys
                     if key[0] not in merged:
                         merged.append(key[0])
+                    goal_id = str(target.get("goal_id") or "").strip()
+                    if not goal_id:
+                        goal_id = stable_goal_id(key[0], key[1])
+                        target["goal_id"] = goal_id
+                    if goal_id not in affected_goals:
+                        affected_goals.append(goal_id)
                 continue
             entry = dict(row)
+            entry["goal_id"] = stable_goal_id(key[0], key[1])
             existing[key] = entry
             fresh.append(entry)
+            if entry["goal_id"] not in affected_goals:
+                affected_goals.append(str(entry["goal_id"]))
         constraints = tuple(
             item for item in patch.add_constraints if item not in current.constraints
         )
@@ -395,7 +408,10 @@ class TaskCompiler:
                 changes["screening_plan"] = plan
             updated = current.with_updates(**changes)
             return Compilation(
-                task=updated, warnings=tuple(notes), affected_roles=affected
+                task=updated,
+                warnings=tuple(notes),
+                affected_roles=affected,
+                affected_goals=tuple(affected_goals),
             )
 
         intent = IntentSpec(
@@ -415,7 +431,11 @@ class TaskCompiler:
             compiled = replace(
                 compiled, task=compiled.task.with_updates(screening_plan=plan)
             )
-        return replace(compiled, affected_roles=affected)
+        return replace(
+            compiled,
+            affected_roles=affected,
+            affected_goals=tuple(affected_goals),
+        )
 
     @staticmethod
     def _objective(intent: IntentSpec, current: TaskSpec | None) -> str:
@@ -452,18 +472,40 @@ class TaskCompiler:
             current is not None
             and intent.task_relation in ("continue", "resume")
         )
-        replaced = (
-            set()
-            if additive
-            else {
-                str(row.get("agent") or "").strip()
-                for row in intent.subgoals
-                if str(row.get("agent") or "").strip() in roles
-                and str(row.get("goal") or "").strip()
-            }
-        )
         out: list[dict[str, object]] = []
         by_key: dict[tuple[str, str], dict[str, object]] = {}
+
+        def pick_goal_id(
+            agent: str, goal: str, keys: list[str], stage: str, scope: str
+        ) -> str:
+            if current is None:
+                return stable_goal_id(agent, goal)
+            for row in current.subgoals:
+                if str(row.get("agent") or "") != agent:
+                    continue
+                if str(row.get("goal") or "") == goal:
+                    existing = str(row.get("goal_id") or "").strip()
+                    return existing or stable_goal_id(agent, goal)
+            if not merge:
+                # 修改任务重写目标文字时，同一角色同一阶段与输入的子目标被视为同一工作项。
+                candidates = [
+                    row
+                    for row in current.subgoals
+                    if str(row.get("agent") or "") == agent
+                    and str(row.get("stage") or "").strip() == stage
+                    and str(row.get("scope") or "").strip() == scope
+                    and sorted(
+                        str(item).strip()
+                        for item in row.get("inputs") or ()
+                        if str(item).strip()
+                    )
+                    == sorted(keys)
+                ]
+                if len(candidates) == 1:
+                    existing = str(candidates[0].get("goal_id") or "").strip()
+                    if existing:
+                        return existing
+            return stable_goal_id(agent, goal)
 
         def add(row: dict[str, object]) -> None:
             agent = str(row.get("agent") or "").strip()
@@ -475,6 +517,8 @@ class TaskCompiler:
                 for item in row.get("inputs") or ()
                 if str(item).strip()
             ]
+            stage = str(row.get("stage") or "").strip()
+            scope = str(row.get("scope") or "").strip()
             key = (agent, goal)
             if key in by_key:
                 item = by_key[key]
@@ -483,11 +527,16 @@ class TaskCompiler:
                 if merged:
                     item["inputs"] = merged
                 return
-            item = {"agent": agent, "goal": goal}
-            stage = str(row.get("stage") or "").strip()
+            goal_id = str(row.get("goal_id") or "").strip()
+            if not goal_id:
+                goal_id = pick_goal_id(agent, goal, keys, stage, scope)
+            item: dict[str, object] = {
+                "agent": agent,
+                "goal": goal,
+                "goal_id": goal_id,
+            }
             if stage:
                 item["stage"] = stage
-            scope = str(row.get("scope") or "").strip()
             if scope:
                 item["scope"] = scope
             if keys:
@@ -497,8 +546,6 @@ class TaskCompiler:
 
         if merge:
             for row in current.subgoals:
-                if str(row.get("agent") or "").strip() in replaced:
-                    continue
                 add(row)
         for row in intent.subgoals:
             add(row)

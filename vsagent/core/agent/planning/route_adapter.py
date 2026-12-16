@@ -34,6 +34,7 @@ from vsagent.core.agent.planning.decision import (
 )
 from vsagent.core.agent.planning.intent_summary import ACTION_WORDS, RELATION_WORDS
 from vsagent.core.agent.planning.intent_validator import IntentValidator, Verdict
+from vsagent.core.agent.planning.input_binding import prune_task_inputs
 from vsagent.core.agent.planning.notes import Note
 from vsagent.core.agent.planning.task_compiler import CompileError, TaskCompiler
 from vsagent.core.agent.planning.task_context import TaskContextResolver
@@ -133,6 +134,19 @@ class RouteAdapter:
             return decision
 
         task = decision.task
+        from vsagent.core.agent.validators.precheck import precheck
+
+        early_lines: set[str] = set()
+        if task is not None and ledger is not None:
+            early = precheck(
+                task,
+                ledger,
+                roles=task.roles,
+                planned_roles=tuple(decision.intent.operations),
+            )
+            early_lines = {item.line() for item in early.issues}
+            for item in early.issues[:WARNING_LIMIT]:
+                warnings.append(Note(item.code, "inputs", f"预检：{item.line()}"))
         if decision.recompile:
             try:
                 compiled = self.compiler.compile(
@@ -146,6 +160,12 @@ class RouteAdapter:
             task = compiled.task
             warnings.extend(compiled.warnings)
 
+        if task is not None and ledger is not None:
+            pruned = prune_task_inputs(task, ledger)
+            if pruned is not task:
+                task = pruned
+                decision = replace(decision, task=task)
+
         plan: AgentPlan | None = None
         active: list[str] = []
         reused: list[str] = []
@@ -155,8 +175,8 @@ class RouteAdapter:
             if decision.relation in ("new", "modify"):
                 # 目标或对象换了，旧任务的完成记录不能再当作已有上游。
                 records = []
-            satisfied = completed_roles(records)
-            active = active_roles(task.roles, records, decision.relation)
+            satisfied = completed_roles(records, task)
+            active = active_roles(task.roles, records, decision.relation, task=task)
             reused = [role for role in task.roles if role not in active and role in satisfied]
             try:
                 routing = self.router.route(
@@ -170,6 +190,18 @@ class RouteAdapter:
                 )
             plan = routing.plan
             warnings.extend(routing.warnings)
+            checked = precheck(
+                task,
+                ledger,
+                roles=active or task.roles,
+                planned_roles=plan.selected_agents,
+            )
+            fresh = [item for item in checked.issues if item.line() not in early_lines]
+            if fresh:
+                for item in fresh[:WARNING_LIMIT]:
+                    warnings.append(Note(item.code, "inputs", f"预检：{item.line()}"))
+        else:
+            checked = None
 
         return replace(
             decision,
@@ -178,6 +210,11 @@ class RouteAdapter:
             warnings=tuple(warnings),
             active_roles=tuple(active),
             reused_roles=tuple(reused),
+            precheck=(
+                tuple(item.as_dict() for item in checked.issues)
+                if checked is not None
+                else ()
+            ),
         )
 
     @staticmethod

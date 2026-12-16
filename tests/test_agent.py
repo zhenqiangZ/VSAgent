@@ -34,6 +34,7 @@ os.environ.setdefault("VSA_SAR", "off")
 os.environ.setdefault("VSA_CORPUS_EMBED", "0")
 
 from textual import events  # noqa: E402
+from textual.app import App, ComposeResult  # noqa: E402
 from textual.widgets import Input, TextArea  # noqa: E402
 
 from vsagent.app import VSAgentApp  # noqa: E402
@@ -53,6 +54,7 @@ from vsagent.core.agent.execution.loop import (  # noqa: E402
     EXIT_TOOL_FAILED,
     EXIT_TOPIC_FULL,
     IDLE_EXIT,
+    IDLE_FORCE_CLOSING,
     MAX_FAILED_STREAK,
     MAX_REPAIR_ATTEMPTS,
     MAX_RETRIES,
@@ -309,6 +311,18 @@ from vsagent.screens.home import HomeScreen  # noqa: E402
 from vsagent.screens.permission import PermissionDialog  # noqa: E402
 from vsagent.screens.session_picker import ConfirmDialog, SessionPickerScreen  # noqa: E402
 from vsagent.screens.subagent import StartBar, SubagentBanner, SubagentChatScreen  # noqa: E402
+from vsagent.widgets.messages_pane import (  # noqa: E402
+    HISTORY_PAGE,
+    MAX_CACHED_SESSIONS,
+    MAX_MOUNTED,
+    MAX_MOUNTED_UNITS,
+    MessagesPane,
+    ReasoningPartView,
+    RoutePartView,
+    ScrollAnchor,
+    TextPartView,
+    ToolCard,
+)
 
 from fake_model_server import (  # noqa: E402
     FakeModelServer,
@@ -4165,6 +4179,77 @@ async def check_idle(server: FakeModelServer) -> None:
     check(
         len(server.requests) == IDLE_EXIT + 2,
         f"子会话把查询走完再答复：{len(server.requests)}",
+    )
+
+    task_registry = ToolRegistry()
+    task_registry.register(TaskTool())
+    task_loop = build_loop(server, bus, task_registry)
+
+    def same_task(index: int) -> Reply:
+        return Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id=f"idle_task{index}",
+                            name="task",
+                            arguments=json.dumps({"goal": "同一目标"}),
+                        )
+                    ]
+                ),
+                usage_chunk(1, 1),
+            ]
+        )
+
+    server.clear()
+    server.script(
+        *[same_task(index) for index in range(IDLE_EXIT)],
+        Reply(chunks=[*text_chunks("任务没变，给结论。", size=2), usage_chunk(1, 1)]),
+    )
+    idle_task = Session(id="ses_idle_task", title="任务空转")
+    idle_task.task_state.apply(goal="同一目标")
+    ask(idle_task, "继续")
+    await task_loop.stream_reply(idle_task, "")
+    check(
+        task_loop.last_exit_reason == EXIT_IDLE,
+        f"无变化的 task 重复到上限也停下：{task_loop.last_exit_reason}",
+    )
+    check(
+        len(server.requests) == IDLE_EXIT + 1,
+        f"任务空转在 {IDLE_EXIT} 步后写收尾总结：{len(server.requests)}",
+    )
+    closing_body = json.dumps(server.requests[IDLE_FORCE_CLOSING], ensure_ascii=False)
+    check(
+        f"最近 {IDLE_FORCE_CLOSING} 步只有查询、没有新产物" in closing_body,
+        "第 5 步无变化 task 之后提示收束",
+    )
+
+    server.clear()
+    server.script(
+        Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id="idle_task_change",
+                            name="task",
+                            arguments=json.dumps({"goal": "新目标"}),
+                        )
+                    ]
+                ),
+                usage_chunk(1, 1),
+            ]
+        ),
+        Reply(chunks=[*text_chunks("目标更新了。", size=2), usage_chunk(1, 1)]),
+    )
+    changed_task = Session(id="ses_idle_task_changed", title="任务更新")
+    ask(changed_task, "换目标")
+    await task_loop.stream_reply(changed_task, "")
+    check(
+        task_loop.last_exit_reason is None and len(server.requests) == 2,
+        f"有变化的 task 不算空转：{task_loop.last_exit_reason} / {len(server.requests)}",
     )
 
 
@@ -11275,6 +11360,26 @@ def check_repair_loop() -> None:
         == ("artifact#9", "receptor#2"),
         "消息里的句柄按出现顺序去重",
     )
+    split = [
+        types.SimpleNamespace(
+            task_id="t4",
+            status="partial",
+            codes=("artifact_invalidated", "artifact_needs_revalidation"),
+            problems=(
+                "验收未通过（artifact_invalidated）：口袋 artifact#12 已失效",
+                "验收未通过（artifact_needs_revalidation）：受体 receptor#14 待重新验证",
+            ),
+        )
+    ]
+    split_plan = repair_module.plan_from_outcomes(
+        split, roles={"t4": "docking"}, revision=5
+    )
+    check(
+        split_plan is not None
+        and split_plan.invalid_artifacts == ("artifact#12",)
+        and split_plan.stale_artifacts == ("receptor#14",),
+        f"带代码前缀的问题只失效各自句柄：{split_plan.to_dict() if split_plan else None}",
+    )
 
 
 async def check_viewpage() -> None:
@@ -15041,7 +15146,7 @@ async def check_analyze_pose() -> None:
     # 所以换 openbabel 版本也不会红。没装 PLIP 时只验那句安装指引。
     loader, reason = analysis_module._plip_loader()
     if loader is None:
-        check("requirements-chem.txt" in reason, f"没装 PLIP 时给的是安装入口：{reason}")
+        check("requirements.txt" in reason, f"没装 PLIP 时给的是安装入口：{reason}")
     else:
         real_hits, real_note = analysis_module.plip_fingerprint(
             "\n".join(
@@ -23784,7 +23889,7 @@ def check_chemistry_gate() -> None:
     )
 
     # 安装指令指向的依赖文件真的在，而且列的名字与 CHEM_DEPS 同源。
-    chem_file = ROOT / "requirements-chem.txt"
+    chem_file = ROOT / "requirements.txt"
     check(chem_file.is_file(), f"依赖文件在：{chem_file}")
     listed = chem_file.read_text(encoding="utf-8")
     for name in chemistry_module.CHEM_DEPS:
@@ -27359,6 +27464,14 @@ async def check_catalog() -> None:
 
     check(catalog.validate() == [], f"角色目录自身一致：{catalog.validate()}")
     check(validate() == [], f"说明书与目录一致：{validate()}")
+    for role in catalog.AGENTS:
+        expected = catalog.ROLE_CAPABILITIES.get(role, {})
+        got = agents.capability(role, ROOT)
+        for key in ("inputs", "outputs", "prerequisites", "limits"):
+            check(
+                got[key] == tuple(expected.get(key, ())),
+                f"{role} 的能力字段 {key} 与目录一致：{got[key]} != {expected.get(key, ())}",
+            )
     check(len(catalog.AGENTS) == 8, f"八个专业角色：{catalog.AGENTS}")
     check(len(catalog.ROLES) == 9 and catalog.ROLES[0] == "principal", "主控加八个角色")
     check(tuple(catalog.OPERATIONS) == catalog.AGENTS, "操作就是八个角色")
@@ -28597,8 +28710,9 @@ async def check_task_compiler() -> None:
         current=running,
     ).task
     check(
-        [row["goal"] for row in rewritten.subgoals] == ["补一张口袋理化画像"],
-        f"延续任务给同一角色换了目标，旧步骤不再并进来：{rewritten.subgoals}",
+        [row["goal"] for row in rewritten.subgoals]
+        == ["pocket 这一段", "补一张口袋理化画像"],
+        f"延续任务给同一角色新增子目标时旧步骤保留：{rewritten.subgoals}",
     )
 
     try:
@@ -31460,6 +31574,134 @@ async def check_route_intent(server: FakeModelServer) -> None:
     ]
     check(first_tools == ["route_intent"], f"提醒那一步仍只发意图工具：{first_tools}")
     check(nudge.task_spec is not None, "补调意图之后任务照样编译")
+
+    with tempfile.TemporaryDirectory() as raw:
+        ledger = SessionLedger(
+            session_id="", snapshot_path=Path(raw) / "route_retry_ledger.json"
+        )
+        invalid_pocket = ledger.add(
+            "artifact", summary="旧口袋", meta={"kind": "pocket"}
+        )
+        valid_pocket = ledger.add(
+            "artifact", summary="新口袋", meta={"kind": "pocket"}
+        )
+        ledger.invalidate(invalid_pocket.handle, "上游结构已替换")
+
+        retry_registry = ToolRegistry()
+        retry_registry.register(RouteIntentTool())
+        retry_loop = AgentLoop(
+            EventBus(),
+            OpenAICompatProvider(config),
+            retry_registry,
+            config,
+            workspace_root=WORKSPACE_FIXTURE,
+            ledger=ledger,
+            route_adapter=RouteAdapter(mode="enforce"),
+            policy=PermissionPolicy(default_ask=frozenset()),
+        )
+
+        def retry_body(label: str, objects: list[dict[str, Any]]) -> dict[str, Any]:
+            body = dict(payload)
+            body["goal"] = f"把 {label} 做成任务"
+            body["objects"] = objects
+            return body
+
+        def route_call(call_id: str, body: dict[str, Any]) -> Reply:
+            return Reply(
+                chunks=[
+                    delta_chunk(
+                        tool_calls=[
+                            tool_call_delta(
+                                0,
+                                call_id=call_id,
+                                name="route_intent",
+                                arguments=json.dumps(body, ensure_ascii=False),
+                            )
+                        ]
+                    ),
+                    usage_chunk(2, 2),
+                ]
+            )
+
+        bad_ref = str(invalid_pocket.handle)
+        good_ref = str(valid_pocket.handle)
+        bad_body = retry_body(
+            "旧口袋",
+            [{"type": "artifact", "label": "旧口袋", "ref": bad_ref, "origin": "existing"}],
+        )
+        good_body = retry_body(
+            "新口袋",
+            [
+                {"type": "target", "label": "EGFR", "ref": "", "origin": "new"},
+                {"type": "artifact", "label": "新口袋", "ref": good_ref, "origin": "existing"},
+            ],
+        )
+
+        retry_session = Session(id="ses_route_retry")
+        ask(retry_session, "用现在可用的口袋继续")
+        server.clear()
+        server.script(
+            route_call("r1", bad_body),
+            route_call("r2", bad_body),
+            route_call("r3", good_body),
+            Reply(chunks=[*text_chunks("改用新口袋安排。", size=2), usage_chunk(1, 1)]),
+        )
+        retry_message = await retry_loop.stream_reply(retry_session, "")
+        tool_parts = [
+            part for part in retry_message.parts if part.type is PartType.TOOL
+        ]
+        check(
+            len(tool_parts) == 3,
+            f"失效引用后同一轮可以再调 route_intent：{len(tool_parts)}",
+        )
+        first_output = tool_parts[0].tool_output or ""
+        check(
+            "还可以重试 1 次" in first_output and "不要派发" in first_output,
+            f"失效引用给一次重试提示：{first_output}",
+        )
+        second_output = tool_parts[1].tool_output or ""
+        check(
+            tool_parts[1].tool_status is ToolStatus.FAILED
+            and "完全相同" in second_output,
+            f"逐字重复的失败调用不消耗重试次数：{second_output}",
+        )
+        check(
+            retry_session.task_spec is not None
+            and retry_session.route_state == "ready"
+            and not retry_session.route_blocked_reason,
+            f"改用有效引用后成功写回任务：{retry_session.route_state} "
+            f"{retry_session.route_blocked_reason}",
+        )
+
+        exhausted_session = Session(id="ses_route_exhausted")
+        ask(exhausted_session, "用旧口袋继续")
+        bad_other = retry_body(
+            "另一个旧口袋",
+            [{"type": "artifact", "label": "另一个旧口袋", "ref": bad_ref, "origin": "existing"}],
+        )
+        server.clear()
+        server.script(
+            route_call("e1", bad_body),
+            route_call("e2", bad_other),
+            Reply(chunks=[*text_chunks("需要先确认口袋。", size=2), usage_chunk(1, 1)]),
+        )
+        exhausted_message = await retry_loop.stream_reply(exhausted_session, "")
+        exhausted_tools = [
+            part for part in exhausted_message.parts if part.type is PartType.TOOL
+        ]
+        check(
+            len(exhausted_tools) == 2,
+            f"两次不同 payload 的失效引用各消耗一次重试：{len(exhausted_tools)}",
+        )
+        check(
+            isinstance(exhausted_session.pending_intent, dict)
+            and exhausted_session.route_state == "clarify"
+            and "已失效" in exhausted_session.route_blocked_reason
+            and "不要派发" in (exhausted_session.route_note or "")
+            and exhausted_session.task_spec is None,
+            f"重试耗尽后写待澄清意图并拦派发：{exhausted_session.route_state} / "
+            f"{exhausted_session.pending_intent} / {exhausted_session.route_blocked_reason}",
+        )
 
 
 async def check_worker_guard() -> None:
@@ -34762,6 +35004,13 @@ async def check_campaign_dispatch() -> None:
             await asyncio.sleep(0.01)
         return False
 
+    async def close_host(host: Any) -> None:
+        tasks = list(host._tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await host._live_writer.flush()
+        host.shutdown()
+
     with tempfile.TemporaryDirectory() as raw:
         manager = SessionManager(Path(raw) / "state.toml")
         gate = asyncio.Event()
@@ -34839,6 +35088,63 @@ async def check_campaign_dispatch() -> None:
                 "prepared_ligand_set": str(prepared_ligands.handle),
             },
             f"已有产物按输入报给路由：{provided_inputs}",
+        )
+
+        # 预检要看到用户请求里的原始输入，不能先被裁剪掉。
+        (Path(raw) / "invalid_receptor").mkdir(parents=True, exist_ok=True)
+        invalid_receptor = seeded.add(
+            "receptor",
+            path=Path(raw) / "invalid_receptor",
+            summary="已失效受体",
+            fingerprint="",
+            meta={"stage": "prepared"},
+            link_current_receptor=False,
+        )
+        seeded.invalidate(invalid_receptor.handle, "上游结构已替换")
+        blocked_spec = spec_for("task_blocked")
+        blocked_spec.available_inputs = {
+            "prepared_receptor": [str(invalid_receptor.handle)]
+        }
+        blocked_session = manager.new_session("预检拦截")
+        blocked_session.task_spec = blocked_spec.to_dict()
+        blocked_preview = await tool.execute(
+            {"confirm": False},
+            session=blocked_session,
+            spawner=host,
+            context=seeded,
+        )
+        issues = blocked_preview.meta.get("issues") or []
+        check(
+            blocked_preview.meta.get("blocked") is True
+            and any(
+                row.get("code") == "invalidated"
+                and str(invalid_receptor.handle) in str(row.get("subject") or "")
+                for row in issues
+            ),
+            f"失效输入在预演就被预检拦下：{blocked_preview.meta}",
+        )
+        check(
+            any(
+                str(item).startswith("预检：")
+                for item in getattr(blocked_session.task_state, "blockers", ())
+            ),
+            f"预检阻塞项写进任务状态：{blocked_session.task_state.blockers}",
+        )
+        before_children = len(host.children_of(blocked_session.id))
+        try:
+            await tool.execute(
+                {"confirm": True, "constraints": {}},
+                session=blocked_session,
+                spawner=host,
+                context=seeded,
+            )
+        except ToolError as error:
+            check("输入预检未通过" in str(error), f"确认时按预检拒绝：{error}")
+        else:
+            raise AssertionError("预检未通过时确认应当被拒")
+        check(
+            len(host.children_of(blocked_session.id)) == before_children,
+            "预检拒绝之后不建子会话",
         )
 
         # 没有任务规格时不猜要做什么。
@@ -35507,7 +35813,7 @@ async def check_campaign_dispatch() -> None:
             root.campaign_state == "cancelled",
             f"取消之后战役状态是已取消：{root.campaign_state}",
         )
-        host.shutdown()
+        await close_host(host)
 
     # --- 战役异常：已经启动的子会话一起停 ---
     with tempfile.TemporaryDirectory() as raw:
@@ -35552,7 +35858,7 @@ async def check_campaign_dispatch() -> None:
             child.status == "cancelled",
             f"父会话失败时已启动的子会话一起停：{child.status}",
         )
-        host.shutdown()
+        await close_host(host)
 
     # --- 父会话被中断：这一场也一起停，不留后台子 agent ---
     with tempfile.TemporaryDirectory() as raw:
@@ -35589,7 +35895,7 @@ async def check_campaign_dispatch() -> None:
             root.campaign_state == "cancelled",
             f"父会话中断后战役是已取消：{root.campaign_state}",
         )
-        host.shutdown()
+        await close_host(host)
 
 
 async def check_campaign_state() -> None:
@@ -35721,7 +36027,7 @@ async def check_campaign_state() -> None:
             root.campaign_state == cs.CANCELLED,
             f"取消进已取消：{root.campaign_state}",
         )
-        host.shutdown()
+        await close_host(host)
 
     # Textual 的循环用 eager task factory：战役可能在 `create_task` 那一行
     # 同步跑完。已完成的任务不能留在会话上，否则下一次派发会被判成「已经
@@ -35757,7 +36063,7 @@ async def check_campaign_state() -> None:
             )
             check(host.campaign_running(root.id), "第二场在跑")
             host.cancel_campaign(root.id)
-            host.shutdown()
+            await close_host(host)
         finally:
             loop.set_task_factory(None)
 
@@ -37623,6 +37929,1941 @@ async def check_subagent_ui() -> None:
     state.unlink(missing_ok=True)
 
 
+async def check_rebuild_scope() -> None:
+    """局部刷新接口不应触发全量消息区重建；切换会话仍允许重建。"""
+    root = ROOT / ".probe" / "rebuild_scope"
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state.toml"
+    state.unlink(missing_ok=True)
+    save_connection(
+        connection_path_for(state),
+        Connection("http://127.0.0.1:1/v1", "k", "deepseek-flash"),
+    )
+    rebuild_calls: list[str] = []
+    pane_calls: list[str] = []
+    original_rebuild_session = ChatScreen.rebuild_session
+    original_pane_rebuild = MessagesPane.rebuild
+
+    def counting_rebuild_session(chat: ChatScreen) -> None:
+        rebuild_calls.append(chat.session.id)
+        original_rebuild_session(chat)
+
+    def counting_pane_rebuild(
+        pane: MessagesPane,
+        messages: list[Message],
+        session: Session | None = None,
+        running: bool = False,
+    ) -> None:
+        pane_calls.append(session.id if session is not None else "")
+        original_pane_rebuild(pane, messages, session=session, running=running)
+
+    ChatScreen.rebuild_session = counting_rebuild_session  # type: ignore[method-assign]
+    MessagesPane.rebuild = counting_pane_rebuild  # type: ignore[method-assign]
+    try:
+        app = VSAgentApp(root=ROOT, state_path=state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.switch_screen(ChatScreen(ROOT))
+            await pilot.pause()
+            chat = app.screen
+            check(isinstance(chat, ChatScreen), "先进入聊天界面")
+            session = app.session_manager.current
+
+            user = Message(role="user", session_id=session.id)
+            user.add_part(Part(type=PartType.TEXT, text="查一下 EGFR"))
+            session.add_message(user)
+            assistant = Message(role="assistant", session_id=session.id)
+            assistant.add_part(
+                Part(
+                    type=PartType.TOOL,
+                    tool_name="read",
+                    tool_status=ToolStatus.COMPLETED,
+                    tool_input={"path": "x"},
+                    tool_output="ok",
+                )
+            )
+            assistant.add_part(Part(type=PartType.TEXT, text="完成"))
+            session.add_message(assistant)
+            chat.rebuild_session()
+            await pilot.pause()
+            rebuild_calls.clear()
+            pane_calls.clear()
+
+            app.execute_command("model deepseek-reasoner")
+            await pilot.pause()
+            check(session.model_id == "deepseek-reasoner", "模型切换写进会话")
+            check(
+                not rebuild_calls and not pane_calls,
+                f"模型切换不重建消息区：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+
+            app.execute_command("effort")
+            await pilot.pause()
+            check(
+                not rebuild_calls and not pane_calls,
+                f"推理强度切换不重建消息区：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+
+            app.execute_command("rename 新标题")
+            await pilot.pause()
+            check(session.title == "新标题", "重命名写进会话")
+            check(
+                not rebuild_calls and not pane_calls,
+                f"重命名不重建消息区：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+
+            app.execute_command("themes")
+            await pilot.pause()
+            await pilot.press("down")
+            await pilot.press("enter")
+            await pilot.pause()
+            check(
+                not rebuild_calls and not pane_calls,
+                f"主题切换不重建消息区：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+
+            cards = list(chat.messages._tool_cards)
+            check(bool(cards), "测试会话里有工具卡")
+            if cards:
+                cards[0].set_output_visible(True)
+                await pilot.pause()
+            check(
+                not rebuild_calls and not pane_calls,
+                f"展开工具卡不重建消息区：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+
+            other = app.session_manager.create_session("另一个会话")
+            app.open_session(other.id)
+            await pilot.pause()
+            check(
+                len(rebuild_calls) >= 1 or len(pane_calls) >= 1,
+                f"切换会话允许全量重建：{len(rebuild_calls)}/{len(pane_calls)}",
+            )
+    finally:
+        ChatScreen.rebuild_session = original_rebuild_session  # type: ignore[method-assign]
+        MessagesPane.rebuild = original_pane_rebuild  # type: ignore[method-assign]
+        state.unlink(missing_ok=True)
+
+
+async def check_ui_refresh() -> None:
+    """刷新调度器合并高频事件、隔离会话，并在必要时立即刷新。"""
+    from vsagent.screens.ui_refresh import (
+        MESSAGES,
+        RAIL,
+        RESEARCH,
+        RESEARCH_REFRESH_SECONDS,
+        STREAM_REFRESH_SECONDS,
+        TOOL_REFRESH_SECONDS,
+        TOPICS,
+        UIRefreshCoordinator,
+    )
+
+    now = [0.0]
+    timers: list[list[Any]] = []
+
+    class FakeTimer:
+        def __init__(self, entry: list[Any]) -> None:
+            self.entry = entry
+
+        def stop(self) -> None:
+            self.entry[3] = True
+
+    def schedule(delay: float, callback: Callable[[], None]) -> FakeTimer:
+        entry: list[Any] = [now[0] + delay, len(timers), callback, False]
+        timers.append(entry)
+        return FakeTimer(entry)
+
+    def advance(seconds: float) -> None:
+        target = now[0] + seconds
+        while True:
+            due = sorted(
+                (
+                    entry
+                    for entry in timers
+                    if not entry[3] and entry[0] <= target
+                ),
+                key=lambda entry: (entry[0], entry[1]),
+            )
+            if not due:
+                break
+            entry = due[0]
+            entry[3] = True
+            now[0] = entry[0]
+            entry[2]()
+        now[0] = target
+
+    flushed: list[frozenset[str]] = []
+    coordinator = UIRefreshCoordinator(
+        lambda flags: flushed.append(flags),
+        schedule,
+        clock=lambda: now[0],
+        max_wait=0.12,
+    )
+    check(
+        STREAM_REFRESH_SECONDS == 0.05
+        and 0.08 <= TOOL_REFRESH_SECONDS <= 0.10
+        and 0.10 <= RESEARCH_REFRESH_SECONDS <= 0.20,
+        "刷新延迟分档符合约定",
+    )
+    coordinator.bind("a")
+    coordinator.request((MESSAGES,), STREAM_REFRESH_SECONDS, session_id="a")
+    coordinator.request((MESSAGES,), STREAM_REFRESH_SECONDS, session_id="a")
+    coordinator.request((RAIL,), TOOL_REFRESH_SECONDS, session_id="a")
+    check(coordinator.messages_dirty and coordinator.rail_dirty, "脏标记已登记")
+    advance(0.049)
+    check(not flushed, "窗口未到不刷新")
+    advance(0.002)
+    check(
+        len(flushed) == 1 and flushed[0] == frozenset({MESSAGES, RAIL}),
+        f"同一窗口的刷新合并成一次：{flushed}",
+    )
+    check(
+        not coordinator.messages_dirty and not coordinator.rail_dirty,
+        "执行后清空脏标记",
+    )
+
+    coordinator.request((TOPICS,), 0.5, session_id="a")
+    advance(0.119)
+    check(not flushed[1:], "最长等待时间未到仍等待")
+    advance(0.002)
+    check(
+        len(flushed) == 2 and TOPICS in flushed[1],
+        "连续事件不会无限延后，最长等待时间到达先刷新",
+    )
+
+    coordinator.bind("a")
+    coordinator.request((RAIL,), 0.05, session_id="a")
+    coordinator.bind("b")
+    advance(0.1)
+    check(len(flushed) == 2, "切换会话取消旧会话的待执行刷新")
+    check(
+        not coordinator.request((RAIL,), 0.05, session_id="a"),
+        "旧会话事件不再进入新会话",
+    )
+    coordinator.request((RAIL,), 0.05, session_id="b")
+    advance(0.051)
+    check(
+        len(flushed) == 3 and flushed[2] == frozenset({RAIL}),
+        "新会话刷新正常执行",
+    )
+
+    coordinator.set_channel_enabled(RESEARCH, False)
+    coordinator.request((RESEARCH,), RESEARCH_REFRESH_SECONDS, session_id="b")
+    check(coordinator.research_dirty, "隐藏侧栏仍记录科研脏标记")
+    advance(0.2)
+    check(len(flushed) == 3, "隐藏侧栏不执行科研刷新")
+    coordinator.set_channel_enabled(RESEARCH, True)
+    advance(0.001)
+    check(
+        len(flushed) == 4 and flushed[3] == frozenset({RESEARCH}),
+        "侧栏显示后补一次科研刷新",
+    )
+
+    coordinator.request((RAIL,), 0.1, session_id="b")
+    coordinator.request_now((MESSAGES,), session_id="b")
+    check(
+        len(flushed) == 5 and flushed[4] == frozenset({MESSAGES, RAIL}),
+        "立即刷新会连同已登记的标记一起执行",
+    )
+    advance(0.2)
+    check(len(flushed) == 5, "立即刷新后旧定时器不再触发")
+
+    # ---- 聊天界面接线：高频更新合并、错误立即刷新、切换会话取消旧刷新 ----
+    root = ROOT / ".probe" / "ui_refresh"
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state.toml"
+    state.unlink(missing_ok=True)
+    save_connection(
+        connection_path_for(state),
+        Connection("http://127.0.0.1:1/v1", "k", "deepseek-flash"),
+    )
+    update_calls: list[str] = []
+    research_calls: list[str] = []
+    original_update = MessagesPane.update_part
+    original_research = SidePanel.refresh_research
+
+    def counting_update(pane: MessagesPane, part: Part) -> None:
+        update_calls.append(part.id)
+        original_update(pane, part)
+
+    def counting_research(panel: SidePanel, session: Session) -> None:
+        research_calls.append(session.id)
+        original_research(panel, session)
+
+    MessagesPane.update_part = counting_update  # type: ignore[method-assign]
+    SidePanel.refresh_research = counting_research  # type: ignore[method-assign]
+    try:
+        app = VSAgentApp(root=ROOT, state_path=state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.switch_screen(ChatScreen(ROOT))
+            await pilot.pause()
+            chat = app.screen
+            check(isinstance(chat, ChatScreen), "进入聊天界面")
+            session = app.session_manager.current
+            assistant = Message(role="assistant", session_id=session.id)
+            text_part = Part(type=PartType.TEXT, text="第一段")
+            tool_part = Part(
+                type=PartType.TOOL,
+                tool_name="read",
+                tool_status=ToolStatus.RUNNING,
+                tool_input={"path": "x"},
+                tool_output="",
+            )
+            assistant.add_part(text_part)
+            assistant.add_part(tool_part)
+            session.add_message(assistant)
+            chat.rebuild_session()
+            await pilot.pause()
+            update_calls.clear()
+            research_calls.clear()
+
+            for index in range(5):
+                text_part.text += f"段{index}"
+                app.event_bus.publish(
+                    "part.update",
+                    {
+                        "session_id": session.id,
+                        "message_id": assistant.id,
+                        "part_id": text_part.id,
+                    },
+                )
+            check(not update_calls, "流式更新先登记，不逐条写组件")
+            await asyncio.sleep(0.07)
+            await pilot.pause()
+            check(
+                len(update_calls) == 1,
+                f"5 次流式更新合并成 1 次：{len(update_calls)}",
+            )
+
+            update_calls.clear()
+            for index in range(4):
+                tool_part.tool_output = f"out{index}"
+                app.event_bus.publish(
+                    "part.update",
+                    {
+                        "session_id": session.id,
+                        "message_id": assistant.id,
+                        "part_id": tool_part.id,
+                    },
+                )
+            await asyncio.sleep(0.04)
+            await pilot.pause()
+            check(not update_calls, "工具进度在合并窗口内不立即刷新")
+            await asyncio.sleep(0.08)
+            await pilot.pause()
+            check(
+                len(update_calls) == 1,
+                f"4 次工具进度合并成 1 次：{len(update_calls)}",
+            )
+
+            update_calls.clear()
+            tool_part.tool_status = ToolStatus.FAILED
+            tool_part.tool_output = "执行失败"
+            app.event_bus.publish(
+                "part.update",
+                {
+                    "session_id": session.id,
+                    "message_id": assistant.id,
+                    "part_id": tool_part.id,
+                },
+            )
+            check(
+                len(update_calls) == 1,
+                f"工具失败立即刷新：{len(update_calls)}",
+            )
+
+            if chat.side_panel.has_class("-visible"):
+                chat.set_sidebar(False)
+                await pilot.pause()
+            research_calls.clear()
+            session.task_state.goal = "科研事件保留目标"
+            app.event_bus.publish(
+                "step.recorded",
+                {
+                    "session_id": session.id,
+                    "seq": 1,
+                    "message_index": len(session.messages) - 1,
+                    "part_start": 0,
+                },
+            )
+            await asyncio.sleep(0.2)
+            await pilot.pause()
+            check(
+                not research_calls,
+                f"侧栏隐藏时不执行科研刷新：{len(research_calls)}",
+            )
+            check(
+                session.task_state.goal == "科研事件保留目标",
+                "合并界面刷新不影响科研状态",
+            )
+            chat.set_sidebar(True)
+            await asyncio.sleep(0.02)
+            await pilot.pause()
+            check(
+                bool(research_calls),
+                "侧栏显示后补上科研刷新",
+            )
+
+            update_calls.clear()
+            text_part.text += "切换前未刷新"
+            app.event_bus.publish(
+                "part.update",
+                {
+                    "session_id": session.id,
+                    "message_id": assistant.id,
+                    "part_id": text_part.id,
+                },
+            )
+            other = app.session_manager.create_session("另一个会话")
+            app.open_session(other.id)
+            await pilot.pause()
+            update_calls.clear()
+            await asyncio.sleep(0.08)
+            await pilot.pause()
+            check(
+                not update_calls,
+                f"切换会话取消旧会话的待执行刷新：{update_calls}",
+            )
+    finally:
+        MessagesPane.update_part = original_update  # type: ignore[method-assign]
+        SidePanel.refresh_research = original_research  # type: ignore[method-assign]
+        state.unlink(missing_ok=True)
+
+
+async def check_keyed_update() -> None:
+    """同会话按消息编号与 Part 编号增量更新，切换会话清掉组件与定时器。"""
+    root = ROOT / ".probe" / "keyed_update"
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state.toml"
+    state.unlink(missing_ok=True)
+    save_connection(
+        connection_path_for(state),
+        Connection("http://127.0.0.1:1/v1", "k", "deepseek-flash"),
+    )
+    rebuild_calls: list[str] = []
+    original_rebuild = MessagesPane.rebuild
+
+    def counting_rebuild(
+        pane: MessagesPane,
+        messages: list[Message],
+        session: Session | None = None,
+        running: bool = False,
+    ) -> None:
+        rebuild_calls.append(session.id if session is not None else "")
+        original_rebuild(pane, messages, session=session, running=running)
+
+    MessagesPane.rebuild = counting_rebuild  # type: ignore[method-assign]
+    try:
+        app = VSAgentApp(root=ROOT, state_path=state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            app.switch_screen(ChatScreen(ROOT))
+            await pilot.pause()
+            chat = app.screen
+            check(isinstance(chat, ChatScreen), "进入聊天界面")
+            session = app.session_manager.current
+            user = Message(role="user", session_id=session.id)
+            user.add_part(Part(type=PartType.TEXT, text="问题"))
+            session.add_message(user)
+            assistant = Message(role="assistant", session_id=session.id)
+            text_part = assistant.add_part(Part(type=PartType.TEXT, text="回答"))
+            tool_part = assistant.add_part(
+                Part(
+                    type=PartType.TOOL,
+                    tool_name="read",
+                    tool_status=ToolStatus.RUNNING,
+                    tool_input={"path": "a"},
+                    tool_output="",
+                )
+            )
+            session.add_message(assistant)
+            chat.rebuild_session()
+            await pilot.pause()
+            pane = chat.messages
+            user_view = pane._message_views[user.id]
+            assistant_view = pane._message_views[assistant.id]
+            text_widget = pane._part_views[text_part.id]
+            tool_widget = pane._part_views[tool_part.id]
+            rebuild_calls.clear()
+
+            tail = Message(role="assistant", session_id=session.id)
+            tail.add_part(Part(type=PartType.TEXT, text="尾部"))
+            session.add_message(tail)
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"追加尾部消息不重建：{rebuild_calls}")
+            check(
+                pane._message_views.get(tail.id) is not None
+                and pane._message_views[user.id] is user_view
+                and pane._message_views[assistant.id] is assistant_view,
+                "尾部消息按编号增建，旧消息组件复用",
+            )
+
+            added = assistant.add_part(Part(type=PartType.TEXT, text="追加"))
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"追加尾部部件不重建：{rebuild_calls}")
+            check(
+                added.id in pane._part_views
+                and pane._part_views[text_part.id] is text_widget
+                and pane._part_views[tool_part.id] is tool_widget,
+                "尾部部件按编号挂载，旧部件组件复用",
+            )
+
+            text_part.text = "回答更新"
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"更新部件正文不重建：{rebuild_calls}")
+            check(
+                pane._part_views[text_part.id] is text_widget
+                and isinstance(text_widget, TextPartView)
+                and text_widget._latest_text == "回答更新",
+                "同一编号的部件原地同步",
+            )
+
+            replaced = Part(type=PartType.TEXT, text="替换")
+            replaced.message_id = assistant.id
+            assistant.parts[assistant.parts.index(text_part)] = replaced
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"同位置替换部件不重建：{rebuild_calls}")
+            check(
+                text_part.id not in pane._part_views
+                and pane._part_views.get(replaced.id) is not None
+                and pane._part_views[tool_part.id] is tool_widget,
+                "同位置新编号替换只换对应部件",
+            )
+            check(
+                isinstance(text_widget, TextPartView)
+                and text_widget._refresh_timer is None,
+                "被替换部件停掉延迟刷新定时器",
+            )
+
+            reasoning = Part(
+                id=tool_part.id, type=PartType.REASONING, text="思考"
+            )
+            assistant.parts[assistant.parts.index(tool_part)] = reasoning
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"同编号改类型不重建：{rebuild_calls}")
+            check(
+                isinstance(pane._part_views.get(tool_part.id), ReasoningPartView),
+                "同一编号的类型变化换成对应组件",
+            )
+            check(
+                isinstance(tool_widget, ToolCard)
+                and tool_widget._timer is None,
+                "被替换工具卡停掉秒表",
+            )
+
+            assistant.parts.pop()
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"移除尾部部件不重建：{rebuild_calls}")
+            check(added.id not in pane._part_views, "移除的部件组件已摘掉")
+
+            session.messages.pop()
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"移除尾部消息不重建：{rebuild_calls}")
+            check(
+                tail.id not in pane._message_views
+                and pane._message_views[user.id] is user_view
+                and pane._message_views[assistant.id] is assistant_view,
+                "移除尾部消息只摘对应组件",
+            )
+
+            replacement = Message(role="assistant", session_id=session.id)
+            replacement.add_part(Part(type=PartType.TEXT, text="替换消息"))
+            session.add_message(replacement)
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"尾部新增替换消息不重建：{rebuild_calls}")
+            check(
+                pane._message_views.get(replacement.id) is not None
+                and pane._message_views[user.id] is user_view,
+                "尾部新消息按编号挂载",
+            )
+
+            last_replacement = Message(role="assistant", session_id=session.id)
+            last_replacement.add_part(Part(type=PartType.TEXT, text="再次替换"))
+            session.messages[-1] = last_replacement
+            chat.refresh_message_delta()
+            await pilot.pause()
+            check(not rebuild_calls, f"尾部同位置替换消息不重建：{rebuild_calls}")
+            check(
+                replacement.id not in pane._message_views
+                and pane._message_views.get(last_replacement.id) is not None,
+                "尾部同位置替换消息只换对应组件",
+            )
+
+            live_text = pane._part_views[replaced.id]
+            check(isinstance(live_text, TextPartView), "替换后的正文组件仍在")
+            live_text.queue_text("等待刷新")
+            check(live_text._refresh_timer is not None, "流式文本定时器已起")
+            other = app.session_manager.create_session("另一个会话")
+            app.open_session(other.id)
+            await pilot.pause()
+            check(live_text._refresh_timer is None, "切换会话停掉旧会话定时器")
+            check(
+                user.id not in pane._message_views
+                and assistant.id not in pane._message_views,
+                "切换会话清掉旧会话组件树",
+            )
+            check(pane._pending_parts == [], "切换会话清掉待补挂部件")
+    finally:
+        MessagesPane.rebuild = original_rebuild  # type: ignore[method-assign]
+        state.unlink(missing_ok=True)
+
+
+async def check_lazy_fold() -> None:
+    """折叠内容延迟构建：收起只建标题行，展开才建正文与明细。"""
+    class Demo(App):
+        def compose(self) -> ComposeResult:
+            self.reasoning = ReasoningPartView(
+                Part(type=PartType.REASONING, text="已有思考")
+            )
+            self.route = RoutePartView(
+                Part(type=PartType.ROUTE, text="意图与任务\n[任务]\n详情")
+            )
+            self.card = ToolCard(
+                Part(
+                    type=PartType.TOOL,
+                    tool_name="bash",
+                    tool_status=ToolStatus.COMPLETED,
+                    tool_input={"command": "echo hi"},
+                    tool_output="结果",
+                )
+            )
+            yield self.reasoning
+            yield self.route
+            yield self.card
+
+    app = Demo()
+    async with app.run_test(size=(90, 30)) as pilot:
+        await pilot.pause()
+        check(
+            app.reasoning._body is None
+            and not app.reasoning.query(".fold-body"),
+            "思考块折叠时只建标题行",
+        )
+        check(
+            app.route._body is None and not app.route.query(".fold-body"),
+            "意图折叠块收起时不建正文组件",
+        )
+        check(
+            not app.card._details_built
+            and not app.card.query(".tool-params")
+            and not app.card.query(".tool-output")
+            and not app.card.query(".tool-tail")
+            and not app.card.query(".tool-more")
+            and not app.card.query(".tool-files"),
+            "工具卡收起时不建参数与输出组件",
+        )
+
+        await pilot.click(app.reasoning.query_one(".fold-header"))
+        await pilot.pause()
+        check(
+            app.reasoning._body is not None
+            and str(app.reasoning._body.render()) == "已有思考",
+            "展开思考块时才建正文并写入已有内容",
+        )
+        await pilot.click(app.reasoning.query_one(".fold-header"))
+        await pilot.pause()
+        app.reasoning.sync(Part(type=PartType.REASONING, text="更新后的思考"))
+        check(
+            str(app.reasoning._body.render()) == "已有思考",
+            "收起时只保存最新正文，不重排已建正文",
+        )
+        await pilot.click(app.reasoning.query_one(".fold-header"))
+        await pilot.pause()
+        check(
+            str(app.reasoning._body.render()) == "更新后的思考",
+            "再次展开写出最新正文",
+        )
+
+        await pilot.click(app.route.query_one(".fold-header"))
+        await pilot.pause()
+        check(
+            app.route._body is not None
+            and "[任务]" in str(app.route._body.render()),
+            "展开意图折叠块才建正文",
+        )
+
+        batch_calls: list[int] = []
+        real_batch = app.batch_update
+
+        def counting_batch():
+            batch_calls.append(1)
+            return real_batch()
+
+        app.batch_update = counting_batch  # type: ignore[method-assign]
+        await pilot.click(app.card._header)
+        await pilot.pause()
+        check(bool(batch_calls), "展开工具卡走批量提交")
+        check(
+            app.card._details_built
+            and app.card._output is not None
+            and app.card._params is not None,
+            "展开工具卡时才建明细组件",
+        )
+        check(str(app.card._output.render()) == "结果", "展开后输出写入明细")
+        check(
+            "command: echo hi" in str(app.card._params.render()),
+            f"展开后参数写入明细：{app.card._params.render()!r}",
+        )
+        await pilot.click(app.card._header)
+        await pilot.pause()
+        check(
+            str(app.card._output.styles.display) == "none",
+            "收起后明细组件隐藏，不重建标题行",
+        )
+
+
+async def check_scroll_anchor() -> None:
+    """滚动锚点保护：历史加载、展开工具卡与流式追加保持阅读位置。"""
+    class PaneDemo(App):
+        def compose(self) -> ComposeResult:
+            self.pane = MessagesPane()
+            yield self.pane
+
+    async def settle(pilot: Any) -> None:
+        for _ in range(10):
+            await pilot.pause(0.03)
+
+    def anchor_row(pane: MessagesPane, anchor: ScrollAnchor) -> int:
+        widget = pane._resolve_scroll_anchor(anchor)
+        check(widget is not None, f"锚点仍可定位：{anchor}")
+        return widget.region.y - pane.region.y
+
+    history = Session(id="ses_scroll_history")
+    for index in range(80):
+        message = Message(role="assistant", session_id=history.id)
+        message.add_part(
+            Part(type=PartType.TEXT, text=f"第 {index} 条\n" + "内容\n" * 4)
+        )
+        history.add_message(message)
+
+    app = PaneDemo()
+    async with app.run_test(size=(100, 30)) as pilot:
+        pane = app.pane
+        pane.rebuild(history.messages, history)
+        await pilot.pause()
+        pane.scroll_to(y=30, animate=False, immediate=True)
+        pane._set_follow(False)
+        await pilot.pause()
+        anchor = pane.capture_scroll_anchor()
+        check(
+            isinstance(anchor, ScrollAnchor)
+            and bool(anchor.message_id)
+            and isinstance(anchor.offset, int)
+            and not anchor.follow_bottom,
+            f"阅读位置转成消息与部件锚点：{anchor}",
+        )
+        row_before = anchor_row(pane, anchor)
+        start_before = pane._mounted_start
+        pane._grow_up()
+        await settle(pilot)
+        check(
+            pane._mounted_start < start_before,
+            f"历史加载补入更早消息：{start_before} → {pane._mounted_start}",
+        )
+        check(
+            abs(anchor_row(pane, anchor) - row_before) <= 1,
+            f"历史加载后锚点回到原行：{row_before} → {anchor_row(pane, anchor)}",
+        )
+
+        card_session = Session(id="ses_scroll_card")
+        card_part: Part | None = None
+        card_message: Message | None = None
+        for index in range(60):
+            message = Message(role="assistant", session_id=card_session.id)
+            message.add_part(
+                Part(
+                    type=PartType.TEXT,
+                    text=f"第 {index} 条\n" + "内容\n" * 5,
+                )
+            )
+            if index == 45:
+                card_part = message.add_part(
+                    Part(
+                        type=PartType.TOOL,
+                        tool_name="bash",
+                        tool_status=ToolStatus.COMPLETED,
+                        tool_input={"command": "echo hi"},
+                        tool_output="\n".join(f"line {line}" for line in range(40)),
+                    )
+                )
+                card_message = message
+            card_session.add_message(message)
+        check(card_part is not None and card_message is not None, "测试会话里有工具卡")
+        pane.rebuild(card_session.messages, card_session)
+        await pilot.pause()
+        card = pane._part_views.get(card_part.id)
+        check(isinstance(card, ToolCard), "工具卡组件已建出")
+        pane.scroll_to(y=0, animate=False, immediate=True)
+        await pilot.pause()
+        for _ in range(40):
+            if card.region.bottom <= pane.region.y:
+                break
+            pane.scroll_to(
+                y=pane.scroll_y + 4, animate=False, immediate=True
+            )
+            await pilot.pause()
+        check(
+            card.region.bottom <= pane.region.y,
+            f"工具卡位于视口上方：卡片 {card.region}，视口 {pane.region}",
+        )
+        check(not pane._at_bottom(), "滚动位置不在底部，锚点补偿不退回贴底")
+        anchor = pane.capture_scroll_anchor()
+        check(
+            anchor.message_id != card_message.id and not anchor.follow_bottom,
+            f"锚点在工具卡后面的消息上：{anchor}",
+        )
+        row_before = anchor_row(pane, anchor)
+        scroll_before = pane.scroll_y
+        card.set_output_visible(True)
+        await settle(pilot)
+        check(card._show_output, "工具卡已展开")
+        check(
+            abs(anchor_row(pane, anchor) - row_before) <= 1,
+            f"展开上方工具卡后锚点回到原行：{row_before} → {anchor_row(pane, anchor)}",
+        )
+        check(
+            pane.scroll_y > scroll_before,
+            f"展开上方工具卡后滚动量补上高度差：{scroll_before} → {pane.scroll_y}",
+        )
+
+        # 阅读历史时追加流式消息，视口停在原处并亮起底部提示。
+        pane._set_follow(False)
+        anchor = pane.capture_scroll_anchor()
+        row_before = anchor_row(pane, anchor)
+        scroll_before = pane.scroll_y
+        streaming = Message(role="assistant", session_id=card_session.id)
+        streaming.add_part(
+            Part(type=PartType.TEXT, text="新回复\n" + "流式内容\n" * 8)
+        )
+        card_session.add_message(streaming)
+        pane.add_message(streaming)
+        await settle(pilot)
+        check(
+            abs(anchor_row(pane, anchor) - row_before) <= 1,
+            f"流式追加后锚点保持原行：{row_before} → {anchor_row(pane, anchor)}",
+        )
+        check(
+            abs(pane.scroll_y - scroll_before) <= 1,
+            f"阅读历史时流式追加不拽走视口：{scroll_before} → {pane.scroll_y}",
+        )
+        check(not pane.following, "阅读历史时追加消息不恢复跟随")
+        check(
+            pane._new_hint is not None and pane._new_hint.has_class("-visible"),
+            "阅读历史时追加消息亮起新内容提示",
+        )
+
+        # 跟随底部时追加内容仍贴住新的底部。
+        pane.scroll_to_bottom()
+        await pilot.pause()
+        check(pane.following and pane._at_bottom(), "滚到底部后恢复跟随")
+        following_message = Message(role="assistant", session_id=card_session.id)
+        following_message.add_part(Part(type=PartType.TEXT, text="跟随内容"))
+        card_session.add_message(following_message)
+        pane.add_message(following_message)
+        await settle(pilot)
+        check(
+            pane.following and pane._at_bottom(),
+            "跟随底部时流式追加继续贴住底部",
+        )
+
+
+async def check_markdown_incremental() -> None:
+    """流式 Markdown 缓存已完成块，只解析未完成块，结束时完整校正。"""
+    from markdown_it import MarkdownIt
+    from textual.widgets.markdown import MarkdownBlock
+
+    parse_sizes: list[int] = []
+    original_parse = MarkdownIt.parse
+
+    def counting_parse(parser: MarkdownIt, source: str, *args: Any, **kwargs: Any):
+        parse_sizes.append(len(source))
+        return original_parse(parser, source, *args, **kwargs)
+
+    MarkdownIt.parse = counting_parse  # type: ignore[method-assign]
+    try:
+        class Demo(App):
+            def compose(self) -> ComposeResult:
+                self.view = TextPartView(Part(type=PartType.TEXT, text=""))
+                yield self.view
+
+        app = Demo()
+        async with app.run_test(size=(100, 30)) as pilot:
+            view = app.view
+            base = "".join(
+                f"第 {index} 段，包含 **加粗** 与 `代码`。\n\n"
+                for index in range(80)
+            )
+            part = Part(type=PartType.TEXT, text=base)
+            view.sync(part)
+            await pilot.pause(0.25)
+            blocks = list(view.query(MarkdownBlock))
+            check(len(blocks) >= 80, f"初始 Markdown 块已建出：{len(blocks)}")
+            first_block = blocks[0]
+            second_block = blocks[1]
+            parse_sizes.clear()
+
+            for index in range(6):
+                part.text += f"流式第 {index} 段，包含 *强调*。\n\n"
+                view.sync(part)
+                await pilot.pause(0.12)
+            check(view.source == part.text, "流式追加后源文本完整")
+            blocks_now = list(view.query(MarkdownBlock))
+            check(
+                blocks_now[0] is first_block and blocks_now[1] is second_block,
+                "已完成块组件在流式更新中复用",
+            )
+            check(
+                bool(parse_sizes)
+                and all(size < len(base) // 2 for size in parse_sizes),
+                f"流式阶段只解析未完成块：{[size for size in parse_sizes]}",
+            )
+
+            part.text += "[参考][ref]\n\n"
+            view.sync(part)
+            await pilot.pause(0.12)
+            parse_sizes.clear()
+            view.finish_text()
+            await pilot.pause(0.15)
+            check(view.source == part.text, "结束校正后源文本完整")
+            check(
+                any(size >= len(part.text) - 8 for size in parse_sizes),
+                f"流式结束做一次完整校正解析：{parse_sizes}",
+            )
+    finally:
+        MarkdownIt.parse = original_parse  # type: ignore[method-assign]
+
+
+async def check_history_window() -> None:
+    """历史挂载窗口随视口高度调整页大小与挂载预算。"""
+    class PaneDemo(App):
+        def compose(self) -> ComposeResult:
+            self.pane = MessagesPane()
+            yield self.pane
+
+    def build_session(count: int) -> Session:
+        session = Session(id=f"ses_history_window_{count}")
+        for index in range(count):
+            message = Message(role="assistant", session_id=session.id)
+            for part_index in range(4):
+                message.add_part(
+                    Part(
+                        type=PartType.TEXT,
+                        text=f"第 {index} 条第 {part_index} 段，用于测量挂载窗口。",
+                    )
+                )
+            session.add_message(message)
+        return session
+
+    async def settle(pilot: Any) -> None:
+        for _ in range(12):
+            await pilot.pause(0.02)
+
+    async def open_at(height: int, count: int) -> tuple[int, int, int, int]:
+        session = build_session(count)
+        app = PaneDemo()
+        async with app.run_test(size=(100, height)) as pilot:
+            await pilot.pause()
+            pane = app.pane
+            pane.rebuild(session.messages, session)
+            await settle(pilot)
+            return (
+                pane._history_page_size(),
+                pane._mounted_end - pane._mounted_start,
+                pane._mounted_count_limit(),
+                pane._mounted_units_limit(),
+            )
+
+    small_page, small_mounted, small_count, small_units = await open_at(20, 120)
+    normal_page, normal_mounted, normal_count, normal_units = await open_at(40, 120)
+    large_page, large_mounted, large_count, large_units = await open_at(60, 120)
+    check(
+        small_page < normal_page < large_page,
+        f"页大小随视口高度增长：{small_page} / {normal_page} / {large_page}",
+    )
+    check(
+        small_mounted == small_page
+        and normal_mounted == normal_page
+        and large_mounted == large_page,
+        f"初始挂载条数按页大小确定：{small_mounted} / {normal_mounted} / {large_mounted}",
+    )
+    check(
+        small_count <= normal_count <= large_count
+        and small_units <= normal_units <= large_units,
+        f"挂载预算随视口高度调整：{small_count}/{normal_count}/{large_count}",
+    )
+    check(
+        small_count < MAX_MOUNTED or small_units < MAX_MOUNTED_UNITS,
+        f"小视口预算低于基准上限：{small_count}/{small_units}",
+    )
+
+    # 小视口里向上补批按动态页大小推进，不会一次建出整段历史。
+    session = build_session(120)
+    app = PaneDemo()
+    async with app.run_test(size=(100, 20)) as pilot:
+        await pilot.pause()
+        pane = app.pane
+        pane.rebuild(session.messages, session)
+        await settle(pilot)
+        page = pane._history_page_size()
+        start_before = pane._mounted_start
+        pane._grow_up()
+        await settle(pilot)
+        check(
+            start_before - pane._mounted_start == page,
+            f"向上补批按动态页大小推进：{start_before} → {pane._mounted_start}，页 {page}",
+        )
+        check(
+            pane._mounted_end - pane._mounted_start <= pane._mounted_count_limit(),
+            "补批后挂载条数仍受动态上限约束",
+        )
+
+    # 终端变矮后重新平衡窗口，挂载量回到新预算以内。
+    session = build_session(120)
+    app = PaneDemo()
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        pane = app.pane
+        pane.rebuild(session.messages, session)
+        await settle(pilot)
+        check(
+            pane._mounted_end - pane._mounted_start == pane._history_page_size(),
+            "大视口按大页打开",
+        )
+        await pilot.resize_terminal(100, 20)
+        await settle(pilot)
+        check(
+            not pane._over_budget(),
+            f"终端变矮后窗口回到新预算内：{pane._mounted_end - pane._mounted_start} 条，{pane._mounted_units()} units",
+        )
+        check(
+            pane._mounted_end - pane._mounted_start <= pane._mounted_count_limit(),
+            "变矮后挂载条数不超过新上限",
+        )
+
+
+async def check_topic_index() -> None:
+    """主题投影与产物清单使用增量缓存，新增事件只补新主题。"""
+    session = Session(id="ses_topic_index")
+    for index in range(80):
+        message = Message(role="assistant", session_id=session.id)
+        message.add_part(Part(type=PartType.TEXT, text=f"消息 {index}"))
+        session.add_message(message)
+    for index in range(60):
+        session.add_event(
+            Event(
+                id=f"evt_{index + 1:04d}",
+                title=f"主题 {index}",
+                topic_index=index + 1,
+                steps=[
+                    Step(
+                        seq=index + 1,
+                        intent=f"步骤 {index}",
+                        tools=["read"],
+                        artifacts=[f"artifact#{index}"],
+                        message_index=index,
+                        part_start=0,
+                        part_end=1,
+                    )
+                ],
+                cut_message=index + 1,
+                step_start=index + 1,
+                step_end=index + 2,
+            )
+        )
+
+    class PaneDemo(App):
+        def compose(self) -> ComposeResult:
+            self.pane = MessagesPane()
+            yield self.pane
+
+    app = PaneDemo()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        pane = app.pane
+        pane.rebuild(session.messages, session)
+        await pilot.pause()
+        check(len(pane._topics) == 61, f"六十个封存主题加尾部主题：{len(pane._topics)}")
+        first = pane._topics[0]
+        last_sealed = pane._topics[59]
+        pane.refresh_topics()
+        check(
+            pane._topics[0] is first and pane._topics[59] is last_sealed,
+            "封存主题缓存命中时复用原视图对象",
+        )
+
+        session.add_event(
+            Event(
+                id="evt_0061",
+                title="主题 60",
+                topic_index=61,
+                steps=[
+                    Step(
+                        seq=61,
+                        intent="步骤 60",
+                        tools=["read"],
+                        artifacts=["artifact#60"],
+                        message_index=60,
+                        part_start=0,
+                        part_end=1,
+                    )
+                ],
+                cut_message=61,
+                step_start=61,
+                step_end=62,
+            )
+        )
+        pane.refresh_topics()
+        check(
+            pane._topics[0] is first and pane._topics[59] is last_sealed,
+            "新增封存事件只补新主题，旧主题对象继续复用",
+        )
+        check(
+            pane._topics[60].title == "主题 60",
+            f"新增主题已接在缓存后面：{pane._topics[60].title}",
+        )
+        check(len(pane._topics) == 62, "新增主题后主题总数正确")
+
+        session.events[-1].title = "改过的主题"
+        pane.refresh_topics()
+        check(
+            pane._topics[60].title == "改过的主题",
+            "封存事件内容变化时缓存失效并重建",
+        )
+        del session.events[30:]
+        pane.refresh_topics()
+        check(len(pane._topics) == 31, f"事件被裁掉后主题数跟着收缩：{len(pane._topics)}")
+        check(pane._topics[-1].sealed is False, "末尾仍是未封存主题")
+
+    panel = SidePanel()
+    artifact_session = Session(id="ses_artifact_index")
+    for index in range(3):
+        artifact_session.add_event(
+            Event(
+                id=f"evt_{index + 1:04d}",
+                title=f"主题 {index}",
+                topic_index=index + 1,
+                steps=[Step(seq=index + 1, artifacts=[f"artifact#{index}"])],
+                cut_message=index + 1,
+            )
+        )
+    first_handles = panel._artifact_handles(artifact_session)
+    check(
+        first_handles == ["artifact#2", "artifact#1", "artifact#0"],
+        f"产物清单按最近主题倒序：{first_handles}",
+    )
+    cache_key = panel._artifact_cache_key
+    again = panel._artifact_handles(artifact_session)
+    check(
+        again == first_handles and panel._artifact_cache_key == cache_key,
+        "产物清单未变化时命中缓存",
+    )
+    artifact_session.add_event(
+        Event(
+            id="evt_0004",
+            title="新主题",
+            topic_index=4,
+            steps=[Step(seq=4, artifacts=["artifact#3"])],
+            cut_message=4,
+        )
+    )
+    updated = panel._artifact_handles(artifact_session)
+    check(
+        updated[0] == "artifact#3" and panel._artifact_cache_key != cache_key,
+        f"新主题产物进入清单并刷新缓存：{updated}",
+    )
+    artifact_session.pending_steps.append(
+        Step(seq=5, artifacts=["artifact#pending"])
+    )
+    pending = panel._artifact_handles(artifact_session)
+    check(
+        pending[0] == "artifact#pending",
+        f"未封存步骤的产物也进入清单：{pending}",
+    )
+
+
+async def check_save_version() -> None:
+    """自动保存版本管理：无变化跳过、只保存脏会话、只确认本次快照版本。"""
+    root = ROOT / ".probe" / "save_version"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "state.toml"
+    manager = SessionManager(path)
+    check(
+        manager.state_revision == 0
+        and manager.persisted_revision == 0
+        and not manager.dirty_sessions
+        and not manager.save_in_progress,
+        "初始修订号、脏会话与保存中标记为空",
+    )
+    first = manager.create_session("first")
+    second = manager.create_session("second")
+    check(
+        first.id in manager.dirty_sessions
+        and second.id in manager.dirty_sessions
+        and manager.state_revision > 0,
+        "新建会话登记为脏会话",
+    )
+    manager.save_to_toml()
+    check(
+        manager.persisted_revision == manager.state_revision
+        and not manager.dirty_sessions
+        and not manager.save_in_progress,
+        "同步保存后确认当前版本并清空脏会话",
+    )
+
+    def signature(target: Path) -> tuple[int, int, int]:
+        info = target.stat()
+        return (info.st_ino, info.st_mtime_ns, info.st_size)
+
+    async def wait_marker(marker: Path) -> bool:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    session_path = root / "sessions" / f"{first.id}.toml"
+    second_path = root / "sessions" / f"{second.id}.toml"
+    revision = manager.state_revision
+    state_before = signature(path)
+    first_before = signature(session_path)
+    second_before = signature(second_path)
+    await manager.save_to_toml_async({first.id})
+    check(
+        signature(path) == state_before
+        and signature(session_path) == first_before
+        and signature(second_path) == second_before,
+        "无状态变化时自动保存不写盘",
+    )
+    check(
+        manager.persisted_revision == revision,
+        "跳过的保存不改写已确认版本",
+    )
+
+    manager.rename_session(first.id, "first new")
+    check(
+        first.id in manager.dirty_sessions
+        and manager.state_revision > revision,
+        "重命名登记脏会话并推进版本",
+    )
+    await manager.save_to_toml_async({first.id, second.id})
+    check(
+        signature(session_path) != first_before,
+        "部分保存写入脏会话",
+    )
+    check(
+        signature(second_path) == second_before,
+        "部分保存不写未变化会话",
+    )
+    check(
+        manager.persisted_revision == manager.state_revision
+        and not manager.dirty_sessions,
+        "部分保存后只确认本次快照版本",
+    )
+
+    state_before = signature(path)
+    manager.save_to_toml()
+    check(
+        signature(path) != state_before,
+        "强制同步保存即使无变化也照常写盘",
+    )
+
+    started = root / "worker-started"
+    release = root / "worker-release"
+    original_write = manager._write_snapshot
+
+    def delayed(snapshot):
+        started.write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 5
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return original_write(snapshot)
+
+    manager._write_snapshot = delayed
+    try:
+        manager.rename_session(first.id, "snapshot A")
+        snapshot_revision = manager.state_revision
+        pending = asyncio.create_task(manager.save_to_toml_async())
+        check(await wait_marker(started), "后台保存开始执行")
+        check(manager.save_in_progress, "保存期间标记 save_in_progress")
+        manager.rename_session(first.id, "snapshot B")
+        check(
+            manager.state_revision > snapshot_revision,
+            "保存期间的新变化推进状态版本",
+        )
+        release.write_text("1", encoding="utf-8")
+        await pending
+        check(not manager.save_in_progress, "保存结束清掉 save_in_progress")
+        check(
+            manager.persisted_revision == snapshot_revision,
+            f"保存只确认本次快照版本：{manager.persisted_revision}，快照 {snapshot_revision}",
+        )
+        check(
+            first.id in manager.dirty_sessions and manager.has_unsaved_changes,
+            "保存期间的新变化保留脏标记",
+        )
+        disk = SessionManager(path)
+        check(disk.load_from_toml(), "并发保存之后状态文件可读")
+        check(
+            disk.get_session(first.id).title == "snapshot A",
+            f"本次快照写入的是开始保存时的内容：{disk.get_session(first.id).title}",
+        )
+        manager._write_snapshot = original_write
+        await manager.save_to_toml_async()
+        check(
+            manager.persisted_revision == manager.state_revision
+            and not manager.dirty_sessions,
+            "后续保存确认新版本并清空脏会话",
+        )
+        disk_again = SessionManager(path)
+        check(disk_again.load_from_toml(), "后续保存之后状态文件可读")
+        check(
+            disk_again.get_session(first.id).title == "snapshot B",
+            f"后续保存写入新内容：{disk_again.get_session(first.id).title}",
+        )
+    finally:
+        manager._write_snapshot = original_write
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def check_process_save() -> None:
+    """独立进程保存：写盘发生在子进程、事件循环不被阻塞、失败与取消释放写锁。"""
+    root = ROOT / ".probe" / "process_save"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "state.toml"
+    manager = SessionManager(path)
+    session = manager.create_session("process save")
+    manager.save_to_toml()
+    original_write = manager._write_snapshot
+
+    async def wait_marker(marker: Path) -> bool:
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if marker.exists():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    try:
+        pid_record = root / "writer.pid"
+
+        def record_pid(snapshot):
+            pid_record.write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(0.2)
+            return original_write(snapshot)
+
+        manager._write_snapshot = record_pid
+        manager.rename_session(session.id, "via child process")
+        ticks = 0
+        ticking = True
+
+        async def ticker() -> None:
+            nonlocal ticks
+            while ticking:
+                ticks += 1
+                await asyncio.sleep(0.005)
+
+        tick_task = asyncio.create_task(ticker())
+        await manager.save_to_toml_async()
+        ticking = False
+        await tick_task
+        check(
+            pid_record.exists() and int(pid_record.read_text(encoding="utf-8")) != os.getpid(),
+            "写盘发生在独立子进程",
+        )
+        check(ticks >= 5, f"保存期间事件循环继续运行：{ticks} 次")
+        check(
+            manager.persisted_revision == manager.state_revision
+            and not manager.dirty_sessions,
+            "独立进程保存完成后确认版本",
+        )
+
+        def failing_write(snapshot):
+            raise RuntimeError("故意失败")
+
+        manager._write_snapshot = failing_write
+        manager.rename_session(session.id, "will fail")
+        failed_revision = manager.state_revision
+        failed = False
+        try:
+            await manager.save_to_toml_async()
+        except RuntimeError as error:
+            failed = "故意失败" in str(error)
+        check(failed, "子进程失败把错误交回父进程")
+        check(not manager.save_in_progress, "失败后清掉保存中标记")
+        check(
+            manager.persisted_revision < failed_revision,
+            "失败后不确认新版本",
+        )
+        check(session.id in manager.dirty_sessions, "失败后保留脏标记")
+
+        manager._write_snapshot = original_write
+        await manager.save_to_toml_async()
+        check(
+            manager.persisted_revision == manager.state_revision
+            and not manager.dirty_sessions,
+            "失败后写锁已释放，后续保存成功",
+        )
+
+        started = root / "cancel-started"
+        release = root / "cancel-release"
+
+        def delayed(snapshot):
+            started.write_text("1", encoding="utf-8")
+            deadline = time.monotonic() + 5
+            while not release.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return original_write(snapshot)
+
+        manager._write_snapshot = delayed
+        manager.rename_session(session.id, "cancelled snapshot")
+        pending = asyncio.create_task(manager.save_to_toml_async())
+        check(await wait_marker(started), "取消测试中保存进程已开始")
+        pending.cancel()
+        await asyncio.sleep(0.05)
+        check(not pending.done(), "取消后等待子进程完成再返回")
+        release.write_text("1", encoding="utf-8")
+        cancelled = False
+        try:
+            await pending
+        except asyncio.CancelledError:
+            cancelled = True
+        check(cancelled, "取消信号照常传播")
+        check(not manager.save_in_progress, "取消后清掉保存中标记")
+
+        manager._write_snapshot = original_write
+        await manager.save_to_toml_async()
+        check(
+            manager.persisted_revision == manager.state_revision
+            and not manager.dirty_sessions,
+            "取消后写锁已释放，后续保存成功",
+        )
+    finally:
+        manager._write_snapshot = original_write
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def check_message_virtualization() -> None:
+    """长会话使用虚拟化窗口，只挂载视口附近的少量消息。"""
+    class PaneDemo(App):
+        def compose(self) -> ComposeResult:
+            self.pane = MessagesPane()
+            yield self.pane
+
+    async def settle(pilot: Any) -> None:
+        for _ in range(16):
+            await pilot.pause(0.02)
+
+    session = Session(id="ses_message_virtualization")
+    for index in range(1000):
+        message = Message(role="assistant", session_id=session.id)
+        for part_index in range(4):
+            message.add_part(
+                Part(
+                    type=PartType.TEXT,
+                    text=f"第 {index} 条第 {part_index} 段，用于验证虚拟化窗口。",
+                )
+            )
+        session.add_message(message)
+
+    app = PaneDemo()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        pane = app.pane
+        pane.rebuild(session.messages, session)
+        await settle(pilot)
+        page = pane._history_page_size()
+        limit = pane._mounted_count_limit()
+        mounted = pane._mounted_end - pane._mounted_start
+        widgets = len(pane.query("*"))
+        check(page < HISTORY_PAGE, f"长会话页大小小于常规页：{page} < {HISTORY_PAGE}")
+        check(mounted == page, f"初始只挂载一页消息：{mounted} / {page}")
+        check(mounted <= limit, f"挂载条数受虚拟化窗口约束：{mounted} <= {limit}")
+        check(widgets < 400, f"虚拟化窗口内组件数量受控：{widgets}")
+
+        start_before = pane._mounted_start
+        anchor = pane._message_views[session.messages[start_before].id]
+        pane.scroll_to(y=0, animate=False, immediate=True)
+        await settle(pilot)
+        check(
+            pane._mounted_start == start_before - page,
+            f"向上补批只补一页：{start_before} → {pane._mounted_start}",
+        )
+        check(
+            pane._mounted_end - pane._mounted_start <= limit,
+            f"补批后挂载条数不超虚拟化上限：{pane._mounted_end - pane._mounted_start} <= {limit}",
+        )
+        check(anchor.is_mounted, "向上补批后原来那条消息仍在窗口内")
+
+        pane.scroll_to(y=pane.max_scroll_y, animate=False, immediate=True)
+        await settle(pilot)
+        check(
+            pane._mounted_end == len(session.messages),
+            "滚回底部后窗口下沿回到会话末尾",
+        )
+        check(
+            pane._mounted_end - pane._mounted_start <= limit,
+            f"滚回底部后挂载条数仍受上限约束：{pane._mounted_end - pane._mounted_start} <= {limit}",
+        )
+
+
+async def check_session_cache() -> None:
+    """切走会话保留组件树与界面状态，切回复用；超出上限淘汰，删除时清理。"""
+    class PaneDemo(App):
+        def compose(self) -> ComposeResult:
+            self.pane = MessagesPane()
+            yield self.pane
+
+    async def settle(pilot: Any) -> None:
+        for _ in range(14):
+            await pilot.pause(0.02)
+
+    def build_session(session_id: str, count: int = 30) -> tuple[Session, str, str, str]:
+        session = Session(id=session_id)
+        first_message_id = ""
+        first_part_id = ""
+        for index in range(count):
+            message = Message(role="assistant", session_id=session_id)
+            part = message.add_part(
+                Part(
+                    type=PartType.TEXT,
+                    text=f"{session_id} 第 {index} 条\n" + "内容\n" * 3,
+                )
+            )
+            if index == 0:
+                first_message_id = message.id
+                first_part_id = part.id
+            if index == count - 1:
+                message.add_part(
+                    Part(
+                        type=PartType.TOOL,
+                        tool_name="read",
+                        tool_status=ToolStatus.RUNNING,
+                        tool_input={"path": "a.txt"},
+                        tool_output="工具输出",
+                    )
+                )
+            session.add_message(message)
+        return session, first_message_id, first_part_id, session.messages[-1].id
+
+    a, a_first_msg, a_first_part, a_last_msg = build_session("ses_cache_a")
+    b, b_first_msg, _b_part, _b_last = build_session("ses_cache_b", count=6)
+    c, _c_msg, _c_part, _c_last = build_session("ses_cache_c", count=4)
+    d, _d_msg, _d_part, _d_last = build_session("ses_cache_d", count=4)
+    e, _e_msg, _e_part, _e_last = build_session("ses_cache_e", count=4)
+    a_last = a.messages[-1]
+    a_last_part = next(
+        part for part in a_last.parts if part.type is PartType.TOOL
+    )
+
+    app = PaneDemo()
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        pane = app.pane
+        pane.rebuild(a.messages, a)
+        await settle(pilot)
+        a_view = pane._message_views[a_last.id]
+        a_widget = pane._part_views[a_last_part.id]
+        a_first_view = pane._message_views.get(a_first_msg)
+        card = pane._part_views[a_last_part.id]
+        check(isinstance(card, ToolCard) and card._timer is not None, "运行中工具卡秒表在走")
+        card.set_output_visible(True)
+        await settle(pilot)
+        check(card._show_output, "工具输出展开状态已设置")
+        pane.scroll_to(y=12, animate=False, immediate=True)
+        pane._set_follow(False)
+        await pilot.pause()
+        scroll_before = pane.scroll_y
+        check(scroll_before > 0, f"会话 A 滚到非底部：{scroll_before}")
+
+        pane.rebuild(b.messages, b)
+        await settle(pilot)
+        check(a.id in pane._session_cache, "切走会话 A 进入缓存")
+        check("-session-cached" in a_view.classes, "会话 A 组件隐藏保留")
+        check(a_view.parent is not None, "会话 A 组件仍在树上")
+        check(card._timer is None, "切走后会话 A 工具秒表停止")
+        check(
+            b_first_msg in pane._message_views
+            and a_last_msg not in pane._message_views,
+            "当前索引只保留会话 B",
+        )
+        check(
+            a_last_part.id not in pane._part_views,
+            "会话 B 索引不混入会话 A 的部件",
+        )
+        check(
+            card not in list(pane.query(ToolCard)),
+            "消息区查询不返回隐藏缓存会话的组件",
+        )
+        if a_first_view is not None:
+            check(
+                "-session-cached" in a_first_view.classes,
+                "会话 A 其余已挂载组件一并隐藏",
+            )
+
+        # 离开期间会话 A 继续增长，切回来要同步新消息。
+        extra = Message(role="assistant", session_id=a.id)
+        extra.add_part(Part(type=PartType.TEXT, text="离开期间新增的一条"))
+        a.add_message(extra)
+        pane.rebuild(a.messages, a)
+        await settle(pilot)
+        check(
+            pane._message_views.get(a_last.id) is a_view
+            and pane._part_views.get(a_last_part.id) is a_widget,
+            "切回会话 A 复用原消息与部件组件",
+        )
+        check(
+            "-session-cached" not in a_view.classes,
+            "切回会话 A 后组件重新显示",
+        )
+        check(
+            pane._message_views.get(extra.id) is not None,
+            "切回时补建离开期间新增的消息",
+        )
+        check(
+            pane._part_views.get(a_last_part.id) is a_widget
+            and a_widget._show_output,
+            "切回后保留工具输出展开状态",
+        )
+        check(
+            card in list(pane.query(ToolCard)),
+            "切回后查询重新看见当前会话组件",
+        )
+        check(
+            a_widget._timer is not None,
+            "切回运行中工具卡后秒表恢复",
+        )
+        check(
+            not pane.following and abs(pane.scroll_y - scroll_before) <= 1,
+            f"切回后恢复阅读位置与跟随状态：{scroll_before} → {pane.scroll_y}",
+        )
+        check(
+            "-session-cached" in pane._session_cache[b.id].top_widgets[0].classes
+            if pane._session_cache.get(b.id) and pane._session_cache[b.id].top_widgets
+            else True,
+            "切回 A 后 B 的组件隐藏保留",
+        )
+
+        # 最近会话上限：再访问一个新会话时最久未用的 A 被淘汰。
+        pane.discard_session(b.id)
+        await settle(pilot)
+        pane.rebuild(c.messages, c)
+        await settle(pilot)
+        c_view = pane._message_views[c.messages[-1].id]
+        pane.rebuild(d.messages, d)
+        await settle(pilot)
+        pane.rebuild(e.messages, e)
+        await settle(pilot)
+        pane.rebuild(b.messages, b)
+        await settle(pilot)
+        check(
+            len(pane._session_cache) <= MAX_CACHED_SESSIONS,
+            f"缓存会话数量受上限约束：{len(pane._session_cache)} <= {MAX_CACHED_SESSIONS}",
+        )
+        check(a.id not in pane._session_cache, "最久未用的会话被淘汰")
+        check(
+            list(pane._session_cache) == [c.id, d.id, e.id],
+            f"缓存按最近使用顺序保留：{list(pane._session_cache)}",
+        )
+        await settle(pilot)
+        check(a_view.parent is None, "被淘汰会话的组件已从树上移除")
+
+        # 缓存已满时切回最久未用的缓存会话：目标不能被刚保存的当前会话挤掉。
+        pane.rebuild(c.messages, c)
+        await settle(pilot)
+        check(
+            pane._message_views.get(c.messages[-1].id) is c_view,
+            "缓存满时切回最久未用会话仍复用组件",
+        )
+
+        pane.rebuild(a.messages, a)
+        await settle(pilot)
+        check(
+            pane._message_views.get(a_last.id) is not a_view,
+            "被淘汰会话切回后重新建组件",
+        )
+
+        # 删除缓存中的会话与删除当前会话都清理对应组件。
+        cached_id = e.id
+        cached_view = next(
+            iter(pane._session_cache[cached_id].message_views.values())
+        )
+        pane.discard_session(cached_id)
+        check(cached_id not in pane._session_cache, "删除会话清掉对应缓存")
+        await settle(pilot)
+        check(cached_view.parent is None, "删除会话后缓存组件已移除")
+        pane.discard_session(a.id)
+        await settle(pilot)
+        check(
+            not pane._message_views and pane._session is None,
+            "删除当前会话时清空消息区",
+        )
+
+
+async def check_background_snapshot() -> None:
+    """实时快照在后台线程写盘，连续更新合并且不阻塞事件循环。"""
+    import threading
+
+    from vsagent.core import live as live_module
+
+    root = ROOT / ".probe" / "background_snapshot"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state.toml"
+    session = Session(id="ses_background_snapshot")
+    message = Message(role="assistant", session_id=session.id)
+    message.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="read",
+            tool_status=ToolStatus.RUNNING,
+            tool_output="第一行结果",
+        )
+    )
+    session.add_message(message)
+
+    main_thread = threading.get_ident()
+    write_threads: list[int] = []
+    writes: list[tuple[Path, dict[str, Any]]] = []
+    original_write = live_module.write_payload
+
+    def recording(target: Path, payload: dict[str, Any]) -> None:
+        write_threads.append(threading.get_ident())
+        writes.append((Path(target), dict(payload)))
+        original_write(target, payload)
+
+    live_module.write_payload = recording
+    try:
+        writer = live_module.BackgroundWriter()
+        writer.submit(state, session, running=True)
+        await writer.flush()
+        check(
+            bool(write_threads)
+            and all(thread_id != main_thread for thread_id in write_threads),
+            f"实时快照写入发生在工作线程：{write_threads} / 主线程 {main_thread}",
+        )
+        stored = live_module.read(state, session.id)
+        check(
+            stored is not None
+            and stored["running"] is True
+            and stored["current"]["tool"] == "read",
+            f"后台写入后读到运行中快照：{stored}",
+        )
+
+        writes.clear()
+        write_threads.clear()
+        session.pending_steps.append(Step(seq=1, tools=["read"], intent="读文件"))
+        writer.submit(state, session, running=True)
+        writer.submit(state, session, running=False)
+        await writer.flush()
+        check(
+            len(writes) == 1,
+            f"同一会话连续提交合并成一次写入：{len(writes)}",
+        )
+        stored = live_module.read(state, session.id)
+        check(
+            stored is not None
+            and stored["running"] is False
+            and len(stored["steps"]) == 1,
+            f"合并写入保留最后一份快照：{stored}",
+        )
+
+        slow_started = threading.Event()
+        slow_release = threading.Event()
+
+        def slow(target: Path, payload: dict[str, Any]) -> None:
+            slow_started.set()
+            slow_release.wait(2)
+            original_write(target, payload)
+
+        live_module.write_payload = slow
+        started = time.perf_counter()
+        writer.submit(state, session, running=True)
+        await asyncio.sleep(0.05)
+        elapsed = time.perf_counter() - started
+        check(elapsed < 0.2, f"提交快照不阻塞事件循环：{elapsed:.3f}s")
+        check(
+            await asyncio.to_thread(slow_started.wait, 2),
+            "工作线程开始写快照",
+        )
+        slow_release.set()
+        await writer.flush()
+        stored = live_module.read(state, session.id)
+        check(
+            stored is not None and stored["running"] is True,
+            "后台写完后读到新快照",
+        )
+    finally:
+        live_module.write_payload = original_write
+        shutil.rmtree(root, ignore_errors=True)
+
+
+async def check_render_update() -> None:
+    """Textual 渲染更新：内容未变不重写，固定单行组件跳过布局。"""
+    from dataclasses import replace
+
+    from rich.text import Text as RichText
+    from textual.widgets import Static
+
+    from vsagent.core.agent.state.topics import TopicView
+    from vsagent.widgets.messages_pane import MessagesPane, ToolCard
+    from vsagent.widgets.render_cache import update_static
+    from vsagent.widgets.topic_card import StepRow, TopicHeader
+    from vsagent.widgets.topic_list import TopicRow
+
+    step = Step(
+        seq=1,
+        intent="读文件",
+        tools=["read"],
+        result="读完",
+        message_index=0,
+        part_start=0,
+        part_end=1,
+    )
+    topic = TopicView(
+        key="0:0",
+        index=1,
+        title="读文件",
+        status="completed",
+        start=(0, 0),
+        end=(1, 0),
+        steps=[step],
+        summary="读完",
+        tools=["read"],
+        calls=1,
+        sealed=False,
+    )
+    pane = MessagesPane()
+    part = Part(
+        type=PartType.TOOL,
+        tool_name="read",
+        tool_status=ToolStatus.COMPLETED,
+        tool_input={"path": "a.txt"},
+        tool_output="第一行\n第二行\n第三行\n第四行\n第五行\n第六行\n第七行",
+    )
+
+    class Demo(App):
+        def compose(self) -> ComposeResult:
+            self.step_row = StepRow(step, 1.0, pane, "completed")
+            self.topic_row = TopicRow(topic, width=30)
+            self.header = TopicHeader(topic, pane)
+            self.card = ToolCard(part)
+            self.plain = Static("")
+            yield self.step_row
+            yield self.topic_row
+            yield self.header
+            yield self.card
+            yield self.plain
+
+    def track(widget: Static) -> list[bool]:
+        calls: list[bool] = []
+        original = widget.update
+
+        def recording(content: object = "", *, layout: bool = True) -> None:
+            calls.append(layout)
+            original(content, layout=layout)
+
+        widget.update = recording  # type: ignore[method-assign]
+        return calls
+
+    app = Demo()
+    async with app.run_test(size=(90, 30)) as pilot:
+        await pilot.pause()
+        step_calls = track(app.step_row)
+        app.step_row.sync(step, 1.0, True, "completed")
+        check(step_calls == [], f"步行内容未变时不重写：{step_calls}")
+        changed_step = replace(step, intent="改文件")
+        app.step_row.sync(changed_step, 1.0, True, "completed")
+        check(
+            step_calls == [False],
+            f"步行文字变化只重画并跳过布局：{step_calls}",
+        )
+        check("改文件" in str(app.step_row.render()), "步行文字已更新")
+
+        topic_calls = track(app.topic_row)
+        app.topic_row.sync(topic)
+        check(topic_calls == [], f"左栏主题行未变时不重写：{topic_calls}")
+        app.topic_row.sync(replace(topic, title="改文件"))
+        check(
+            topic_calls == [False],
+            f"左栏主题行变化只重画并跳过布局：{topic_calls}",
+        )
+
+        title_calls = track(app.header._title)
+        detail_calls = track(app.header._detail)
+        tools_calls = track(app.header._tools)
+        app.header.sync(topic, True, False)
+        check(
+            title_calls == [] and detail_calls == [] and tools_calls == [],
+            f"主题头未变时不重写：{title_calls}/{detail_calls}/{tools_calls}",
+        )
+        changed_topic = replace(topic, title="改文件")
+        app.header.sync(changed_topic, True, False)
+        check(
+            len(title_calls) == 1 and detail_calls == [] and tools_calls == [],
+            f"主题标题变化只重写标题：{title_calls}/{detail_calls}/{tools_calls}",
+        )
+        app.header.sync(changed_topic, True, True)
+        check(
+            tools_calls == [False],
+            f"主题工具开关只重画并跳过布局：{tools_calls}",
+        )
+
+        app.card.set_output_visible(True)
+        await pilot.pause()
+        header_calls = track(app.card._header)
+        output_calls = track(app.card._output)  # type: ignore[arg-type]
+        params_calls = track(app.card._params)  # type: ignore[arg-type]
+        more_calls = track(app.card._more)  # type: ignore[arg-type]
+        app.card.sync(part)
+        check(
+            header_calls == []
+            and output_calls == []
+            and params_calls == []
+            and more_calls == [],
+            f"工具卡未变时不重写明细：{header_calls}/{output_calls}/{params_calls}/{more_calls}",
+        )
+        updated = replace(part, tool_output="新的第一行")
+        app.card.sync(updated)
+        check(
+            output_calls == [True] and params_calls == [] and more_calls == [False],
+            f"工具输出变化只重写输出并跳过省略行布局：{output_calls}/{params_calls}/{more_calls}",
+        )
+
+        static = app.plain
+        static_calls: list[tuple[object, bool]] = []
+        real_update = static.update
+
+        def recording_static(content: object = "", *, layout: bool = True) -> None:
+            static_calls.append((content, layout))
+            real_update(content, layout=layout)
+
+        static.update = recording_static  # type: ignore[method-assign]
+        update_static(static, "同一行", layout=False)
+        update_static(static, "同一行", layout=False)
+        check(
+            len(static_calls) == 1 and static_calls[0][1] is False,
+            f"相同文字只写一次并跳过布局：{static_calls}",
+        )
+        red = RichText("同一行", style="red")
+        blue = RichText("同一行", style="blue")
+        update_static(static, red)
+        update_static(static, red)
+        update_static(static, blue)
+        check(
+            len(static_calls) == 3,
+            f"样式变化仍要重写、相同样式不重复写：{len(static_calls)}",
+        )
+
+
 async def check_embed() -> None:
     """语义通道：可用性判定、缺模型时降级、余弦下限、矩阵缓存按版本失效、三路融合。
 
@@ -37689,7 +39930,7 @@ async def check_embed() -> None:
         reason = embed_module.missing_reason(model)
         check("语义通道未启用" in reason, f"理由说人话：{reason.splitlines()[0][:40]}")
         check(
-            "download" in reason or "requirements-embed" in reason,
+            "download" in reason or "requirements.txt" in reason,
             "理由里给出能照着做的那一步",
         )
         conn = index_module.connect()
@@ -39702,6 +41943,748 @@ async def check_flow_research_decision() -> None:
         research_decision_module.research_decisions_dir = original_dir
 
 
+async def check_state_plan() -> None:
+    """状态与预检：报告摘要生命周期、统一预检、模型产物读取与主题结构化输出。"""
+    from vsagent.core.agent.domain.listing import RegistryTool
+    from vsagent.core.agent.roles.contracts import TaskSpec
+    from vsagent.core.agent.state.event_log import RecallEventTool
+    from vsagent.core.agent.validators.precheck import (
+        INVALIDATED,
+        MISSING,
+        NEEDS_PREPARE,
+        STALE,
+        precheck,
+    )
+
+    state = TaskState()
+    spec = {
+        "subgoals": [
+            {"agent": "pocket", "goal_id": "goal_pocket", "goal": "找口袋"},
+            {"agent": "prepare", "goal_id": "goal_prepare", "goal": "准备受体"},
+        ]
+    }
+    state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_pocket",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+            "summary": "找到三个候选口袋",
+            "report_path": "runs/reports/ses_1/pocket.md",
+            "report_status": "completed",
+        }
+    )
+    state.record_completion(
+        {
+            "role": "research",
+            "goal_id": "goal_old",
+            "goals": ["旧任务调研"],
+            "outputs": ["artifact#9"],
+            "status": "done",
+            "summary": "旧任务摘要不应出现",
+            "report_path": "runs/reports/ses_0/research.md",
+            "report_status": "completed",
+        }
+    )
+    rendered = state.render(spec)
+    check("找到三个候选口袋" in rendered, f"匹配当前子目标的摘要进上下文：{rendered}")
+    check("runs/reports/ses_1/pocket.md" in rendered, "报告路径进上下文")
+    check("旧任务摘要不应出现" not in rendered, "旧任务摘要不进当前任务渲染")
+    closed = state.render(spec, closed=True)
+    check(
+        "找到三个候选口袋" not in closed and "runs/reports/ses_1/pocket.md" in closed,
+        f"任务关闭后只留报告引用：{closed}",
+    )
+    state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_pocket",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+            "summary": "找到三个候选口袋",
+            "report_path": "runs/reports/ses_1/pocket.md",
+            "report_status": "completed",
+            "stale_reason": "受体已替换",
+        }
+    )
+    stale_render = state.render(spec)
+    check(
+        "已失效：受体已替换" in stale_render and "找到三个候选口袋" not in stale_render,
+        f"失效记录退出摘要并标明原因：{stale_render}",
+    )
+    blocked = TaskState()
+    blocked.record_completion(
+        {
+            "role": "prepare",
+            "goal_id": "goal_prepare",
+            "goals": ["准备受体"],
+            "outputs": ["receptor#2"],
+            "status": "partial",
+            "summary": "部分完成正文不应继续展示",
+            "report_path": "runs/reports/ses_1/prepare.md",
+            "report_status": "partial",
+            "limitations": ["缺少共晶配体"],
+            "unresolved_questions": ["是否换用另一结构"],
+            "suggested_followups": ["补 ligand.pdb 后重跑"],
+        }
+    )
+    blocked_render = blocked.render(spec)
+    check(
+        "报告状态：partial" in blocked_render
+        and "下一步：补 ligand.pdb 后重跑" in blocked_render
+        and "部分完成正文不应继续展示" not in blocked_render,
+        f"部分完成只留阻塞与下一步：{blocked_render}",
+    )
+
+    root = PROBE / "state_plan_fixture"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+
+    from vsagent.core.agent.execution.loop import AgentLoop
+    from vsagent.core.agent.planning.decision import active_roles, completed_roles
+    from vsagent.core.agent.state.task import TaskTool
+    from vsagent.core.agent.roles.contracts import TaskSpec
+
+    reuse_task = TaskSpec(
+        task_id="task_reuse",
+        objective="继续任务",
+        revision=2,
+        subgoals=[
+            {"agent": "pocket", "goal": "找口袋", "goal_id": "goal_pocket"},
+            {"agent": "pocket", "goal": "再找一个口袋", "goal_id": "goal_pocket_2"},
+        ],
+    )
+    records = [
+        {
+            "role": "pocket",
+            "goal_id": "goal_pocket",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+            "revision": 2,
+        },
+        {
+            "role": "research",
+            "goal_id": "goal_research",
+            "goals": ["旧调研"],
+            "outputs": ["artifact#2"],
+            "status": "done",
+            "revision": 2,
+        },
+    ]
+    check(
+        completed_roles(records, reuse_task) == ["research"],
+        "同角色还有新子目标时 pocket 不算完成，无子目标的 research 仍复用",
+    )
+    check(
+        active_roles(("pocket", "research"), records, "continue", reuse_task)
+        == ["pocket"],
+        "同角色新子目标重新派发，旧角色复用",
+    )
+    check(
+        active_roles(("pocket", "research"), records, "continue") == [],
+        "没有子目标规格时按角色复用旧记录",
+    )
+    only_one = TaskSpec(
+        task_id="task_reuse_one",
+        objective="继续任务",
+        revision=2,
+        subgoals=[{"agent": "pocket", "goal": "找口袋", "goal_id": "goal_pocket"}],
+    )
+    check("pocket" in completed_roles(records, only_one), "旧子目标仍可复用")
+
+    no_change = TaskState()
+    no_change.apply(goal="同一目标")
+    task_result = await TaskTool().run({"state": no_change, "goal": "同一目标"})
+    check("没有变化" in task_result.output and not task_result.meta, "无变化 task 不带版本元数据")
+    changed_task = await TaskTool().run({"state": no_change, "goal": "新目标"})
+    check(changed_task.meta.get("version") == no_change.version, "有变化 task 带版本元数据")
+
+    idle_noop = Part(
+        type=PartType.TOOL,
+        tool_name="task",
+        tool_status=ToolStatus.COMPLETED,
+        tool_output="没有变化",
+    )
+    idle_changed = Part(
+        type=PartType.TOOL,
+        tool_name="task",
+        tool_status=ToolStatus.COMPLETED,
+        tool_output="已更新",
+        tool_meta={"version": 1},
+    )
+    check(
+        AgentLoop._read_only_step([idle_noop]) and not AgentLoop._read_only_step([idle_changed]),
+        "无变化的 task 计入空闲，有变化的 task 不算空闲",
+    )
+
+    budget_state = TaskState()
+    budget_spec = {
+        "subgoals": [
+            {"agent": "pocket", "goal_id": "g1", "goal": "第一段"},
+            {"agent": "pocket", "goal_id": "g2", "goal": "第二段"},
+        ]
+    }
+    budget_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "g1",
+            "goals": ["第一段"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+            "summary": "旧条目摘要" * 400,
+            "report_path": "runs/reports/first.md",
+            "report_status": "completed",
+        }
+    )
+    budget_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "g2",
+            "goals": ["第二段"],
+            "outputs": ["artifact#2"],
+            "status": "done",
+            "summary": "新条目摘要",
+            "report_path": "runs/reports/second.md",
+            "report_status": "completed",
+        }
+    )
+    budget_render = budget_state.render(budget_spec)
+    check(
+        "新条目摘要" in budget_render
+        and "旧条目摘要" not in budget_render
+        and "runs/reports/first.md" in budget_render,
+        f"预算不足时旧摘要降为路径引用：{budget_render[:200]}",
+    )
+    ledger = SessionLedger(session_id="", snapshot_path=root / "ledger.json")
+    receptor_dir = root / "receptor"
+    receptor_dir.mkdir()
+    receptor = ledger.add(
+        "receptor",
+        summary="准备后的受体",
+        path=receptor_dir,
+        fingerprint="fp-receptor",
+        meta={"stage": "prepared", "ligand_required": "true"},
+    )
+    ledger.invalidate(receptor.handle, reason="上游换结构")
+    spec_missing = TaskSpec(
+        task_id="t_precheck",
+        objective="核对输入",
+        available_inputs={
+            "prepared_receptor": str(receptor.handle),
+            "ligand_set": "ligandset#99",
+        },
+    )
+    checked = precheck(spec_missing, ledger, roles=["docking"])
+    check(INVALIDATED in checked.codes, f"失效输入报 invalidated：{checked.lines()}")
+    check(MISSING in checked.codes, f"不存在的句柄报 missing：{checked.lines()}")
+    check(any(item.startswith("预检：invalidated｜") for item in checked.blockers()), "阻塞项带预检前缀")
+
+    fresh = ledger.add(
+        "receptor",
+        summary="未带共晶配体的受体",
+        path=receptor_dir,
+        fingerprint="fp-fresh",
+        meta={"stage": "prepared", "ligand_required": "true", "ligand_label": "03P:A:1023"},
+    )
+    spec_cocrystal = TaskSpec(
+        task_id="t_cocrystal",
+        objective="训练亲和力模型",
+        available_inputs={"prepared_receptor": str(fresh.handle)},
+        subgoals=[{"agent": "affinity", "goal": "训练亲和力模型", "stage": "affinity_training"}],
+    )
+    checked_cocrystal = precheck(spec_cocrystal, ledger, roles=["affinity"])
+    check(
+        NEEDS_PREPARE in checked_cocrystal.codes
+        and any("ligand=03P:A:1023" in item for item in checked_cocrystal.lines()),
+        f"缺 ligand.pdb 报 needs_prepare 并给动作：{checked_cocrystal.lines()}",
+    )
+
+    synced = TaskState()
+    synced.done = ["人工完成的条目"]
+    synced.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_sync",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+        }
+    )
+    check(
+        synced.done == ["人工完成的条目", "口袋：完成"],
+        f"完成记录同步派生已完成短句：{synced.done}",
+    )
+    synced.invalidate_completed(["pocket"], "上游结构替换")
+    check(
+        synced.done == ["人工完成的条目"],
+        f"失效记录退出已完成短句，自定义条目保留：{synced.done}",
+    )
+    synced.record_completion(
+        {
+            "role": "research",
+            "goal_id": "goal_partial",
+            "goals": ["调研"],
+            "outputs": ["artifact#2"],
+            "status": "partial",
+        }
+    )
+    check("调研：完成" not in synced.done, "部分完成不写已完成短句")
+    synced.clear_completed()
+    check(synced.done == ["人工完成的条目"], "清空完成记录后只留自定义短句")
+
+    dep_event = Event(
+        id="evt_0004",
+        topic_index=4,
+        title="依赖主题",
+        summary="依赖结论不进事件层",
+        handles=["artifact#77"],
+        paths=["runs/reports/dep.md"],
+        cut_message=4,
+        step_start=4,
+        step_end=5,
+    )
+    other_event = Event(
+        id="evt_0005",
+        topic_index=5,
+        title="旧主题",
+        summary="旧主题结论仍然可见",
+        paths=["runs/reports/other.md"],
+        cut_message=5,
+        step_start=5,
+        step_end=6,
+    )
+    dep_block = ContextAssembler(128_000)._event_block(
+        [dep_event, other_event], task_paths={"artifact#77"}
+    )
+    check(
+        "依赖主题" not in dep_block
+        and "依赖结论不进事件层" not in dep_block
+        and "旧主题结论仍然可见" in dep_block,
+        f"任务依赖主题只在任务层显示一份：{dep_block}",
+    )
+    ref_session = Session(id="ses_task_refs")
+    ask(ref_session, "看结果")
+    ref_session.task_spec = {
+        "subgoals": [{"agent": "pocket", "goal_id": "goal_refs", "goal": "找口袋"}]
+    }
+    ref_session.task_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_refs",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#77"],
+            "status": "done",
+            "summary": "任务层里的口袋摘要",
+            "report_path": "runs/reports/dep.md",
+        }
+    )
+    ref_session.events.extend([dep_event, other_event])
+    built_refs = ContextAssembler(128_000).build(
+        ref_session, "前缀", task_text=ref_session.task_state.render(ref_session.task_spec)
+    )
+    built_text = "\n".join(str(item.get("content") or "") for item in built_refs.messages)
+    check(
+        "任务层里的口袋摘要" in built_text
+        and "依赖结论不进事件层" not in built_text
+        and "旧主题结论仍然可见" in built_text,
+        "装配时按完成记录产物与报告路径识别任务依赖主题",
+    )
+
+    from vsagent.core.agent.planning.agent_router import AgentRouter
+    from vsagent.core.agent.roles import agents as agent_config
+    from vsagent.core.agent.planning.route_adapter import RouteAdapter
+    from vsagent.core.agent.roles.contracts import IntentSpec
+
+    cap_root = PROBE / "cap_root"
+    shutil.rmtree(cap_root, ignore_errors=True)
+    (cap_root / ".vsagent").mkdir(parents=True)
+    (cap_root / ".vsagent" / "agents.toml").write_text(
+        '[agents.research]\n'
+        'core = "worker"\n'
+        'tools = ["search_pdb"]\n'
+        "inputs = []\n"
+        'outputs = ["pocket"]\n'
+        "prerequisites = []\n"
+        'limits = ["literature_evidence_only"]\n',
+        encoding="utf-8",
+    )
+    old_cwd = os.getcwd()
+    try:
+        os.chdir(cap_root)
+        agent_config.reset()
+        cap_task = TaskSpec(
+            task_id="task_capability",
+            objective="解释结合机制",
+            subgoals=[
+                {"agent": "mechanism", "goal": "解释结合", "inputs": ["ligand_set"]}
+            ],
+        )
+        cap_plan = AgentRouter().route(cap_task).plan
+        check(
+            "research" not in cap_plan.selected_agents
+            and any("ligand_set" in item for item in cap_plan.unresolved_inputs),
+            f"路由读取能力声明里的输出，不再补没有该产出的角色："
+            f"{cap_plan.selected_agents} {cap_plan.unresolved_inputs}",
+        )
+        cap_checked = precheck(
+            cap_task, ledger, roles=["mechanism"], planned_roles=["research"]
+        )
+        check(
+            MISSING in cap_checked.codes,
+            f"预检读取能力声明，不把计划角色当作能产出：{cap_checked.lines()}",
+        )
+    finally:
+        os.chdir(old_cwd)
+        agent_config.reset()
+
+    early_task = TaskSpec(
+        task_id="task_early",
+        objective="解释结合机制",
+        roles=("mechanism",),
+        subgoals=[
+            {"agent": "mechanism", "goal": "解释结合", "inputs": ["ligand_set"]}
+        ],
+        acceptance_criteria=[
+            {"kind": "artifact_exists", "target": "MechanismReport", "output": "MechanismReport"}
+        ],
+    )
+    route_kwargs = _plan_kwargs(("mechanism",))
+    route_kwargs["subgoals"] = (
+        {"agent": "mechanism", "goal": "解释结合", "inputs": ["ligand_set"]},
+    )
+    early_intent = IntentSpec(
+        goal="解释结合机制",
+        task_relation="continue",
+        conversation_action="execute",
+        operations=("mechanism",),
+        objects=(ObjectRef(type="target", label="EGFR", origin="new"),),
+        **route_kwargs,
+    )
+    early_decision = await RouteAdapter(mode="shadow").wire(
+        early_intent, text="解释结合机制", current=early_task, ledger=ledger
+    )
+    early_hits = [
+        item for item in early_decision.warnings if "预检：missing｜ligand_set" in item
+    ]
+    check(
+        len(early_hits) == 1,
+        f"路由编译前先预检，编译后同一发现不重复：{early_decision.warnings}"
+        f" relation={early_decision.relation} action={early_decision.action}"
+        f" error={early_decision.error}",
+    )
+
+    model_dir = root / "model"
+    model_dir.mkdir()
+    (model_dir / "weights.bin").write_bytes(b"v1")
+    model = ledger.add(
+        "artifact",
+        summary="亲和力模型",
+        path=model_dir,
+        meta={
+            "kind": "model",
+            "engine": {"name": "dti", "epochs": 3},
+            "checkpoint": "weights.bin",
+        },
+        link_current_receptor=False,
+    )
+    registry = RegistryTool()
+    readable = await registry.run(
+        {"handles": [str(model.handle)], "detail": "summary", "ledger": ledger}
+    )
+    check(
+        not readable.failed and "模型：" in readable.output and "name=dti" in readable.output,
+        f"kind=model 可读取模型摘要：{readable.output}",
+    )
+    (model_dir / "weights.bin").write_bytes(b"tampered")
+    ledger.reconcile()
+    tampered = await registry.run(
+        {"handles": [str(model.handle)], "detail": "summary", "ledger": ledger}
+    )
+    check(
+        tampered.failed and "产物完整性错误" in tampered.output,
+        f"登记后改写被拦截：{tampered.output}",
+    )
+
+    events = [
+        Event(
+            id="evt_0001",
+            topic_index=1,
+            title="最早主题",
+            summary="旧结论",
+            open_issues=["旧未决"],
+            handles=["docking#1"],
+            paths=["runs/reports/old.md"],
+            cut_message=1,
+            step_start=1,
+            step_end=2,
+        ),
+        Event(
+            id="evt_0002",
+            topic_index=2,
+            title="中间主题",
+            summary="中间结论",
+            open_issues=["中间未决"],
+            handles=["docking#2"],
+            paths=["runs/reports/mid.md"],
+            cut_message=2,
+            step_start=2,
+            step_end=3,
+        ),
+        Event(
+            id="evt_0003",
+            topic_index=3,
+            title="最新主题",
+            summary="最新结论",
+            open_issues=["缺 ligand.pdb"],
+            handles=["docking#3"],
+            paths=["runs/reports/new.md"],
+            cut_message=3,
+            step_start=3,
+            step_end=4,
+        ),
+    ]
+    block = ContextAssembler(128_000)._event_block(events)
+    check(
+        "缺 ligand.pdb" in block and "中间未决" in block and "旧未决" not in block,
+        f"最近两个主题保留结构化细节，更早主题压成引用：{block}",
+    )
+    check(
+        "evt_0001" in block and "docking#1" in block,
+        "最早主题仍保留一行引用与句柄",
+    )
+    session = Session(id="ses_state_plan")
+    session.events.extend(events)
+    found = await RecallEventTool().run({"query": "docking#2", "session": session})
+    check(
+        not found.failed and "evt_0002" in found.output and "evt_0001" not in found.output,
+        f"recall_event 可按 handle 查到主题：{found.output}",
+    )
+    by_path = await RecallEventTool().run(
+        {"query": "runs/reports/mid.md", "session": session}
+    )
+    check(
+        not by_path.failed
+        and "evt_0002" in by_path.output
+        and "evt_0001" not in by_path.output
+        and "evt_0003" not in by_path.output,
+        f"recall_event 可按路径查到主题：{by_path.output}",
+    )
+    by_keyword = await RecallEventTool().run(
+        {"query": "ligand.pdb", "session": session}
+    )
+    check(
+        not by_keyword.failed
+        and "evt_0003" in by_keyword.output
+        and "evt_0002" not in by_keyword.output,
+        f"recall_event 可按关键词查到主题：{by_keyword.output}",
+    )
+    multi_keyword = await RecallEventTool().run(
+        {"query": "最新 缺", "session": session}
+    )
+    check(
+        not multi_keyword.failed
+        and "evt_0003" in multi_keyword.output
+        and "evt_0002" not in multi_keyword.output,
+        f"多个关键词要求全部命中：{multi_keyword.output}",
+    )
+
+    replace_state = TaskState()
+    replace_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_replace",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#1"],
+            "status": "done",
+            "summary": "第一版摘要",
+            "report_path": "runs/first.md",
+            "report_status": "completed",
+        }
+    )
+    replaced = replace_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_replace",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#2"],
+            "status": "done",
+            "summary": "第二版摘要",
+            "report_path": "runs/second.md",
+            "report_status": "completed",
+        }
+    )
+    replace_render = replace_state.render(
+        {"subgoals": [{"agent": "pocket", "goal_id": "goal_replace", "goal": "找口袋"}]}
+    )
+    check(
+        replaced
+        and len(replace_state.completed) == 1
+        and "第二版摘要" in replace_render
+        and "第一版摘要" not in replace_render
+        and "runs/second.md" in replace_render,
+        f"同角色同工作项只保留最新记录：{replace_state.completed} / {replace_render}",
+    )
+
+    lifecycle_state = TaskState()
+    lifecycle_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_old_goal",
+            "goals": ["旧口袋目标"],
+            "outputs": ["artifact#3"],
+            "status": "done",
+            "summary": "旧口袋摘要",
+            "report_path": "runs/lifecycle.md",
+            "report_status": "completed",
+        }
+    )
+    check(
+        "旧口袋摘要" in lifecycle_state.render(
+            {
+                "subgoals": [
+                    {"agent": "pocket", "goal_id": "goal_old_goal", "goal": "旧口袋目标"}
+                ]
+            }
+        ),
+        "当前子目标仍能展示对应摘要",
+    )
+    modified_render = lifecycle_state.render(
+        {"subgoals": [{"agent": "pocket", "goal_id": "goal_changed", "goal": "换一个口袋"}]}
+    )
+    deleted_render = lifecycle_state.render(
+        {"subgoals": [{"agent": "research", "goal_id": "goal_other", "goal": "调研靶点"}]}
+    )
+    check(
+        "旧口袋摘要" not in modified_render
+        and "runs/lifecycle.md" not in modified_render
+        and "旧口袋摘要" not in deleted_render
+        and "runs/lifecycle.md" not in deleted_render,
+        f"修改或删除子目标后旧摘要退出：{modified_render} / {deleted_render}",
+    )
+
+    model_task = TaskSpec(
+        task_id="t_model_stale",
+        objective="用亲和力模型打分",
+        available_inputs={"affinity_model": str(model.handle)},
+    )
+    stale_checked = precheck(model_task, ledger)
+    check(
+        STALE in stale_checked.codes
+        and any(str(model.handle) in item.subject for item in stale_checked.issues),
+        f"模型文件被改写后预检报 stale：{stale_checked.lines()}",
+    )
+
+    long_event = Event(
+        id="evt_0009",
+        topic_index=9,
+        title="长主题",
+        summary="长结论" * 2000,
+        handoff="交接内容" * 300,
+        limits="限制内容" * 500,
+        open_issues=["未决问题" * 100],
+        handles=["docking#9", "artifact#9", "receptor#9"],
+        paths=["runs/a.md", "runs/b.md", "runs/c.md"],
+        steps=[
+            Step(
+                seq=index + 1,
+                intent=f"特殊步骤意图{index}",
+                tools=["dock"],
+                args=["长参数" * 50],
+                result="成功" * 100,
+                artifacts=[f"artifact#{20 + index}"],
+            )
+            for index in range(4)
+        ],
+        cut_message=9,
+        step_start=9,
+        step_end=13,
+    )
+    compressed_text = "\n".join(
+        ContextAssembler(128_000)._event_lines(long_event)
+    )
+    check(
+        estimate_tokens(compressed_text) <= 700,
+        f"单个主题超预算后压到 700 token 以内：{estimate_tokens(compressed_text)}",
+    )
+    check(
+        "（细节见 recall_event evt_0009）" in compressed_text,
+        f"压缩后指向完整记录：{compressed_text}",
+    )
+    check(
+        "  限制：" not in compressed_text
+        and "特殊步骤意图0" not in compressed_text
+        and "receptor#9" not in compressed_text
+        and "runs/c.md" not in compressed_text,
+        f"压缩后去掉限制与步骤并只留两项引用：{compressed_text}",
+    )
+
+    rebuild_session = Session(id="ses_state_rebuild")
+    ask(rebuild_session, "继续找口袋")
+    rebuild_session.task_spec = {
+        "subgoals": [
+            {"agent": "pocket", "goal_id": "goal_valid", "goal": "找口袋"},
+            {"agent": "research", "goal_id": "goal_stale", "goal": "查靶点"},
+        ]
+    }
+    rebuild_session.task_state.record_completion(
+        {
+            "role": "pocket",
+            "goal_id": "goal_valid",
+            "goals": ["找口袋"],
+            "outputs": ["artifact#31"],
+            "status": "done",
+            "summary": "有效摘要保留",
+            "report_path": "runs/valid.md",
+            "report_status": "completed",
+        }
+    )
+    rebuild_session.task_state.record_completion(
+        {
+            "role": "research",
+            "goal_id": "goal_old",
+            "goals": ["旧调研"],
+            "outputs": ["artifact#32"],
+            "status": "done",
+            "summary": "旧任务摘要退出",
+            "report_path": "runs/old.md",
+            "report_status": "completed",
+        }
+    )
+    rebuild_session.task_state.record_completion(
+        {
+            "role": "research",
+            "goal_id": "goal_stale",
+            "goals": ["查靶点"],
+            "outputs": ["artifact#33"],
+            "status": "done",
+            "summary": "失效摘要退出",
+            "report_path": "runs/stale.md",
+            "report_status": "completed",
+            "stale_reason": "上游结构替换",
+        }
+    )
+    rebuild_session.compact_upto = len(rebuild_session.messages)
+    rebuilt = ContextAssembler(128_000).build(
+        rebuild_session,
+        "前缀",
+        task_text=rebuild_session.task_state.render(rebuild_session.task_spec),
+    )
+    rebuilt_text = "\n".join(str(item.get("content") or "") for item in rebuilt.messages)
+    check(
+        "有效摘要保留" in rebuilt_text and "runs/valid.md" in rebuilt_text,
+        f"压缩重建后有效摘要仍进上下文：{rebuilt_text[:300]}",
+    )
+    check(
+        "旧任务摘要退出" not in rebuilt_text
+        and "失效摘要退出" not in rebuilt_text
+        and "已失效：上游结构替换" in rebuilt_text,
+        f"压缩重建后旧任务与失效摘要退出：{rebuilt_text[:300]}",
+    )
+
+
 GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("types", check_agent_types),
     ("arguments", check_arguments),
@@ -39822,6 +42805,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("memory-extract", check_memory_extract),
     ("memory-vectors", check_memory_vectors),
     ("task-state", check_task_state),
+    ("state-plan", check_state_plan),
     ("subagent", check_subagent),
     ("subagent-ui", check_subagent_ui),
     ("selective-compression", check_selective_compression),
@@ -39875,6 +42859,20 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("file-tools", check_file_tools),
     ("unconfigured", check_unconfigured_app),
     ("home-session", check_home_new_session),
+    ("rebuild-scope", check_rebuild_scope),
+    ("ui-refresh", check_ui_refresh),
+    ("keyed-update", check_keyed_update),
+    ("lazy-fold", check_lazy_fold),
+    ("scroll-anchor", check_scroll_anchor),
+    ("markdown-incremental", check_markdown_incremental),
+    ("history-window", check_history_window),
+    ("topic-index", check_topic_index),
+    ("save-version", check_save_version),
+    ("process-save", check_process_save),
+    ("message-virtualization", check_message_virtualization),
+    ("session-cache", check_session_cache),
+    ("background-snapshot", check_background_snapshot),
+    ("render-update", check_render_update),
 )
 
 # 需要假模型服务的组。只有命中其中之一才起服务，否则不占端口、也不等它。

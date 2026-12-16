@@ -33,12 +33,20 @@ core = "worker_ro"
 tools = ["target_lookup", "target_profile", "search_pocket_information",
          "chembl", "pubchem", "literature", "corpus", "web",
          "submit_dossier"]
+inputs = []
+outputs = ["ligand_set", "pocket"]
+prerequisites = []
+limits = ["literature_evidence_only"]
 
 [agents.pocket]
 core = "worker_ro"
 tools = ["survey_structures", "search_pdb", "load_structure",
          "assess_structure", "detect_pockets", "define_pocket",
          "compare_pockets", "align_structures", "switch_receptor"]
+inputs = []
+outputs = ["pocket"]
+prerequisites = []
+limits = ["structure_and_pocket_only"]
 
 [agents.prepare]
 core = "worker_ro"
@@ -46,27 +54,51 @@ tools = ["prepare_receptor", "prepare_ligands", "curate_ligands",
          "import_ligandset", "ingest_ligand_directory", "build_reference_set",
          "invalidate_artifact", "supersede_artifact", "archive_artifact",
          "revalidate_artifact"]
+inputs = ["pocket", "ligand_set"]
+outputs = ["prepared_receptor", "prepared_ligand_set"]
+prerequisites = ["pocket"]
+limits = ["ligand_pdb_required_for_cocrystal_tasks"]
 
 [agents.docking]
 core = "worker_ro"
 tools = ["dock", "validate_docking", "pose_geometry"]
+inputs = ["prepared_receptor", "prepared_ligand_set"]
+outputs = ["docking_result"]
+prerequisites = ["prepare"]
+limits = ["prepared_inputs_required"]
 
 [agents.affinity]
 core = "worker_ro"
 tools = ["fit_affinity", "score_affinity"]
+inputs = ["prepared_receptor", "prepared_ligand_set", "ligand_set"]
+outputs = ["affinity_scores"]
+prerequisites = ["prepare"]
+limits = ["model_applicability_checked", "training_needs_cocrystal_or_pocket"]
 
 [agents.analysis]
 core = "worker_ro"
 tools = ["rank_candidates", "annotate_candidates", "pareto_front", "pose",
          "pose_geometry", "efficiency_profile", "predict_admet", "screen",
          "compare_computations", "submit_candidate_evaluation"]
+inputs = ["docking_result", "affinity_scores"]
+outputs = []
+prerequisites = []
+limits = ["no_redocking"]
 
 [agents.mechanism]
 core = "worker_ro"
 tools = ["submit_mechanism_report", "validate_mechanism_report", "review_hypothesis",
          "pose", "compare_poses", "interaction_knowledge", "sar",
          "build_pharmacophore", "align_ligands", "record_assay"]
+inputs = ["docking_result", "ligand_set"]
+outputs = []
+prerequisites = []
+limits = ["inference_needs_evidence"]
 
 [agents.visualization]
 core = "worker_ro"
 tools = ["open_viewer", "record_view_page"]
+inputs = []
+outputs = []
+prerequisites = []
+limits = ["display_only"]

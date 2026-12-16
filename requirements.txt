@@ -1,7 +1,42 @@
+# 核心运行依赖：安装这一份即可使用界面、化学计算、语义检索、亲和力与 Linux 打包。
+# uv 安装命令：
+#   uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt
 textual==8.2.8
 tomli-w==1.2.0
 httpx==0.28.1
 python-dotenv==1.2.3
-# 语料链：解析 PDF 抽文字。纯 Python、约 1MB，缺了整条链不可用；
-# 函数体里延迟导入，缺了时 `import_documents` 返回一句带 pip install 的失败说明。
+# 语料链：解析 PDF 抽文字。纯 Python、约 1MB。
 pypdf==6.21.2
+
+# 化学与相互作用依赖
+meeko
+rdkit
+gemmi
+plip
+
+# 语义检索依赖
+fastembed==0.9.0
+onnxruntime==1.31.0
+# transformers 4.57 要求 tokenizers<0.23，同时满足 fastembed 的 tokenizers>=0.15。
+tokenizers==0.22.2
+
+# 亲和力：torch 2.2.x 是 dgl 2.1.0 graphbolt 的硬要求；主环境直接运行，不再单独建环境。
+# NumPy 停在 1.x：torch 2.2.1 与 scipy 1.14.1 按 NumPy 1.x 编译。
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==1.26.4
+scipy==1.14.1
+pandas==2.2.3
+torch==2.2.1+cpu
+torchdata==0.7.1
+dgl==2.1.0
+pydantic
+transformers==4.57.6
+omegaconf
+lmdb
+scikit-learn
+biopython
+MDAnalysis
+matplotlib
+
+# 打包依赖（Linux）
+pyinstaller==6.22.3

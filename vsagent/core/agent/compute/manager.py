@@ -50,6 +50,43 @@ class CommandOutcome:
     log_path: Path
 
 
+def external_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """给外部解释器构造干净环境，去掉 PyInstaller 注入的库搜索路径。"""
+    env = dict(os.environ)
+    if getattr(sys, "frozen", False):
+        roots: list[str] = []
+        meipass = str(getattr(sys, "_MEIPASS", "") or "")
+        if meipass:
+            roots.append(str(Path(meipass).resolve()))
+        exe_dir = Path(sys.executable).resolve().parent
+        for candidate in (exe_dir / "_internal", exe_dir):
+            resolved = str(candidate)
+            if resolved not in roots:
+                roots.append(resolved)
+
+        def blocked(entry: str) -> bool:
+            resolved = str(Path(entry).resolve())
+            return any(resolved == root or resolved.startswith(root + os.sep) for root in roots)
+
+        for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            raw = env.get(key, "")
+            if raw:
+                kept = [item for item in raw.split(os.pathsep) if item and not blocked(item)]
+                if kept:
+                    env[key] = os.pathsep.join(kept)
+                else:
+                    env.pop(key, None)
+        for key in ("PYTHONHOME", "PYTHONPATH"):
+            raw = env.get(key, "")
+            if raw and any(root in raw for root in roots):
+                env.pop(key, None)
+        for key in ("_MEIPASS", "_MEIPASS2"):
+            env.pop(key, None)
+    if extra:
+        env.update(extra)
+    return env
+
+
 async def run_command(
     argv: Sequence[str],
     *,
@@ -60,8 +97,7 @@ async def run_command(
 ) -> CommandOutcome:
     """跑一个外部命令；超时或取消都终止整棵进程树。"""
     extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
-    if env:
-        extra["env"] = {**os.environ, **env}
+    extra["env"] = external_env(env)
     process = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,

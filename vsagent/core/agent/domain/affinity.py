@@ -9,8 +9,8 @@
 与 dock 的三处关键差异，改之前先看清楚：
 
 1. **方向相反**：dock 是 kcal/mol，越低越好；这里是 pK，**越高越好**。跨工具比较没有意义。
-2. **外部进程是一个 Python 解释器**，不是单个二进制。torch/dgl 只存在于 DTA 自己的
-   环境里，主仓一行都不 import——否则应用起不来，exe 也会被 PyInstaller 拖进 2GB 依赖。
+2. **外部进程是一个 Python 解释器**，不是单个二进制。torch/dgl 装在主环境里，
+   由子进程加载；主仓一行都不 import——否则应用起不来，exe 也会被 PyInstaller 拖进 2GB 依赖。
 3. **口袋要现截**：模型训练用的是「配体 10 Å 内的残基」，不是整个受体。受体产物里的
    `box.txt` 给中心，`models/DTA/utils/pocket.py` 按半径截出残基再建图。
 """
@@ -56,20 +56,15 @@ PYTHON_ENV = "VSA_DTA_PYTHON"
 ROOT_ENV = "VSA_DTA_ROOT"
 
 INSTALL_HINT = (
-    "亲和力打分要用 models/DTA 里的 VCrossFormer，它有自己的 Python 3.10 环境"
-    "（torch + dgl，主程序不带这些）。装法见 models/DTA/README.md：\n"
-    "  uv venv --python 3.10 models/DTA/.venv\n"
-    "  uv pip install --python models/DTA/.venv/bin/python torch==2.2.1+cpu "
-    "--index-url https://download.pytorch.org/whl/cpu\n"
-    "  uv pip install --python models/DTA/.venv/bin/python torchdata==0.7.1\n"
-    "  uv pip install --python models/DTA/.venv/bin/python dgl==2.1.0\n"
-    "  uv pip install --python models/DTA/.venv/bin/python -r models/DTA/requirements.txt\n"
-    "torch 必须是 2.2.x：dgl 2.1.0 的 graphbolt 库按 torch 次版本号命名，"
-    "装 2.3 会报 libgraphbolt_pytorch_2.3.0.so 找不到。\n"
+    "亲和力打分要用 models/DTA 里的 VCrossFormer；torch、dgl 以及训练与推理依赖已作为"
+    "核心依赖装进主环境，不需要单独的 Python 环境。\n"
+    "  uv pip install --python .venv/bin/python --index-strategy unsafe-best-match "
+    "-r requirements.txt\n"
+    "把模型代码与权重放到仓根 models/DTA（结构与权重目录见 models/DTA/README.md）；"
+    f"放在别处时用 {ROOT_ENV} 指向 DTA 目录。{PYTHON_ENV} 只作调试时指定解释器的覆盖项。\n"
+    "torch 必须是 2.2.x：dgl 2.1.0 的 graphbolt 库按 torch 次版本号命名。\n"
     "GPU：Blackwell（sm_120）需要 torch 2.7 以上 + cu128，而 DGL 2.1 的 graphbolt "
-    "与 torch 2.7 不兼容；换 GPU 环境前先用 tools/check_gpu.py 确认。\n"
-    f"装好后默认就用仓根的 models/DTA 与它里面的 .venv；放在别处时用 {PYTHON_ENV} "
-    f"指向解释器、{ROOT_ENV} 指向 DTA 目录。"
+    "与 torch 2.7 不兼容；换 GPU 前先用 tools/check_gpu.py 确认。"
 )
 
 AFF_UNITS = ("Kd", "Ki", "IC50")
@@ -105,7 +100,7 @@ def dta_root_candidates() -> list[Path]:
     """DTA 目录的候选位置，按优先级排列。
 
     源码运行时仓根与当前目录都可能；打包之后 `__file__` 指向 `/tmp/_MEI...`，
-    所以先看 exe 所在目录。安装时把 `models/DTA` 放在 exe 旁边，权重与 venv
+    所以先看 exe 所在目录。安装时把 `models/DTA` 放在 exe 旁边，模型代码与权重
     都不进包。
     """
     candidates: list[Path] = []
@@ -137,10 +132,10 @@ def dta_root() -> Path:
 
 
 def dta_python() -> str:
-    """跑模型用的解释器。显式设了环境变量却不可用就直接失败，不静默回退。
+    """跑模型用的解释器。默认就是当前主环境，不再单独建 DTA 虚拟环境。
 
-    先找 DTA 目录**里面**的 `.venv`（自包含，搬目录只动一处），再找它旁边
-    旧布局的 `.venv-dta`——两种都认，免得已经装好的人因为换了布局重装。
+    显式设了环境变量却不可用就直接失败，不静默回退。打包后 `sys.executable` 是
+    exe 本身，不能当 Python 解释器，改找 exe 旁边的 `.venv/bin/python`。
     """
     raw = os.environ.get(PYTHON_ENV, "").strip()
     if raw:
@@ -149,19 +144,21 @@ def dta_python() -> str:
             raise DependencyError(f"{PYTHON_ENV} 指向的文件不存在：{path}。{INSTALL_HINT}")
         return str(path)
 
-    root = dta_root()
-    for base, relative in (
-        (root, ".venv/bin/python"),
-        (root, ".venv/Scripts/python.exe"),
-        (root.parent, ".venv-dta/bin/python"),
-        (root.parent, ".venv-dta/Scripts/python.exe"),
-    ):
-        candidate = base / relative
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+
+    candidates = [
+        Path(sys.executable).resolve().parent / ".venv" / "bin" / "python",
+        Path.cwd() / ".venv" / "bin" / "python",
+    ]
+    for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
+    tried = "、".join(str(item) for item in candidates)
     raise DependencyError(
-        f"没有找到 DTA 的解释器（试过 {root}/.venv 与 {root.parent}/.venv-dta）。"
-        f"{INSTALL_HINT}")
+        f"打包后的程序没有找到主环境的 Python 解释器（试过 {tried}）。"
+        f"用 {PYTHON_ENV} 指向主环境解释器。{INSTALL_HINT}"
+    )
 
 
 def dta_readiness() -> tuple[bool, str]:
@@ -203,6 +200,7 @@ def cuda_probe(python: str) -> tuple[bool, str]:
             text=True,
             timeout=120,
             check=False,
+            env=compute_manager.external_env(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, f"{type(error).__name__}: {error}"
@@ -660,7 +658,7 @@ class ScoreAffinityTool(Tool):
             "这批配体的结合亲和力大概是多少？\n"
             "输入：receptor 与 ligands 填准备产物；model 填 fit_affinity 的产物；aff_unit 默认 Ki。\n"
             "输出：预测表（pK），分数越高越好（pK 越大结合越强），登记成 artifact。\n"
-            "边界：受体与 aff_unit 必须与训练一致，不一致直接拒绝；与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量与训练范围；需要 DTA 的独立 Python 环境（torch 与 dgl）。"
+            "边界：受体与 aff_unit 必须与训练一致，不一致直接拒绝；与 dock 的 kcal/mol 方向相反，不能跨受体、跨口袋、跨模型比较；pK 是预测值，不是实验值；外推弱，结论要报样本量与训练范围；亲和力运行使用主环境的 torch 与 dgl。"
         ),
         parameters={
             "type": "object",
@@ -786,15 +784,15 @@ class ScoreAffinityTool(Tool):
                 if params.device == "cuda":
                     return ToolResult(
                         output=(
-                            f"DTA 解释器的 torch 不能用 CUDA（{detail}）。"
-                            "显式指定 cuda 时不退回 CPU；换一个带 CUDA 的 DTA 环境，"
+                            f"主环境 Python 的 torch 不能用 CUDA（{detail}）。"
+                            "显式指定 cuda 时不退回 CPU；装带 CUDA 的 torch 后重试，"
                             "或把 device 改成 auto / cpu。"
                         ),
                         failed=True,
                     )
                 resolved_device = "cpu"
                 device_note = (
-                    f"nvidia-smi 看得到 GPU，但 DTA 的 torch 不能用 CUDA（{detail}），"
+                    f"nvidia-smi 看得到 GPU，但主环境的 torch 不能用 CUDA（{detail}），"
                     "本次按 CPU 跑。\n"
                 )
 

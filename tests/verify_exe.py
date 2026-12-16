@@ -26,7 +26,7 @@ tests/fixtures/marker_editor.cmd，用它判断挂起、外部进程、恢复这
 
 跑一次约 25 秒，画面写入 tests/output/。
 
-pyte 与 pywinpty 装在打包环境里（requirements-pack.txt），.venv 里没有，所以要用
+pyte 与 pywinpty 仅用于 Windows 打包验证，已不在 requirements.txt 里，所以要用
 `C:/Users/Administrator/.workbuddy-ai/binaries/python/envs/vsagent_pack/Scripts/python.exe`
 来跑这个脚本。
 """

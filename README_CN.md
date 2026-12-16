@@ -53,9 +53,9 @@ VSAgent 负责协调计算工作。湿实验由外部实验流程完成；实验
 - **多 Agent 任务协作：** 主控 Agent 协调项目文档定义的专业角色、任务交接和结果审核。参见[十个角色的设计](docs/ten-agent-design.md)。
 - **阶段化科研工作流：** 项目围绕结构发现、口袋分析、配体分析、筛选、评价、亲和力训练和亲和力打分组织任务。
 - **结构与分子计算：** 支持的任务包括结构和口袋研究、分子准备、分子对接、位姿及候选分析；具体能力取决于安装的工具链。
-- **亲和力建模：** 独立的 DTA 环境支持亲和力训练与打分流程，其适用性依赖靶点和口袋。
+- **亲和力建模：** 亲和力训练与打分在主环境里运行，读取 `models/DTA` 中的 VCrossFormer 文件，其适用性依赖靶点和口袋。
 - **相互作用与跨计算分析：** 可以结合上下文分析分子相互作用模式和不同计算结果，而不是将不同量纲的分数直接视为可互换指标。
-- **本地科研检索：** 可以使用用户提供的文件和本地语料；语义检索为可选功能。当前化合物库来源包括用户文件和 ChEMBL 邻域检索。
+- **本地科研检索：** 可以使用用户提供的文件和本地语料；语义检索在下载嵌入模型后可直接使用。当前化合物库来源包括用户文件和 ChEMBL 邻域检索。
 - **可追溯产物：** 运行结果、元数据和项目状态存放在结构化目录中，便于检查中间结果。
 
 当前工具清单、参数和限制以自动生成的[工具参考文档](docs/tools.md)为准。该文档由项目生成，不应手动修改。
@@ -89,37 +89,40 @@ VSAgent 的科研逻辑区分四层质量：
 
 ### 环境要求
 
-- Python 3.12
+- Python 3.12 与 [uv](https://docs.astral.sh/uv/)
+- Node.js 与 npm，用于构建前端资源
+- AutoDock Vina 与 AutoGrid4 外部程序，放在 `PATH` 或 `.venv/bin`
+- VCrossFormer 模型代码与权重，放在 `models/DTA`
 - 一个兼容 OpenAI API 的模型接口。地址、密钥和模型名称在应用中填写。
-- 可选科学计算依赖：
-  - AutoDock Vina：分子对接
-  - AutoGrid4：AD4 打分函数
-  - 独立的 `models/DTA` 环境：亲和力训练与打分
 
-### 安装基础环境
+### 安装环境
+
+全部 Python 能力（化学计算、语义检索、亲和力与 Linux 打包）都作为核心依赖列在 `requirements.txt`：
 
 ```bash
-python -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt
 ```
 
-基础安装包含核心应用依赖。只有在需要对应工作流时，才安装可选依赖：
-
-| 文件 | 提供内容 | 不安装时的影响 |
-|---|---|---|
-| `requirements-chem.txt` | meeko、RDKit、gemmi、NumPy、SciPy、PLIP | 受体/配体准备和位姿转换不可用，其他应用功能仍可运行 |
-| `requirements-embed.txt` | fastembed、onnxruntime、tokenizers | 检索仅运行词法检索，无法使用语义召回 |
-| `requirements-pack.txt` | PyInstaller、pywinpty、pyte | 无法打包 Windows 可执行文件，也无法进行打包验证 |
-
-语义检索需要显式下载嵌入模型（约 250 MB），然后为本地语料建立索引：
+下载一次嵌入模型：
 
 ```bash
-python -m vsagent.core.embed download
-python -m vsagent.core.embed index
+.venv/bin/python -m vsagent.core.embed download
+.venv/bin/python -m vsagent.core.embed index
 ```
 
-亲和力工具（`score_affinity` 和 `fit_affinity`）使用独立环境。请参考 [models/DTA/README.md](models/DTA/README.md)。未安装该环境时，主应用仍可启动，只有亲和力工具会返回安装提示。
+构建网页前端资源并安装浏览器判据依赖：
+
+```bash
+cd viz
+npm install
+npm run build
+mkdir -p ../web/vendor && cp build/viewer/*.js ../web/vendor/
+npx playwright install chromium
+cd ..
+```
+
+把 `vina` 与 `autogrid4` 装到 `PATH` 或 `.venv/bin`（例如 Ubuntu 的 `autodock-vina` 与 `autogrid` 包）。亲和力工具使用主环境读取 `models/DTA`，不再需要单独的 `models/DTA/.venv`；缺少模型文件时工具返回安装提示。
 
 ### 配置模型
 
@@ -179,15 +182,16 @@ python tools/check_retrieval.py
 python tools/check_demo_data.py
 ```
 
-Windows 可执行文件打包：
+Linux 打包（PyInstaller 已包含在 `requirements.txt`；不配置 Windows）：
 
 ```bash
-pip install -r requirements-pack.txt
-pyinstaller --clean vsagent.spec
-python tests/verify_exe.py
+.venv/bin/pyinstaller --clean vsagent.spec   # 默认 onedir -> dist/VSAgent/VSAgent
+VSA_BUILD_MODE=onefile .venv/bin/pyinstaller --clean vsagent.spec   # 便携 onefile
 ```
 
-可执行文件验证需要 Windows。核心代码修改后，`tests/test_smoke.py` 会覆盖 Agent 检查，可作为较完整的冒烟测试。
+默认打包排除只在外部训练环境使用的重型依赖（`torch`、`dgl`、`torchdata`、`transformers`）；设置 `VSA_PYINSTALLER_EXCLUDES=` 可按全量依赖构建。
+
+核心代码修改后，`tests/test_smoke.py` 会覆盖 Agent 检查，可作为较完整的冒烟测试。
 
 ## 项目文档
 

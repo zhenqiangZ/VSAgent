@@ -1,7 +1,7 @@
 """靶点内微调：用已测活性把 VCrossFormer 适配到当前受体。
 
-这个模块是领域工具里**第三个调外部进程**的，也是最重的一个：训练在
-`models/DTA/.venv` 里跑（torch + dgl），CPU 上 5–10 分钟。主仓一行都不 import 它们。
+这个模块是领域工具里**第三个调外部进程**的，也是最重的一个：训练在主环境里跑
+（torch + dgl），CPU 上 5–10 分钟。主仓一行都不 import 它们。
 
 ## 什么时候该用
 
@@ -682,7 +682,7 @@ class FitAffinityTool(Tool):
                 train, val, split = scaffold_split(actives, seed=seed)
         except ImportError as error:
             return ToolResult(
-                output=f"切分骨架需要化学库（{error}）。pip install -r requirements-chem.txt",
+                output=f"切分骨架需要化学库（{error}）。pip install -r requirements.txt",
                 failed=True,
                 failure_kind=FailureKind.DEPENDENCY,
             )
@@ -772,7 +772,7 @@ class FitAffinityTool(Tool):
             dta = affinity.dta_root()
         except Exception as error:
             return ToolResult(
-                output=f"微调需要 DTA 的独立环境：{error}",
+                output=f"微调需要 DTA 模型与主环境依赖：{error}",
                 failed=True,
                 failure_kind=FailureKind.DEPENDENCY,
             )
@@ -788,8 +788,8 @@ class FitAffinityTool(Tool):
                 if device == "cuda":
                     return ToolResult(
                         output=(
-                            f"DTA 解释器的 torch 不能用 CUDA（{detail}）。"
-                            "显式指定 cuda 时不退回 CPU；换一个带 CUDA 的 DTA 环境，"
+                            f"主环境 Python 的 torch 不能用 CUDA（{detail}）。"
+                            "显式指定 cuda 时不退回 CPU；装带 CUDA 的 torch 后重试，"
                             "或把 device 改成 auto / cpu。"
                         ),
                         failed=True,
@@ -797,7 +797,7 @@ class FitAffinityTool(Tool):
                     )
                 resolved_device = "cpu"
                 device_note = (
-                    f"nvidia-smi 看得到 GPU，但 DTA 的 torch 不能用 CUDA（{detail}），"
+                    f"nvidia-smi 看得到 GPU，但主环境的 torch 不能用 CUDA（{detail}），"
                     "本次在 CPU 上训练。\n"
                 )
 
@@ -941,7 +941,7 @@ class FitAffinityTool(Tool):
                 failed=True,
             )
 
-        # 3) 训练（子进程，DTA 环境）
+        # 3) 训练（子进程，主环境）
         #
         # 用可取消的子进程接口，不用线程里跑 `subprocess.run`：取消只结束等待，
         # 线程里的进程收不到信号，界面显示已中断而训练还在占 CPU、还在写同一

@@ -1142,7 +1142,7 @@ def _af_download(entry: dict[str, Any], *, timeout: float) -> tuple[str, str]:
     except ImportError:
         raise DependencyError(
             "这个模型超出 PDB 格式上限，AlphaFold DB 只提供 mmCIF，而受体准备读不了 "
-            "mmCIF。装上化学依赖（gemmi，见 requirements-chem.txt）后重试"
+            "mmCIF。装上化学依赖（gemmi，见 requirements.txt）后重试"
         ) from None
     except Exception as error:
         raise http.ToolError(

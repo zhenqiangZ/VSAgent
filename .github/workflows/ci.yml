@@ -19,13 +19,10 @@ env:
   # 断言里有大量中文标签，别让 runner 的 locale 影响编码。
   PYTHONIOENCODING: utf-8
 
-# 装依赖：两份都装。
+# 装依赖：requirements.txt 已包含化学、语义、亲和力与 Linux 打包全部核心依赖。
 #
-# requirements-chem.txt 在程序里是可选的（不装只有 prepare_receptor 会报安装指令），
-# 但判据不是：check_align_and_prior 走 align.sequences，那一步要 gemmi；
-# check_write_run 的先验口袋那一侧同样要它。缺了化学栈这两块会直接抛 ToolError。
-# 用「缺依赖就跳过」掩盖过去，等于把刚补回来的覆盖又让出去——那正是这次要修的病。
-# 代价是 CI 多装 rdkit / meeko / gemmi / numpy / scipy，几分钟。
+# 判据需要 gemmi：check_align_and_prior 走 align.sequences，
+# check_write_run 的先验口袋那一侧同样要它。缺了这些依赖会直接抛 ToolError。
 
 jobs:
   kernel:
@@ -38,7 +35,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt -r requirements-chem.txt
+      - run: pip install -r requirements.txt
       # 凭据扫描：只读 git 索引，不装依赖也能跑，放在最前面当门禁。
       - run: python tools/check_repo.py
       # 独立脚本，不是 pytest：末尾打印「通过 N 项检查」，失败时抛 AssertionError。
@@ -68,6 +65,6 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -r requirements.txt -r requirements-chem.txt
+      - run: pip install -r requirements.txt
       # 超集：跑完界面的检查之后会再跑一遍 test_agent 的全部断言。
       - run: python tests/test_smoke.py

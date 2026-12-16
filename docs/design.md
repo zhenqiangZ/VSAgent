@@ -565,15 +565,15 @@ DTA 通道是另一条：`fit_affinity`（实测活性 → 模型产物）→ `s
 （同一批位姿 → 亲和力产物）。
 
 `finetune.py` 是唯一会训练模型的工具，用某个靶点上已测的活性把预训练权重微调一遍，
-训练交给 `domain/fit_train.py` 在 `models/DTA/.venv` 里跑（5–10 分钟，CPU），主仓一行 torch
+训练交给 `domain/fit_train.py` 在主环境里通过子进程跑（5–10 分钟，CPU），主仓一行 torch
 都不 import。它只对这个口袋有效，换受体或换口袋要重训。实测与「ECFP4 + LightGBM」打平、
 不超越。DTA 通道固定走「微调 → 推理」，零样本不再是流程的一部分。
 
 `score_affinity` 的分数方向与 `dock` 相反（pK 越高越好），描述第一段必须写明这一句。
 它会现截口袋：受体的 `box.txt` 只给中心，模型要的是中心 10 Å 内的残基。
 
-两个工具都起外部进程，所以有环境变量入口：`VSA_DTA_PYTHON` 指定解释器，`VSA_DTA_ROOT`
-指定代码根。`VSA_VINA_BIN` / `VSA_AUTOGRID_BIN` 指定对接引擎。
+两个工具都起外部进程，默认用主环境解释器；`VSA_DTA_PYTHON` 只作解释器覆盖项，
+`VSA_DTA_ROOT` 指定模型代码根。`VSA_VINA_BIN` / `VSA_AUTOGRID_BIN` 指定对接引擎。
 
 ### 5.7 分析与对照
 
@@ -968,7 +968,9 @@ multipart 是简单请求，少了这一道，任何网页都能往 `127.0.0.1` 
 （按会话 id 隔离）；trace 在 `logs/`，运行产物在仓库根的 `runs/`。
 
 全部原子写入只有一份实现：`core/atomic.py` 的 `write_text` / `write_bytes`，同目录临时文件 →
-flush → `os.fsync` → `replace_with_retry`（40 次 × 5 ms 重试 `PermissionError`）。读回来调 `sync_sequences` 把 ID 计数器推进到已加载 ID 之前。
+flush → `os.fsync` → `replace_with_retry`（40 次 × 5 ms 重试 `PermissionError`）。界面自动保存用
+fork 独立子进程继承会话内存，在子进程里捕获快照、序列化并原子写盘，父进程只等结果与确认版本。
+读回来调 `sync_sequences` 把 ID 计数器推进到已加载 ID 之前。
 网页端从磁盘读状态，这是它跟终端之间唯一的数据通路，没有 SSE、没有 websocket。
 `routes.load_manager` 按索引文件的签名复用最近一次解析结果；每份会话正文再按文件签名
 复用，所以一次保存之后只重新解析改动过的那一份。历史页同时取十几段正文时，请求不会
@@ -1009,8 +1011,9 @@ flush → `os.fsync` → `replace_with_retry`（40 次 × 5 ms 重试 `Permissio
 
 ## 十一、打包与平台
 
-Windows 上 `pyinstaller --clean vsagent.spec` 产出 `dist/VSAgent.exe`，`tests/verify_exe.py`
-用 ConPTY 加 pyte 截图验证。`models/DTA/` 整个目录不进版本控制（代码 54 MB + 环境 1.6 GB +
+Linux 上 `pyinstaller --clean vsagent.spec` 默认产出 onedir 目录 `dist/VSAgent/VSAgent`，
+`VSA_BUILD_MODE=onefile` 产出单文件便携版本；默认排除只在外部 DTA 环境使用的
+`torch`、`dgl`、`torchdata`、`transformers`。`models/DTA/` 整个目录不进版本控制（代码 54 MB + 环境 1.6 GB +
 权重 15 GB），也不能放进 `vsagent/` 里面：`check_chemistry_gate` 用 `rglob("*.py")` 扫整个包，
 DTA 有 45 处顶层 `import torch/rdkit`，放进去那条判据当场失败。
 

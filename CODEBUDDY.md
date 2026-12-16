@@ -62,36 +62,37 @@ This file provides guidance to CodeBuddy Code when working with code in this rep
 CI 只有一个 `.github/workflows/ci.yml`：Linux 上两个 job——内核 job 依次跑
 `check_repo.py`（凭据扫描，不装依赖也能跑）、`test_agent.py`、`check_agents.py`、
 `check_toolset.py`、`check_tool_descriptions.py`、`check_tools_doc.py`、`check_prefix.py`、`check_style.py`，界面 job 跑 `test_smoke.py`
-（它是超集，末尾会重跑 `test_agent.py` 的全部断言）。**两份依赖都装**（叠合与先验口袋
-那几条断言需要 gemmi，缺了会直接抛出 ToolError）。本地想一次跑完用 `tools/check_all.py`。
-没有 Windows job——`verify_exe` 需要 pywinpty，那条路还没有人验证过。
+（它是超集，末尾会重跑 `test_agent.py` 的全部断言）。依赖由 `requirements.txt` 一份装齐
+（叠合与先验口袋那几条断言需要 gemmi，缺了会直接抛出 ToolError）。本地想一次跑完用
+`tools/check_all.py`。没有 Windows job；打包按 Linux 配置，`verify_exe` 需要的 pywinpty
+不在当前环境范围内。
 
 代码注释与 docstring 一律用中文写，解释「为什么这么写」。新增代码跟随这一惯例。
 
 ## 命令
 
-依赖：`pip install -r requirements.txt`（textual / httpx / python-dotenv / tomli-w / pypdf）。
-可选化学依赖：`pip install -r requirements-chem.txt`（meeko/rdkit/gemmi/numpy/scipy + plip），
-不装也能跑，只有 `prepare_receptor` 会返回一条带安装指令的错误。
+依赖：`uv venv --python 3.12 .venv` 后
+`uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt`，
+一次装齐界面、化学、语义、亲和力与 Linux 打包依赖。
+化学依赖（meeko/rdkit/gemmi/numpy/scipy + plip）直接列在 `requirements.txt`：
 `plip` 是这份文件里**唯一不进 `chemistry.CHEM_DEPS`** 的一项：它只给 `analyze_pose`
-的 `interactions=true` 用，没装时那个开关退化成一句安装说明，接触/氢键/冲突照算。
+的 `interactions=true` 用，缺它时那个开关退化成一句安装说明，接触/氢键/冲突照算。
 
-**语义检索（S3）另有一份可选依赖**：`pip install -r requirements-embed.txt`
-（fastembed + onnxruntime + tokenizers，约 78MB），再
+**语义检索（S3）**：fastembed + onnxruntime + tokenizers 已作为核心依赖列在
+`requirements.txt`，还要
 `python -m vsagent.core.embed download` 拉模型（255MB，**显式下载，不自动**）。
-不装时 `search_corpus` 只跑词法两路，其余功能一概不受影响。
-要 GPU 时先 `pip uninstall onnxruntime`，再 `pip install -r requirements-embed-gpu.txt`：
+要 GPU 时先 `pip uninstall onnxruntime`，再安装 `onnxruntime-gpu` 与对应的 `nvidia-*` 轮子：
 `core/onnx_gpu.py` 在建会话之前把 `nvidia-*` 轮子里的库挂进进程，缺任何一个自动退回 CPU。
 模型缓存 `~/.vsagent/models/`，**不进仓、不进 exe**——单模型就 255MB，
-超过方案稿 §8.4 的 +80MB 预算，所以打包走「用户另装」这条路（与 DTA 同一种处理）。
+超过方案稿 §8.4 的 +80MB 预算，所以打包走「用户另装」这条路。
 
-**亲和力打分（`score_affinity`）另有一套环境**，在 `models/DTA/.venv`（Python 3.10 +
-torch 2.2.1 + dgl 2.1.0），装法见 `models/DTA/README.md`。主仓一行都不 import torch——
-工具是**起子进程**跑 `models/DTA/virtual_screen.py`，所以没装这套环境时应用照常启动，
-只有那一个工具返回安装指引。别把它并进 `.venv`：主仓是 3.12，`pandas==1.5.3` 没有
-cp312 轮子，且 MDAnalysis 要求 `numpy<2`。
+**亲和力（`score_affinity` / `fit_affinity`）不再单独建环境**：torch 2.2.1+cpu、
+torchdata 0.7.1、dgl 2.1.0、transformers、omegaconf、lmdb、pandas、pydantic 已装进主环境
+`.venv`，NumPy 与 SciPy 固定在 `1.26.4` / `1.14.1`。主仓一行都不 import torch——
+工具仍**起子进程**跑 `models/DTA/virtual_screen.py`，解释器默认就是当前主环境；
+缺少 `models/DTA` 的模型代码或权重时，工具返回安装指引。
 
-`models/DTA/` **整个目录不进版本控制**（代码 54MB + venv 1.6GB + 权重 15GB），
+`models/DTA/` **整个目录不进版本控制**（模型代码与权重），
 `.gitignore` 里一行 `models/DTA/` 挡住。它不能放进 `vsagent/` 里面：
 `check_chemistry_gate` 用 `rglob("*.py")` 扫整个包，DTA 有 45 处顶层
 `import torch/rdkit`，放进去那条断言当场失败。
@@ -113,7 +114,7 @@ python tests/dump_layout.py       # 100x30 布局快照，写到 tests/output/
 python debug_tools.py             # 全跑 26 模块 67 次调用（40 工具），顺序即依赖顺序，零参数
 python debug_tools.py --clean     # 同上，跑完删掉本轮产物（只删 ~/.vsagent 下的）
 # dock 需要外部 vina：PATH 里有 vina，或设置 VSA_VINA_BIN；没有时这一步直接失败
-# score_affinity 需要 models/DTA/.venv：没有时同样直接失败并给安装指引
+# score_affinity 需要 models/DTA 的模型代码与权重（主环境已含 torch/dgl）：缺少时同样直接失败并给安装指引
 python debug_tools.py --list
 python debug_tools.py structure load_structure source=pdb pdb_id=4HJO   # 显式：单工具单参数
 python debug_tools.py structure load_structure '{"source":"pdb","pdb_id":"4HJO"}'
@@ -161,24 +162,23 @@ python -m vsagent.core.embed index          # 只补向量（换模型后跑这�
 
 # 前端（viz/ 是唯一装 npm 包的地方）
 cd viz && npm install && npm run build     # esbuild → viz/build/{viewer,markdown}-lib.js
+mkdir -p web/vendor && cp viz/build/viewer/*.js web/vendor/
+cd viz && npx playwright install chromium
 NODE_PATH=viz/node_modules node tools/check_web_ui.js
-                                           # playwright 装在 viz/node_modules，脚本在 tools 下
+                                           # playwright 与 pngjs 在 viz/package.json 的 devDependencies
                                            # WEB_PORT，默认 8866；自己造夹具、自己 spawn serve_web.py
                                            # 含：数据驱动、口袋深链接、对接分数排序方向、
                                            # 三态主题（完成/失败/中断）与运行中卡片
 python tools/seed_three_states.py --state .probe/web-ui-state/state.toml
                                            # 三条状态夹具，check_web_ui 自己会调；单独跑用于手工看
 
-# 打包（Windows）
-pip install -r requirements-pack.txt
-pyinstaller --clean vsagent.spec      # → dist/VSAgent.exe
-python tests/verify_exe.py                 # 先比对 AGENTS.md 与 dist/rules/ 的字节，再截图验证
-python tests/verify_exe.py --source
-python tests/verify_modal_transparency.py  # 模态居中/半透明，聊天透出
+# 打包（Linux；不配置 Windows）
+pyinstaller --clean vsagent.spec      # 默认 onedir → dist/VSAgent/VSAgent
+VSA_BUILD_MODE=onefile pyinstaller --clean vsagent.spec   # 便携 onefile
 ```
 
-`verify_exe.py` / `verify_modal_transparency.py` 依赖 `pywinpty`，只能在 Windows 跑。
-`tools/check_*.js` 依赖 `playwright` 与 `pngjs`，但它们**不在** `viz/package.json` 里，要自己装。
+`tests/verify_exe.py` / `tests/verify_modal_transparency.py` 依赖 pywinpty，仅在 Windows 可用，当前不配置。
+`tools/check_*.js` 依赖 `playwright` 与 `pngjs`，两者已列入 `viz/package.json` 的 devDependencies。
 
 ## 配置
 
@@ -207,7 +207,7 @@ python tests/verify_modal_transparency.py  # 模态居中/半透明，聊天透�
 | `HF_ENDPOINT` | 模型下载端点，**排第一**。不设时先试 `huggingface.co`，失败**自动退到 `hf-mirror.com`**（会打印实际用的端点，不悄悄换源）；镜像的 Xet 后端会回 401，所以下载子进程里固定 `HF_HUB_DISABLE_XET=1` |
 | `VSA_VINA_BIN` | 外部 AutoDock Vina 可执行文件；不设时从 PATH 找 `vina`，缺失时 `dock` 返回安装指引。引擎**不随 exe 打包** |
 | `VSA_AUTOGRID_BIN` | 外部 `autogrid4`；只有 `dock(scoring="ad4")` 用它（AD4 要先用它算亲和力图）。不设时从 PATH 找，缺失时只影响 ad4，vina / vinardo 不受影响 |
-| `VSA_DTA_PYTHON` | 跑 `models/DTA/virtual_screen.py` 的解释器；不设时依次试 `models/DTA/.venv/bin/python` 与旧布局的 `<repo>/.venv-dta/bin/python`，都没有时 `score_affinity` 返回安装指引 |
+| `VSA_DTA_PYTHON` | 跑 `models/DTA/virtual_screen.py` 的解释器；不设时用当前主环境解释器（打包后找 exe 旁边的 `.venv`），显式设置时只作覆盖 |
 | `VSA_DTA_ROOT` | `models/DTA`；不设时按**代码位置**定位到仓根下的 `models/DTA` |
 | `VSA_DTA_DEVICE` | `cpu`（默认）/ `cuda`，写进 DTA 的 hydra 配置 |
 | `VSA_DTA_WEIGHTS` | 预训练编码器目录，默认 `models/DTA/weights/`。可被更具体的 `VSA_ESM_CHECKPOINT` / `VSA_CHEMBERTA_CHECKPOINT` 单独覆盖 |
@@ -453,7 +453,7 @@ graph TD
 - `finetune.py` 是**唯一会训练模型的工具**：用某个靶点上已测的活性把预训练权重
   微调一遍（`fit_affinity`），产出登记成 artifact（`kind=model`），之后
   `score_affinity(model=…)` 用这份权重与它训练时的口袋推理。训练本身交给
-  `domain/fit_train.py` 在 `models/DTA/.venv` 里跑（5–10 分钟，CPU），主仓一行
+  `domain/fit_train.py` 在主环境里通过子进程跑（5–10 分钟，CPU），主仓一行
   torch 都不 import。**它只对这个口袋有效，换受体或换口袋要重训**；而且实测只与
   「ECFP4 + LightGBM」打平、不超越。DTA 通道固定走「微调 → 推理」，零样本不再是
   流程的一部分。依据见 `docs/review.md` §4.4。

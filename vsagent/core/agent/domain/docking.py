@@ -55,16 +55,17 @@ VINA_ENV = "VSA_VINA_BIN"
 CPU_BUDGET_ENV = "VSA_DOCK_CPU_BUDGET"
 
 VINA_INSTALL_HINT = (
-    "本机没有找到 AutoDock Vina。装一个 1.2.x 的 vina 可执行文件并放进 PATH，"
-    f"或用 {VINA_ENV} 指向它的绝对路径。对接引擎不随本应用打包。"
+    "本机没有找到 AutoDock Vina。装一个 1.2.x 的 vina 可执行文件并放进 PATH、"
+    f"放进主环境的 bin 目录，或用 {VINA_ENV} 指向它的绝对路径。"
+    "对接引擎不随本应用打包。"
 )
 
 AUTOGRID_ENV = "VSA_AUTOGRID_BIN"
 AUTOGRID_INSTALL_HINT = (
     "AD4 打分要先用 autogrid4 算亲和力图，而本机没有找到它。"
-    "装 ADFR Suite 或 AutoDock-GPU（两者都带 autogrid4）并放进 PATH，"
-    f"或用 {AUTOGRID_ENV} 指向它的绝对路径。装不上就先改用 scoring=vina / vinardo——"
-    "它们不需要图，跑的仍是同一个 vina 可执行文件。"
+    "装 ADFR Suite 或 AutoDock-GPU（两者都带 autogrid4）并放进 PATH、"
+    f"放进主环境的 bin 目录，或用 {AUTOGRID_ENV} 指向它的绝对路径。"
+    "装不上就先改用 scoring=vina / vinardo——它们不需要图，跑的仍是同一个 vina 可执行文件。"
 )
 
 SCORINGS: tuple[str, ...] = ("vina", "vinardo", "ad4")
@@ -261,10 +262,21 @@ def dockings_dir() -> Path:
 # ---------------------------------------------------------------------------
 # 引擎与盒子
 # ---------------------------------------------------------------------------
-def resolve_vina() -> VinaBinary:
-    """`VSA_VINA_BIN` 优先，否则 PATH 里的 `vina`。
+def _venv_binary(name: str) -> str | None:
+    """主环境 bin 目录里的外部程序。
 
-    显式设了却不可用就**直接失败，不静默回退到 PATH**：那会让排查指向错误的那个
+    以核心依赖方式装进 .venv 的二进制不必依赖用户先 activate 环境。
+    """
+    candidate = Path(sys.prefix) / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return None
+
+
+def resolve_vina() -> VinaBinary:
+    """`VSA_VINA_BIN` 优先，其次 PATH 与主环境 bin 目录里的 `vina`。
+
+    显式设了却不可用就**直接失败，不静默回退**：那会让排查指向错误的那个
     引擎。版本留空，由 `vina_version` 异步补。
     """
     raw = os.environ.get(VINA_ENV, "").strip()
@@ -276,7 +288,7 @@ def resolve_vina() -> VinaBinary:
             raise DependencyError(f"{VINA_ENV} 指向的文件不可执行：{path}。{VINA_INSTALL_HINT}")
         return VinaBinary(str(path))
 
-    found = shutil.which("vina")
+    found = shutil.which("vina") or _venv_binary("vina")
     if not found:
         raise DependencyError(VINA_INSTALL_HINT)
     return VinaBinary(found)
@@ -333,7 +345,7 @@ def resolve_autogrid() -> str:
             raise DependencyError(f"{AUTOGRID_ENV} 指向的文件不可执行：{path}。{AUTOGRID_INSTALL_HINT}")
         return str(path)
 
-    found = shutil.which("autogrid4")
+    found = shutil.which("autogrid4") or _venv_binary("autogrid4")
     if not found:
         raise DependencyError(AUTOGRID_INSTALL_HINT)
     return found

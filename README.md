@@ -53,9 +53,9 @@ VSAgent orchestrates computational work. Wet-lab experiments are performed exter
 - **Multi-agent task orchestration:** A principal agent coordinates the documented specialist roles, task hand-offs and review of returned results. See [the ten-role design](docs/ten-agent-design.md).
 - **Stage-oriented research workflow:** The project organizes work around structure discovery, pocket analysis, ligand analysis, screening, evaluation, affinity training and affinity scoring.
 - **Structure and molecular workflows:** Supported tasks include structure and pocket investigation, molecular preparation, docking and pose/candidate analysis, subject to the installed toolchain.
-- **Affinity modelling:** The separate DTA environment supports affinity training and scoring workflows. Its applicability is target- and pocket-dependent.
+- **Affinity modelling:** Affinity training and scoring run in the main environment against the VCrossFormer files in `models/DTA`. Their applicability is target- and pocket-dependent.
 - **Interaction and cross-computation analysis:** Molecular interaction patterns and outputs from different computations can be inspected in context rather than treated as interchangeable scores.
-- **Local research retrieval:** The project can use user-provided files and a local corpus; semantic retrieval is optional. Compound-library sources currently include user files and ChEMBL neighbourhood retrieval.
+- **Local research retrieval:** The project can use user-provided files and a local corpus; semantic retrieval is included after the embedding model is downloaded. Compound-library sources currently include user files and ChEMBL neighbourhood retrieval.
 - **Traceable outputs:** Run outputs, metadata and project state are stored in structured locations so that intermediate results can be inspected.
 
 The generated [tool reference](docs/tools.md) is the source of truth for the current tool inventory, arguments and limitations. It is generated from the project and should not be edited manually.
@@ -89,37 +89,40 @@ It also matters whether uncertainty comes from the model, the input or the under
 
 ### Requirements
 
-- Python 3.12
+- Python 3.12 and [uv](https://docs.astral.sh/uv/)
+- Node.js and npm for the frontend assets
+- AutoDock Vina and AutoGrid4 binaries for docking, on `PATH` or in `.venv/bin`
+- The VCrossFormer source code and weights in `models/DTA` for affinity training and scoring
 - An OpenAI-compatible model API. Enter the endpoint, API key and model name in the application.
-- Optional scientific dependencies:
-  - AutoDock Vina for docking
-  - AutoGrid4 for the AD4 scoring function
-  - The separate `models/DTA` environment for affinity scoring and training
 
-### Install the base environment
+### Install the environment
+
+All Python capabilities (chemistry, semantic retrieval, affinity and Linux packaging) are core dependencies in `requirements.txt`:
 
 ```bash
-python -m venv .venv
-. .venv/bin/activate
-pip install -r requirements.txt
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt
 ```
 
-The base installation includes the core application dependencies. Install optional groups only when the corresponding workflow is needed:
-
-| File | Provides | Without it |
-|---|---|---|
-| `requirements-chem.txt` | meeko, RDKit, gemmi, NumPy, SciPy and PLIP | Receptor/ligand preparation and pose conversion are unavailable; other application functions can still run |
-| `requirements-embed.txt` | fastembed, onnxruntime and tokenizers | Retrieval uses lexical search only; semantic retrieval is unavailable |
-| `requirements-pack.txt` | PyInstaller, pywinpty and pyte | Windows executable packaging and packaging verification are unavailable |
-
-For semantic retrieval, download the embedding model explicitly (approximately 250 MB), then index the local corpus:
+Download the embedding model once:
 
 ```bash
-python -m vsagent.core.embed download
-python -m vsagent.core.embed index
+.venv/bin/python -m vsagent.core.embed download
+.venv/bin/python -m vsagent.core.embed index
 ```
 
-Affinity tools (`score_affinity` and `fit_affinity`) use a separate environment. Follow [models/DTA/README.md](models/DTA/README.md). Without that environment, the main application can still start; the affinity tools return an installation instruction.
+Build the web assets and install the browser test dependencies:
+
+```bash
+cd viz
+npm install
+npm run build
+mkdir -p ../web/vendor && cp build/viewer/*.js ../web/vendor/
+npx playwright install chromium
+cd ..
+```
+
+Install `vina` and `autogrid4` into `PATH` or `.venv/bin` (for example `autodock-vina` and `autogrid` packages). Affinity uses `models/DTA` in the main environment; no separate `models/DTA/.venv` is needed. Without the model files the affinity tools return an installation instruction.
 
 ### Configure the model
 
@@ -179,15 +182,16 @@ python tools/check_retrieval.py
 python tools/check_demo_data.py
 ```
 
-For Windows executable packaging:
+Linux packaging (PyInstaller is included in `requirements.txt`; Windows is not configured):
 
 ```bash
-pip install -r requirements-pack.txt
-pyinstaller --clean vsagent.spec
-python tests/verify_exe.py
+.venv/bin/pyinstaller --clean vsagent.spec   # default: onedir -> dist/VSAgent/VSAgent
+VSA_BUILD_MODE=onefile .venv/bin/pyinstaller --clean vsagent.spec   # portable onefile
 ```
 
-The executable verification requires Windows. `tests/test_smoke.py` includes the agent checks, so it is the broad smoke test after core changes.
+Default packaging excludes training-only heavy dependencies (`torch`, `dgl`, `torchdata`, `transformers`); set `VSA_PYINSTALLER_EXCLUDES=` to build with the full set.
+
+`tests/test_smoke.py` includes the agent checks, so it is the broad smoke test after core changes.
 
 ## Documentation
 

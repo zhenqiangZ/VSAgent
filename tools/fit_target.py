@@ -4,7 +4,7 @@
 实现在包里（打包后 `tools/` 不在 exe 解包目录中），这里只保留一个可以直接敲的入口：
 
 ```bash
-models/DTA/.venv/bin/python tools/fit_target.py <spec.json>
+.venv/bin/python tools/fit_target.py <spec.json>
 ```
 """
 

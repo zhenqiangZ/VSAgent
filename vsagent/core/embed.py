@@ -12,8 +12,9 @@
 
 三条纪律：
 
-1. **可选依赖在函数体里导入**。没装 fastembed 时应用照常起，只是语义通道降级；
-   `missing_reason()` 给一句能照着做的话，**不自动下载**（255MB 不该由一次搜索触发）。
+1. **依赖在函数体里导入**。核心环境已包含 fastembed，但导入仍延迟到调用时，
+   缺少它时应用照常起，只是语义通道降级；`missing_reason()` 给一句能照着做的话，
+   **不自动下载**（255MB 不该由一次搜索触发）。
 2. **向量已经 L2 归一化再存**。余弦就退化成点积，检索那一侧不必再乘一次范数。
 3. **模型名随行存**。换模型必须整表重建——两个模型的向量混在一起，距离没有意义。
 
@@ -140,7 +141,7 @@ def missing_reason(model: str) -> str:
     if not _installed():
         return (
             "语义通道未启用：没装 fastembed。\n"
-            "  pip install -r requirements-embed.txt\n"
+            "  uv pip install --python .venv/bin/python -r requirements.txt\n"
             "（它带 onnxruntime，约 60MB；不装的话检索只跑两路词法，其它功能不受影响。）"
         )
     if not available(model):

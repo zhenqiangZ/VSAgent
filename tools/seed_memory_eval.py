@@ -67,7 +67,7 @@ FACTS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("亲和力打分用 VCrossFormer，输出 pK，数值越高表示结合越强。", ()),
     ("pK 与 Vina 的负分不可比：一个越大越好，一个越小越好。", ()),
     (
-        "DTA 环境在 models/DTA/.venv，Python 3.10 加 torch 2.2.1，主仓一行都不 import torch。",
+        "亲和力依赖装在主环境 .venv，包含 torch 2.2.1 与 dgl 2.1.0，主仓一行都不 import torch。",
         (),
     ),
     (
@@ -151,7 +151,7 @@ CASES: tuple[dict[str, list[str] | str], ...] = (
     {"q": "Cav2.2 对接超时多久", "expect": ["30 分钟"]},
     {"q": "亲和力打分输出什么指标", "expect": ["pK"]},
     {"q": "pK 和 Vina 分数能直接比吗", "expect": ["不可比"]},
-    {"q": "DTA 环境在哪个目录", "expect": ["models/DTA/.venv"]},
+    {"q": "亲和力依赖装在哪个环境", "expect": ["主环境"]},
     {"q": "运行目录怎么命名", "expect": ["靶点-构象"]},
     {"q": "语料检索走几路", "expect": ["两路词法"]},
     {"q": "4HJO 的盒子中心现在是多少", "expect": ["(14.0, 6.2, 9.4)"]},

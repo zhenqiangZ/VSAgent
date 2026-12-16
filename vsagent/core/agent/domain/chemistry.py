@@ -1,7 +1,7 @@
 """可选化学依赖（RDKit / Meeko / gemmi）的守门人。
 
 化学工具（准备受体、导入/准备配体、对接结果转换）要 import RDKit 与 Meeko，而它们装在
-`requirements-chem.txt` 这个可选包里——**不装它的人应当照常能用内核**（检索、会话、
+`requirements.txt` 这份核心依赖里——**缺少它们时仍应当能用内核**（检索、会话、
 界面全都不受影响）。这个模块负责那件事：把「本机没有化学依赖」变成一条
 **模型能原样转述给用户**的错误。
 
@@ -45,7 +45,7 @@ __all__ = [
 CHEM_DEPS: tuple[str, ...] = ("rdkit", "meeko", "gemmi", "numpy", "scipy")
 """化学依赖的**导入名**。
 
-改这里必须同步 `requirements-chem.txt`——两边对不上时，用户会拿到一条照着做也没用的
+改这里必须同步 `requirements.txt`——两边对不上时，用户会拿到一条照着做也没用的
 安装指令（提示说装这个文件，而文件里列的是别的东西）。
 
 **为什么把 numpy / scipy / gemmi 这种「传递依赖」也列进来。** 一般不该这么写：
@@ -61,7 +61,7 @@ CHEM_DEPS: tuple[str, ...] = ("rdkit", "meeko", "gemmi", "numpy", "scipy")
 `ModuleNotFoundError: No module named 'gemmi'`。
 """
 
-CHEM_INSTALL_HINT = 'pip install -r requirements-chem.txt'
+CHEM_INSTALL_HINT = 'pip install -r requirements.txt'
 """装上化学依赖的命令。
 
 **刻意不写成 `pip install -e ".[chem]"`**：那个形态要求本仓库是「可安装的包」，

@@ -16,7 +16,7 @@
 地址写进子进程 HOME 下的 `connection.toml`（`/model` 表单落盘的同一份），
 回复内容固定，弹窗打开前后的两屏才对得上。
 
-pyte 与 pywinpty 装在打包环境里（requirements-pack.txt），.venv 里没有，所以要用
+pyte 与 pywinpty 仅用于 Windows 打包验证，已不在 requirements.txt 里，所以要用
 `C:/Users/Administrator/.workbuddy-ai/binaries/python/envs/vsagent_pack/Scripts/python.exe`
 来跑这个脚本，verify_exe.py 同理。
 """

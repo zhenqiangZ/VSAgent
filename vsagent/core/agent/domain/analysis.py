@@ -1924,7 +1924,7 @@ def _hbonds(
 # PLIP 交互指纹：上面那组只能看见「离得近」和「极性对得上」，看不见盐桥、
 # π 堆积、疏水、卤键、水桥、金属配位——而这些恰恰是「为什么这个分子强」的答案。
 # ---------------------------------------------------------------------------
-PLIP_INSTALL_HINT = "pip install -r requirements-chem.txt"
+PLIP_INSTALL_HINT = "pip install -r requirements.txt"
 """PLIP 的安装入口与化学栈共用一份文件：它也是化学依赖，只是**不装也能跑别的**。
 
 刻意不为它单开一份 requirements：多一个文件就多一处会漂的地方，而用户的动作是

@@ -295,7 +295,7 @@ def download_entry(
         except ImportError as error:
             raise ComplexError(
                 f"{entry_id} 只提供 mmCIF，而本机没有 gemmi，转换不了；"
-                "装上化学依赖（requirements-chem.txt）后重试"
+                "装上化学依赖（requirements.txt）后重试"
             ) from error
         except Exception as error:
             raise ComplexError(

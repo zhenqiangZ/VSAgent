@@ -1,7 +1,7 @@
-"""在单个靶点上微调 VCrossFormer。**必须用 `models/DTA/.venv/bin/python` 跑。**
+"""在单个靶点上微调 VCrossFormer。**用主环境的 Python 跑。**
 
 ```bash
-models/DTA/.venv/bin/python -m vsagent.core.agent.domain.fit_train <spec.json>
+.venv/bin/python -m vsagent.core.agent.domain.fit_train <spec.json>
 ```
 
 两个调用方：`fit_affinity` 工具（产品路径）与 `tools/retro_affinity.py fit`（实验路径）。
@@ -39,7 +39,7 @@ import sys
 from pathlib import Path
 
 # 冻结之后 `__file__` 指向 PyInstaller 的解包目录，从那里往上数四层得到的
-# `models/DTA` 并不存在——权重与 venv 都不进包。`VSA_DTA_ROOT` 是这个包对外的
+# `models/DTA` 并不存在——模型代码与权重都不进包。`VSA_DTA_ROOT` 是这个包对外的
 # 统一入口（`affinity.dta_root()` 已经认它），这里跟着认，两条路径就不会分叉。
 _DTA_ENV = "VSA_DTA_ROOT"
 _raw_root = os.environ.get(_DTA_ENV, "").strip()

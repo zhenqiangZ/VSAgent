@@ -399,7 +399,7 @@ def scaffold_stats(compounds: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """
     rdkit = _rdkit()
     if rdkit is None:
-        return {"available": False, "reason": "没有安装 RDKit（pip install -r requirements-chem.txt）"}
+        return {"available": False, "reason": "没有安装 RDKit（pip install -r requirements.txt）"}
     Chem, MurckoScaffold = rdkit
 
     groups: dict[str, list[str]] = {}
@@ -1426,7 +1426,7 @@ def fingerprint(smiles: str, *, cache: dict[str, frozenset[int] | None]) -> froz
         return cache[smiles]
     rdkit = _rdkit()
     if rdkit is None:
-        raise RuntimeError("需要 RDKit（pip install -r requirements-chem.txt）")
+        raise RuntimeError("需要 RDKit（pip install -r requirements.txt）")
     Chem, _ = rdkit
     from rdkit.Chem import AllChem
 
@@ -1823,8 +1823,8 @@ def _run_model_arm(
 ) -> dict[str, Any]:
     """把测试集交给 `virtual_screen.py`，读回 pK。B3 用预训练权重，T1 用微调后的。
 
-    **走子进程而不是 import**：torch / dgl 只在 `models/DTA/.venv` 里，主仓一行都不
-    引它们（`check_chemistry_gate` 与 PyInstaller 都盯着这一条）。
+    **走子进程而不是 import**：torch / dgl 装在主环境里，但主仓一行都不引它们
+    （`check_chemistry_gate` 与 PyInstaller 都盯着这一条）。
     """
     out_dir = Path(context.get("out_dir") or ".")
     work = out_dir / arm
@@ -1851,7 +1851,7 @@ def _run_model_arm(
         python = affinity.dta_python()
         root = affinity.dta_root()
     except Exception as error:
-        raise RuntimeError(f"B3 需要 DTA 的独立环境：{error}") from error
+        raise RuntimeError(f"B3 需要 DTA 模型与主环境依赖：{error}") from error
 
     scores_csv = work / "scores.csv"
     argv = [
@@ -2670,7 +2670,7 @@ def cmd_pocket(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 FIT_DIRNAME = "fit"
 FIT_SCRIPT = "tools/fit_target.py"
-"""在 `models/DTA/.venv` 里跑的训练脚本。主仓不 import torch，只能起子进程。"""
+"""在主环境里跑的训练脚本。主仓不 import torch，只能起子进程。"""
 
 
 def fit_tag(*, head_only: bool, epochs: int, lr: float, seed: int, limit: int | None) -> str:

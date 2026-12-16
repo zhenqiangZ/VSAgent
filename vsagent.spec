@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import shutil
 
@@ -8,6 +9,18 @@ from PyInstaller.utils.hooks import (
 )
 
 root = Path(SPECPATH)
+_build_mode = os.environ.get("VSA_BUILD_MODE", "onedir").strip().lower()
+if _build_mode not in ("onedir", "onefile"):
+    raise SystemExit(f"VSA_BUILD_MODE 只能是 onedir 或 onefile：{_build_mode!r}")
+# 默认排除只在外部 DTA 解释器里使用的重型训练依赖；设置空串可恢复全量构建。
+if "VSA_PYINSTALLER_EXCLUDES" in os.environ:
+    _extra_excludes = tuple(
+        item.strip()
+        for item in os.environ["VSA_PYINSTALLER_EXCLUDES"].split(",")
+        if item.strip()
+    )
+else:
+    _extra_excludes = ("torch", "dgl", "torchdata", "transformers")
 
 # 静态资产要跟着包走。`web/` 是网页端（index.html / pages / assets），
 # 加进 `datas` 之后冻结产物里才有它——`service.web_root()` 按 `sys._MEIPASS` 找。
@@ -108,39 +121,68 @@ a = Analysis(
     ],
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    excludes=list(_extra_excludes),
     noarchive=False,
     optimize=0,
 )
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="VSAgent",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+if _build_mode == "onedir":
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="VSAgent",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
+    COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        upx_exclude=[],
+        name="VSAgent",
+    )
+    _rules_target = Path(DISTPATH) / "VSAgent"
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="VSAgent",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        runtime_tmpdir=None,
+        console=True,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )
+    _rules_target = Path(DISTPATH)
 
 # 规则在 `dist/`，与默认输出目录是同一个地方，所以默认打包不需要复制。
-# 换一个 `--distpath` 时才把这两份带过去——否则 exe 旁边没有规则，冻结版会退回
-# `_MEIPASS` 里那一份，虽然照样能跑，但「旁边优先」这条路径就没被覆盖到。
-# `EXE(...)` 在上面已经同步完成打包，所以这里执行时 exe 已经写好，DISTPATH 也已存在。
+# onedir 的可执行文件在 `DISTPATH/VSAgent/` 里，规则要复制到它旁边；
+# 换一个 `--distpath` 时两份都要带过去，否则「旁边优先」这条路径没有被覆盖到。
 _rules_source = root / "dist"
-_rules_target = Path(DISTPATH)
+_rules_target.mkdir(parents=True, exist_ok=True)
 if _rules_source.resolve() != _rules_target.resolve():
     shutil.copy2(_rules_source / "AGENTS.md", _rules_target / "AGENTS.md")
     shutil.copytree(

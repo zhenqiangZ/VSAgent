@@ -571,6 +571,10 @@ class HomeScreen(ForwardGuard, Screen):
         text.append(f"{app.current_model_label} {app.current_model_provider}", style=palette.TEXT_2)
         return text
 
+    def refresh_model_indicator(self) -> None:
+        """只刷新输入框底部那一行里的 Agent 与模型标识。"""
+        self._refresh_info()
+
     def _refresh_info(self) -> None:
         """重画输入框底部那一行里的 Agent 与模型。"""
         self.query_one("#home-status", Static).update(self._info_text())

@@ -19,6 +19,7 @@ from textual.widgets import Static
 from .. import palette
 from vsagent.core.agent.state.topics import TopicView
 from ..core.models import Step
+from .render_cache import update_static
 
 if TYPE_CHECKING:
     from .messages_pane import MessagesPane
@@ -213,6 +214,7 @@ class TopicHeader(Container):
         self._title = Static("", classes="topic-title", markup=False)
         self._detail = Static("", classes="topic-detail", markup=False)
         self._tools = Static("", classes="topic-tools", markup=False)
+        self._detail_color: str | None = None
         self._write(topic, True, False)
 
     def compose(self) -> ComposeResult:
@@ -227,16 +229,23 @@ class TopicHeader(Container):
 
     def _write(self, topic: TopicView, open_now: bool, tools_open: bool) -> None:
         self.set_class(topic.status == "running", "-active")
-        self._title.update(self.render_topic(open_now))
+        update_static(self._title, self.render_topic(open_now), layout=True)
         detail = self.detail_text(open_now)
-        self._detail.update(detail)
-        self._detail.styles.color = detail_color(topic)
+        update_static(self._detail, detail, layout=True)
+        color = detail_color(topic)
+        if color != self._detail_color:
+            self._detail_color = color
+            self._detail.styles.color = color
         self._detail.set_class(not detail, "-hidden")
         has_tools = bool(topic.steps) and open_now
         self._tools.set_class(not has_tools, "-hidden")
         if has_tools:
             mark = "▾" if tools_open else "▸"
-            self._tools.update(f"{mark} {'收起' if tools_open else '展开'}全部工具")
+            update_static(
+                self._tools,
+                f"{mark} {'收起' if tools_open else '展开'}全部工具",
+                layout=False,
+            )
 
     def plain(self) -> str:
         """把画出来的几行拼成一段，供判据与日志使用。"""
@@ -389,13 +398,13 @@ class StepRow(Static):
         self.pane = pane
         self.status = status
         self.add_class("step-row")
-        self.update(self.render_step(True))
+        update_static(self, self.render_step(True), layout=False)
 
     def sync(self, step: Step, seconds: float, open_now: bool, status: str) -> None:
         self.step = step
         self.seconds = seconds
         self.status = status
-        self.update(self.render_step(open_now))
+        update_static(self, self.render_step(open_now), layout=False)
 
     def render_step(self, open_now: bool) -> Text:
         step = self.step

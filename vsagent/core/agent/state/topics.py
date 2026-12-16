@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from vsagent.core import live
-from vsagent.core.models import Message, PartType, Session, Step, ToolStatus
+from vsagent.core.models import Event, Message, PartType, Session, Step, ToolStatus
 
 from vsagent.core.agent.state.event_log import step_from_parts, steps_from_messages
 
@@ -149,22 +149,22 @@ def _live_step(session: Session, start: Position, recorded: list[Step]) -> Step 
     )
 
 
-def topic_views(session: Session, *, running: bool) -> list[TopicView]:
-    """按顺序列出全部主题，末尾带上还没封存的那一个。
-
-    已封存的直接来自 `session.events`；尾部从最后一个切点算到会话末尾。
-    边界连续覆盖，所以相邻两个主题不会重叠，也不会留缝。
-    """
+def sealed_topic_views(
+    events: list[Event],
+    start_index: int = 0,
+    start: Position = (0, 0),
+) -> tuple[list[TopicView], Position]:
+    """只把新封存的事件折成主题视图，供增量缓存接在旧结果后面。"""
     views: list[TopicView] = []
-    start: Position = (0, 0)
-    for event in session.events:
+    cursor = start
+    for event in events[start_index:]:
         views.append(
             TopicView(
-                key=position_key(start),
+                key=position_key(cursor),
                 index=event.topic_index,
                 title=event.title,
                 status=event.status,
-                start=start,
+                start=cursor,
                 end=event.cut,
                 steps=list(event.steps),
                 summary=event.summary,
@@ -176,11 +176,30 @@ def topic_views(session: Session, *, running: bool) -> list[TopicView]:
                 degraded=event.degraded,
             )
         )
-        start = event.cut
+        cursor = event.cut
+    return views, cursor
 
+
+def tail_topic_view(
+    session: Session, start: Position, *, running: bool
+) -> TopicView | None:
+    """从最后一个切点到会话末尾的未封存主题；没有可画内容时返回 None。"""
     end: Position = (len(session.messages), 0)
-    if _has_parts(session.messages, start, end):
-        views.append(_tail_view(session, start, end, running=running))
+    if not _has_parts(session.messages, start, end):
+        return None
+    return _tail_view(session, start, end, running=running)
+
+
+def topic_views(session: Session, *, running: bool) -> list[TopicView]:
+    """按顺序列出全部主题，末尾带上还没封存的那一个。
+
+    已封存的直接来自 `session.events`；尾部从最后一个切点算到会话末尾。
+    边界连续覆盖，所以相邻两个主题不会重叠，也不会留缝。
+    """
+    views, start = sealed_topic_views(session.events)
+    tail = tail_topic_view(session, start, running=running)
+    if tail is not None:
+        views.append(tail)
     return views
 
 

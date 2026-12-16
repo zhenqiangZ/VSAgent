@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import time
 
@@ -18,11 +21,13 @@ from vsagent.core.agent.state.event_log import artifact_refs
 from vsagent.core.agent.state.topics import (
     TopicView,
     position_key,
+    sealed_topic_views,
     step_seconds,
     step_status,
-    topic_views,
+    tail_topic_view,
 )
 from ..core.models import Message, Part, PartType, Session, Step, ToolStatus
+from .render_cache import update_static
 from .topic_card import ArtifactRow, StepRow, TopicHeader, format_seconds
 
 if TYPE_CHECKING:
@@ -92,6 +97,15 @@ TEXT_REFRESH_SECONDS = 0.05
 # 一段长会话里每一段正文、每一张工具卡各自都有子树，正文的 Markdown 还要解析一遍，
 # 几千个组件的创建全挤在打开那一瞬间，界面会停住。
 HISTORY_PAGE = 30
+# 每页条数与挂载预算按终端高度缩放；40 行终端保持上面的基准值。
+BASE_VIEWPORT_HEIGHT = 40
+MIN_HISTORY_PAGE = 12
+MAX_HISTORY_PAGE = 60
+MIN_MOUNTED = 36
+MIN_MOUNTED_UNITS = 720
+# 长会话进入虚拟化窗口：每批只挂少量消息，窗口控制在两批左右。
+VIRTUALIZE_AFTER_MESSAGES = 5 * HISTORY_PAGE
+VIRTUAL_PAGE = 10
 
 # 滚动位置离顶端还剩这么多行就去补下一批，用户滚到顶时内容已经在那儿了。
 LOAD_MORE_MARGIN = 3
@@ -105,6 +119,18 @@ MAX_MOUNTED = 90
 # Message count alone misses histories where one assistant turn contains many tool calls or
 # very large Markdown parts. Keep a second, weighted component budget for the mounted window.
 MAX_MOUNTED_UNITS = 1800
+# 最近访问过的会话保留挂载过的组件树，切换回来时直接复用；超过这个数按最久未用淘汰。
+MAX_CACHED_SESSIONS = 3
+
+
+@dataclass(frozen=True)
+class ScrollAnchor:
+    """阅读位置锚点：消息、部件、相对视口顶端的行位置与是否跟随底部。"""
+
+    message_id: str
+    part_id: str = ""
+    offset: int = 0
+    follow_bottom: bool = False
 
 
 class CoalescedText:
@@ -128,6 +154,15 @@ class CoalescedText:
     def queue_text(self, text: str) -> None:
         """收到新文本，等这个窗口结束再写。"""
         if text == self._latest_text:
+            # 切走会话时停掉了窗口，但那份文本还没画出去；恢复后同步到同一份
+            # 文本时要把窗口重新排上，否则这一段永远停在离开时的旧内容。
+            if (
+                self._latest_text != self._shown_text
+                and self._refresh_timer is None
+            ):
+                self._refresh_timer = self.set_timer(
+                    TEXT_REFRESH_SECONDS, self.flush_text
+                )
             return
         self._latest_text = text
         if self._refresh_timer is None:
@@ -147,11 +182,15 @@ class CoalescedText:
         """子类负责把文本真的画出来。"""
         raise NotImplementedError
 
-    def on_unmount(self) -> None:
-        """卸载时停掉还没到点的窗口。"""
+    def stop_timers(self) -> None:
+        """停掉还没到点的窗口，组件离开当前会话时立刻调用。"""
         if self._refresh_timer is not None:
             self._refresh_timer.stop()
             self._refresh_timer = None
+
+    def on_unmount(self) -> None:
+        """卸载时停掉还没到点的窗口。"""
+        self.stop_timers()
 
 
 class TextPartView(CoalescedText, Markdown):
@@ -235,19 +274,34 @@ class FoldBlock(CoalescedText, Container):
         super().__init__(classes=classes)
         self._title = title
         self._expanded = False
-        self._body = Static("", classes="fold-body -hidden", markup=False)
+        self._body: Static | None = None
         self._start_window("")
+
+    def _start_window(self, text: str) -> None:
+        # 正文组件还没建出来时，已保存的正文只算待写入的一份。
+        super()._start_window("")
+        self._latest_text = text
 
     def compose(self) -> ComposeResult:
         # 标题行直接交给 `compose` 建：在 `__init__` 里先建再 yield 的话，
         # 组件会被挂载两次，测试里拿到的那一份是第一个、屏幕上的是第二个。
         yield Static(self._header_text(), classes="fold-header", markup=False)
-        yield self._body
+        if self._body is not None:
+            yield self._body
 
     def _header_text(self) -> str:
         symbol = "▾" if self._expanded else "▸"
         hint = "点击折叠" if self._expanded else "点击展开"
         return f"{symbol} {self._title}（{hint}）"
+
+    def _ensure_body(self) -> Static:
+        """展开时才建正文组件，收起的块只保留标题行。"""
+        if self._body is None:
+            self._body = Static("", classes="fold-body", markup=False)
+            if self.is_mounted:
+                self.mount(self._body)
+        self._body.set_class(not self._expanded, "-hidden")
+        return self._body
 
     def on_click(self, event: events.Click) -> None:
         """点击标题时切换展开状态。
@@ -257,10 +311,12 @@ class FoldBlock(CoalescedText, Container):
         if not event.widget.has_class("fold-header"):
             return
         self._expanded = not self._expanded
-        self.query_one(".fold-header", Static).update(self._header_text())
+        update_static(self.query_one(".fold-header", Static), self._header_text())
         if self._expanded:
+            self._ensure_body()
             self.flush_text()
-        self._body.set_class(not self._expanded, "-hidden")
+        elif self._body is not None:
+            self._body.set_class(True, "-hidden")
 
     def set_body(self, text: str) -> None:
         """折叠状态只保存最新正文，展开之后才需要排版。"""
@@ -271,15 +327,19 @@ class FoldBlock(CoalescedText, Container):
 
     def flush_text(self) -> None:
         if not self._expanded:
-            if self._refresh_timer is not None:
-                self._refresh_timer.stop()
-                self._refresh_timer = None
+            self.stop_timers()
             return
+        self._ensure_body()
         super().flush_text()
 
     def write_text(self, text: str) -> None:
         """把正文真的画进折叠块。"""
-        self._body.update(text)
+        if self._body is None:
+            if not self._expanded:
+                self._latest_text = text
+                return
+            self._ensure_body()
+        update_static(self._body, text)
 
 
 class ReasoningPartView(FoldBlock):
@@ -342,7 +402,7 @@ class RoutePartView(FoldBlock):
         if changed:
             # 标题行在 `compose` 里建，这里按类名找；还没挂上时循环一次也不走。
             for header in self.query(".fold-header"):
-                header.update(self._header_text())
+                update_static(header, self._header_text())
 
 
 class ToolCard(Container):
@@ -409,20 +469,44 @@ class ToolCard(Container):
         self._elapsed: float | None = None
         self._timer: Timer | None = None
         self._header = Static(self._header_text(), classes="tool-header", markup=False)
-        self._params = Static("", classes="tool-params", markup=False)
-        self._output = Static("", classes="tool-output", markup=False)
-        self._more = Static("", classes="tool-more", markup=False)
-        self._tail = Static("", classes="tool-tail", markup=False)
-        self._files = Static("", classes="tool-files", markup=False)
+        self._params: Static | None = None
+        self._output: Static | None = None
+        self._more: Static | None = None
+        self._tail: Static | None = None
+        self._files: Static | None = None
+        self._details_built = False
         self._refresh()
+
+    def _detail_widgets(self) -> list[Static]:
+        return [
+            widget
+            for widget in (
+                self._params,
+                self._output,
+                self._more,
+                self._tail,
+                self._files,
+            )
+            if widget is not None
+        ]
 
     def compose(self) -> ComposeResult:
         yield self._header
-        yield self._params
-        yield self._output
-        yield self._more
-        yield self._tail
-        yield self._files
+        if self._details_built:
+            yield from self._detail_widgets()
+
+    def _ensure_details(self) -> None:
+        """展开时才建参数、输出、产物这些明细组件。"""
+        if self._details_built:
+            return
+        self._details_built = True
+        self._params = Static("", classes="tool-params -hidden", markup=False)
+        self._output = Static("", classes="tool-output -hidden", markup=False)
+        self._more = Static("", classes="tool-more -hidden", markup=False)
+        self._tail = Static("", classes="tool-tail -hidden", markup=False)
+        self._files = Static("", classes="tool-files -hidden", markup=False)
+        if self.is_mounted:
+            self.mount_all(self._detail_widgets())
 
     def _header_text(self) -> RichText:
         status = self._part.tool_status or ToolStatus.PENDING
@@ -555,14 +639,22 @@ class ToolCard(Container):
 
     def _refresh(self) -> None:
         """按当前状态把几块内容与可见性一起写好。"""
-        self._header.update(self._header_text())
+        if self.is_mounted:
+            with self.app.batch_update():
+                self._refresh_now()
+        else:
+            self._refresh_now()
+
+    def _refresh_now(self) -> None:
+        update_static(self._header, self._header_text())
         if not self._show_output:
             # Historical and streaming cards are usually collapsed. Keep the
-            # latest Part, but defer formatting its body until it is visible.
-            for widget in (self._params, self._output, self._tail, self._more, self._files):
-                widget.set_class(True, "-hidden")
+            # latest Part, but defer building its body until it is visible.
+            if self._details_built:
+                for widget in self._detail_widgets():
+                    widget.set_class(True, "-hidden")
             return
-
+        self._ensure_details()
         params = self._params_text()
         output, tail, hidden = self._split_output()
         more = ""
@@ -573,18 +665,18 @@ class ToolCard(Container):
             else:
                 more = f"▾ 中间省略 {hidden} 行 · 点开看全文"
         files = self._files_text()
-        self._params.update(params)
-        self._output.update(output)
-        self._tail.update(tail)
-        self._more.update(more)
-        self._files.update(files)
+        update_static(self._params, params)  # type: ignore[arg-type]
+        update_static(self._output, output)  # type: ignore[arg-type]
+        update_static(self._tail, tail)  # type: ignore[arg-type]
+        update_static(self._more, more, layout=False)  # type: ignore[arg-type]
+        update_static(self._files, files)  # type: ignore[arg-type]
         # 还没输出的卡片（等待、执行中）不留一行空白：空 Static 的 auto 高度是 1 行，
         # 每张卡多一行，几张卡叠起来就是一屏的空白。
-        self._params.set_class(not self._show_output or not params, "-hidden")
-        self._output.set_class(not self._show_output or not output, "-hidden")
-        self._tail.set_class(not self._show_output or not tail, "-hidden")
-        self._more.set_class(not self._show_output or not more, "-hidden")
-        self._files.set_class(not self._show_output or not files, "-hidden")
+        self._params.set_class(not self._show_output or not params, "-hidden")  # type: ignore[union-attr]
+        self._output.set_class(not self._show_output or not output, "-hidden")  # type: ignore[union-attr]
+        self._tail.set_class(not self._show_output or not tail, "-hidden")  # type: ignore[union-attr]
+        self._more.set_class(not self._show_output or not more, "-hidden")  # type: ignore[union-attr]
+        self._files.set_class(not self._show_output or not files, "-hidden")  # type: ignore[union-attr]
 
     def _track_elapsed(self, status: ToolStatus) -> None:
         """执行中起一个一秒一跳的秒表，离开执行中就把最终值定下来。"""
@@ -592,6 +684,8 @@ class ToolCard(Container):
             if self._started_at is None:
                 self._started_at = self._part.timestamp or time.time()
                 self._elapsed = None
+            # 切走会话时秒表被停掉，切回来同步到运行中的状态要重新起表。
+            if self._timer is None:
                 self._timer = self.set_interval(1.0, self._tick)
         elif self._started_at is not None:
             self._elapsed = max(0.0, time.time() - self._started_at)
@@ -602,7 +696,7 @@ class ToolCard(Container):
 
     def _tick(self) -> None:
         """秒表每跳一次只改标题行。"""
-        self._header.update(self._header_text())
+        update_static(self._header, self._header_text())
 
     def sync(self, part: Part) -> None:
         """刷新工具状态与输出。失败那一刻把正文展开：错误原文才是能用的信息。"""
@@ -618,24 +712,51 @@ class ToolCard(Container):
         self.set_class(status is ToolStatus.FAILED, "-failed")
         self._refresh()
 
+    def _messages_pane(self) -> MessagesPane | None:
+        parent = self.parent
+        while parent is not None:
+            if isinstance(parent, MessagesPane):
+                return parent
+            parent = parent.parent
+        return None
+
+    def _change_with_anchor(self, mutate: Callable[[], None]) -> None:
+        pane = self._messages_pane()
+        if pane is not None and pane._height_change_depth == 0 and self.is_mounted:
+            pane._change_height(mutate, anchor=self)
+        else:
+            mutate()
+
     def on_click(self, event: events.Click) -> None:
         """只有标题行与省略行响应点击，点正文不动。"""
         if event.widget is self._header:
-            self.set_output_visible(not self._show_output)
-        elif event.widget is self._more:
-            self._expanded = not self._expanded
-            self._refresh()
+            self._change_with_anchor(
+                lambda: self._apply_output_visible(not self._show_output)
+            )
+        elif self._more is not None and event.widget is self._more:
+            def toggle() -> None:
+                self._expanded = not self._expanded
+                self._refresh()
+
+            self._change_with_anchor(toggle)
 
     def set_output_visible(self, visible: bool) -> None:
         """控制工具输出是否显示（对应主题里的工具开关、`/details` 与点标题行收起）。"""
+        self._change_with_anchor(lambda: self._apply_output_visible(visible))
+
+    def _apply_output_visible(self, visible: bool) -> None:
         self._show_output = visible
         self._refresh()
 
-    def on_unmount(self) -> None:
-        """卡片被裁掉时停掉秒表，别让定时器去打一个已经摘掉的组件。"""
+    def stop_timers(self) -> None:
+        """停掉秒表，卡片离开当前会话时立刻调用。"""
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
+
+    def on_unmount(self) -> None:
+        """卡片被裁掉时停掉秒表，别让定时器去打一个已经摘掉的组件。"""
+        self.stop_timers()
 
 
 class SimplePartView(Static):
@@ -668,7 +789,7 @@ class SimplePartView(Static):
     def sync(self, part: Part) -> None:
         """刷新显示文本。"""
         self.part = part
-        self.update(self.render_part_text(part))
+        update_static(self, self.render_part_text(part))
 
     def on_click(self, event: events.Click) -> None:
         """子 agent 的派发标记可以点：直接进那个子 agent。
@@ -733,7 +854,7 @@ class SarPartView(SimplePartView):
     def sync(self, part: Part) -> None:
         """证据行会原地更新，这里直接换正文。"""
         self.part = part
-        self.update(self.render_part_text(part))
+        update_static(self, self.render_part_text(part))
 
 
 def _sar_detail(part: Part) -> str:
@@ -776,7 +897,7 @@ class SarPriorView(FoldBlock):
         self.write_text(body)
         if changed:
             for header in self.query(".fold-header"):
-                header.update(self._header_text())
+                update_static(header, self._header_text())
 
 
 class PatchPartView(SimplePartView):
@@ -828,31 +949,33 @@ class MessageView(Container):
     def __init__(self, message: Message, pane: MessagesPane, index: int = -1) -> None:
         # 只有派发标记的消息不是「用户说了什么」：给它单独的样式类，
         # 让底色不套在它身上。
-        notice = bool(message.parts) and all(
-            part.type is PartType.AGENT for part in message.parts
-        )
-        classes = f"message-view message-{message.role}"
-        if notice:
-            classes += " message-notice"
-        super().__init__(classes=classes)
+        super().__init__(classes=pane._message_classes(message))
         self.message = message
         self.pane = pane
         # 主题头与步行按 (消息, Part) 定位，重建时要能报出自己的位置。
         self.index = index
         self.parts_box: Vertical | None = None
+        # 记录建视图时的 Part 顺序，之后会话对象原地增删 Part 时仍能按编号对比。
+        pane._message_part_ids[message.id] = [part.id for part in message.parts]
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="message-parts") as box:
             self.parts_box = box
             for part_index, part in enumerate(self.message.parts):
-                if part.id in self.pane._part_views:
+                existing = self.pane._part_views.get(part.id)
+                if existing is not None and existing.parent is not None:
                     continue
                 # 位置 0 上的行由消息区挂在消息外面：用户消息的头排在气泡下面，
                 # 其余消息的头排在它前面。消息中间开始的那些插在这里。
                 if part_index:
                     for row in self.pane._rows_before(self.index, part_index):
                         yield row
-                yield self.pane._build_and_register(part, self.index, part_index)
+                if existing is not None:
+                    yield existing
+                else:
+                    yield self.pane._build_and_register(
+                        part, self.index, part_index, self.message.id
+                    )
 
 
 class NewMessagesHint(Static):
@@ -886,6 +1009,40 @@ class NewMessagesHint(Static):
             parent.scroll_to_bottom()
 
 
+@dataclass
+class _SessionCache:
+    """一个离开当前界面的会话保留下来的组件树与界面状态。"""
+
+    session_id: str
+    top_widgets: list[Widget]
+    message_views: dict[str, MessageView]
+    part_views: dict[str, Widget]
+    part_owner: dict[str, str]
+    message_part_ids: dict[str, list[str]]
+    message_ids: list[str]
+    tool_cards: list[ToolCard]
+    reasoning_views: list[ReasoningPartView]
+    header_views: dict[str, TopicHeader]
+    artifact_rows: dict[str, ArtifactRow]
+    step_rows: dict[tuple[int, int], StepRow]
+    topics: list[TopicView]
+    topic_by_key: dict[str, TopicView]
+    step_spans: list[tuple[tuple[int, int], tuple[int, int], Step]]
+    step_index: dict[tuple[int, int], Step]
+    sealed_views: list[TopicView]
+    sealed_step_spans: list[tuple[tuple[int, int], tuple[int, int], Step]]
+    sealed_event_count: int
+    sealed_last_signature: tuple[object, ...]
+    open_state: dict[str, bool]
+    manual_open: set[str]
+    step_open: dict[tuple[int, int], bool]
+    tools_open: dict[str, bool]
+    mounted_start: int
+    mounted_end: int
+    follow: bool
+    scroll_y: float
+
+
 class MessagesPane(ScrollableContainer):
     """消息列表，支持增量更新与自动滚动到底部。
 
@@ -900,6 +1057,11 @@ class MessagesPane(ScrollableContainer):
     MessagesPane .-step-hidden {
         display: none;
     }
+    /* 切走的会话留在树上，只藏起来。Textual 摘除组件是异步的，摘掉再挂回同
+       一批实例会撞上还没处理的 Prune；保留挂载树、隐藏显示，切回来直接复用。 */
+    MessagesPane .-session-cached {
+        display: none;
+    }
     """
 
     def __init__(self, on_removed: Callable[[], None] | None = None) -> None:
@@ -907,6 +1069,9 @@ class MessagesPane(ScrollableContainer):
         self._on_removed = on_removed
         self._message_views: dict[str, MessageView] = {}
         self._part_views: dict[str, Widget] = {}
+        self._part_owner: dict[str, str] = {}
+        self._message_part_ids: dict[str, list[str]] = {}
+        self._message_ids: list[str] = []
         self._follow = True
         self._show_thinking = True
         self._tool_cards: list[ToolCard] = []
@@ -922,6 +1087,8 @@ class MessagesPane(ScrollableContainer):
         # 每次改高度领一个号。上一次的补偿还排在刷新队列里时又点了一下，
         # 两个补偿会各按自己那份差值滚一次，画面来回跳；旧的那次看到号变了就退出。
         self._restore_token = 0
+        # 批量折叠或展开工具卡时，内部单张卡片不再各自开启一轮高度补偿。
+        self._height_change_depth = 0
         self._was_at_bottom = False
         self._history_hint: Static | None = None
         self._new_hint: NewMessagesHint | None = None
@@ -937,6 +1104,11 @@ class MessagesPane(ScrollableContainer):
         self._step_rows: dict[tuple[int, int], StepRow] = {}
         self._step_spans: list[tuple[tuple[int, int], tuple[int, int], Step]] = []
         self._step_index: dict[tuple[int, int], Step] = {}
+        # 封存主题只追加不改写：按事件列表增量接在缓存后面，避免每次重算全部历史。
+        self._sealed_views: list[TopicView] = []
+        self._sealed_step_spans: list[tuple[tuple[int, int], tuple[int, int], Step]] = []
+        self._sealed_event_count = 0
+        self._sealed_last_signature: tuple[object, ...] = ()
         self._scroll_scheduled = False
         self._live_timer: Timer | None = None
         self._open: dict[str, bool] = {}
@@ -945,11 +1117,48 @@ class MessagesPane(ScrollableContainer):
         # 每个主题的工具输出是不是被一次展开过。第三层的状态按主题记：
         # 主题、步、输出三层各管一段，互不覆盖。
         self._tools_open: dict[str, bool] = {}
+        self._session_cache: OrderedDict[str, _SessionCache] = OrderedDict()
+        self._restoring_cache = False
 
     def compose(self) -> ComposeResult:
         """底部那条「有新内容」提示。停靠的组件不参与内容滚动，也不进窗口索引。"""
         self._new_hint = NewMessagesHint(id="new-messages")
         yield self._new_hint
+
+    def walk_children(
+        self,
+        filter_type: type | None = None,
+        *,
+        with_self: bool = False,
+        method: str = "depth",
+        reverse: bool = False,
+    ) -> list:
+        """查询消息区时跳过隐藏保留的会话组件。
+
+        缓存会话留在树上但标了 `-session-cached`，`query` / `query_one` 只该看见
+        当前会话；否则旧会话的步行、工具卡会混进当前界面的查询结果。
+        """
+        nodes = super().walk_children(
+            filter_type,
+            with_self=with_self,
+            method=method,
+            reverse=reverse,
+        )
+        cached_roots = {
+            child for child in self.children if "-session-cached" in child.classes
+        }
+        if not cached_roots:
+            return nodes
+
+        def hidden(node: object) -> bool:
+            current = node
+            while current is not None and current is not self:
+                if current in cached_roots:
+                    return True
+                current = current.parent
+            return False
+
+        return [node for node in nodes if not hidden(node)]
 
     def on_unmount(self) -> None:
         """自己离开界面时通知外层：从这一刻起界面不再接后端事件。
@@ -963,6 +1172,7 @@ class MessagesPane(ScrollableContainer):
         if self._live_timer is not None:
             self._live_timer.stop()
             self._live_timer = None
+        self._session_cache.clear()
         if self._on_removed is not None:
             self._on_removed()
 
@@ -1004,6 +1214,80 @@ class MessagesPane(ScrollableContainer):
         """当前算出来的主题清单。左栏的主题列表读这一份，不另外算一遍边界。"""
         return self._topics
 
+    @staticmethod
+    def _event_signature(event: object) -> tuple[object, ...]:
+        steps = getattr(event, "steps", [])
+        last_step = steps[-1] if steps else None
+        return (
+            id(event),
+            getattr(event, "id", ""),
+            getattr(event, "title", ""),
+            getattr(event, "summary", ""),
+            getattr(event, "handoff", ""),
+            getattr(event, "topic_index", 0),
+            getattr(event, "cut_message", 0),
+            getattr(event, "cut_part", 0),
+            getattr(event, "step_start", 0),
+            getattr(event, "step_end", 0),
+            getattr(event, "exit_reason", ""),
+            getattr(event, "degraded", False),
+            len(steps),
+            (
+                id(last_step),
+                getattr(last_step, "result", ""),
+                tuple(getattr(last_step, "artifacts", ())),
+                tuple(getattr(last_step, "issues", ())),
+            )
+            if last_step is not None
+            else None,
+        )
+
+    def _reset_topic_cache(self) -> None:
+        self._sealed_views = []
+        self._sealed_step_spans = []
+        self._sealed_event_count = 0
+        self._sealed_last_signature = ()
+
+    def _cached_topic_views(self, session: Session) -> list[TopicView]:
+        events = session.events
+        count = len(events)
+        can_extend = count >= self._sealed_event_count
+        if can_extend and self._sealed_event_count:
+            current_last = self._event_signature(
+                events[self._sealed_event_count - 1]
+            )
+            if current_last != self._sealed_last_signature:
+                can_extend = False
+        if not can_extend:
+            self._reset_topic_cache()
+        if count > self._sealed_event_count:
+            start = self._sealed_views[-1].end if self._sealed_views else (0, 0)
+            new_views, _end = sealed_topic_views(
+                events, self._sealed_event_count, start
+            )
+            self._sealed_views.extend(new_views)
+            for topic in new_views:
+                for step in (*topic.steps, topic.live_step):
+                    if step is None:
+                        continue
+                    self._sealed_step_spans.append(
+                        (
+                            (step.message_index, step.part_start),
+                            (step.message_index, step.part_end),
+                            step,
+                        )
+                    )
+            self._sealed_event_count = count
+            self._sealed_last_signature = (
+                self._event_signature(events[-1]) if count else ()
+            )
+        views = list(self._sealed_views)
+        start = self._sealed_views[-1].end if self._sealed_views else (0, 0)
+        tail = tail_topic_view(session, start, running=self._running)
+        if tail is not None:
+            views.append(tail)
+        return views
+
     def refresh_topics(self, reset: bool = False) -> None:
         """重算主题视图，并给新出现的主题定默认展开状态。
 
@@ -1016,19 +1300,24 @@ class MessagesPane(ScrollableContainer):
             self._topic_by_key = {}
             self._step_spans = []
             self._step_index.clear()
+            self._reset_topic_cache()
             return
-        self._topics = topic_views(self._session, running=self._running)
+        self._topics = self._cached_topic_views(self._session)
         self._topic_by_key = {topic.key: topic for topic in self._topics}
-        self._step_spans = [
-            (
-                (step.message_index, step.part_start),
-                (step.message_index, step.part_end),
-                step,
-            )
-            for topic in self._topics
-            for step in (*topic.steps, topic.live_step)
-            if step is not None
-        ]
+        tail_spans: list[tuple[tuple[int, int], tuple[int, int], Step]] = []
+        if self._topics and not self._topics[-1].sealed:
+            tail = self._topics[-1]
+            for step in (*tail.steps, tail.live_step):
+                if step is None:
+                    continue
+                tail_spans.append(
+                    (
+                        (step.message_index, step.part_start),
+                        (step.message_index, step.part_end),
+                        step,
+                    )
+                )
+        self._step_spans = [*self._sealed_step_spans, *tail_spans]
         self._step_index = {start: step for start, _end, step in self._step_spans}
         if reset:
             self._open.clear()
@@ -1189,7 +1478,12 @@ class MessagesPane(ScrollableContainer):
                 if step is None:
                     continue
                 key = (step.message_index, step.part_start)
-                if key in self._step_rows or step.message_index >= len(self._messages):
+                if (
+                    key in self._step_rows
+                    or step.message_index < self._mounted_start
+                    or step.message_index >= self._mounted_end
+                    or step.message_index >= len(self._messages)
+                ):
                     continue
                 message = self._messages[step.message_index]
                 view = self._message_views.get(message.id)
@@ -1363,7 +1657,7 @@ class MessagesPane(ScrollableContainer):
         if total == 0:
             return
         self._mounted_start = max(0, min(index, total - 1))
-        self._mounted_end = min(total, self._mounted_start + HISTORY_PAGE * 2)
+        self._mounted_end = min(total, self._mounted_start + self._history_page_size() * 2)
         self.refresh_topics()
         # 提示条常驻在树上，这里只更新它的文字与显隐。摘除在 Textual 里是异步的，
         # 删掉再建同名 id 会撞上还没摘掉的旧节点，抛出 DuplicateIds。
@@ -1516,43 +1810,201 @@ class MessagesPane(ScrollableContainer):
                 return
         self.mount_all(widgets)
 
+    def capture_scroll_anchor(
+        self,
+        anchor: Widget | None = None,
+        *,
+        follow_bottom: bool | None = None,
+    ) -> ScrollAnchor:
+        """记录当前阅读位置，用于内容高度变化后恢复。"""
+        explicit = anchor is not None and anchor.is_mounted and self._in_view(anchor)
+        if not explicit:
+            anchor = self._scroll_anchor()
+        if follow_bottom is None:
+            # 用户点了某一行时以那一行为准，即使原来贴在底部也把视口留在它上面。
+            follow_bottom = (
+                False if explicit else (self._follow or self._at_bottom())
+            )
+        top = self.region.y
+        message_id, part_id, offset = self._describe_anchor(anchor, top)
+        return ScrollAnchor(message_id, part_id, offset, follow_bottom)
+
+    def _describe_anchor(
+        self, widget: Widget | None, top: int
+    ) -> tuple[str, str, int]:
+        if widget is None:
+            return "", "", 0
+        if not isinstance(widget, MessageView):
+            for part_id, part_widget in self._part_views.items():
+                if part_widget is widget and part_widget.is_mounted:
+                    return (
+                        self._part_owner.get(part_id, ""),
+                        part_id,
+                        widget.region.y - top,
+                    )
+            if isinstance(widget, (TopicHeader, ArtifactRow)):
+                index = widget.topic.start[0]
+                return self._message_id_for_index(index), "", widget.region.y - top
+            for key, row in self._step_rows.items():
+                if row is widget:
+                    return self._message_id_for_index(key[0]), "", widget.region.y - top
+        if isinstance(widget, MessageView):
+            message = widget.message
+            for part in message.parts:
+                part_widget = self._part_views.get(part.id)
+                if (
+                    part_widget is not None
+                    and part_widget.is_mounted
+                    and part_widget.region.bottom > top
+                ):
+                    return message.id, part.id, part_widget.region.y - top
+            return message.id, "", widget.region.y - top
+        return "", "", widget.region.y - top
+
+    def _message_id_for_index(self, index: int) -> str:
+        if 0 <= index < len(self._messages):
+            return self._messages[index].id
+        return ""
+
+    def _resolve_scroll_anchor(self, anchor: ScrollAnchor) -> Widget | None:
+        if anchor.part_id:
+            widget = self._part_views.get(anchor.part_id)
+            if widget is not None and widget.is_mounted:
+                return widget
+        if not anchor.message_id:
+            return None
+        index = next(
+            (
+                position
+                for position, message in enumerate(self._messages)
+                if message.id == anchor.message_id
+            ),
+            None,
+        )
+        if index is None:
+            return None
+        if not anchor.part_id:
+            for header in self._header_views.values():
+                if header.is_mounted and header.topic.start[0] == index:
+                    return header
+            for row in self._artifact_rows.values():
+                if row.is_mounted and row.topic.start[0] == index:
+                    return row
+            for key, row in self._step_rows.items():
+                if row.is_mounted and key[0] == index:
+                    return row
+        view = self._message_views.get(anchor.message_id)
+        if view is not None and view.is_mounted:
+            return view
+        for header in self._header_views.values():
+            if header.is_mounted and header.topic.start[0] == index:
+                return header
+        for row in self._artifact_rows.values():
+            if row.is_mounted and row.topic.start[0] == index:
+                return row
+        for key, row in self._step_rows.items():
+            if row.is_mounted and key[0] == index:
+                return row
+        return None
+
+    def _restore_scroll_anchor_state(
+        self,
+        anchor: ScrollAnchor,
+        token: int,
+        after: Callable[[], None] | None = None,
+        last_height: int = -1,
+        attempts: int = 0,
+        height_before: int | None = None,
+        manage_loading: bool = True,
+    ) -> None:
+        """等布局稳定后把锚点放回原来的屏幕行。"""
+        if token != self._restore_token:
+            return
+        height_after = self.virtual_size.height
+        waiting = height_after != last_height
+        if height_before is not None and height_after == height_before:
+            waiting = True
+        if waiting and attempts < 8:
+            self.call_after_refresh(
+                self._restore_scroll_anchor_state,
+                anchor,
+                token,
+                after,
+                height_after,
+                attempts + 1,
+                height_before,
+                manage_loading,
+            )
+            return
+        if anchor.follow_bottom:
+            self.scroll_end(animate=False)
+            self._set_follow(True)
+        else:
+            widget = self._resolve_scroll_anchor(anchor)
+            if widget is not None and widget.is_mounted:
+                shift = (widget.region.y - self.region.y) - anchor.offset
+                if shift:
+                    self.scroll_to(
+                        y=self.scroll_y + shift, animate=False, immediate=True
+                    )
+            self._set_follow(self._at_bottom())
+        if manage_loading:
+            self._loading = False
+        if after is not None:
+            after()
+
+    def _passive_anchor(self) -> tuple[ScrollAnchor, int] | None:
+        """阅读历史时给流式追加与局部更新留一个恢复点。"""
+        if (
+            not self.is_mounted
+            or self._loading
+            or self._follow
+            or self._at_bottom()
+        ):
+            return None
+        anchor = self.capture_scroll_anchor()
+        if not anchor.message_id:
+            return None
+        self._restore_token += 1
+        return anchor, self._restore_token
+
+    def _schedule_passive_restore(
+        self, pending: tuple[ScrollAnchor, int] | None
+    ) -> None:
+        if pending is None:
+            return
+        anchor, token = pending
+        self.call_after_refresh(
+            self._restore_scroll_anchor_state,
+            anchor,
+            token,
+            None,
+            -1,
+            0,
+            None,
+            False,
+        )
+
     def _change_height(
         self,
         mutate: Callable[[], None],
         anchor: Widget | None = None,
         compensate: bool = True,
     ) -> None:
-        """改完可见性之后把视口留在原处。
-
-        补偿量按锚点那一块的屏幕行算：改完把它放回原来的行，用户正在看的那一段
-        就不动。按总高度差补偿只在「变化的行全部在视口上方」时成立，那是向上补挂
-        更早消息的情形；折叠与展开由点击触发，变化的行在锚点下面，照那个式子算
-        会让整屏平移同样的行数。
-
-        锚点缺一个时就退回高度差：自动折叠没有可点的位置，视口顶端那一块也可能
-        正是这次要收走的那段。`compensate=False` 给的是「位置由调用方自己安排」的
-        情形，例如跳到某个主题头，那里紧接着会显式滚一次。
-        """
+        """改完高度之后把视口留在原处，用消息与部件编号记录阅读位置。"""
         self._loading = True
-        scroll_before = self.scroll_y
-        height_before = self.virtual_size.height
-        if anchor is None or not anchor.is_mounted or not self._in_view(anchor):
-            anchor = self._scroll_anchor()
-        row_before = anchor.region.y if anchor is not None else None
+        state = self.capture_scroll_anchor(anchor, follow_bottom=False)
         self._restore_token += 1
         token = self._restore_token
-        mutate()
+        self._height_change_depth += 1
+        try:
+            mutate()
+        finally:
+            self._height_change_depth -= 1
         if not compensate:
             self._loading = False
             return
-        if row_before is not None:
-            self.call_after_refresh(self._restore_anchor, anchor, row_before, token)
-            return
-        if self._follow:
-            self._loading = False
-            self.call_after_refresh(self.scroll_end, animate=False)
-            return
-        self.call_after_refresh(self._restore_after_layout, scroll_before, height_before)
+        self.call_after_refresh(self._restore_scroll_anchor_state, state, token)
 
     def _in_view(self, widget: Widget) -> bool:
         """这一块是不是还露在视口里。
@@ -1572,51 +2024,221 @@ class MessagesPane(ScrollableContainer):
         """
         top = self.region.y
         for child in self.children:
-            if child.region.height <= 0:
+            if "-session-cached" in child.classes or child.region.height <= 0:
                 continue
             if child.region.bottom > top:
                 return child
         return None
 
-    def _restore_anchor(
-        self,
-        anchor: Widget,
-        row_before: int,
-        token: int,
-        last_height: int = -1,
-        attempts: int = 0,
-    ) -> None:
-        """布局停稳之后把锚点挪回原来的屏幕行。
-
-        差多少滚多少：锚点被推到下面说明它上方长高了，往下滚同样的行数；锚点没动
-        （变化全在它下面）就不滚。锚点在这一轮里被摘掉时不做补偿，交给上下界夹回。
-        号变了说明又点了一下，这一轮的基线已经不作数，直接退出。
-        """
-        if token != self._restore_token:
-            return
-        height_after = self.virtual_size.height
-        if height_after != last_height and attempts < 8:
-            self.call_after_refresh(
-                self._restore_anchor, anchor, row_before, token, height_after, attempts + 1
-            )
-            return
-        shift = anchor.region.y - row_before if anchor.is_mounted else 0
-        self.scroll_to(y=self.scroll_y + shift, animate=False, immediate=True)
-        self._loading = False
-        # 补偿之后不再贴底就关掉跟随：下一次流式输出不该把视口拽回底部。
-        self._set_follow(self._at_bottom())
-        self._after_layout_change()
-
-    def _restore_after_layout(
-        self, scroll_before: float, height_before: int, last_height: int = -1, attempts: int = 0
-    ) -> None:
-        self._restore_scroll(
-            scroll_before, height_before, self._after_layout_change, last_height, attempts
-        )
-
     def _after_layout_change(self) -> None:
         self._fill_viewport()
         self._maintain_window_down()
+
+    @staticmethod
+    def _message_classes(message: Message) -> str:
+        notice = bool(message.parts) and all(
+            part.type is PartType.AGENT for part in message.parts
+        )
+        classes = f"message-view message-{message.role}"
+        if notice:
+            classes += " message-notice"
+        return classes
+
+    @staticmethod
+    def _part_widget_matches(part: Part, widget: Widget) -> bool:
+        if part.type is PartType.TEXT:
+            return isinstance(widget, TextPartView)
+        if part.type is PartType.REASONING:
+            return isinstance(widget, ReasoningPartView)
+        if part.type is PartType.TOOL:
+            return isinstance(widget, ToolCard)
+        if part.type is PartType.PATCH:
+            return isinstance(widget, PatchPartView)
+        if part.type is PartType.ROUTE:
+            return isinstance(widget, RoutePartView)
+        if part.type is PartType.SAR:
+            if _sar_detail(part):
+                return isinstance(widget, SarPriorView)
+            return isinstance(widget, SarPartView)
+        return type(widget) is SimplePartView
+
+    @staticmethod
+    def _stop_widget_timers(widget: Widget) -> None:
+        if isinstance(widget, (CoalescedText, ToolCard)):
+            widget.stop_timers()
+
+    def _unregister_part(self, part_id: str) -> Widget | None:
+        """摘掉部件组件并同步清理索引与定时器。"""
+        widget = self._part_views.pop(part_id, None)
+        self._part_owner.pop(part_id, None)
+        if isinstance(widget, ToolCard):
+            if widget in self._tool_cards:
+                self._tool_cards.remove(widget)
+        if isinstance(widget, ReasoningPartView):
+            if widget in self._reasoning_views:
+                self._reasoning_views.remove(widget)
+        if widget is not None:
+            self._stop_widget_timers(widget)
+        return widget
+
+    def _remove_message_view(self, message_id: str) -> None:
+        """移除一条消息的组件树，并清掉它名下的全部部件登记。"""
+        view = self._message_views.pop(message_id, None)
+        self._message_part_ids.pop(message_id, None)
+        self._pending_parts = [
+            (owner, part)
+            for owner, part in self._pending_parts
+            if owner != message_id
+        ]
+        if view is None:
+            return
+        owned = [
+            part_id
+            for part_id, owner in list(self._part_owner.items())
+            if owner == message_id
+        ]
+        for part_id in owned:
+            self._unregister_part(part_id)
+        view.remove()
+
+    def _sync_part_snapshot(self, message: Message) -> None:
+        self._message_part_ids[message.id] = [
+            part.id for part in message.parts if part.id in self._part_views
+        ]
+
+    def _part_anchor(self, view: MessageView, index: int) -> Widget | None:
+        """找到新部件应插在哪个兄弟节点前面。"""
+        box = view.parts_box
+        if box is None:
+            return None
+        children = list(box.children)
+        for previous in reversed(view.message.parts[:index]):
+            widget = self._part_views.get(previous.id)
+            if widget is None:
+                continue
+            try:
+                position = children.index(widget)
+            except ValueError:
+                continue
+            if position + 1 < len(children):
+                return children[position + 1]
+            return None
+        return children[0] if children else None
+
+    def _mount_new_part(
+        self, view: MessageView, message: Message, part: Part, index: int
+    ) -> Widget | None:
+        box = view.parts_box
+        if box is None or not box.is_attached:
+            return None
+        anchor = self._part_anchor(view, index)
+        if index:
+            for row in self._rows_before(view.index, index):
+                if row.is_mounted:
+                    continue
+                if anchor is not None:
+                    box.mount(row, before=anchor)
+                else:
+                    box.mount(row)
+        widget = self._build_and_register(part, view.index, index, message.id)
+        if anchor is not None and anchor.parent is box:
+            box.mount(widget, before=anchor)
+        else:
+            box.mount(widget)
+        return widget
+
+    def _replace_part_widget(
+        self,
+        view: MessageView,
+        message: Message,
+        part: Part,
+        index: int,
+        old_id: str,
+    ) -> bool:
+        box = view.parts_box
+        old_widget = self._part_views.get(old_id)
+        if box is None or not box.is_attached or old_widget is None:
+            return False
+        anchor: Widget | None = None
+        if old_widget.parent is box:
+            children = list(box.children)
+            position = children.index(old_widget)
+            if position + 1 < len(children):
+                anchor = children[position + 1]
+        self._unregister_part(old_id)
+        if old_widget.parent is not None:
+            old_widget.remove()
+        widget = self._build_and_register(part, view.index, index, message.id)
+        if anchor is not None and anchor.parent is box:
+            box.mount(widget, before=anchor)
+        else:
+            box.mount(widget)
+        return True
+
+    def _sync_part(
+        self, view: MessageView, message: Message, part: Part, index: int
+    ) -> bool:
+        widget = self._part_views.get(part.id)
+        if widget is None:
+            return self._mount_new_part(view, message, part, index) is not None
+        if not self._part_widget_matches(part, widget):
+            return self._replace_part_widget(
+                view, message, part, index, part.id
+            )
+        widget.sync(part)
+        return True
+
+    def _sync_message_view(self, view: MessageView, message: Message) -> bool:
+        """按消息与 Part 编号同步一条已建好的消息视图。"""
+        if view.message is not message:
+            view.message = message
+            view.set_classes(self._message_classes(message))
+        old_ids = list(self._message_part_ids.get(message.id, []))
+        new_ids = [part.id for part in message.parts]
+        if old_ids == new_ids:
+            for index, part in enumerate(message.parts):
+                if not self._sync_part(view, message, part, index):
+                    return False
+            self._sync_part_snapshot(message)
+            return True
+        if len(new_ids) > len(old_ids) and new_ids[: len(old_ids)] == old_ids:
+            for index in range(len(old_ids)):
+                if not self._sync_part(view, message, message.parts[index], index):
+                    return False
+            for index in range(len(old_ids), len(new_ids)):
+                if self._mount_new_part(view, message, message.parts[index], index) is None:
+                    return False
+            self._sync_part_snapshot(message)
+            return True
+        if len(new_ids) < len(old_ids) and old_ids[: len(new_ids)] == new_ids:
+            removed = set(old_ids[len(new_ids) :])
+            for part_id in removed:
+                widget = self._unregister_part(part_id)
+                if widget is not None and widget.parent is not None:
+                    widget.remove()
+            self._pending_parts = [
+                (owner, part)
+                for owner, part in self._pending_parts
+                if part.id not in removed
+            ]
+            for index, part in enumerate(message.parts):
+                if not self._sync_part(view, message, part, index):
+                    return False
+            self._sync_part_snapshot(message)
+            return True
+        if len(new_ids) == len(old_ids):
+            for index, part in enumerate(message.parts):
+                old_id = old_ids[index]
+                if old_id != part.id:
+                    if not self._replace_part_widget(
+                        view, message, part, index, old_id
+                    ):
+                        return False
+                elif not self._sync_part(view, message, part, index):
+                    return False
+            self._sync_part_snapshot(message)
+            return True
+        return False
 
     def add_message(self, message: Message) -> MessageView:
         """添加一条消息到列表末尾。
@@ -1624,6 +2246,7 @@ class MessagesPane(ScrollableContainer):
         流式生成时新消息总是接在会话末尾，调用方已把它放进 `session.messages`（也就是
         `self._messages`）。这里建出视图挂到末尾，并把窗口下沿推进到包含这条新消息。
         """
+        pending = self._passive_anchor()
         index = len(self._messages) - 1
         # 新的一条用户消息会开一个新主题：先把视图模型算出来，标题行才挂得上。
         self.refresh_topics()
@@ -1633,19 +2256,24 @@ class MessagesPane(ScrollableContainer):
             # 提问在前，这一轮的主题头挂在它下面。
             self.mount(view)
             for row in self._rows_before(index, 0):
-                self.mount(row)
+                if not row.is_mounted:
+                    self.mount(row)
         else:
             for row in self._rows_before(index, 0):
-                self.mount(row)
+                if not row.is_mounted:
+                    self.mount(row)
             self.mount(view)
         # 窗口下沿贴着会话末尾：流式追加时用户正在底部，新消息进来窗口就跟着延长。
         self._mounted_end = len(self._messages)
+        if not self._message_ids or self._message_ids[-1] != message.id:
+            self._message_ids.append(message.id)
         for part in message.parts:
             self.add_part(message.id, part)
         self.call_after_refresh(self._flush_pending)
         self._auto_scroll()
         # 新消息把挂载条数顶过上限时，裁掉远离视口的顶端，保持滚动成本有界。
         self._maintain_window_down()
+        self._schedule_passive_restore(pending)
         return view
 
     def add_part(self, message_id: str, part: Part) -> Widget | None:
@@ -1660,13 +2288,15 @@ class MessagesPane(ScrollableContainer):
         if box is None or not box.is_attached:
             self._pending_parts.append((message_id, part))
             return None
+        pending = self._passive_anchor()
         index = _part_index(view.message, part)
-        if index:
-            for row in self._rows_before(view.index, index):
-                box.mount(row)
-        widget = self._build_and_register(part, view.index, index)
-        box.mount(widget)
+        widget = self._mount_new_part(view, view.message, part, index)
+        if widget is None:
+            self._pending_parts.append((message_id, part))
+            return None
+        self._sync_part_snapshot(view.message)
         self._auto_scroll()
+        self._schedule_passive_restore(pending)
         return widget
 
     def update_part(self, part: Part) -> None:
@@ -1674,8 +2304,12 @@ class MessagesPane(ScrollableContainer):
         widget = self._part_views.get(part.id)
         if widget is None:
             return
+        pending = None
+        if self.is_mounted and widget.is_mounted and widget.region.y < self.region.y:
+            pending = self._passive_anchor()
         widget.sync(part)
         self._auto_scroll()
+        self._schedule_passive_restore(pending)
 
     def flush_text(self) -> None:
         """把还压在合并窗口里的流式文本立刻写出来。
@@ -1697,21 +2331,57 @@ class MessagesPane(ScrollableContainer):
     ) -> None:
         """按会话内容重建列表（切换会话时使用）。
 
-        只建出最后一段，更早的那些留到用户滚到顶端时再补一批。一段几百条消息的会话
-        全建出来要几千个组件，建完还要等布局算完，打开会话的那几秒就停在这里。
+        最近离开的会话保留整棵组件树与展开状态，切回来时直接复用并同步期间
+        发生的更新；命中不了才建最后一段，更早的留到滚到顶端时再补。
         """
+        target_id = session.id if session is not None else None
+        if (
+            self._session is not None
+            and target_id is not None
+            and self._session.id != target_id
+        ):
+            self._cache_current_session(protected_id=target_id)
+            cache = self._session_cache.get(target_id)
+            if cache is not None:
+                if self._cache_compatible(cache, messages):
+                    self._restore_session_cache(target_id, messages, session, running)
+                    return
+                self._session_cache.pop(target_id, None)
+                self._dispose_cache(cache)
+            self._build_session_fresh(messages, session, running)
+            return
+        if self._session is None and target_id is not None:
+            cache = self._session_cache.get(target_id)
+            if cache is not None:
+                if self._cache_compatible(cache, messages):
+                    self._restore_session_cache(target_id, messages, session, running)
+                    return
+                self._session_cache.pop(target_id, None)
+                self._dispose_cache(cache)
+        self._build_session_fresh(messages, session, running)
+
+    def _build_session_fresh(
+        self,
+        messages: list[Message],
+        session: Session | None,
+        running: bool,
+    ) -> None:
+        """不命中缓存时重建当前会话的挂载窗口。"""
         self.clear_messages()
         self._session = session
         self._running = running
         self._messages = messages
+        self._message_ids = [message.id for message in messages]
         self.refresh_topics(reset=True)
         total = len(messages)
         start = total
         units = 0
         count = 0
-        while start > 0 and count < HISTORY_PAGE:
+        page = self._history_page_size()
+        units_limit = self._mounted_units_limit()
+        while start > 0 and count < page:
             weight = self._message_units(messages[start - 1])
-            if count and units + weight > MAX_MOUNTED_UNITS:
+            if count and units + weight > units_limit:
                 break
             units += weight
             count += 1
@@ -1726,18 +2396,399 @@ class MessagesPane(ScrollableContainer):
         self.scroll_end(animate=False)
         self.call_after_refresh(self._fill_viewport)
 
+    def _cache_current_session(self, protected_id: str | None = None) -> None:
+        """把当前会话的组件树隐藏保留，并记下界面状态。
+
+        `protected_id` 是马上要切回去的目标会话，淘汰时不能把它挤掉。
+        """
+        session = self._session
+        if session is None:
+            return
+        if self._live_timer is not None:
+            self._live_timer.stop()
+            self._live_timer = None
+        for widget in self._part_views.values():
+            self._stop_widget_timers(widget)
+        top_widgets = [
+            child
+            for child in self.children
+            if child is not self._new_hint
+            and child is not self._history_hint
+            and "-session-cached" not in child.classes
+        ]
+        self._set_cached_visibility(top_widgets, True)
+        cache = _SessionCache(
+            session_id=session.id,
+            top_widgets=top_widgets,
+            # 折叠再展开时补挂的早期消息会插到字典末尾；缓存按消息顺序重排，
+            # 切回来时遍历顺序仍与消息列表一致。
+            message_views=dict(
+                sorted(
+                    self._message_views.items(),
+                    key=lambda item: item[1].index,
+                )
+            ),
+            part_views=dict(self._part_views),
+            part_owner=dict(self._part_owner),
+            message_part_ids={
+                key: list(value) for key, value in self._message_part_ids.items()
+            },
+            message_ids=list(self._message_ids),
+            tool_cards=list(self._tool_cards),
+            reasoning_views=list(self._reasoning_views),
+            header_views=dict(self._header_views),
+            artifact_rows=dict(self._artifact_rows),
+            step_rows=dict(self._step_rows),
+            topics=list(self._topics),
+            topic_by_key=dict(self._topic_by_key),
+            step_spans=list(self._step_spans),
+            step_index=dict(self._step_index),
+            sealed_views=list(self._sealed_views),
+            sealed_step_spans=list(self._sealed_step_spans),
+            sealed_event_count=self._sealed_event_count,
+            sealed_last_signature=self._sealed_last_signature,
+            open_state=dict(self._open),
+            manual_open=set(self._manual_open),
+            step_open=dict(self._step_open),
+            tools_open=dict(self._tools_open),
+            mounted_start=self._mounted_start,
+            mounted_end=self._mounted_end,
+            follow=self._follow,
+            scroll_y=self.scroll_y,
+        )
+        existing = self._session_cache.pop(session.id, None)
+        if existing is not None:
+            self._dispose_cache(existing)
+        self._session_cache[session.id] = cache
+        self._session_cache.move_to_end(session.id)
+        while len(self._session_cache) > MAX_CACHED_SESSIONS:
+            victim = next(
+                (
+                    key
+                    for key in self._session_cache
+                    if key != protected_id
+                ),
+                None,
+            )
+            if victim is None:
+                break
+            self._dispose_cache(self._session_cache.pop(victim))
+        self._reset_current_state()
+
+    def _set_cached_visibility(self, widgets: list[Widget], cached: bool) -> None:
+        """成批切换保留会话的显隐；一次样式更新比逐个走样式表匹配快得多。"""
+        if not widgets:
+            return
+        for widget in widgets:
+            if cached:
+                widget.add_class("-session-cached", update=False)
+            else:
+                widget.remove_class("-session-cached", update=False)
+        if self.is_mounted:
+            self.app.stylesheet.update_nodes(widgets, animate=False)
+
+    def _dispose_cache(self, cache: _SessionCache) -> None:
+        """淘汰或删除会话时丢掉它保留的组件树。"""
+        for widget in cache.top_widgets:
+            self._stop_widget_timers(widget)
+            if widget.parent is not None:
+                widget.remove()
+        cache.top_widgets.clear()
+        cache.message_views.clear()
+        cache.part_views.clear()
+        cache.part_owner.clear()
+        cache.message_part_ids.clear()
+        cache.tool_cards.clear()
+        cache.reasoning_views.clear()
+        cache.header_views.clear()
+        cache.artifact_rows.clear()
+        cache.step_rows.clear()
+
+    def _reset_current_state(self) -> None:
+        """当前会话已转入缓存：只清索引与状态，不摘掉保留的组件。"""
+        self._session = None
+        self._running = False
+        self._message_views = {}
+        self._part_views = {}
+        self._part_owner = {}
+        self._message_part_ids = {}
+        self._message_ids = []
+        self._tool_cards = []
+        self._reasoning_views = []
+        self._pending_parts = []
+        self._messages = []
+        self._mounted_start = 0
+        self._mounted_end = 0
+        self._loading = False
+        self._restore_token += 1
+        self._header_views = {}
+        self._artifact_rows = {}
+        self._step_rows = {}
+        self._topics = []
+        self._topic_by_key = {}
+        self._step_spans = []
+        self._step_index = {}
+        self._reset_topic_cache()
+        self._open = {}
+        self._manual_open = set()
+        self._step_open = {}
+        self._tools_open = {}
+        self._hide_new_hint()
+        self._update_history_hint()
+
+    @staticmethod
+    def _cache_compatible(cache: _SessionCache, messages: list[Message]) -> bool:
+        """缓存里的消息位置是否仍与当前消息列表一致。"""
+        old_ids = cache.message_ids
+        new_ids = [message.id for message in messages]
+        new_positions = {message_id: index for index, message_id in enumerate(new_ids)}
+        for old_index, message_id in enumerate(old_ids):
+            if message_id in new_positions and new_positions[message_id] != old_index:
+                return False
+        for message_id, view in cache.message_views.items():
+            position = new_positions.get(message_id)
+            if position is not None and position != view.index:
+                return False
+        keep = 0
+        while (
+            keep < len(old_ids)
+            and keep < len(new_ids)
+            and old_ids[keep] == new_ids[keep]
+        ):
+            keep += 1
+        old_tail = old_ids[keep:]
+        new_tail = new_ids[keep:]
+        if any(message_id in new_positions for message_id in old_tail):
+            return False
+        if any(message_id in old_ids for message_id in new_tail):
+            return False
+        return True
+
+    def _restore_session_cache(
+        self,
+        session_id: str,
+        messages: list[Message],
+        session: Session,
+        running: bool,
+    ) -> None:
+        """恢复缓存的会话组件树，并同步离开期间产生的消息变化。"""
+        cache = self._session_cache.pop(session_id, None)
+        if cache is None:
+            self._build_session_fresh(messages, session, running)
+            return
+        self._set_cached_visibility(cache.top_widgets, False)
+        self._message_views = cache.message_views
+        self._part_views = cache.part_views
+        self._part_owner = cache.part_owner
+        self._message_part_ids = cache.message_part_ids
+        self._message_ids = cache.message_ids
+        self._tool_cards = cache.tool_cards
+        self._reasoning_views = cache.reasoning_views
+        self._pending_parts = []
+        self._header_views = cache.header_views
+        self._artifact_rows = cache.artifact_rows
+        self._step_rows = cache.step_rows
+        self._topics = cache.topics
+        self._topic_by_key = cache.topic_by_key
+        self._step_spans = cache.step_spans
+        self._step_index = cache.step_index
+        self._sealed_views = cache.sealed_views
+        self._sealed_step_spans = cache.sealed_step_spans
+        self._sealed_event_count = cache.sealed_event_count
+        self._sealed_last_signature = cache.sealed_last_signature
+        self._open = cache.open_state
+        self._manual_open = cache.manual_open
+        self._step_open = cache.step_open
+        self._tools_open = cache.tools_open
+        self._session = session
+        self._running = running
+        self._messages = messages
+        self._loading = True
+        self._restore_token += 1
+
+        old_ids = list(cache.message_ids)
+        new_ids = [message.id for message in messages]
+        keep = 0
+        while (
+            keep < len(old_ids)
+            and keep < len(new_ids)
+            and old_ids[keep] == new_ids[keep]
+        ):
+            keep += 1
+        for message_id in old_ids[keep:]:
+            self._remove_message_view(message_id)
+        old_total = len(old_ids)
+        new_total = len(new_ids)
+        was_at_tail = cache.mounted_end >= old_total
+        self._message_ids = new_ids
+        self._mounted_start = min(cache.mounted_start, new_total)
+        self._mounted_end = (
+            new_total if was_at_tail else min(cache.mounted_end, new_total)
+        )
+        for index in range(keep):
+            message = messages[index]
+            view = self._message_views.get(message.id)
+            if view is None:
+                continue
+            if view.index != index or not self._sync_message_view(view, message):
+                self._build_session_fresh(messages, session, running)
+                return
+        self.refresh_topics()
+        if new_total > keep:
+            start = max(keep, self._mounted_start)
+            if start < self._mounted_end:
+                widgets = self._build_views(start, self._mounted_end)
+                if widgets:
+                    self.mount_all(widgets)
+        self._prune_stale_rows()
+        self._update_history_hint()
+        if cache.follow:
+            self._set_follow(True)
+        else:
+            self._set_follow(False)
+        self.call_after_refresh(
+            self._finish_cached_restore, cache.follow, cache.scroll_y
+        )
+
+    def _finish_cached_restore(self, follow: bool, scroll_y: float) -> None:
+        """缓存组件重新显示并完成布局后，把视口放回离开时的位置。"""
+        if not self.is_mounted:
+            self._loading = False
+            return
+        if follow:
+            self.scroll_end(animate=False)
+            self._set_follow(True)
+        else:
+            self.scroll_to(y=scroll_y, animate=False, immediate=True)
+            self._set_follow(False)
+        self._loading = False
+        self._fill_viewport()
+
+    def discard_session(self, session_id: str) -> None:
+        """会话被删除时丢掉它的缓存；当前正显示它时一并清空。"""
+        cache = self._session_cache.pop(session_id, None)
+        if cache is not None:
+            self._dispose_cache(cache)
+        if self._session is not None and self._session.id == session_id:
+            self.clear_messages()
+            self._session = None
+
+    def refresh_delta(
+        self,
+        messages: list[Message],
+        session: Session | None = None,
+        running: bool = False,
+    ) -> None:
+        """按消息编号与 Part 编号同步当前会话，无法局部处理时回退完整重建。
+
+        现有消息的位置不变时，尾部消息的增删替换、已有消息内的 Part 增删替换都只
+        动对应组件；消息位置变化会牵动主题与步的位置键，交回完整重建。
+        """
+        if self._session is not session:
+            self.rebuild(messages, session, running=running)
+            return
+        old_ids = list(self._message_ids)
+        new_ids = [message.id for message in messages]
+        new_positions = {message_id: index for index, message_id in enumerate(new_ids)}
+        for old_index, message_id in enumerate(old_ids):
+            if message_id in new_positions and new_positions[message_id] != old_index:
+                self.rebuild(messages, session, running=running)
+                return
+        for message_id, view in list(self._message_views.items()):
+            if message_id in new_positions and new_positions[message_id] != view.index:
+                self.rebuild(messages, session, running=running)
+                return
+        keep = 0
+        while (
+            keep < len(old_ids)
+            and keep < len(new_ids)
+            and old_ids[keep] == new_ids[keep]
+        ):
+            keep += 1
+        old_tail = old_ids[keep:]
+        new_tail = new_ids[keep:]
+        if any(message_id in new_positions for message_id in old_tail) or any(
+            message_id in old_ids for message_id in new_tail
+        ):
+            self.rebuild(messages, session, running=running)
+            return
+        old_total = len(old_ids)
+        new_total = len(new_ids)
+        was_at_tail = self._mounted_end >= old_total
+        pending = self._passive_anchor()
+        batch = self.app.batch_update() if self.is_mounted else nullcontext()
+        with batch:
+            for message_id in old_tail:
+                self._remove_message_view(message_id)
+            self._messages = messages
+            self._running = running
+            self._message_ids = new_ids
+            self._mounted_start = min(self._mounted_start, new_total)
+            self._mounted_end = (
+                new_total if was_at_tail else min(self._mounted_end, new_total)
+            )
+            self.refresh_topics()
+            for index, message in enumerate(messages):
+                if index >= keep:
+                    break
+                view = self._message_views.get(message.id)
+                if view is None:
+                    continue
+                if not self._sync_message_view(view, message):
+                    self.rebuild(messages, session, running=running)
+                    return
+            self.refresh_topics()
+            if new_total > keep:
+                start = max(keep, self._mounted_start)
+                if start < self._mounted_end:
+                    widgets = self._build_views(start, self._mounted_end)
+                    if widgets:
+                        self.mount_all(widgets)
+            self._prune_stale_rows()
+            self._update_history_hint()
+        self._schedule_passive_restore(pending)
+        if new_total != old_total:
+            self._auto_scroll()
+        elif self._follow:
+            self.call_after_refresh(self.scroll_end, animate=False)
+
+    def _prune_stale_rows(self) -> None:
+        """摘掉已经不属于当前主题或步骤的标题行与行组件。"""
+        topic_keys = set(self._topic_by_key)
+        for key, header in list(self._header_views.items()):
+            if key not in topic_keys:
+                if header.parent is not None:
+                    header.remove()
+                self._header_views.pop(key, None)
+        for key, row in list(self._artifact_rows.items()):
+            if key not in topic_keys:
+                if row.parent is not None:
+                    row.remove()
+                self._artifact_rows.pop(key, None)
+        step_keys = {(start[0], start[1]) for start, _end, _step in self._step_spans}
+        for key, row in list(self._step_rows.items()):
+            if key not in step_keys:
+                if row.parent is not None:
+                    row.remove()
+                self._step_rows.pop(key, None)
+
     def clear_messages(self) -> None:
         """清空列表内的全部消息。"""
-        for view in list(self._message_views.values()):
-            view.remove()
+        for message_id in list(self._message_views):
+            self._remove_message_view(message_id)
+        for part_id in list(self._part_views):
+            self._unregister_part(part_id)
         for header in list(self._header_views.values()):
-            if header.parent is self:
+            if header.parent is not None:
                 header.remove()
         for row in list(self._artifact_rows.values()):
-            if row.parent is self:
+            if row.parent is not None:
                 row.remove()
         self._message_views.clear()
         self._part_views.clear()
+        self._part_owner.clear()
+        self._message_part_ids.clear()
+        self._message_ids.clear()
         self._tool_cards.clear()
         self._reasoning_views.clear()
         self._pending_parts.clear()
@@ -1748,6 +2799,7 @@ class MessagesPane(ScrollableContainer):
         self._topic_by_key = {}
         self._step_spans = []
         self._step_index.clear()
+        self._reset_topic_cache()
         if self._live_timer is not None:
             self._live_timer.stop()
             self._live_timer = None
@@ -1803,6 +2855,20 @@ class MessagesPane(ScrollableContainer):
         if self._loading:
             return
         self.call_after_refresh(self._confirm_follow_at_bottom)
+        self.call_after_refresh(self._rebalance_window)
+
+    def _rebalance_window(self) -> None:
+        """视口尺寸变化后按新的预算裁掉远端消息。"""
+        if self._loading or not self._over_budget():
+            return
+        if self._mounted_start == 0:
+            self._trim_down()
+        elif self._mounted_end >= len(self._messages):
+            self._trim_up()
+        elif self._at_bottom():
+            self._trim_up()
+        else:
+            self._trim_down()
 
     def _confirm_follow_at_bottom(self) -> None:
         """布局稳定之后再看一眼：还在底部就恢复跟随。"""
@@ -1871,20 +2937,9 @@ class MessagesPane(ScrollableContainer):
         跟着摘掉的话这个主题就从画面上消失了，再没有地方点开它。
         """
         for message in self._messages[start:end]:
-            view = self._message_views.pop(message.id, None)
-            if view is None:
-                continue
             # Part 视图与它自己注册进的三张表都要跟着清掉，否则下一次重建时
             # `add_part` 会以为这个 Part 已经挂上，直接 update 一个不存在的组件。
-            for part in message.parts:
-                widget = self._part_views.pop(part.id, None)
-                if isinstance(widget, ToolCard):
-                    if widget in self._tool_cards:
-                        self._tool_cards.remove(widget)
-                if isinstance(widget, ReasoningPartView):
-                    if widget in self._reasoning_views:
-                        self._reasoning_views.remove(widget)
-            view.remove()
+            self._remove_message_view(message.id)
         # 标题行与步行跟着起点所在的这批消息一起清掉。标题行如果挂在消息区上（主题
         # 从消息开头起），它不在这棵子树里，要单独摘。
         if drop_headers:
@@ -1931,11 +2986,46 @@ class MessagesPane(ScrollableContainer):
             for message in self._messages[self._mounted_start:self._mounted_end]
         )
 
+    def _viewport_scale(self) -> float:
+        height = self.app.size.height if self.is_mounted else 0
+        if height <= 0:
+            height = self.region.height
+        if height <= 0:
+            height = BASE_VIEWPORT_HEIGHT
+        return max(0.25, height / BASE_VIEWPORT_HEIGHT)
+
+    def _virtualized(self) -> bool:
+        return len(self._messages) > VIRTUALIZE_AFTER_MESSAGES
+
+    def _history_page_size(self) -> int:
+        scale = self._viewport_scale()
+        if self._virtualized():
+            return max(4, round(VIRTUAL_PAGE * scale))
+        return max(
+            MIN_HISTORY_PAGE,
+            min(MAX_HISTORY_PAGE, round(HISTORY_PAGE * scale)),
+        )
+
+    def _mounted_count_limit(self) -> int:
+        if self._virtualized():
+            return max(4, self._history_page_size() * 2)
+        scale = self._viewport_scale()
+        return max(MIN_MOUNTED, min(MAX_MOUNTED, round(MAX_MOUNTED * scale)))
+
+    def _mounted_units_limit(self) -> int:
+        if self._virtualized():
+            return max(360, self._history_page_size() * 60)
+        scale = self._viewport_scale()
+        return max(
+            MIN_MOUNTED_UNITS,
+            min(MAX_MOUNTED_UNITS, round(MAX_MOUNTED_UNITS * scale)),
+        )
+
     def _over_budget(self) -> bool:
         count = self._mounted_end - self._mounted_start
         # One exceptionally large message must remain readable; it cannot be trimmed away.
-        return count > MAX_MOUNTED or (
-            count > 1 and self._mounted_units() > MAX_MOUNTED_UNITS
+        return count > self._mounted_count_limit() or (
+            count > 1 and self._mounted_units() > self._mounted_units_limit()
         )
 
     def _maintain_window_up(self) -> None:
@@ -1972,7 +3062,7 @@ class MessagesPane(ScrollableContainer):
         它不依赖某个子组件当时算到哪一步，只要这次布局把新内容算进去了，差值就是真正
         推进来的行数。
         """
-        start = max(0, self._mounted_start - HISTORY_PAGE)
+        start = max(0, self._mounted_start - self._history_page_size())
         if start == self._mounted_start:
             return
         self._loading = True
@@ -2046,7 +3136,7 @@ class MessagesPane(ScrollableContainer):
         补挂之后 `max_scroll_y` 会变大。如果补挂前视口就停在底部（用户在跟随、或刚滚到底），
         那补完还要继续贴住新的底部，否则窗口下沿就到不了会话末尾。
         """
-        end = min(len(self._messages), self._mounted_end + HISTORY_PAGE)
+        end = min(len(self._messages), self._mounted_end + self._history_page_size())
         if end == self._mounted_end:
             return
         self._loading = True
@@ -2080,9 +3170,9 @@ class MessagesPane(ScrollableContainer):
         while end < self._mounted_end - 1:
             remaining_count = self._mounted_end - end
             if (
-                removed >= HISTORY_PAGE
-                and remaining_count <= MAX_MOUNTED
-                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+                removed >= self._history_page_size()
+                and remaining_count <= self._mounted_count_limit()
+                and remaining_units <= int(self._mounted_units_limit() * 0.75)
             ):
                 break
             remaining_units -= self._message_units(self._messages[end])
@@ -2126,9 +3216,9 @@ class MessagesPane(ScrollableContainer):
         while start > self._mounted_start + 1:
             remaining_count = start - self._mounted_start
             if (
-                removed >= HISTORY_PAGE
-                and remaining_count <= MAX_MOUNTED
-                and remaining_units <= int(MAX_MOUNTED_UNITS * 0.75)
+                removed >= self._history_page_size()
+                and remaining_count <= self._mounted_count_limit()
+                and remaining_units <= int(self._mounted_units_limit() * 0.75)
             ):
                 break
             start -= 1
@@ -2173,9 +3263,10 @@ class MessagesPane(ScrollableContainer):
             self._history_hint = hint
             self.mount(hint, before=0)
             return
-        hint.display = visible
+        if hint.display != visible:
+            hint.display = visible
         if visible:
-            hint.update(self._history_hint_text())
+            update_static(hint, self._history_hint_text(), layout=False)
 
     def scroll_to_bottom(self) -> None:
         """滚动到底部并恢复跟随。"""
@@ -2212,7 +3303,11 @@ class MessagesPane(ScrollableContainer):
         return SimplePartView(part)
 
     def _build_and_register(
-        self, part: Part, message_index: int = -1, part_index: int = 0
+        self,
+        part: Part,
+        message_index: int = -1,
+        part_index: int = 0,
+        message_id: str = "",
     ) -> Widget:
         """创建 Part 组件，登记到索引，并按当前显示开关设好可见性。
 
@@ -2225,6 +3320,8 @@ class MessagesPane(ScrollableContainer):
         """
         widget = self._build_part(part)
         self._part_views[part.id] = widget
+        if message_id:
+            self._part_owner[part.id] = message_id
         if isinstance(widget, ToolCard):
             self._tool_cards.append(widget)
         if isinstance(widget, ReasoningPartView):

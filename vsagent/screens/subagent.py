@@ -139,9 +139,8 @@ class SubagentChatScreen(ChatScreen):
             f"{icon} {status}{note} · {origin}{span}"
         )
 
-    def refresh_status(self) -> None:
-        """刷新状态栏并把返回栏、开始条上的状态一起更新。"""
-        super().refresh_status()
+    def _refresh_subagent_chrome(self) -> None:
+        """刷新子 agent 的返回栏与开始条。"""
         banner = self.query(SubagentBanner)
         if banner:
             banner.first().update(self._banner_text())
@@ -151,6 +150,16 @@ class SubagentChatScreen(ChatScreen):
             bar.first().styles.display = "block" if pending else "none"
             if pending:
                 bar.first().update("▶ 任务已就绪 · 点这里或按 ctrl+r 开始")
+
+    def refresh_session_header(self) -> None:
+        """刷新子 agent 标题相关区域：状态栏左端、返回栏与开始条。"""
+        super().refresh_session_header()
+        self._refresh_subagent_chrome()
+
+    def refresh_status(self) -> None:
+        """刷新状态栏并把返回栏、开始条上的状态一起更新。"""
+        super().refresh_status()
+        self._refresh_subagent_chrome()
 
     def action_start(self) -> None:
         """开始「仅创建」留下的任务。

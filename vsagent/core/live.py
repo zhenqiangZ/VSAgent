@@ -19,6 +19,7 @@ reasoning 与完整输出不放进来——它每两秒被拉一次，放多了�
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -160,6 +161,13 @@ def snapshot(
     }
 
 
+def write_payload(target: Path, payload: dict[str, Any]) -> None:
+    """把一份已经取好的快照写入磁盘。"""
+    atomic.write_text(
+        target, json.dumps(payload, ensure_ascii=False), fsync=False
+    )
+
+
 def write(state_path: Path, session: Session, *, running: bool) -> None:
     """写一份快照。原子替换，不做 fsync。
 
@@ -167,10 +175,52 @@ def write(state_path: Path, session: Session, *, running: bool) -> None:
     加 fsync 会让每一步都等一次磁盘，而它要回答的问题只是「现在在做什么」。
     """
     payload = snapshot(session, running=running)
-    target = path_for(state_path, session.id)
-    atomic.write_text(
-        target, json.dumps(payload, ensure_ascii=False), fsync=False
-    )
+    write_payload(path_for(state_path, session.id), payload)
+
+
+class BackgroundWriter:
+    """实时快照的后台写入器。
+
+    事件循环线程只取一份不可变快照，磁盘写入交给工作线程；同一会话的多次更新
+    合并成最新一份，写线程按批次顺序执行，较早的 `running=true` 不会覆盖
+    后面的 `running=false`。
+    """
+
+    def __init__(self) -> None:
+        self._pending: dict[str, tuple[Path, dict[str, Any]]] = {}
+        self._task: asyncio.Task[None] | None = None
+
+    def submit(self, state_path: Path, session: Session, *, running: bool) -> None:
+        payload = snapshot(session, running=running)
+        target = path_for(state_path, session.id)
+        self._pending[str(target)] = (target, payload)
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._drain())
+
+    async def _drain(self) -> None:
+        while self._pending:
+            batch = self._pending
+            self._pending = {}
+            await asyncio.to_thread(self._write_batch, batch)
+
+    @staticmethod
+    def _write_batch(batch: dict[str, tuple[Path, dict[str, Any]]]) -> None:
+        for target, payload in batch.values():
+            write_payload(target, payload)
+
+    async def flush(self) -> None:
+        """等待当前已经提交的快照全部写完。"""
+        while self._pending or (self._task is not None and not self._task.done()):
+            if self._task is None or self._task.done():
+                self._task = asyncio.get_running_loop().create_task(self._drain())
+            await self._task
+
+    def cancel(self) -> None:
+        """退出时停止尚未执行的后台写入。"""
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        self._pending.clear()
 
 
 def read(state_path: Path, session_id: str, *, now: float | None = None) -> dict[str, Any] | None:

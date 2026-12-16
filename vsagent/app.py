@@ -627,16 +627,27 @@ class VSAgentApp(App[None]):
         session.touch()
         return True
 
+    def _sync_state_globals(self) -> None:
+        manager = self.session_manager
+        changed = False
+        model = self.agent.config.model
+        if manager.last_model_id != model:
+            manager.last_model_id = model
+            changed = True
+        if manager.theme != self.theme:
+            manager.theme = self.theme
+            changed = True
+        if changed:
+            manager.mark_dirty()
+
     def save_state(self) -> None:
         """把会话与显示设定同步写入磁盘（显式用户操作需要立即可见）。"""
-        self.session_manager.last_model_id = self.agent.config.model
-        self.session_manager.theme = self.theme
+        self._sync_state_globals()
         self.session_manager.save_to_toml()
 
     async def save_state_async(self, session_ids: set[str] | None = None) -> None:
         """把已复制的会话快照交给后台线程序列化与原子写盘。"""
-        self.session_manager.last_model_id = self.agent.config.model
-        self.session_manager.theme = self.theme
+        self._sync_state_globals()
         await self.session_manager.save_to_toml_async(session_ids)
 
     def _submit_task(self, text: str, session_id: str = "") -> dict[str, object]:
@@ -856,7 +867,12 @@ class VSAgentApp(App[None]):
         if not self.session_manager.rename_session(session.id, title):
             self.show_toast("会话已经不在了", "warning")
             return
-        self.refresh_chat()
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_session_header()
+            chat.refresh_session_list()
+        elif isinstance(self.screen, HomeScreen):
+            self.screen.refresh_tasks()
         self.save_state()
         self.show_toast(f"已重命名为「{session.title}」", "success")
 
@@ -1088,7 +1104,9 @@ class VSAgentApp(App[None]):
         session = self.active_session
         index = EFFORTS.index(session.effort) if session.effort in EFFORTS else 0
         session.effort = EFFORTS[(index + 1) % len(EFFORTS)]
-        self.refresh_chat()
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_status()
         self.save_state()
         self.show_toast(f"推理强度：{session.effort}", "info")
 
@@ -1126,7 +1144,11 @@ class VSAgentApp(App[None]):
         # 事件是按下标覆盖消息的，删掉一条之后覆盖范围可能越界。
         # 这里立刻裁一次，别等装配时才发现事件指向了一条不存在的消息。
         session.sanitize_events()
-        self.refresh_chat()
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_message_delta()
+            chat.refresh_rail()
+            chat.refresh_status()
         self.save_state()
         self.show_toast("已撤销最后一条消息", "success")
 
@@ -1140,7 +1162,11 @@ class VSAgentApp(App[None]):
         session.touch()
         session.sanitize_events()
         self._removed_message = None
-        self.refresh_chat()
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_message_delta()
+            chat.refresh_rail()
+            chat.refresh_status()
         self.save_state()
         self.show_toast("已恢复被撤销的消息", "success")
 
@@ -1156,7 +1182,11 @@ class VSAgentApp(App[None]):
         if session.compact_upto == before:
             self.show_toast("这一段已经压过了", "info")
             return
-        self.refresh_chat()
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_message_delta()
+            chat.refresh_rail()
+            chat.refresh_status()
         # `left` 为 0 是常态：压完连最新一段的原文也让位了，RECENT 里只剩
         # 事件流水。写成「只带最近 0 条」会让人以为出了错。
         if left:
@@ -1397,8 +1427,15 @@ class VSAgentApp(App[None]):
         if session.id == family:
             self.host.drop_family(family)
         self.save_state()
+        chat = self._chat_screen()
+        if chat is not None:
+            for item in doomed:
+                chat.messages.discard_session(item)
         if was_current:
-            self.refresh_chat()
+            if chat is not None:
+                chat.rebuild_session()
+            elif isinstance(self.screen, HomeScreen):
+                self.screen.refresh_tasks()
         return True
 
     def open_session(self, session_id: str | None) -> None:
@@ -1438,7 +1475,7 @@ class VSAgentApp(App[None]):
         for loop in self.host.loops():
             if loop is not current:
                 loop.reconfigure(config)
-        self.refresh_chat()
+        self._refresh_model_indicator()
         self.save_state()
         if config.known:
             self.show_toast(f"模型已切换为 {config.model}", "success")
@@ -1461,7 +1498,7 @@ class VSAgentApp(App[None]):
             if loop is not current:
                 loop.reconfigure(config)
         self.session_manager.current.model_id = config.model
-        self.refresh_chat()
+        self._refresh_model_indicator()
         self.save_state()
         self.show_toast(f"接口已配置：{config.model} @ {config.base_url}", "success")
 
@@ -1478,11 +1515,21 @@ class VSAgentApp(App[None]):
         """保证当前显示的是聊天界面。"""
         top = self.screen
         if isinstance(top, ChatScreen):
-            top.rebuild()
+            top.rebuild_session()
         elif isinstance(top, HomeScreen):
             self.switch_screen(ChatScreen(self.root))
         else:
             self.push_screen(ChatScreen(self.root))
+
+    def _refresh_model_indicator(self) -> None:
+        """刷新当前界面显示模型名的位置，不重建消息区。"""
+        top = self.screen
+        if isinstance(top, HomeScreen):
+            top.refresh_model_indicator()
+            return
+        chat = self._chat_screen()
+        if chat is not None:
+            chat.refresh_model_indicator()
 
     def refresh_chat(self) -> None:
         """重建聊天界面的消息列表。
@@ -1492,7 +1539,7 @@ class VSAgentApp(App[None]):
         """
         for screen in reversed(self.screen_stack):
             if isinstance(screen, ChatScreen):
-                screen.rebuild()
+                screen.rebuild_session()
                 return
 
     def _chat_screen(self) -> ChatScreen | None:

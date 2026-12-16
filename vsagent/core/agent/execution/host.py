@@ -83,6 +83,7 @@ class AgentHost:
         # 实时快照的节流时刻。一次模型往返里有几百个 `part.update`（每个文本增量
         # 都发一次），每个都写一遍文件没有意义；半秒一次足够页面显示「正在做什么」。
         self._live_at: dict[str, float] = {}
+        self._live_writer = live.BackgroundWriter()
         # 每条正在跑的会话各有一对订阅（`part.add` / `part.update`）。
         # 只在跑的时候挂：不跑的时候总线上多两个处理函数，界面那几条「订阅数」的
         # 判据会跟着变，而它们在空闲时验的正是「没有多余的东西挂着」。
@@ -462,6 +463,7 @@ class AgentHost:
     def _request_autosave(self, session_id: str, *, force: bool = False) -> None:
         if self.save_state_async is None:
             return
+        self.manager.mark_dirty(session_id)
         now = time.monotonic()
         if not force and now - self._autosave_at.get(session_id, 0.0) < STATE_AUTOSAVE_INTERVAL:
             return
@@ -492,7 +494,7 @@ class AgentHost:
         self._set_status(session, "running")
         # 先把「开始跑了」写出去：网页端在第一次工具调用之前也要知道这一轮起来了。
         self._live_at.pop(session.id, None)
-        live.write(self.manager.state_path, session, running=True)
+        self._live_writer.submit(self.manager.state_path, session, running=True)
         if session.id not in self._live_subs:
             self._live_subs[session.id] = [
                 self.bus.subscribe("part.add", self._on_live_update),
@@ -520,7 +522,7 @@ class AgentHost:
         if session is None:
             return
         self._live_at[session_id] = now
-        live.write(self.manager.state_path, session, running=True)
+        self._live_writer.submit(self.manager.state_path, session, running=True)
         self._request_autosave(session_id)
 
     async def _run(self, session: Session, coroutine: Any) -> None:
@@ -563,7 +565,10 @@ class AgentHost:
             finally:
                 # 即使磁盘不可写，也必须结束实时状态并退订事件，不能让 UI 永久显示运行中。
                 try:
-                    live.write(self.manager.state_path, session, running=False)
+                    self._live_writer.submit(
+                        self.manager.state_path, session, running=False
+                    )
+                    await self._live_writer.flush()
                 finally:
                     self._live_at.pop(session.id, None)
                     for unsubscribe in self._live_subs.pop(session.id, []):
@@ -791,6 +796,7 @@ class AgentHost:
 
     def shutdown(self) -> None:
         """退出时取消全部后台任务与未完成的节流保存。"""
+        self._live_writer.cancel()
         if self._autosave_task is not None and not self._autosave_task.done():
             self._autosave_task.cancel()
         for session_id, task in list(self._campaigns.items()):

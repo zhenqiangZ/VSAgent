@@ -26,6 +26,7 @@ from ..core.session_manager import RAIL_MAX, RAIL_MIN, SIDE_MAX, SIDE_MIN
 from ..widgets.command_palette import CommandPalette
 from ..widgets.editor_pane import EditorPane
 from ..widgets.messages_pane import SESSION_STATUS_TEXT, MessagesPane
+from ..widgets.render_cache import update_static
 from ..widgets.session_list import SessionList, SessionRow
 from ..widgets.splitter import Splitter
 from ..widgets.status_bar import (
@@ -38,6 +39,16 @@ from ..widgets.topic_card import ArtifactChip
 from ..widgets.topic_list import TopicList, TopicRow
 from .context_usage import ContextUsageScreen
 from .forward_guard import ForwardGuard
+from .ui_refresh import (
+    MESSAGES,
+    RAIL,
+    RESEARCH,
+    RESEARCH_REFRESH_SECONDS,
+    STREAM_REFRESH_SECONDS,
+    TOOL_REFRESH_SECONDS,
+    TOPICS,
+    UIRefreshCoordinator,
+)
 
 # 中间那一栏至少要留这么多列。拖动分栏界线时宽度夹在这里，终端变窄时按同一档重算。
 MIN_MAIN_WIDTH = 40
@@ -242,6 +253,8 @@ class SidePanel(Vertical):
         self._agent_rows: list[tuple[str, str]] | None = None
         self._research_expanded = False
         self._research_session: Session | None = None
+        self._artifact_cache_key: tuple[object, ...] | None = None
+        self._artifact_cache: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Static("科研检查器", classes="side-title")
@@ -298,21 +311,40 @@ class SidePanel(Vertical):
             return
         if task.hypotheses:
             mark = "▾" if self._research_expanded else "▸"
-            title.update(f"研究进展 · 假设 {len(task.hypotheses)} {mark}")
+            update_static(title, f"研究进展 · 假设 {len(task.hypotheses)} {mark}", layout=False)
             title.add_class("-interactive")
         else:
             self._research_expanded = False
-            title.update("研究进展")
+            update_static(title, "研究进展", layout=False)
             title.remove_class("-interactive")
         width = max(16, self.content_size.width or 28)
         rendered = research_rich_text(session, width, expanded=self._research_expanded)
         signature = rendered.plain
         if self._written.get("#side-research") != signature:
             self._written["#side-research"] = signature
-            body.update(rendered)
+            update_static(body, rendered)
 
     @staticmethod
-    def _artifact_handles(session: Session) -> list[str]:
+    def _artifact_cache_signature(session: Session) -> tuple[object, ...]:
+        events = session.events
+        pending = session.pending_steps
+        last_event = events[-1] if events else None
+        last_pending = pending[-1] if pending else None
+        return (
+            id(session),
+            session.id,
+            len(events),
+            len(pending),
+            id(last_event) if last_event is not None else "",
+            len(last_event.steps) if last_event is not None else 0,
+            tuple(last_event.steps[-1].artifacts)
+            if last_event is not None and last_event.steps
+            else (),
+            id(last_pending) if last_pending is not None else "",
+            tuple(last_pending.artifacts) if last_pending is not None else (),
+        )
+
+    def _artifact_handles(self, session: Session) -> list[str]:
         """这一轮产出的 handle，按主题倒序取最近几条。
 
         未封存那一段也算：一轮跑完才封存，只看 `session.events` 的话，
@@ -320,6 +352,9 @@ class SidePanel(Vertical):
         handle 只在产出它的那次会话里有效，所以这里只列名字，不给路径：
         要点开就去网页端，要交给工具就照抄整行。
         """
+        key = self._artifact_cache_signature(session)
+        if key == self._artifact_cache_key:
+            return list(self._artifact_cache)
         names: list[str] = []
 
         def remember(handle: str) -> None:
@@ -334,6 +369,8 @@ class SidePanel(Vertical):
                 break
             for handle in event.artifacts:
                 remember(handle)
+        self._artifact_cache_key = key
+        self._artifact_cache = list(names)
         return names
 
     def _refresh_artifacts(self, session: Session) -> None:
@@ -343,7 +380,11 @@ class SidePanel(Vertical):
         if handles == self._artifacts:
             return
         self._artifacts = handles
-        self.query_one("#side-artifacts-title", Static).update(f"产物 ({len(handles)})")
+        update_static(
+            self.query_one("#side-artifacts-title", Static),
+            f"产物 ({len(handles)})",
+            layout=False,
+        )
         listing.clear_options()
         if not handles:
             listing.add_option(Option("还没有产物", disabled=True))
@@ -508,6 +549,11 @@ class ChatScreen(ForwardGuard, Screen):
         # 终端变窄之后样式被夹过一档，读回来再加减会跳。
         self._rail_width = 30
         self._side_width = 30
+        self._pending_part_updates: set[tuple[str, str]] = set()
+        self._refresh = UIRefreshCoordinator(
+            self._flush_refreshes,
+            lambda delay, callback: self.set_timer(delay, callback),
+        )
 
     @property
     def session(self) -> Session:
@@ -579,7 +625,10 @@ class ChatScreen(ForwardGuard, Screen):
         ]
         self.side_toggle.render_state(self.side_panel.has_class("-visible"))
         self.apply_widths()
-        self.rebuild()
+        self._refresh.set_channel_enabled(
+            RESEARCH, self.side_panel.has_class("-visible")
+        )
+        self.rebuild_session()
         self.editor.focus_input()
         self.refresh_status()
         # 后台可能已经跑完了一轮：进屏幕时按真实状态校准一次 busy，
@@ -601,6 +650,8 @@ class ChatScreen(ForwardGuard, Screen):
         消息区自己卸载时就调一次，比界面自己的卸载事件早：消息区走了之后界面没有
         地方可以画，再往下接事件只会去打一个已经摘掉的组件。
         """
+        self._refresh.cancel()
+        self._pending_part_updates.clear()
         for unsubscribe in self._unsubscribes:
             unsubscribe()  # type: ignore[operator]
         self._unsubscribes = []
@@ -707,14 +758,70 @@ class ChatScreen(ForwardGuard, Screen):
         return self.query_one(SidebarToggle)
 
     def rebuild(self) -> None:
-        """按当前会话内容重建消息列表。"""
+        """兼容旧调用：重建当前会话消息区。"""
+        self.rebuild_session()
+
+    def rebuild_session(self) -> None:
+        """切换会话或外部历史整体变化时重建消息区。"""
         session = self.session
+        if self._refresh.session_id != session.id:
+            self._pending_part_updates.clear()
+        self._refresh.bind(session.id)
         self.messages.rebuild(
             session.messages, session, running=self.app.host.is_running(session.id)
         )
         self.messages.set_thinking(self.app.session_manager.show_thinking)
         self.refresh_rail()
         self.refresh_status()
+
+    def refresh_session_header(self) -> None:
+        """只刷新会话标题相关区域：底部状态栏左端。"""
+        self._update_status_bar()
+
+    def refresh_model_indicator(self) -> None:
+        """刷新显示模型名的区域：会话列表条目第二行。"""
+        self.refresh_session_list()
+
+    def refresh_session_list(self) -> None:
+        """只刷新左栏会话列表，不触碰消息区与主题列表。"""
+        self.query_one("#chat-sessions", SessionList).refresh_sessions(
+            with_children=True,
+            limit=CHAT_SESSION_LIMIT,
+            list_title="最近任务",
+            two_line=True,
+            indent=2,
+        )
+
+    def refresh_message_delta(self) -> None:
+        """刷新消息区与主题的局部变化，不重建整段消息列表。"""
+        session = self.session
+        self.messages.refresh_delta(
+            session.messages, session, running=self.app.host.is_running(session.id)
+        )
+
+    def refresh_research_delta(self) -> None:
+        """只刷新右侧栏研究进展；侧栏隐藏时由侧栏自己跳过。"""
+        self.side_panel.refresh_research(self.session)
+
+    def _flush_refreshes(self, flags: frozenset[str]) -> None:
+        """执行调度器合并后的刷新，顺序保持消息、主题、左栏、右栏。"""
+        with self.app.batch_update():
+            if MESSAGES in flags:
+                pending = self._pending_part_updates
+                self._pending_part_updates = set()
+                for message_id, part_id in pending:
+                    message = self._find_message(message_id)
+                    if message is None:
+                        continue
+                    part = message.part_by_id(part_id)
+                    if part is not None:
+                        self.messages.update_part(part)
+            if TOPICS in flags:
+                self.messages.refresh_live()
+            if RAIL in flags:
+                self.refresh_rail()
+            if RESEARCH in flags:
+                self.refresh_research_delta()
 
     def refresh_rail(self) -> None:
         """重画左栏：最近几条会话与这一轮的主题。
@@ -723,13 +830,7 @@ class ChatScreen(ForwardGuard, Screen):
         主题清单读消息区算出来的那一份，不在这里另算一遍边界；换会话、新主题、
         封存与轮末都走这一个入口。
         """
-        self.query_one("#chat-sessions", SessionList).refresh_sessions(
-            with_children=True,
-            limit=CHAT_SESSION_LIMIT,
-            list_title="最近任务",
-            two_line=True,
-            indent=2,
-        )
+        self.refresh_session_list()
         self.query_one("#chat-topics", TopicList).refresh_topics(self.messages.topics)
 
     def on_session_row_picked(self, message: SessionRow.Picked) -> None:
@@ -756,8 +857,8 @@ class ChatScreen(ForwardGuard, Screen):
         history = self.loop.context_history
         return history[-1] if history else None
 
-    def refresh_status(self) -> None:
-        """刷新状态栏、输入框状态行与右栏的会话上下文。"""
+    def _update_status_bar(self) -> None:
+        """更新状态栏左端与上下文占比。"""
         session = self.session
         self.status.update_status(
             title=session.title if self.show_chat_title else "",
@@ -765,6 +866,11 @@ class ChatScreen(ForwardGuard, Screen):
             context_window=self.loop.context_window,
             busy=self._busy,
         )
+
+    def refresh_status(self) -> None:
+        """刷新状态栏、输入框状态行与右栏的会话上下文。"""
+        session = self.session
+        self._update_status_bar()
         self.status.set_sidebar(self.side_panel.has_class("-visible"))
         self.editor.update_context(
             agent=session.agent_name,
@@ -789,6 +895,7 @@ class ChatScreen(ForwardGuard, Screen):
         panel.set_class(visible, "-visible")
         # 右栏出现或消失会改变中间那一栏的可用宽度，界线与两栏宽度一起重算。
         self.apply_widths()
+        self._refresh.set_channel_enabled(RESEARCH, visible)
         self.status.set_sidebar(visible)
         # 侧栏关着的时候内容是被跳过的，打开时必须在这里补一次刷新。
         self.refresh_status()
@@ -938,6 +1045,10 @@ class ChatScreen(ForwardGuard, Screen):
         session_id = str(data.get("session_id", ""))
         return not session_id or session_id == self.session.id
 
+    def _event_session_id(self, data: dict[str, object]) -> str:
+        """事件的会话编号；手工发布缺少编号时按当前会话处理。"""
+        return str(data.get("session_id", "")) or self.session.id
+
     def _find_message(self, message_id: str) -> Message | None:
         """在当前会话里按 ID 找消息。"""
         # 流式事件几乎都来自末尾的消息，历史消息仍然能按编号找到。
@@ -958,22 +1069,27 @@ class ChatScreen(ForwardGuard, Screen):
         if message is not None:
             self.messages.fold_sealed_topics()
             self.messages.add_message(message)
-            self.refresh_rail()
+            self._refresh.request_now(
+                (MESSAGES, RAIL), session_id=self._event_session_id(data)
+            )
 
     def _on_event_sealed(self, data: dict[str, object]) -> None:
         """事件总线：一个主题封存了。卡片上的标题、状态与结论换成封存后的那一份。"""
         if not self._belongs(data):
             return
-        self.messages.refresh_topics()
-        self.refresh_rail()
+        self._refresh.request_now(
+            (TOPICS, RAIL), session_id=self._event_session_id(data)
+        )
 
     def _on_step_recorded(self, data: dict[str, object]) -> None:
         """事件总线：一步跑完了。主题头的步数与当前动作跟着变。"""
         if not self._belongs(data):
             return
-        self.messages.refresh_live()
-        self.refresh_rail()
-        self.side_panel.refresh_research(self.session)
+        self._refresh.request(
+            (TOPICS, RAIL, RESEARCH),
+            RESEARCH_REFRESH_SECONDS,
+            session_id=self._event_session_id(data),
+        )
 
     def _on_part_add(self, data: dict[str, object]) -> None:
         """事件总线：新增 Part。"""
@@ -994,12 +1110,23 @@ class ChatScreen(ForwardGuard, Screen):
         if message is None:
             return
         part = message.part_by_id(str(data.get("part_id", "")))
-        if part is not None:
-            self.messages.update_part(part)
-            # 工具状态变了才刷主题头。正文每来一小段都刷一遍，等于把同一份快照
-            # 算几十次，而第二行里的「正在运行 X」只跟工具状态有关。
-            if part.type is PartType.TOOL:
-                self.messages.queue_live_refresh()
+        if part is None:
+            return
+        session_id = self._event_session_id(data)
+        flags = {MESSAGES}
+        delay = STREAM_REFRESH_SECONDS
+        if part.type is PartType.TOOL:
+            flags.add(TOPICS)
+            delay = TOOL_REFRESH_SECONDS
+        self._pending_part_updates.add((message.id, part.id))
+        immediate = part.type is PartType.ERROR or (
+            part.type is PartType.TOOL
+            and part.tool_status in (ToolStatus.AWAITING, ToolStatus.FAILED)
+        )
+        if immediate:
+            self._refresh.request_now(flags, session_id=session_id)
+        else:
+            self._refresh.request(flags, delay, session_id=session_id)
 
     def _on_turn_done(self, data: dict[str, object]) -> None:
         """事件总线：一轮生成结束。"""
@@ -1008,8 +1135,10 @@ class ChatScreen(ForwardGuard, Screen):
         self._busy = False
         self.messages.set_running(False)
         self.status.update_phase("")
+        self._refresh.request_now(
+            (MESSAGES, TOPICS, RAIL), session_id=self._event_session_id(data)
+        )
         self.messages.flush_text()
-        self.refresh_rail()
         self.refresh_status()
         # 最后一个 token 之后虚拟高度还没重算，立刻滚会停在差几行的位置，等这次刷新结束再滚
         if self.messages.following:

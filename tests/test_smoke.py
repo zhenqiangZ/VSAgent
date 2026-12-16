@@ -379,8 +379,15 @@ async def run_coalesce_checks() -> None:
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         check(
-            "已经存好的思考正文" in str(app.saved._body.render()),
-            f"照已有正文新建的思考块，一建好就有字：{str(app.saved._body.render())!r}",
+            app.fold._body is None and app.saved._body is None,
+            "折叠的思考块只建标题行，不建正文组件",
+        )
+        await pilot.click(app.saved.query_one(".fold-header"))
+        await pilot.pause()
+        check(
+            app.saved._body is not None
+            and "已经存好的思考正文" in str(app.saved._body.render()),
+            f"展开之后照已有正文建出思考块正文：{app.saved._body}",
         )
         writes: list[str] = []
         real_write = app.fold.write_text
@@ -1470,8 +1477,6 @@ async def run() -> None:
 
 async def run_async_persistence_checks() -> None:
     """后台保存：部分自动保存、完整收尾保存，以及异步旧快照不能覆盖新同步保存。"""
-    import threading
-
     path = ROOT / ".probe" / "async-persistence" / "state.toml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
@@ -1495,26 +1500,37 @@ async def run_async_persistence_checks() -> None:
     check(complete.load_from_toml(), "完整后台保存之后状态文件可读")
     check(complete.get_session(second.id).title == "second still dirty", "完整后台保存收齐其余脏会话")
 
-    # Hold the worker after it has captured its snapshot. A newer synchronous save must
-    # wait for the worker, then win on disk; the older coroutine must not roll back _written.
-    started = threading.Event()
-    release = threading.Event()
-    original = manager._write_snapshot_and_release
+    # Hold the save process after it has captured its snapshot. A newer synchronous save must
+    # wait for the process, then win on disk; the older coroutine must not roll back _written.
+    started = path.parent / "worker-started"
+    release = path.parent / "worker-release"
+    started.unlink(missing_ok=True)
+    release.unlink(missing_ok=True)
+    original = manager._write_snapshot
 
     def delayed(snapshot):
-        started.set()
-        release.wait(3)
+        started.write_text("1", encoding="utf-8")
+        deadline = time.monotonic() + 5
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         return original(snapshot)
 
-    manager._write_snapshot_and_release = delayed
-    manager.rename_session(first.id, "older async snapshot")
-    pending = asyncio.create_task(manager.save_to_toml_async())
-    check(await asyncio.to_thread(started.wait, 3), "后台保存在线程中开始执行")
-    manager.rename_session(first.id, "newer sync snapshot")
-    release.set()
-    manager.save_to_toml()
-    await pending
-    manager._write_snapshot_and_release = original
+    manager._write_snapshot = delayed
+    try:
+        manager.rename_session(first.id, "older async snapshot")
+        pending = asyncio.create_task(manager.save_to_toml_async())
+        deadline = time.monotonic() + 3
+        while not started.exists() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        check(started.exists(), "后台保存在独立进程中开始执行")
+        manager.rename_session(first.id, "newer sync snapshot")
+        release.write_text("1", encoding="utf-8")
+        manager.save_to_toml()
+        await pending
+    finally:
+        manager._write_snapshot = original
+        started.unlink(missing_ok=True)
+        release.unlink(missing_ok=True)
 
     final = SessionManager(path)
     check(final.load_from_toml(), "并发保存之后状态文件仍可读")
@@ -1564,33 +1580,33 @@ async def run_tool_card_checks() -> None:
             f"卡片不画左侧竖线：{card.styles.border_left}",
         )
 
-        output = card.query_one(".tool-output")
-        tail = card.query_one(".tool-tail")
-        more = card.query_one(".tool-more")
-        # 默认收起：卡上只剩一行标题，输入与输出都不占位置。一轮跑十几步，
+        # 默认收起：卡上只剩一行标题，明细组件也留到展开时再建。一轮跑十几步，
         # 每张卡都摊开的话消息区全被工具正文占满。
-        check(str(output.styles.display) == "none", "工具输入输出默认收起")
         check(
-            str(card.query_one(".tool-params").styles.display) == "none",
-            "默认收起时参数段也不显示",
+            not card._details_built
+            and not card.query(".tool-params")
+            and not card.query(".tool-output")
+            and not card.query(".tool-tail")
+            and not card.query(".tool-more")
+            and not card.query(".tool-files"),
+            "默认收起时只建标题行，不建明细组件",
         )
-        check(str(tail.styles.display) == "none", "默认收起时末尾几行也不显示")
-        check(str(more.styles.display) == "none", "默认收起时省略行也不显示")
         check(header.startswith("▸"), f"收起时标题行是合上的箭头：{header}")
 
-        # Collapsed updates must not format the body, but opening must show
+        # Collapsed updates must not build the body, but opening must show
         # the newest Part rather than the original historical snapshot.
-        check(not str(output.render()), "折叠时不预先渲染工具输出")
         latest = make_part(ToolStatus.COMPLETED)
         latest.tool_output = "temporary output"
         card.sync(latest)
-        check(not str(output.render()), "折叠状态更新不渲染正文")
+        check(not card._details_built, "折叠状态更新不建明细组件")
         card.set_output_visible(True)
-        check(str(output.render()) == "temporary output", "展开时渲染最新输出")
+        output = card.query_one(".tool-output")
+        tail = card.query_one(".tool-tail")
+        more = card.query_one(".tool-more")
+        check(str(output.render()) == "temporary output", "展开时建出明细并渲染最新输出")
         card.set_output_visible(False)
         card.sync(make_part(ToolStatus.COMPLETED))
         await pilot.pause()
-
 
         # 点标题行展开：开头三行、末尾三行、中间折成一行。
         await pilot.click(card.query_one(".tool-header"))
@@ -3324,10 +3340,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         fold = pane.query(ReasoningPartView).first()
         fold_header = fold.query_one(".fold-header")
         check(not fold._expanded, "思考块默认是折叠的")
-        check(
-            str(fold._body.styles.display) == "none",
-            f"折叠时正文不显示：display={fold._body.styles.display}",
-        )
+        check(fold._body is None, "折叠时还没有建正文组件")
         # 思考块是某一步里的内容，缩进要和步行一致：左边那条竖线落在步行的「▸」那一列，
         # 正文与步行的文字同一列。与回复正文取齐时看不出它属于哪一步。
         from vsagent.widgets.topic_card import StepRow
@@ -3467,7 +3480,11 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         # 点的是屏幕坐标，先把头部滚进视野。这时思考块刚被点过，焦点在消息区里，
         # 点完要把焦点交还输入框。
         check(
-            all(str(item._output.styles.display) == "none" for item in tool_cards),
+            all(not item._show_output for item in tool_cards)
+            and all(
+                item._output is None or str(item._output.styles.display) == "none"
+                for item in tool_cards
+            ),
             "工具输入输出默认收起",
         )
         card.set_output_visible(True)
@@ -3925,6 +3942,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             "展开视图呈现完整假设证据链与来源信息",
         )
         panel.update_context(inspector_session)
+        await pilot.pause()
         research_title = panel.query_one("#side-research-title")
         await pilot.click(research_title)
         await pilot.pause()
@@ -4253,6 +4271,10 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"标题取第一行：{route_view._title!r}",
         )
         check(not route_view._expanded, "过程记录默认收起")
+        check(route_view._body is None, "默认收起时不建正文组件")
+        route_view._expanded = True
+        route_view._ensure_body()
+        route_view.flush_text()
         route_body = str(route_view._body.render())
         check(
             "[任务]" in route_body and "task_0123abcd" in route_body,
@@ -4396,11 +4418,14 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             len(pane._tool_cards) == len(rebuilt_cards),
             f"重建后工具卡登记表仍然对得上：画面 {len(rebuilt_cards)}，登记 {len(pane._tool_cards)}",
         )
-        # 重建出来的思考块没有后续的流式更新送来，正文必须在建块时就写好。
-        # 它和流式新建共用同一个 ReasoningPartView 构造函数，「照已有正文建块
-        # 立刻有字」由 run_coalesce_checks 那条判据守住。这里再对一遍画面上的
-        # 成品：切换后选中哪个会话不一定带思考块，所以不要求这里非空。
-        rebuilt_bodies = [str(view._body.render()) for view in rebuilt_reasoning]
+        # 重建出来的思考块没有后续的流式更新送来，正文必须先记在轻量状态里，
+        # 展开时再建正文组件写出来。切换后选中哪个会话不一定带思考块，所以不要求
+        # 这里非空。
+        check(
+            all(view._body is None for view in rebuilt_reasoning),
+            "重建出来的折叠块也延迟建正文组件",
+        )
+        rebuilt_bodies = [view._latest_text for view in rebuilt_reasoning]
         check(
             all(body.strip() for body in rebuilt_bodies),
             f"重建出来的思考块展开不会是空白：{rebuilt_bodies[:2]}",

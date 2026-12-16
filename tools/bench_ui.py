@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import Counter
 import hashlib
 import json
 import math
@@ -31,6 +32,7 @@ def metrics(values: list[float]) -> dict:
         "samples": len(values),
         "p50_ms": round(statistics.median(ordered), 3),
         "p95_ms": round(ordered[math.ceil(0.95 * len(ordered)) - 1], 3),
+        "max_ms": round(ordered[-1], 3),
     }
 
 
@@ -50,18 +52,21 @@ _COMPARISON_METRICS = (
     ("pane.rebuild.settle.p95_ms", ("headless_pane", "rebuild_settle", "p95_ms"), "ms"),
     ("pane.rebuild.p50_ms", ("headless_pane", "rebuild_to_idle", "p50_ms"), "ms"),
     ("pane.rebuild.p95_ms", ("headless_pane", "rebuild_to_idle", "p95_ms"), "ms"),
+    ("pane.rebuild.max_ms", ("headless_pane", "rebuild_to_idle", "max_ms"), "ms"),
     ("pane.refresh.call.p50_ms", ("headless_pane", "topic_refresh_call", "p50_ms"), "ms"),
     ("pane.refresh.call.p95_ms", ("headless_pane", "topic_refresh_call", "p95_ms"), "ms"),
     ("pane.refresh.settle.p50_ms", ("headless_pane", "topic_refresh_settle", "p50_ms"), "ms"),
     ("pane.refresh.settle.p95_ms", ("headless_pane", "topic_refresh_settle", "p95_ms"), "ms"),
     ("pane.refresh.p50_ms", ("headless_pane", "topic_refresh_to_idle", "p50_ms"), "ms"),
     ("pane.refresh.p95_ms", ("headless_pane", "topic_refresh_to_idle", "p95_ms"), "ms"),
+    ("pane.refresh.max_ms", ("headless_pane", "topic_refresh_to_idle", "max_ms"), "ms"),
     ("pane.scroll.call.p50_ms", ("headless_pane", "scroll_call", "p50_ms"), "ms"),
     ("pane.scroll.call.p95_ms", ("headless_pane", "scroll_call", "p95_ms"), "ms"),
     ("pane.scroll.settle.p50_ms", ("headless_pane", "scroll_settle", "p50_ms"), "ms"),
     ("pane.scroll.settle.p95_ms", ("headless_pane", "scroll_settle", "p95_ms"), "ms"),
     ("pane.scroll.p50_ms", ("headless_pane", "scroll_to_idle", "p50_ms"), "ms"),
     ("pane.scroll.p95_ms", ("headless_pane", "scroll_to_idle", "p95_ms"), "ms"),
+    ("pane.scroll.max_ms", ("headless_pane", "scroll_to_idle", "max_ms"), "ms"),
     ("pane.mounted_messages", ("headless_pane", "mounted_messages"), "count"),
     ("pane.mounted_widgets", ("headless_pane", "mounted_widgets"), "count"),
 )

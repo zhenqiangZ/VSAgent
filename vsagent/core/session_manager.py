@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import multiprocessing
+import os
 import re
 import threading
 import tomllib
@@ -102,6 +104,32 @@ def _remember_file(
     _FILE_CACHE[path] = (signature, data, digest)
 
 
+def _save_process_main(
+    manager: "SessionManager",
+    path: str | None,
+    session_ids: set[str] | None,
+    revision: int,
+    conn: Any,
+) -> None:
+    """独立进程入口：继承 fork 时的会话快照，序列化并写盘后回传结果。"""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        os.close(devnull)
+        snapshot = manager._save_snapshot(
+            path, session_ids, revision=revision
+        )
+        written = manager._write_snapshot(snapshot)
+    except BaseException as error:
+        # 子进程边界要把失败原因交回父进程；子进程自身退出码也标成失败。
+        conn.send((False, f"{type(error).__name__}: {error}"))
+        conn.close()
+        raise SystemExit(1)
+    conn.send((True, (written, snapshot[7], snapshot[8], snapshot[9])))
+    conn.close()
+
+
 class SessionManager:
     """管理会话的创建、切换与持久化。"""
 
@@ -120,11 +148,42 @@ class SessionManager:
         # 改动过的那几份，不再把全部历史重写一遍。
         self._written: dict[str, str] = {}
         self._written_base: Path | None = None
-        # Session objects stay on the event loop. These locks order worker writes against
+        # Session objects stay on the event loop. These locks order process writes against
         # synchronous user-initiated saves and serialize async snapshots from this loop.
         self._save_lock = threading.Lock()
         self._async_save_lock = asyncio.Lock()
         self._save_revision = 0
+        # 状态版本与脏会话：自动保存只处理有变化的会话，保存完成只确认本次快照版本。
+        self.state_revision = 0
+        self.persisted_revision = 0
+        self.dirty_sessions: set[str] = set()
+        self.save_in_progress = False
+        self._save_active = 0
+        self._dirty_versions: dict[str, int] = {}
+        self._globals_dirty_at: int | None = None
+
+    @property
+    def has_unsaved_changes(self) -> bool:
+        """当前状态版本是否还没写入磁盘。"""
+        return self.state_revision != self.persisted_revision
+
+    def mark_dirty(self, session_id: str | None = None) -> int:
+        """登记一次状态变化；只给编号时记脏会话，空编号记全局设置。"""
+        self.state_revision += 1
+        if session_id:
+            self.dirty_sessions.add(session_id)
+            self._dirty_versions[session_id] = self.state_revision
+        else:
+            self._globals_dirty_at = self.state_revision
+        return self.state_revision
+
+    def _begin_save(self) -> None:
+        self._save_active += 1
+        self.save_in_progress = True
+
+    def _end_save(self) -> None:
+        self._save_active = max(0, self._save_active - 1)
+        self.save_in_progress = self._save_active > 0
 
     @property
     def current(self) -> Session:
@@ -138,6 +197,7 @@ class SessionManager:
         """创建新会话并切换为当前会话。"""
         session = self.create_session(title)
         self.current_session_id = session.id
+        self.mark_dirty()
         return session
 
     def create_session(
@@ -170,6 +230,7 @@ class SessionManager:
         session.status = status
         session.spawned_at = spawned_at
         self.sessions[session.id] = session
+        self.mark_dirty(session.id)
         return session
 
     def children_of(self, session_id: str) -> list[Session]:
@@ -197,7 +258,9 @@ class SessionManager:
         """切换当前会话，ID 不存在时返回 None。"""
         if session_id not in self.sessions:
             return None
-        self.current_session_id = session_id
+        if self.current_session_id != session_id:
+            self.current_session_id = session_id
+            self.mark_dirty()
         return self.sessions[session_id]
 
     def list_sessions(self) -> list[Session]:
@@ -218,6 +281,7 @@ class SessionManager:
             session.title = value
             session.title_source = "user"
         session.touch()
+        self.mark_dirty(session.id)
         return True
 
     def delete_session(self, session_id: str) -> bool:
@@ -236,9 +300,12 @@ class SessionManager:
         )
         for sid in doomed:
             del self.sessions[sid]
+            self.dirty_sessions.discard(sid)
+            self._dirty_versions.pop(sid, None)
         if self.current_session_id in doomed:
             remaining = self.root_sessions() or self.list_sessions()
             self.current_session_id = remaining[0].id if remaining else ""
+        self.mark_dirty()
         return True
 
     def clear_messages(self, session_id: str) -> bool:
@@ -248,6 +315,7 @@ class SessionManager:
             return False
         session.messages.clear()
         session.touch()
+        self.mark_dirty(session.id)
         return True
 
     def _globals(self) -> dict[str, Any]:
@@ -266,12 +334,38 @@ class SessionManager:
     def _session_path(self, base: Path, session_id: str) -> Path:
         return base / SESSIONS_DIRECTORY / f"{session_id}.toml"
 
+    def _partial_work(self, session_ids: set[str]) -> bool:
+        """部分自动保存是否有需要写盘的内容。"""
+        if self._globals_dirty_at is not None:
+            return True
+        for session in self.list_sessions():
+            if not SESSION_FILE_ID.match(session.id):
+                continue
+            if session.id not in self._written:
+                return True
+            if session.id in session_ids and session.id in self.dirty_sessions:
+                return True
+        return False
+
     def _save_snapshot(
         self,
         path: str | Path | None = None,
         session_ids: set[str] | None = None,
-    ) -> tuple[Path, Path, dict[str, Any], list[dict[str, Any]], list[tuple[str, dict[str, Any]]], dict[str, str], int]:
-        """Capture plain dictionaries on the owner thread before handing work to a thread."""
+        *,
+        revision: int | None = None,
+    ) -> tuple[
+        Path,
+        Path,
+        dict[str, Any],
+        list[dict[str, Any]],
+        list[tuple[str, dict[str, Any]]],
+        dict[str, str],
+        int,
+        int,
+        dict[str, int],
+        int | None,
+    ]:
+        """捕获纯字典快照；异步保存在 fork 子进程里调用，读到的是 fork 那一刻的内存副本。"""
         target = Path(path) if path else self.state_path
         base = target.parent
         if self._written_base != base:
@@ -285,13 +379,28 @@ class SessionManager:
                 entries.append(session.to_dict())
                 continue
             entries.append({"id": session.id})
-            if (
-                requested is None
-                or session.id in requested
-                or session.id not in self._written
-            ):
+            if session.id not in self._written:
+                include = True
+            elif requested is None:
+                include = True
+            else:
+                include = (
+                    session.id in requested and session.id in self.dirty_sessions
+                )
+            if include:
                 bodies.append((session.id, session.to_dict()))
-        self._save_revision += 1
+        included_ids = {session_id for session_id, _body in bodies}
+        if requested is None:
+            dirty_snapshot = dict(self._dirty_versions)
+        else:
+            dirty_snapshot = {
+                session_id: revision
+                for session_id, revision in self._dirty_versions.items()
+                if session_id in included_ids
+            }
+        if revision is None:
+            self._save_revision += 1
+            revision = self._save_revision
         return (
             target,
             base,
@@ -299,15 +408,27 @@ class SessionManager:
             entries,
             bodies,
             dict(self._written),
-            self._save_revision,
+            revision,
+            self.state_revision,
+            dirty_snapshot,
+            self._globals_dirty_at,
         )
 
     @staticmethod
-    def _write_snapshot(
-        snapshot: tuple[Path, Path, dict[str, Any], list[dict[str, Any]], list[tuple[str, dict[str, Any]]], dict[str, str], int],
-    ) -> dict[str, str]:
-        """Serialize and atomically write an immutable snapshot; safe to run in a worker."""
-        target, base, globals_state, entries, bodies, written, _revision = snapshot
+    def _write_snapshot(snapshot: tuple) -> dict[str, str]:
+        """序列化并原子写入不可变快照，可在独立进程中执行。"""
+        (
+            target,
+            base,
+            globals_state,
+            entries,
+            bodies,
+            written,
+            _revision,
+            _state_revision,
+            _dirty_snapshot,
+            _globals_dirty_at,
+        ) = snapshot
         folder = base / SESSIONS_DIRECTORY
         for session_id, body in bodies:
             digest = _digest(body)
@@ -325,61 +446,144 @@ class SessionManager:
         atomic.write_text(target, tomli_w.dumps(payload), newline="", mode=0o600)
         return written
 
-    def _write_snapshot_and_release(self, snapshot: tuple) -> dict[str, str]:
-        """Worker entry point: release the cross-thread write lock even on failure."""
+    def _finish_save_process(
+        self,
+        process: Any,
+        conn: Any,
+    ) -> tuple[dict[str, str], int, dict[str, int], int | None]:
+        """等待保存进程并回传结果；线程里释放写锁，主线程阻塞时同步保存也能接上。"""
         try:
-            return self._write_snapshot(snapshot)
+            try:
+                ok, payload = conn.recv()
+            except EOFError:
+                ok, payload = False, None
+            process.join()
+            if not ok:
+                detail = payload or f"退出码 {process.exitcode}"
+                raise RuntimeError(f"保存进程失败：{detail}")
+            if process.exitcode != 0:
+                raise RuntimeError(f"保存进程失败：退出码 {process.exitcode}")
+            written, state_revision, dirty_snapshot, globals_dirty_at = payload
+            return written, state_revision, dirty_snapshot, globals_dirty_at
         finally:
-            self._save_lock.release()
+            try:
+                process.join()
+                process.close()
+            finally:
+                conn.close()
+                self._save_lock.release()
 
-    def _apply_save_result(self, snapshot: tuple, written: dict[str, str]) -> None:
+    def _apply_save_meta(
+        self,
+        *,
+        token: int,
+        base: Path,
+        state_revision: int,
+        dirty_snapshot: dict[str, int],
+        globals_dirty_at: int | None,
+        written: dict[str, str],
+    ) -> None:
         # A synchronous save may have run after the worker released the file lock but
         # before this coroutine resumed. Never let that older completion overwrite its cache.
-        if snapshot[-1] == self._save_revision:
+        if token == self._save_revision:
             self._written = written
-            self._written_base = snapshot[1]
+            self._written_base = base
+        self.persisted_revision = max(self.persisted_revision, state_revision)
+        for session_id, revision in dirty_snapshot.items():
+            if self._dirty_versions.get(session_id) == revision:
+                self.dirty_sessions.discard(session_id)
+                self._dirty_versions.pop(session_id, None)
+        if (
+            globals_dirty_at is not None
+            and self._globals_dirty_at == globals_dirty_at
+        ):
+            self._globals_dirty_at = None
+
+    def _apply_save_result(self, snapshot: tuple, written: dict[str, str]) -> None:
+        self._apply_save_meta(
+            token=snapshot[6],
+            base=snapshot[1],
+            state_revision=snapshot[7],
+            dirty_snapshot=snapshot[8],
+            globals_dirty_at=snapshot[9],
+            written=written,
+        )
 
     def save_to_toml(self, path: str | Path | None = None) -> Path:
         """Synchronously save a complete state snapshot (for explicit user actions)."""
-        with self._save_lock:
-            snapshot = self._save_snapshot(path)
-            written = self._write_snapshot(snapshot)
-            self._apply_save_result(snapshot, written)
-        return snapshot[0]
+        self._begin_save()
+        try:
+            with self._save_lock:
+                snapshot = self._save_snapshot(path)
+                written = self._write_snapshot(snapshot)
+                self._apply_save_result(snapshot, written)
+            return snapshot[0]
+        finally:
+            self._end_save()
 
     async def save_to_toml_async(
         self,
         session_ids: set[str] | None = None,
         path: str | Path | None = None,
     ) -> Path:
-        """Persist a detached snapshot off the event loop.
+        """在独立进程中序列化并写入状态快照。
 
-        Partial saves are for periodic autosave: refresh the index, but serialize only
-        named dirty sessions (plus any session lacking a saved digest). Explicit saves
-        and turn completion continue to save the full session set.
+        fork 时子进程继承此刻的会话内存，快照捕获、TOML 序列化与原子写盘都不在
+        主进程执行；父进程只等待结果并确认版本。部分自动保存仍只序列化脏会话。
         """
         async with self._async_save_lock:
-            self._save_lock.acquire()
+            if session_ids is not None and not self._partial_work(session_ids):
+                return Path(path) if path else self.state_path
+            self._begin_save()
             try:
-                snapshot = self._save_snapshot(path, session_ids)
-                worker = asyncio.create_task(
-                    asyncio.to_thread(self._write_snapshot_and_release, snapshot)
+                self._save_lock.acquire()
+                target = Path(path) if path else self.state_path
+                self._save_revision += 1
+                token = self._save_revision
+                context = multiprocessing.get_context("fork")
+                recv_conn, send_conn = context.Pipe(duplex=False)
+                process = context.Process(
+                    target=_save_process_main,
+                    args=(
+                        self,
+                        str(path) if path is not None else None,
+                        session_ids,
+                        token,
+                        send_conn,
+                    ),
                 )
-            except BaseException:
-                self._save_lock.release()
-                raise
-            try:
-                written = await asyncio.shield(worker)
-            except asyncio.CancelledError:
-                # A worker thread cannot be cancelled. Wait for atomic writes and lock
-                # release before propagating cancellation to prevent a stale-write race.
                 try:
-                    await worker
-                except Exception:
-                    pass
-                raise
-            self._apply_save_result(snapshot, written)
-            return snapshot[0]
+                    process.start()
+                except BaseException:
+                    recv_conn.close()
+                    send_conn.close()
+                    self._save_lock.release()
+                    raise
+                send_conn.close()
+                worker = asyncio.create_task(
+                    asyncio.to_thread(self._finish_save_process, process, recv_conn)
+                )
+                try:
+                    result = await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # 子进程不能中途取消；等它写完并释放写锁后再传播取消，避免旧快照覆盖新保存。
+                    try:
+                        await worker
+                    except Exception:
+                        pass
+                    raise
+                written, state_revision, dirty_snapshot, globals_dirty_at = result
+                self._apply_save_meta(
+                    token=token,
+                    base=target.parent,
+                    state_revision=state_revision,
+                    dirty_snapshot=dirty_snapshot,
+                    globals_dirty_at=globals_dirty_at,
+                    written=written,
+                )
+                return target
+            finally:
+                self._end_save()
 
     def load_from_toml(self, path: str | Path | None = None) -> bool:
         """从 TOML 文件载入状态，文件不存在时返回 False。"""
@@ -470,6 +674,13 @@ class SessionManager:
         self.show_thinking = bool(state.get("show_thinking", True))
         self.rail_width = width_from(state, "rail_width", 30, RAIL_MIN, RAIL_MAX)
         self.side_width = width_from(state, "side_width", 30, SIDE_MIN, SIDE_MAX)
+        self.state_revision = 0
+        self.persisted_revision = 0
+        self.dirty_sessions.clear()
+        self._dirty_versions.clear()
+        self._globals_dirty_at = None
+        self.save_in_progress = False
+        self._save_active = 0
         sync_sequences(
             (session.id for session in self.sessions.values()),
             (message.id for session in self.sessions.values() for message in session.messages),

@@ -11,6 +11,7 @@ from textual.message import Message
 from textual.widgets import Static
 
 from .. import palette
+from .render_cache import update_static
 
 # 上下文各层在界面上的名字。键是 `context.Layer` 的值。
 LAYER_LABELS: dict[str, str] = {
@@ -99,10 +100,14 @@ class SidebarToggle(Static):
 
     def __init__(self) -> None:
         super().__init__("", id="side-toggle", markup=False)
+        self._visible: bool | None = None
 
     def render_state(self, visible: bool) -> None:
         """按侧栏当前是否可见改写标签。"""
-        self.update(self.LABEL_SHOWN if visible else self.LABEL_HIDDEN)
+        if visible == self._visible:
+            return
+        self._visible = visible
+        update_static(self, self.LABEL_SHOWN if visible else self.LABEL_HIDDEN, layout=False)
         self.set_class(visible, "-open")
 
     def on_click(self) -> None:
@@ -128,7 +133,7 @@ class ContextUsage(Static):
         if (tokens, window) == self._last:
             return
         self._last = (tokens, window)
-        self.update(percent_line(tokens, window))
+        update_static(self, percent_line(tokens, window), layout=False)
 
     def on_click(self) -> None:
         """点一下就把这一下交给聊天界面。"""
@@ -241,4 +246,4 @@ class StatusBar(Container):
         if self._written.get(selector) == text:
             return
         self._written[selector] = text
-        self.query_one(selector, Static).update(text)
+        update_static(self.query_one(selector, Static), text, layout=False)

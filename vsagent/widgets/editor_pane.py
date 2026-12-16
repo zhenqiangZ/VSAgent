@@ -15,6 +15,7 @@ from textual.widgets import Static, TextArea
 from .agent_autocomplete import AgentAutocomplete
 from .command_autocomplete import CommandAutocomplete
 from .file_autocomplete import AutocompletePopup, FileAutocomplete
+from .render_cache import update_static
 
 # 状态行最右端显示当前输入模式。
 MODE_LABEL = {
@@ -263,7 +264,7 @@ class EditorPane(Container):
         if self._written.get(selector) == text:
             return
         self._written[selector] = text
-        self.query_one(selector, Static).update(text)
+        update_static(self.query_one(selector, Static), text, layout=False)
 
     @property
     def accent(self) -> Static:

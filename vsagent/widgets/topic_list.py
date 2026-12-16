@@ -14,6 +14,7 @@ from textual.widgets import Static
 
 from .. import palette
 from vsagent.core.agent.state.topics import TopicView
+from .render_cache import remember_static, update_static
 from .session_list import fit
 from .topic_card import STATUS_COLOR, STATUS_MARK, topic_state
 
@@ -41,11 +42,12 @@ class TopicRow(Static):
         self.key = topic.key
         self._topic = topic
         self._width = width
+        remember_static(self, self.render())
 
     def sync(self, topic: TopicView) -> None:
         """换一份主题数据，重画这一行。"""
         self._topic = topic
-        self.update(self.render())
+        update_static(self, self.render(), layout=False)
 
     def render(self) -> Text:
         topic = self._topic
@@ -92,7 +94,7 @@ class TopicList(VerticalScroll):
         header = f"主题 {len(topics)}" + (f" · {steps} 步" if steps else "")
         keys = tuple(topic.key for topic in topics)
         if keys == self._keys and width == self._width and self._rows and self._header:
-            self._header.update(header)
+            update_static(self._header, header, layout=False)
             for row, topic in zip(self._rows, topics):
                 row.sync(topic)
             return

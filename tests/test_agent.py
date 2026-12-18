@@ -262,6 +262,8 @@ from vsagent.core.agent.domain import pockets as pockets_module  # noqa: E402
 from vsagent.core.agent.domain import pocketcmp as pocketcmp_module  # noqa: E402
 from vsagent.core.agent.planning import input_binding  # noqa: E402
 from vsagent.core.agent.domain import align as align_module  # noqa: E402
+from vsagent.core.agent.domain import pose_resolver as pose_resolver_module  # noqa: E402
+from vsagent.core.agent.domain import pose_compare as pose_compare_module  # noqa: E402
 from vsagent.core.agent.domain import products as products_module  # noqa: E402
 from vsagent.core.agent.domain import analysis as analysis_module  # noqa: E402
 from vsagent.core.agent.domain import candidate_evaluation as candidate_evaluation_module  # noqa: E402
@@ -730,8 +732,15 @@ def check_connection_file() -> None:
         f"读回来的连接参数与写进去的一致：{loaded}",
     )
     if os.name != "nt":
-        mode = path.stat().st_mode & 0o777
-        check(mode == 0o600, f"密钥文件权限收到 0600：{oct(mode)}")
+        # fuseblk 等挂载点会吞掉 chmod 且不报错，先探测目录是否保留权限位。
+        capability = path.with_name("chmod_capability")
+        capability.write_text("x", encoding="utf-8")
+        os.chmod(capability, 0o600)
+        keeps_mode = (capability.stat().st_mode & 0o777) == 0o600
+        capability.unlink(missing_ok=True)
+        if keeps_mode:
+            mode = path.stat().st_mode & 0o777
+            check(mode == 0o600, f"密钥文件权限收到 0600：{oct(mode)}")
 
     path.write_text("这不是 TOML [[[", encoding="utf-8")
     check(load_connection(path) is None, "坏文件当作没配置，不让启动失败")
@@ -870,6 +879,79 @@ async def check_file_tools() -> None:
     window = await read.run({"path": "notes/a.txt", "offset": 2, "limit": 1})
     check("     2 | 乙" in window.output and "甲" not in window.output, "offset 与 limit 只取中间一段")
     check("offset=3" in window.output, "还有剩的时候告诉模型接着从哪里读")
+
+    paging = root / "paging.txt"
+    paging.write_text(
+        "\n".join(f"第{index:03d}行 " + "甲" * 40 for index in range(1, 121)),
+        encoding="utf-8",
+    )
+    paging_session = Session(id="ses_read_paging")
+    first_page = await read.execute({"path": "paging.txt"}, session=paging_session)
+    check(
+        not first_page.failed and len(first_page.output) <= MODEL_OUTPUT_LIMIT,
+        f"read 输出按字符预算分页且不超限：{len(first_page.output)}",
+    )
+    check(
+        DEEP_MARK not in first_page.output and OMISSION_MARK not in first_page.output,
+        "分页由 read 自己完成，不依赖压缩",
+    )
+    next_offset = int(first_page.meta.get("next_offset") or 0)
+    end_line = int(first_page.meta.get("end") or 0)
+    check(
+        next_offset == end_line + 1 and f"offset={next_offset}" in first_page.output,
+        f"分页尾注给出准确的下一个 offset：{next_offset}",
+    )
+    second_page = await read.execute(
+        {"path": "paging.txt", "offset": next_offset}, session=paging_session
+    )
+    check(
+        not second_page.failed
+        and len(second_page.output) <= MODEL_OUTPUT_LIMIT
+        and f"{next_offset:>6} |" in second_page.output,
+        "按尾注 offset 接着读能拿到下一段完整行",
+    )
+
+    huge_line = root / "one_long.txt"
+    huge_line.write_text("长" * (MODEL_OUTPUT_LIMIT + 500), encoding="utf-8")
+    huge_result = await ReadTool(cwd=root).run({"path": "one_long.txt"})
+    check(
+        not huge_result.failed
+        and len(huge_result.output) <= MODEL_OUTPUT_LIMIT
+        and "超过" in huge_result.output,
+        "单行超过输出预算时截短并说明原因",
+    )
+
+    dedupe_session = Session(id="ses_read_dedupe")
+    dedupe_message = Message(role="assistant", session_id=dedupe_session.id)
+    dedupe_message.add_part(Part(type=PartType.STEP_START, text="7 · model"))
+    dedupe_session.add_message(dedupe_message)
+    first_read = await read.execute({"path": "notes/a.txt"}, session=dedupe_session)
+    repeated = await read.execute({"path": "notes/a.txt"}, session=dedupe_session)
+    check(
+        first_read.meta.get("duplicate") is not True
+        and repeated.meta.get("duplicate") is True,
+        "同一会话同一文件同一 offset 的重复读取被识别",
+    )
+    check(
+        "第 7 步" in repeated.output and "不要从同一个 offset 重读" in repeated.output,
+        f"重复读取的提示说明上次步骤与不重复读：{repeated.output}",
+    )
+    check("     1 | 甲" not in repeated.output, "重复读取不再回灌同一段正文")
+    moved = await read.execute(
+        {"path": "notes/a.txt", "offset": 2}, session=dedupe_session
+    )
+    check(
+        not moved.failed and moved.meta.get("duplicate") is not True and "乙" in moved.output,
+        "换一个 offset 的补读照常返回",
+    )
+    (root / "notes" / "a.txt").write_text("改过的\n乙\n丙\n", encoding="utf-8")
+    changed = await read.execute({"path": "notes/a.txt"}, session=dedupe_session)
+    check(
+        not changed.failed
+        and changed.meta.get("duplicate") is not True
+        and "改过的" in changed.output,
+        "文件变化后同一 offset 可以重新读取",
+    )
 
     beyond = await read.run({"path": "notes/a.txt", "offset": 99})
     check(beyond.failed and "只有 3 行" in beyond.output, "越过文件末尾时说明文件有多长")
@@ -3219,7 +3301,7 @@ def check_output_limit() -> None:
     check(len(single) > MODEL_OUTPUT_LIMIT, f"样本确实超限：{len(single)}")
     cut = truncate_for_model(single)
     check(f"原文 {len(single)} 字符" in cut, f"写明原文多长：{cut[2000:2300]}")
-    check("read <path> offset=0 limit=2000" in cut, "给出拿全文的具体写法")
+    check("read <path> offset=1 limit=2000" in cut, "给出拿全文的具体写法")
     check("grep" in cut, "也给了定位关键行的那条路")
     check(
         "重读同一个文件也一样" in cut,
@@ -8852,6 +8934,475 @@ async def check_docking() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+async def check_docking_gnina() -> None:
+    """GNINA：命令、参数校验、设备解析、独占租约、输出字段与失败隔离。"""
+    work = PROBE / "docking_gnina"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+
+    from vsagent.core.agent.compute import device as compute_device
+    from vsagent.core.agent.compute import lease as compute_lease
+    from vsagent.core.agent.domain import analysis as analysis_module
+
+    original_dir = docking_module.dockings_dir
+    original_resolve = docking_module.resolve_gnina
+    original_run = docking_module.run_gnina
+    original_convert = docking_module.best_pose_to_pdb
+    original_budget = docking_module.cpu_budget
+    original_probe = chemistry_module._probe_deps
+    original_resolve_device = compute_device.resolve_device
+    original_acquire = compute_lease.acquire
+
+    acquire_calls: list[tuple[int, dict[str, Any]]] = []
+    acquire_errors: list[Exception] = []
+    released: list[Any] = []
+    runs: list[tuple[tuple[str, ...], dict[str, str] | None]] = []
+
+    class FakeLease:
+        def __init__(self, gpu_id: int) -> None:
+            self.gpu_id = gpu_id
+            self.env = {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
+
+        def release(self) -> None:
+            released.append(self.gpu_id)
+
+    async def fake_acquire(gpu_id: int, **kwargs: Any) -> FakeLease:
+        acquire_calls.append((gpu_id, dict(kwargs)))
+        if acquire_errors:
+            raise acquire_errors.pop(0)
+        return FakeLease(gpu_id)
+
+    async def fake_run_gnina(
+        argv, *, cwd, timeout, log_path, env=None
+    ) -> docking_module.VinaRun:
+        runs.append((tuple(argv), dict(env) if env is not None else None))
+        ligand_path = Path(argv[argv.index("--ligand") + 1])
+        out_path = Path(argv[argv.index("--out") + 1])
+        stem = ligand_path.stem
+        if stem == "A":
+            out_path.write_text(
+                "MODEL 1\n"
+                "REMARK minimizedAffinity -9.5\n"
+                "REMARK CNNscore 0.8\n"
+                "REMARK CNNaffinity 7.2\n"
+                "ATOM\nENDMDL\n"
+                "MODEL 2\n"
+                "REMARK minimizedAffinity -8.0\n"
+                "ATOM\nENDMDL\n",
+                encoding="utf-8",
+            )
+        else:
+            out_path.write_text(
+                "MODEL 1\nREMARK minimizedAffinity -7.25\nATOM\nENDMDL\n",
+                encoding="utf-8",
+            )
+        log_path.write_text("ok\n", encoding="utf-8")
+        return docking_module.VinaRun(tuple(argv), 0, "ok", False, log_path)
+
+    def fake_convert(pose_pdbqt: Path, dest: Path) -> bool:
+        dest.write_text(
+            "ATOM      1  C   LIG A   1       0.000   0.000   0.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
+        return True
+
+    def make_ligandset(name: str, ids: list[str]) -> Path:
+        directory = work / "ligands" / name
+        (directory / "ligands").mkdir(parents=True, exist_ok=True)
+        records = []
+        for index, identifier in enumerate(ids, start=1):
+            relative = f"ligands/{identifier}.pdbqt"
+            (directory / relative).write_text(f"REMARK {identifier}\n", encoding="utf-8")
+            records.append(
+                {
+                    "id": identifier,
+                    "name": identifier.lower(),
+                    "smiles": "CCO",
+                    "heavy_atoms": 3,
+                    "source_index": index,
+                    "status": "ok",
+                    "pdbqt": relative,
+                    "forcefield": "MMFF94",
+                    "setups": 1,
+                    "error": "",
+                    "warnings": [],
+                }
+            )
+        (directory / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "kind": "ligandset",
+                    "stage": "prepared",
+                    "records": records,
+                    "counts": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return directory
+
+    try:
+        docking_module.dockings_dir = lambda: work / "docking"
+        docking_module.resolve_gnina = lambda: docking_module.VinaBinary(
+            "/fake/gnina", "gnina v1.3"
+        )
+        docking_module.run_gnina = fake_run_gnina
+        docking_module.best_pose_to_pdb = fake_convert
+        docking_module.cpu_budget = lambda: 8
+        chemistry_module._probe_deps = lambda: ()
+        compute_device.resolve_device = (
+            lambda requested, gpu_id=0: "cuda" if requested == "cuda" else "cpu"
+        )
+        compute_lease.acquire = fake_acquire
+
+        tool = docking_module.DockTool()
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        receptor_dir = work / "receptor"
+        receptor_dir.mkdir(parents=True, exist_ok=True)
+        (receptor_dir / "receptor.pdbqt").write_text(
+            "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
+        (receptor_dir / "box.txt").write_text(
+            "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
+            "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
+            encoding="utf-8",
+        )
+        receptor = ledger.add(
+            "receptor",
+            path=receptor_dir,
+            summary="prepared receptor",
+            fingerprint=fingerprint_path(receptor_dir),
+            meta={
+                "stage": "prepared",
+                "pdbqt_file": "receptor.pdbqt",
+                "box_file": "box.txt",
+            },
+        )
+        ligand_dir = make_ligandset("two", ["A", "B"])
+        ligand_set = ledger.add(
+            "ligandset",
+            path=ligand_dir,
+            summary="prepared ligands",
+            fingerprint=fingerprint_path(ligand_dir),
+            meta={"stage": "prepared"},
+            link_current_receptor=False,
+        )
+        box = docking_module.read_box(receptor_dir, receptor.meta)
+
+        sample = (
+            "MODEL 1\n"
+            "REMARK minimizedAffinity -9.1\n"
+            "REMARK CNNscore 0.9\n"
+            "REMARK CNNaffinity 6.5\n"
+            "ENDMDL\n"
+            "MODEL 2\n"
+            "REMARK minimizedAffinity -8.0\n"
+            "ENDMDL\n"
+        )
+        modes = docking_module.parse_gnina_results(sample)
+        check(
+            len(modes) == 2
+            and modes[0].affinity == -9.1
+            and modes[0].cnn_score == 0.9
+            and modes[0].cnn_affinity == 6.5,
+            f"GNINA 输出字段解析正确：{modes}",
+        )
+        check(
+            modes[1].cnn_score is None and modes[1].cnn_affinity is None,
+            f"缺失的 CNN 字段保持 None，不编造：{modes[1]}",
+        )
+        check(
+            docking_module.parse_vina_results(sample) == [],
+            "GNINA 输出不冒充 Vina 结果",
+        )
+        check(
+            docking_module.parse_gnina_results("nothing") == [],
+            "没有 GNINA 结果行时返回空表",
+        )
+
+        cpu_argv = docking_module.build_gnina_command(
+            "/fake/gnina",
+            Path("receptor.pdbqt"),
+            Path("ligand.pdbqt"),
+            Path("out.pdbqt"),
+            box,
+            docking_module.DockParams(
+                backend="gnina", device="cpu", cpu=4, cnn_scoring="rescore"
+            ),
+        )
+        check(
+            "--no_gpu" in cpu_argv
+            and "--energy_range" not in cpu_argv
+            and cpu_argv[cpu_argv.index("--cpu") + 1] == "4"
+            and cpu_argv[cpu_argv.index("--cnn_scoring") + 1] == "rescore"
+            and "--device" not in cpu_argv,
+            f"GNINA CPU 命令形态正确：{cpu_argv}",
+        )
+        gpu_argv = docking_module.build_gnina_command(
+            "/fake/gnina",
+            Path("receptor.pdbqt"),
+            Path("ligand.pdbqt"),
+            Path("out.pdbqt"),
+            box,
+            docking_module.DockParams(
+                backend="gnina", device="cuda", gpu_id=1, cnn_scoring="all"
+            ),
+        )
+        check(
+            gpu_argv[gpu_argv.index("--device") + 1] == "0"
+            and "--no_gpu" not in gpu_argv
+            and gpu_argv[gpu_argv.index("--cnn_scoring") + 1] == "all",
+            f"GNINA GPU 命令用可见卡 0 与 CNN 模式：{gpu_argv}",
+        )
+
+        cached = docking_module.DockParams(
+            backend="gnina",
+            device="cuda",
+            gpu_id=3,
+            cpu=2,
+            jobs=1,
+            cnn_scoring="all",
+        ).cache_dict()
+        check(
+            "gpu_id" not in cached
+            and "cpu" not in cached
+            and "jobs" not in cached
+            and cached.get("backend") == "gnina"
+            and cached.get("device") == "cuda"
+            and cached.get("cnn_scoring") == "all",
+            f"复用指纹保留引擎与设备、排除卡号与线程数：{cached}",
+        )
+
+        for arguments, needle in (
+            ({"backend": "vina", "device": "cuda"}, "device=cuda"),
+            ({"backend": "vina", "cnn_scoring": "none"}, "cnn_scoring"),
+            ({"backend": "gnina", "scoring": "ad4"}, "ad4"),
+            ({"backend": "gnina", "jobs": 2}, "jobs=1"),
+        ):
+            try:
+                docking_module._dock_params(arguments)
+                check(False, f"非法参数组合应当拒绝：{arguments}")
+            except ToolError as error:
+                check(needle in str(error), f"参数拒绝原因明确：{error}")
+        check(
+            docking_module._dock_params({}).backend == "vina",
+            "默认后端仍是 vina",
+        )
+
+        def no_gnina() -> docking_module.VinaBinary:
+            raise ToolError(
+                f"本机没有找到 GNINA。用 {docking_module.GNINA_ENV} 指定。"
+            )
+
+        docking_module.resolve_gnina = no_gnina
+        missing = await tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "backend": "gnina",
+            },
+            context=ledger,
+        )
+        check(
+            missing.failed and "VSA_GNINA_BIN" in missing.output,
+            f"缺 GNINA 时给安装指引：{missing.output}",
+        )
+        docking_module.resolve_gnina = lambda: docking_module.VinaBinary(
+            "/fake/gnina", "gnina v1.3"
+        )
+
+        cpu_result = await tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "backend": "gnina",
+                "device": "cpu",
+                "scoring": "vinardo",
+                "cnn_scoring": "refinement",
+                "cpu": 2,
+            },
+            context=ledger,
+        )
+        check(not cpu_result.failed, f"GNINA CPU 跑通：{cpu_result.output}")
+        check(
+            cpu_result.meta.get("backend") == "gnina"
+            and cpu_result.meta.get("device") == "cpu"
+            and cpu_result.meta.get("cnn_scoring") == "refinement",
+            f"返回 meta 记录后端与设备：{cpu_result.meta}",
+        )
+        check(len(acquire_calls) == 0, "CPU 路径不拿 GPU 租约")
+        cpu_entry = ledger.get(cpu_result.meta["handle"])
+        cpu_manifest = json.loads(
+            (Path(cpu_entry.path) / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            cpu_manifest["engine"]["name"] == "gnina"
+            and cpu_manifest["engine"]["scoring"] == "vinardo"
+            and cpu_manifest["engine"]["cnn_scoring"] == "refinement"
+            and cpu_manifest["engine"]["version"] == "gnina v1.3",
+            f"manifest engine 记录 GNINA 与 CNN 模式：{cpu_manifest['engine']}",
+        )
+        check(
+            cpu_manifest["execution"]["backend"] == "gnina"
+            and cpu_manifest["execution"]["device"] == "cpu"
+            and cpu_manifest["execution"]["cpu_threads"] == 2
+            and cpu_manifest["execution"]["jobs"] == 1,
+            f"manifest execution 记录设备与线程：{cpu_manifest['execution']}",
+        )
+        check(
+            cpu_manifest["scoring"]["cnn_scoring_mode"] == "refinement"
+            and cpu_manifest["scoring"]["score_field"] == "minimizedAffinity",
+            f"manifest scoring 记录分数来源：{cpu_manifest['scoring']}",
+        )
+        cpu_results = cpu_manifest["results"]
+        check(
+            [item["id"] for item in cpu_results] == ["A", "B"]
+            and cpu_results[0]["score"] == -9.5
+            and cpu_results[0]["cnn_score"] == 0.8
+            and cpu_results[0]["cnn_affinity"] == 7.2
+            and cpu_results[0]["scoring"]["cnn_scoring_mode"] == "refinement",
+            f"GNINA 结果保留 minimizedAffinity 与 CNN 字段：{cpu_results[0]}",
+        )
+        check(
+            cpu_results[1]["cnn_score"] is None
+            and cpu_results[1]["scoring"]["cnn_score"] is None,
+            f"缺 CNNscore 时记 None：{cpu_results[1]}",
+        )
+        check(
+            all("--no_gpu" in argv for argv, _env in runs)
+            and all(env is None for _argv, env in runs),
+            "CPU 路径传 --no_gpu 且不注入 CUDA_VISIBLE_DEVICES",
+        )
+
+        runs_before_gpu = len(runs)
+        gpu_result = await tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "backend": "gnina",
+                "device": "cuda",
+                "gpu_id": 1,
+                "cnn_scoring": "all",
+                "force": True,
+            },
+            context=ledger,
+        )
+        check(not gpu_result.failed, f"GNINA GPU 跑通：{gpu_result.output}")
+        check(
+            len(acquire_calls) == 1
+            and acquire_calls[0][0] == 1
+            and acquire_calls[0][1].get("purpose") == "docking_gnina",
+            f"GPU 任务先拿独占租约：{acquire_calls}",
+        )
+        check(
+            released == [1],
+            f"租约在批次结束后释放：{released}",
+        )
+        gpu_runs = runs[runs_before_gpu:]
+        check(
+            len(gpu_runs) == 2
+            and all(env == {"CUDA_VISIBLE_DEVICES": "1"} for _argv, env in gpu_runs)
+            and all("--device" in argv and "--no_gpu" not in argv for argv, _env in gpu_runs),
+            f"GPU 进程带 CUDA_VISIBLE_DEVICES 与 --device 0：{gpu_runs}",
+        )
+        gpu_entry = ledger.get(gpu_result.meta["handle"])
+        gpu_manifest = json.loads(
+            (Path(gpu_entry.path) / "manifest.json").read_text(encoding="utf-8")
+        )
+        check(
+            gpu_manifest["execution"]["device"] == "cuda:1"
+            and gpu_manifest["execution"]["gpu_id"] == 1
+            and gpu_manifest["execution"]["requested_device"] == "cuda",
+            f"manifest 记录实际 GPU 卡号：{gpu_manifest['execution']}",
+        )
+        check(
+            "不能" in gpu_result.output.replace("**", "")
+            and "gnina" in gpu_result.output.lower(),
+            f"返回里说明 Vina/GNINA 分数不可混排：{gpu_result.output}",
+        )
+
+        acquire_errors.append(compute_lease.LeaseError("GPU 2 正被占用"))
+        runs_before_fail = len(runs)
+        lease_failed = await tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(ligand_set.handle),
+                "backend": "gnina",
+                "device": "cuda",
+                "gpu_id": 2,
+                "force": True,
+            },
+            context=ledger,
+        )
+        check(
+            lease_failed.failed
+            and "占用" in lease_failed.output
+            and len(runs) == runs_before_fail,
+            f"拿不到租约时整批失败，不启动 GNINA：{lease_failed.output}",
+        )
+
+        blocking_started = asyncio.Event()
+
+        async def blocking_run(argv, *, cwd, timeout, log_path, env=None):
+            blocking_started.set()
+            await asyncio.sleep(60)
+
+        runs_before_cancel = len(runs)
+        released_before_cancel = len(released)
+        docking_module.run_gnina = blocking_run
+        task = asyncio.create_task(
+            tool.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "ligands": str(ligand_set.handle),
+                    "backend": "gnina",
+                    "device": "cuda",
+                    "gpu_id": 1,
+                    "force": True,
+                },
+                context=ledger,
+            )
+        )
+        await asyncio.wait_for(blocking_started.wait(), timeout=5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        check(
+            len(released) == released_before_cancel + 1,
+            f"取消后租约仍然释放：{released}",
+        )
+        check(len(runs) == runs_before_cancel, "取消路径不新增完成记录")
+
+        vina_condition = analysis_module._batch_condition(
+            {"engine": {"name": "vina", "version": "1.2.5", "scoring": "vina"}}
+        )
+        gnina_condition = analysis_module._batch_condition(
+            {
+                "engine": {"name": "gnina", "version": "gnina v1.3", "scoring": "vina"},
+                "execution": {"backend": "gnina", "device": "cuda:0"},
+                "scoring": {"cnn_scoring_mode": "rescore"},
+            }
+        )
+        check(
+            vina_condition != gnina_condition
+            and vina_condition.get("backend") == "vina"
+            and gnina_condition.get("cnn_scoring") == "rescore",
+            f"跨批次可比性区分后端与 CNN 模式：{vina_condition} / {gnina_condition}",
+        )
+    finally:
+        docking_module.dockings_dir = original_dir
+        docking_module.resolve_gnina = original_resolve
+        docking_module.run_gnina = original_run
+        docking_module.best_pose_to_pdb = original_convert
+        docking_module.cpu_budget = original_budget
+        chemistry_module._probe_deps = original_probe
+        compute_device.resolve_device = original_resolve_device
+        compute_lease.acquire = original_acquire
+        shutil.rmtree(work, ignore_errors=True)
+
+
 async def check_jobs() -> None:
     """后台作业：提交即返回、进度、取消、连续错误暂停与断点续跑。"""
     work = PROBE / "jobs"
@@ -8954,6 +9505,18 @@ async def check_jobs() -> None:
         docking_module.best_pose_to_pdb = fake_pose
         chemistry_module._probe_deps = lambda: ()
 
+        stale_job = jobs_module.create_job(
+            "dock", "stale-on-start", {"receptor": "r"}, {"receptor": "r"}
+        )
+        jobs_module.update_job(str(stale_job["job_id"]), status="running")
+        jobs_module.reconcile_all()
+        stale_record = jobs_module.read_job(str(stale_job["job_id"]))
+        check(
+            stale_record["status"] == "paused"
+            and "paused" in " ".join(stale_record.get("errors") or []),
+            f"启动时遗留的 running 作业回收为 paused：{stale_record.get('status')}",
+        )
+
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
         receptor_dir = work / "receptor"
         receptor_dir.mkdir(parents=True)
@@ -8988,6 +9551,31 @@ async def check_jobs() -> None:
         )
         dock_tool = docking_module.DockTool()
         job_tool = jobs_module.JobTool()
+
+        unprepared = ledger.add(
+            "ligandset",
+            path=make_ligandset("unprepared", ["U1"]),
+            summary="raw ligands",
+            fingerprint="unprepared-fp",
+            meta={"stage": "curated"},
+            link_current_receptor=False,
+        )
+        jobs_before = len(jobs_module.list_jobs())
+        refused_background = await dock_tool.execute(
+            {
+                "receptor": str(receptor.handle),
+                "ligands": str(unprepared.handle),
+                "limit": 1,
+                "background": True,
+            },
+            context=ledger,
+        )
+        check(
+            refused_background.failed
+            and "prepared" in refused_background.output
+            and len(jobs_module.list_jobs()) == jobs_before,
+            f"后台提交前先校验准备状态，不留下失败作业：{refused_background.output}",
+        )
 
         submitted = await dock_tool.execute(
             {
@@ -9170,6 +9758,71 @@ async def check_jobs() -> None:
             and len(long_status.output) < 2000,
             f"剩余清单按条数截断：{len(long_status.output)} 字",
         )
+
+        # 状态查询只在状态变化、结束或到期时返回；进度变化不提前返回。
+        wait_job = jobs_module.create_job(
+            "dock",
+            "wait-test",
+            {"receptor": "r", "ligands": "l"},
+            {"receptor": "r", "ligands": "l"},
+        )
+        wait_id = str(wait_job["job_id"])
+        holder = asyncio.create_task(asyncio.Event().wait())
+        jobs_module._TASKS[wait_id] = holder
+
+        async def bump_progress() -> None:
+            await asyncio.sleep(0.05)
+            jobs_module.update_job(wait_id, progress={"total": 2, "done": 1})
+
+        try:
+            bumper = asyncio.create_task(bump_progress())
+            started_at = time.monotonic()
+            waited_progress = await jobs_module.wait_for_status(wait_id, 0.2)
+            await bumper
+            elapsed = time.monotonic() - started_at
+            check(
+                waited_progress.get("progress", {}).get("done") == 1
+                and elapsed >= 0.12,
+                f"进度变化不提前返回，到期才带最新进度：{waited_progress} / {elapsed:.3f}s",
+            )
+
+            async def finish_status() -> None:
+                await asyncio.sleep(0.05)
+                jobs_module.update_job(wait_id, status="done")
+
+            finisher = asyncio.create_task(finish_status())
+            started_at = time.monotonic()
+            changed = await jobs_module.wait_for_status(wait_id, 2.0)
+            await finisher
+            check(
+                changed.get("status") == "done"
+                and time.monotonic() - started_at < 1.0,
+                f"状态变化时提前返回：{changed}",
+            )
+
+            jobs_module.update_job(
+                wait_id,
+                status="running",
+                started_at=time.time() - 100,
+                finished_at=None,
+                progress={"total": 100, "done": 20},
+            )
+            timing = await job_tool.execute(
+                {"action": "status", "job_id": wait_id, "wait": 0}, context=ledger
+            )
+            check(
+                "已运行" in timing.output
+                and "100" in timing.output
+                and "约需" in timing.output,
+                f"状态给出已运行时间与按吞吐估算的剩余时间：{timing.output}",
+            )
+        finally:
+            jobs_module._TASKS.pop(wait_id, None)
+            holder.cancel()
+            try:
+                await holder
+            except asyncio.CancelledError:
+                pass
 
         # 并发额度：两次后台对接各自按 jobs=2 分到 2 核，合计不能超过预算 4。
         docking_module.cpu_budget = lambda: 4
@@ -10729,10 +11382,11 @@ def _pdb_atom(
     kind: str = "ATOM  ",
     altloc: str = " ",
     element: str = " C",
+    icode: str = " ",
 ) -> str:
     """按标准 PDB 列位造一行坐标，供 pdbtext 的断言用。"""
     return (
-        f"{kind}{serial:>5} {name:^4}{altloc}{resname:>3} {chain}{number:>4}    "
+        f"{kind}{serial:>5} {name:^4}{altloc}{resname:>3} {chain}{number:>4}{icode}   "
         f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {element:>2}\n"
     )
 
@@ -13328,6 +13982,8 @@ async def check_interaction_knowledge() -> None:
     work = PROBE / "interaction_knowledge"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
+    original_knowledge_dir = analysis_module.knowledge_dir
+    analysis_module.knowledge_dir = lambda: work / "knowledge"
 
     receptor_path = work / "receptor.pdb"
     receptor_path.write_text(
@@ -13443,6 +14099,27 @@ async def check_interaction_knowledge() -> None:
             f"只改展示行数或显示名要复用同一产物：{again.meta}",
         )
         check("另有 1 条未显示" in again.output, f"截断要写清还剩多少：{again.output}")
+
+        stringified = await tool.execute(
+            {"docking": json.dumps([str(docking_entry.handle)]), "top": 1},
+            context=ledger,
+        )
+        check(
+            not stringified.failed and stringified.meta.get("handle") == handle,
+            f"数组被序列化成字符串时按数组解开：{stringified.output}",
+        )
+        stringified_ids = await tool.execute(
+            {
+                "docking": str(docking_entry.handle),
+                "molecules": json.dumps(["a"]),
+            },
+            context=ledger,
+        )
+        check(
+            not stringified_ids.failed
+            and stringified_ids.meta.get("poses") == 1,
+            f"molecules 的字符串数组同样解开：{stringified_ids.output}",
+        )
 
         small = await tool.execute(
             {"docking": str(docking_entry.handle), "molecules": ["a"]}, context=ledger
@@ -13729,8 +14406,257 @@ async def check_interaction_knowledge() -> None:
             no_source.failed and "缺少参数" in no_source.output,
             no_source.output,
         )
+
+        # 3.1 增强：逐来源明细、三种覆盖率、矩阵、PLIP 失败标记与旧缓存失效。
+        extra_dir = work / "docking4"
+        (extra_dir / "poses").mkdir(parents=True)
+
+        def six_atom_pose(*, marker: bool = False) -> str:
+            rows = [
+                atom("HETATM", 1, "N", "LIG", "A", 1, 0.0, 0.0, 3.0, "N"),
+                atom("HETATM", 2, "C1", "LIG", "A", 1, 0.0, 0.0, 4.2, "C"),
+                atom("HETATM", 3, "C2", "LIG", "A", 1, 0.0, 1.4, 4.2, "C"),
+                atom("HETATM", 4, "C3", "LIG", "A", 1, 1.2, 1.4, 4.2, "C"),
+                atom("HETATM", 5, "C4", "LIG", "A", 1, 1.2, 0.0, 4.2, "C"),
+                atom(
+                    "HETATM",
+                    6,
+                    "C5",
+                    "LIG",
+                    "A",
+                    1,
+                    9.0 if marker else 0.0,
+                    9.0 if marker else -1.4,
+                    9.0 if marker else 4.2,
+                    "C",
+                ),
+            ]
+            return "\n".join(rows) + "\n"
+
+        for name, marker in (("p1", False), ("p2", False), ("p3", True)):
+            (extra_dir / "poses" / f"{name}.pdb").write_text(
+                six_atom_pose(marker=marker), encoding="utf-8"
+            )
+        extra = ledger.add(
+            "artifact",
+            path=extra_dir,
+            summary="带 smiles 的对接产物",
+            fingerprint="fp-knowledge-extra",
+            meta={"kind": "docking", "stage": "docking"},
+        )
+        products_module.write_json_atomic(
+            extra_dir / analysis_module.docking.MANIFEST_FILE,
+            {
+                "kind": "docking",
+                "stage": "docking",
+                "receptor": {"handle": str(receptor.handle)},
+                "engine": {"name": "vina", "scoring": "vina"},
+                "results": [
+                    {"id": "p1", "name": "p1", "smiles": "c1ccccc1", "score": -9.0, "pose_pdb": "poses/p1.pdb"},
+                    {"id": "p2", "name": "p2", "smiles": "c1ccccc1", "score": -8.5, "pose_pdb": "poses/p2.pdb"},
+                    {"id": "p3", "name": "p3", "smiles": "c1ccncc1", "score": -8.0, "pose_pdb": "poses/p3.pdb"},
+                ],
+            },
+        )
+
+        def marker_plip(receptor_text: str, pose_text: str):
+            if "9.000" in pose_text:
+                return {
+                    "hydrophobic": [
+                        _PlipHit(residue="A:315:THR", distance=3.5, detail="疏水")
+                    ]
+                }, ""
+            return {}, ""
+
+        interaction_module.plip_fingerprint = marker_plip
+        rich = await tool.execute({"docking": str(extra.handle)}, context=ledger)
+        check(not rich.failed, f"带 smiles 的汇总算得出来：{rich.output}")
+        rich_entry = ledger.get(str(rich.meta["handle"]))
+        rich_payload = products_module.read_json(
+            Path(str(rich_entry.path)) / analysis_module.KNOWLEDGE_FILE
+        )
+        check(
+            rich_payload.get("schema_version") == 3
+            and rich_payload.get("algorithm_version") == 3,
+            f"产物版本升到 3：{rich_payload.get('schema_version')}",
+        )
+        coverage = rich_payload.get("coverage") or {}
+        check(
+            coverage.get("structure", {}).get("unique") == 1
+            and coverage.get("structure", {}).get("duplicates") == 2
+            and coverage.get("ligand", {}).get("available") is True
+            and coverage.get("ligand", {}).get("unique") == 2
+            and coverage.get("ligand", {}).get("duplicates") == 1
+            and coverage.get("scaffold", {}).get("available") is True
+            and coverage.get("scaffold", {}).get("unique") == 2
+            and coverage.get("scaffold", {}).get("duplicates") == 1,
+            f"三种分母与重复记录：{coverage}",
+        )
+        entries = rich_payload.get("entries") or []
+        check(
+            len(entries) == 3
+            and all(
+                {"handle", "kind", "molecule", "evidence_class", "interactions"}
+                <= set(item)
+                for item in entries
+            ),
+            f"逐来源明细字段齐全：{entries[:1]}",
+        )
+        first_entry = entries[0]
+        check(
+            all(
+                item.get("ligand_atom") and item.get("functional_group")
+                for item in first_entry.get("interactions") or []
+            ),
+            f"逐来源相互作用带配体原子与官能团：{first_entry.get('interactions')}",
+        )
+        matrix = rich_payload.get("feature_matrix") or {}
+        hydro_row = next(
+            row for row in matrix.get("rows") or [] if row.get("kind") == "hydrophobic"
+        )
+        hbond_row = next(
+            row for row in matrix.get("rows") or [] if row.get("kind") == "hydrogen-bond"
+        )
+        check(
+            hydro_row.get("cells") == ["absent", "absent", "present"]
+            and hbond_row.get("cells") == ["present", "present", "present"],
+            f"复合物 × 特征矩阵正确：{matrix}",
+        )
+        rich_row = next(
+            item
+            for item in rich_payload.get("interactions") or []
+            if item.get("kind") == "hydrophobic"
+        )
+        check(
+            rich_row.get("structure_share") == 1.0
+            and rich_row.get("ligand_share") == 0.5
+            and rich_row.get("scaffold_share") == 0.5,
+            f"三种覆盖率按各自分母计算：{rich_row}",
+        )
+        check("特征矩阵" in rich.output, f"文本输出包含特征矩阵：{rich.output}")
+        check(
+            "p1" in rich.output and "p3" in rich.output,
+            f"矩阵列出复合物列：{rich.output}",
+        )
+
+        def partial_plip(receptor_text: str, pose_text: str):
+            if "9.000" in pose_text:
+                return {
+                    "hydrophobic": [
+                        _PlipHit(residue="A:315:THR", distance=3.5, detail="疏水")
+                    ]
+                }, ""
+            return {}, "PLIP 失败"
+
+        interaction_module.plip_fingerprint = partial_plip
+        failed_matrix = await tool.execute(
+            {"docking": str(extra.handle), "cutoff": 4.2}, context=ledger
+        )
+        check(not failed_matrix.failed, failed_matrix.output)
+        failed_payload = products_module.read_json(
+            Path(str(ledger.get(str(failed_matrix.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        failed_rows = (failed_payload.get("feature_matrix") or {}).get("rows") or []
+        failed_hydro = next(
+            (row for row in failed_rows if row.get("kind") == "hydrophobic"), None
+        )
+        check(
+            failed_hydro is not None
+            and failed_hydro.get("cells") == ["unavailable", "unavailable", "present"],
+            f"PLIP 失败的特征标为 unavailable：{failed_hydro} / {failed_rows} / {failed_matrix.meta}",
+        )
+        check("?" in failed_matrix.output, f"矩阵文本标出未算成：{failed_matrix.output}")
+
+        old_dir = work / "old_knowledge"
+        old_dir.mkdir()
+        products_module.write_json_atomic(
+            old_dir / analysis_module.KNOWLEDGE_FILE,
+            {"schema_version": 2, "algorithm_version": 2},
+        )
+        products_module.write_json_atomic(
+            old_dir / products_module.PARAMS_FILE, {"schema_version": 2}
+        )
+        old_artifact = ledger.add(
+            "artifact",
+            path=old_dir,
+            summary="旧版相互作用知识",
+            fingerprint="fp-old-knowledge",
+            meta={"kind": "interaction_knowledge", "schema_version": 2},
+        )
+        rebuilt = await tool.execute(
+            {"docking": str(extra.handle), "top": 10, "name": "重建"},
+            context=ledger,
+        )
+        check(
+            not rebuilt.failed
+            and rebuilt.meta.get("handle") != str(old_artifact.handle)
+            and rebuilt.meta.get("algorithm_version") == 3,
+            f"旧版缓存失效并重建：{rebuilt.meta}",
+        )
+
+        def prepared_crystal(name: str, fingerprint: str):
+            directory = work / name
+            directory.mkdir()
+            rows = []
+            for index in range(5):
+                number = 1 + index
+                x = 3.8 * index
+                rows.append(
+                    _pdb_atom(index * 2 + 1, "N", "ALA", "A", number, x, 0.0, 0.0, element=" N")
+                )
+                rows.append(
+                    _pdb_atom(index * 2 + 2, "CA", "ALA", "A", number, x, 1.5, 0.0)
+                )
+            (directory / "receptor.pdb").write_text("".join(rows), encoding="utf-8")
+            (directory / "ligand.pdb").write_text(
+                "\n".join(
+                    [
+                        atom("HETATM", 1, "N", "LIG", "A", 1, 0.0, 0.0, 3.0, "N"),
+                        atom("HETATM", 2, "C1", "LIG", "A", 1, 0.0, 0.0, 4.2, "C"),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            return ledger.add(
+                "receptor",
+                path=directory,
+                summary=name,
+                fingerprint=fingerprint,
+                meta={
+                    "stage": "prepared",
+                    "ligand_file": "ligand.pdb",
+                    "ligand_label": "LIG",
+                },
+            )
+
+        crystal_a = prepared_crystal("crystal_a", "fp-crystal-a")
+        crystal_b = prepared_crystal("crystal_b", "fp-crystal-b")
+        interaction_module.plip_fingerprint = marker_plip
+        across = await tool.execute(
+            {"cocrystal": [str(crystal_a.handle), str(crystal_b.handle)]},
+            context=ledger,
+        )
+        check(not across.failed, f"多份共晶结构可以一起汇总：{across.output}")
+        across_payload = products_module.read_json(
+            Path(str(ledger.get(str(across.meta["handle"])).path))
+            / analysis_module.KNOWLEDGE_FILE
+        )
+        comparisons = across_payload.get("comparability") or []
+        check(
+            len(comparisons) == 1
+            and comparisons[0].get("comparable") is True
+            and comparisons[0].get("mode") in ("chain", "pocket", "direct"),
+            f"跨实验结构可比性判断写入产物：{comparisons}",
+        )
+        check(
+            "跨实验结构可比性" in across.output and "不合并分母" in across.output,
+            f"文本输出可比性判断与不合并说明：{across.output}",
+        )
     finally:
         interaction_module.plip_fingerprint = original_plip
+        analysis_module.knowledge_dir = original_knowledge_dir
 
     from vsagent.core.agent.roles.templates import outputs_for
     from vsagent.core.agent.validators.output_contract import verify
@@ -14283,9 +15209,11 @@ async def check_computation_comparison() -> None:
                 "质量告警不阻断交付",
             ),
             "agents/principal.md": (
-                "### 5.5 Method selection and result credibility",
+                "### 5.6 Method selection and result credibility",
                 "| 接受 |",
                 "| 保留不确定性 |",
+                "参考结合模式按研究目标继承",
+                "不强制每次对接后都派 mechanism",
             ),
             "agents/docking.md": (
                 "受体按刚性处理",
@@ -14301,6 +15229,9 @@ async def check_computation_comparison() -> None:
             ),
             "agents/mechanism.md": (
                 "不是独立机制证据",
+                "一个完整结合模式对应一条机制假设",
+                "Reference / Comparison / Refinement",
+                "新构象优先评价已有假设",
             ),
             "stages/evaluation.md": (
                 "三层质量",
@@ -14313,6 +15244,1883 @@ async def check_computation_comparison() -> None:
                 check(fragment in text, f"{relative} 记录「{fragment}」")
     finally:
         analysis_module.computations_dir = original_dir
+
+
+async def check_pose_resolver() -> None:
+    """位姿解析：来源判定、共晶配体选择、对接模式与化学信息限制。"""
+    from vsagent.core.agent.domain import mechanism_report as mechanism_module
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+
+    work = PROBE / "pose_resolver"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    def ligand_lines(smiles: str, *, resname: str = "LIG", chain: str = "A",
+                     number: int = 101, offset: float = 0.0, prefix: str = "") -> str:
+        from rdkit import Chem
+        from rdkit.Chem import AllChem
+
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=7)
+        mol = Chem.RemoveHs(mol)
+        conformer = mol.GetConformer()
+        rows = []
+        for index, atom in enumerate(mol.GetAtoms()):
+            position = conformer.GetAtomPosition(index)
+            element = atom.GetSymbol().upper()
+            rows.append(
+                _pdb_atom(
+                    index + 1,
+                    f"{element}{index + 1}",
+                    resname,
+                    chain,
+                    number,
+                    position.x + offset,
+                    position.y,
+                    position.z,
+                    kind="HETATM",
+                    element=f"{element:>2}",
+                )
+            )
+        return prefix + "".join(rows)
+
+    def receptor_text(ligand: str, *, chain: str = "A", start: int = 1) -> str:
+        rows = []
+        for index in range(5):
+            number = start + index
+            x = 3.8 * index
+            rows.append(_pdb_atom(index * 2 + 1, "N", "ALA", chain, number, x, 0.0, 0.0, element=" N"))
+            rows.append(_pdb_atom(index * 2 + 2, "CA", "ALA", chain, number, x, 1.5, 0.0))
+        return "".join(rows) + ligand
+
+    exp_path = work / "exp.pdb"
+    exp_text = receptor_text(ligand_lines("c1ccccc1"))
+    exp_path.write_text(exp_text, encoding="utf-8")
+    raw_exp = ledger.add(
+        "receptor", path=exp_path, summary="实验结构", fingerprint="fp-exp",
+        meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+    af_path = work / "af.pdb"
+    af_path.write_text(exp_text, encoding="utf-8")
+    raw_af = ledger.add(
+        "receptor", path=af_path, summary="预测模型", fingerprint="fp-af",
+        meta={"source": "alphafold", "stage": "raw"},
+        link_current_receptor=False,
+    )
+    local_path = work / "local.pdb"
+    local_path.write_text(exp_text, encoding="utf-8")
+    raw_local = ledger.add(
+        "receptor", path=local_path, summary="本地结构", fingerprint="fp-local",
+        meta={"source": "local", "stage": "raw"},
+        link_current_receptor=False,
+    )
+    local_exp_path = work / "local_exp.pdb"
+    local_exp_path.write_text(exp_text, encoding="utf-8")
+    raw_local_exp = ledger.add(
+        "receptor", path=local_exp_path, summary="本地实验结构", fingerprint="fp-local-exp",
+        meta={"source": "local", "stage": "raw", "evidence_class": "experimental_structure"},
+        link_current_receptor=False,
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(raw_exp, ledger) == "experimental_structure",
+        "source=pdb/rcsb 判为实验结构",
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(raw_af, ledger) == "prediction",
+        "source=alphafold 判为预测",
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(raw_local, ledger) == "unknown",
+        "本地导入未写明来源时为 unknown",
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(raw_local_exp, ledger) == "experimental_structure",
+        "本地导入写明实验来源时判为实验结构",
+    )
+
+    prepared_dir = work / "prepared"
+    prepared_dir.mkdir(parents=True, exist_ok=True)
+    (prepared_dir / "receptor.pdb").write_text(
+        receptor_text(""), encoding="utf-8"
+    )
+    (prepared_dir / "ligand.pdb").write_text(
+        ligand_lines("c1ccccc1", prefix=""), encoding="utf-8"
+    )
+    prepared = ledger.add(
+        "receptor", path=prepared_dir, summary="准备后的受体", fingerprint="fp-prepared",
+        parents=[raw_exp.handle],
+        meta={
+            "stage": "prepared",
+            "prepared_from": str(raw_exp.handle),
+            "ligand_file": "ligand.pdb",
+            "ligand_label": "LIG:A:101",
+        },
+        link_current_receptor=False,
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(prepared, ledger) == "experimental_structure",
+        "准备后的受体继承原始受体的证据类别",
+    )
+    broken_prepared = ledger.add(
+        "receptor", path=prepared_dir, summary="血缘中断", fingerprint="fp-broken",
+        meta={"stage": "prepared", "prepared_from": "receptor#999"},
+        link_current_receptor=False,
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(broken_prepared, ledger) == "unknown",
+        "血缘中断返回 unknown",
+    )
+
+    docking_dir = work / "docking"
+    (docking_dir / "poses").mkdir(parents=True, exist_ok=True)
+    first_model = ligand_lines("c1ccccc1")
+    second_model = ligand_lines("c1ccccc1", offset=5.0)
+    (docking_dir / "poses" / "mol1.pdbqt").write_text(
+        "MODEL 1\n" + first_model + "ENDMDL\nMODEL 2\n" + second_model + "ENDMDL\n",
+        encoding="utf-8",
+    )
+    (docking_dir / "poses" / "mol1.pdb").write_text(first_model, encoding="utf-8")
+    (docking_dir / "poses" / "mol2.pdb").write_text(first_model, encoding="utf-8")
+    products_module.write_json_atomic(
+        docking_dir / "manifest.json",
+        {
+            "kind": "docking",
+            "stage": "docking",
+            "receptor": {"handle": str(prepared.handle), "box": {"center": [0, 0, 0], "size": [20, 20, 20]}},
+            "results": [
+                {"id": "mol1", "smiles": "c1ccccc1", "pose_pdbqt": "poses/mol1.pdbqt",
+                 "pose_pdb": "poses/mol1.pdb", "score": -8.0},
+                {"id": "mol2", "smiles": "", "pose_pdb": "poses/mol2.pdb", "score": -7.0},
+            ],
+        },
+    )
+    docking = ledger.add(
+        "artifact", path=docking_dir, summary="对接产物", fingerprint="fp-docking",
+        meta={"kind": "docking", "stage": "docking"},
+        link_current_receptor=False,
+    )
+    check(
+        pose_resolver_module.structure_evidence_class(docking, ledger) == "prediction",
+        "对接产物判为预测",
+    )
+
+    resolved = pose_resolver_module.resolve_pose(
+        ledger, None, pose_resolver_module.PoseRef(source=str(prepared.handle))
+    )
+    check(
+        resolved.evidence_class == "experimental_structure",
+        f"准备后受体的共晶配体解析为实验结构：{resolved.evidence_class}",
+    )
+    check(resolved.ligand_id == "LIG:A:101", f"配体 id 取标签：{resolved.ligand_id}")
+    check(len(resolved.ligand_atoms) == 6, f"苯环六个重原子：{len(resolved.ligand_atoms)}")
+    check(resolved.ligand_mol is not None, "共晶配体能读出带键级的分子")
+    check(
+        resolved.ligand_atom_map is not None and len(resolved.ligand_atom_map) == 6,
+        f"原子映射完整：{resolved.ligand_atom_map}",
+    )
+    check(resolved.quality.get("chemistry_available") is True, f"化学信息完整：{resolved.quality}")
+    selected = pose_resolver_module.resolve_pose(
+        ledger, None,
+        pose_resolver_module.PoseRef(source=str(prepared.handle), ligand_id="LIG"),
+    )
+    check(len(selected.ligand_atoms) == 6, "ligand_id 写残基名也能匹配")
+    try:
+        pose_resolver_module.resolve_pose(
+            ledger, None,
+            pose_resolver_module.PoseRef(source=str(prepared.handle), ligand_id="XXX"),
+        )
+        check(False, "不存在的配体选择器要报错")
+    except Exception as error:
+        check("可用" in str(error), f"不匹配时列出可用配体：{error}")
+
+    multi_path = work / "multi.pdb"
+    multi_text = receptor_text(
+        ligand_lines("c1ccccc1", number=101)
+        + ligand_lines("c1ccccc1", number=202)
+    )
+    multi_path.write_text(multi_text, encoding="utf-8")
+    raw_multi = ledger.add(
+        "receptor", path=multi_path, summary="多配体", fingerprint="fp-multi",
+        meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+    try:
+        pose_resolver_module.resolve_pose(
+            ledger, None, pose_resolver_module.PoseRef(source=str(raw_multi.handle))
+        )
+        check(False, "多组同名配体未选择时要拒绝")
+    except Exception as error:
+        check(
+            "LIG:A:101" in str(error) and "LIG:A:202" in str(error),
+            f"多配体歧义要列出候选：{error}",
+        )
+    chosen = pose_resolver_module.resolve_pose(
+        ledger, None,
+        pose_resolver_module.PoseRef(source=str(raw_multi.handle), ligand_id="LIG:A:202"),
+    )
+    check(len(chosen.ligand_atoms) == 6, "选择器带链与序号时能选中")
+    try:
+        pose_resolver_module.resolve_pose(
+            ledger, None,
+            pose_resolver_module.PoseRef(source=str(raw_multi.handle), ligand_id="LIG:A:999"),
+        )
+        check(False, "不存在的残基序号要拒绝")
+    except Exception as error:
+        check("可用" in str(error), f"选择器不匹配时列出候选：{error}")
+
+    docked = pose_resolver_module.resolve_pose(
+        ledger, None,
+        pose_resolver_module.PoseRef(source=str(docking.handle), molecule="mol1", pose_index=2),
+    )
+    check(
+        docked.evidence_class == "prediction" and docked.pose_index == 2,
+        f"对接位姿解析为预测并保留模式号：{docked.evidence_class} {docked.pose_index}",
+    )
+    check(
+        abs(docked.ligand_atoms[0].x - (resolved.ligand_atoms[0].x + 5.0)) < 0.01,
+        "pose_index=2 取第二个模型坐标",
+    )
+    check(
+        docked.ligand_mol is not None and docked.ligand_atom_map is not None,
+        "smiles 与位姿原子建立映射",
+    )
+    no_smiles = pose_resolver_module.resolve_pose(
+        ledger, None,
+        pose_resolver_module.PoseRef(source=str(docking.handle), molecule="mol2"),
+    )
+    check(
+        no_smiles.ligand_mol is None
+        and "chemistry_unavailable" in (no_smiles.quality.get("limitations") or []),
+        f"缺少 smiles 时标 chemistry_unavailable：{no_smiles.quality}",
+    )
+    try:
+        pose_resolver_module.resolve_pose(
+            ledger, None,
+            pose_resolver_module.PoseRef(source=str(docking.handle), molecule="mol2", pose_index=2),
+        )
+        check(False, "只有 pose_pdb 时请求第二模式要拒绝")
+    except Exception as error:
+        check("第 1 个模式" in str(error), f"只有单模式文件时说明原因：{error}")
+
+    workspace = ResearchWorkspace(session_id="", path=work / "objects.json")
+    workspace.register(
+        "pose", "demo", source="test", refs=[str(docking.handle), "mol1"]
+    )
+    from_object = pose_resolver_module.resolve_pose(
+        ledger, workspace, pose_resolver_module.PoseRef(source="pose:demo")
+    )
+    check(
+        from_object.source_ref == "pose:demo"
+        and from_object.provenance.get("pose_object") == "pose:demo",
+        "pose 对象能按 refs 解析并保留来源",
+    )
+    check(
+        from_object.ligand_id == "mol1",
+        f"pose 对象从 refs 找到分子 id：{from_object.ligand_id}",
+    )
+
+    report_dir = work / "report"
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / mechanism_module.REPORT_FILE).write_text(
+        json.dumps(
+            {
+                "observations": [
+                    {"observation_id": "obs_1", "evidence_class": "experimental"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = ledger.add(
+        "artifact", path=report_dir, summary="实验报告", fingerprint="fp-report",
+        meta={"kind": "mechanism_report", "file": mechanism_module.REPORT_FILE},
+        link_current_receptor=False,
+    )
+    check(
+        mechanism_module._is_experimental(str(raw_exp.handle), ledger, workspace),
+        "实验来源的受体可作为 experimental 引用",
+    )
+    check(
+        mechanism_module._ref_category(str(docking.handle), ledger, workspace) == "computed",
+        "对接产物仍归 computed",
+    )
+    check(
+        mechanism_module._is_experimental(str(report.handle), ledger, workspace),
+        "带实验观察的报告可作为 experimental 引用",
+    )
+
+    pocket_dir = work / "pocket"
+    pocket_dir.mkdir(parents=True, exist_ok=True)
+    products_module.write_json_atomic(
+        pocket_dir / "pocket.json",
+        {
+            "center": [1.0, 2.0, 3.0],
+            "residues": [
+                {"chain": "A", "resseq": 1, "resname": "ALA"},
+                {"chain": "A", "resseq": 2, "resname": "ALA"},
+            ],
+        },
+    )
+    pocket = ledger.add(
+        "artifact", path=pocket_dir, summary="口袋", fingerprint="fp-pocket",
+        meta={"kind": "pocket", "center": [1.0, 2.0, 3.0]},
+        link_current_receptor=False,
+    )
+    pocket_info = align_module.pocket_residues_of(str(pocket.handle), ledger)
+    check(
+        pocket_info.get("count") == 2 and pocket_info.get("center") == [1.0, 2.0, 3.0],
+        f"从口袋产物读取残基与中心：{pocket_info}",
+    )
+
+
+async def check_pose_compare() -> None:
+    """构象比较：可比性、几何、原子映射、相互作用、药效匹配、质量与占据变化。"""
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+    from vsagent.core.agent.domain import interactions as interactions_module
+
+    work = PROBE / "pose_compare"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    def embed(smiles: str):
+        mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+        AllChem.EmbedMolecule(mol, randomSeed=7)
+        return Chem.RemoveHs(mol)
+
+    def pdb_lines(mol, *, chain: str = "A", number: int = 101,
+                  offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+                  rotate: tuple[float, float] | None = None,
+                  order: list[int] | None = None) -> str:
+        import math as _math
+
+        conformer = mol.GetConformer()
+        indices = list(range(mol.GetNumAtoms())) if order is None else order
+        angle = rotate[0] if rotate else 0.0
+        cosine = _math.cos(angle)
+        sine = _math.sin(angle)
+        rows = []
+        for serial, atom_index in enumerate(indices, start=1):
+            atom = mol.GetAtomWithIdx(int(atom_index))
+            position = conformer.GetAtomPosition(int(atom_index))
+            x = position.x * cosine - position.y * sine + offset[0]
+            y = position.x * sine + position.y * cosine + offset[1]
+            z = position.z + offset[2]
+            element = atom.GetSymbol().upper()
+            rows.append(
+                _pdb_atom(
+                    serial, f"{element}{serial}", "LIG", chain, number,
+                    x, y, z, kind="HETATM", element=f"{element:>2}",
+                )
+            )
+        return "".join(rows)
+
+    def receptor_text(*, chain: str = "A", start: int = 1,
+                      offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+                      rotate: float = 0.0, sequence: str = "AAAAA") -> str:
+        import math as _math
+
+        cosine = _math.cos(rotate)
+        sine = _math.sin(rotate)
+        rows = []
+        serial = 1
+        for index, letter in enumerate(sequence):
+            number = start + index
+            base_x = 3.8 * index
+            resname = {"A": "ALA", "W": "TRP"}.get(letter, "GLY")
+            for name, dx, dy, element in (("N", 0.0, 0.0, " N"), ("CA", 0.0, 1.5, " C")):
+                x = base_x + dx
+                y = dy
+                xr = x * cosine - y * sine + offset[0]
+                yr = x * sine + y * cosine + offset[1]
+                rows.append(
+                    _pdb_atom(
+                        serial, name, resname, chain, number, xr, yr, offset[2],
+                        element=element,
+                    )
+                )
+                serial += 1
+        return "".join(rows)
+
+    def add_pose(handle_name: str, text: str, *, fingerprint: str,
+                 ligand_id: str = "LIG:A:101") -> tuple[Any, Any]:
+        path = work / f"{handle_name}.pdb"
+        path.write_text(text, encoding="utf-8")
+        entry = ledger.add(
+            "receptor", path=path, summary=handle_name, fingerprint=fingerprint,
+            meta={"source": "rcsb", "stage": "raw"},
+            link_current_receptor=False,
+        )
+        resolved = pose_resolver_module.resolve_pose(
+            ledger, None,
+            pose_resolver_module.PoseRef(source=str(entry.handle), ligand_id=ligand_id),
+        )
+        return entry, resolved
+
+    benzene = embed("c1ccccc1")
+    benzene_lines = pdb_lines(benzene)
+    reference_text = receptor_text() + benzene_lines
+    _ref_entry, reference_pose = add_pose("reference", reference_text, fingerprint="fp-ref")
+
+    # 刚体变换：候选受体与配体一起旋转平移，叠合后应回到参考位置。
+    import math as _math
+
+    angle = _math.pi / 2
+    shift = (12.0, -4.0, 3.0)
+    transformed_ligand = pdb_lines(benzene, offset=shift, rotate=(angle, 0.0))
+    transformed_receptor = receptor_text(offset=shift, rotate=angle)
+    _cand_entry, candidate_pose = add_pose(
+        "candidate", transformed_receptor + transformed_ligand, fingerprint="fp-cand"
+    )
+
+    direct = pose_compare_module.assess_comparability(reference_pose, reference_pose)
+    check(
+        direct.get("comparable") is True and direct.get("mode") == "direct",
+        f"同一受体同一坐标直接比较：{direct}",
+    )
+    check(direct.get("transform") is None, "直接比较不做变换")
+
+    comparable = pose_compare_module.assess_comparability(reference_pose, candidate_pose)
+    check(
+        comparable.get("comparable") is True and comparable.get("mode") == "chain",
+        f"不同实验结构按整链叠合：{comparable}",
+    )
+    check(
+        comparable.get("transform") is not None
+        and comparable["transform"]["paired"] == 5,
+        f"整链叠合配到五个 CA：{comparable.get('transform')}",
+    )
+
+    self_compare = pose_compare_module.compare(reference_pose, reference_pose)
+    check(
+        self_compare["metrics"]["shape"]["jaccard"] == 1.0,
+        f"自身比较体积 Jaccard 为 1：{self_compare['metrics']['shape']}",
+    )
+    check(
+        self_compare["metrics"]["mapping"]["available"] is True
+        and abs(self_compare["metrics"]["mapping"]["rmsd"]) < 1e-6,
+        f"自身比较原子映射 RMSD 为 0：{self_compare['metrics']['mapping']}",
+    )
+    check(
+        self_compare["metrics"]["interaction"]["jaccard_ifp"] == 1.0,
+        f"自身比较 IFP Jaccard 为 1：{self_compare['metrics']['interaction']}",
+    )
+    check(
+        self_compare["metrics"]["pharmacophore"]["matched_count"]
+        == self_compare["metrics"]["pharmacophore"]["ref_feature_count"],
+        f"自身比较药效特征全部匹配：{self_compare['metrics']['pharmacophore']}",
+    )
+    check(
+        self_compare["occupancy_changes"]["candidate_only_voxels"] == 0
+        and self_compare["occupancy_changes"]["reference_only_voxels"] == 0,
+        "自身比较没有独占体积",
+    )
+
+    rigid_compare = pose_compare_module.compare(reference_pose, candidate_pose)
+    check(
+        abs(rigid_compare["metrics"]["mapping"]["rmsd"]) < 0.01,
+        f"刚体变换恢复后原地 RMSD 接近 0：{rigid_compare['metrics']['mapping']}",
+    )
+    check(
+        rigid_compare["metrics"]["shape"]["jaccard"] > 0.99,
+        f"刚体变换恢复后体积重叠接近 1：{rigid_compare['metrics']['shape']}",
+    )
+    check(
+        rigid_compare["metrics"]["interaction"]["jaccard_ifp"] == 1.0,
+        f"刚体变换恢复后 IFP 一致：{rigid_compare['metrics']['interaction']}",
+    )
+
+    # 链编号变化与插入码：残基映射要按序列对齐，不按编号相交。
+    numbered_ligand = pdb_lines(benzene, chain="B", number=201)
+    numbered_text = receptor_text(chain="B", start=11) + numbered_ligand
+    _num_entry, numbered_pose = add_pose(
+        "numbered", numbered_text, fingerprint="fp-numbered", ligand_id="LIG:B:201"
+    )
+    mapping = align_module.residue_correspondence(
+        reference_text, numbered_text, "A", "B"
+    )
+    check(
+        mapping.get(("A", "1", "", "ALA")) == ("B", "11", "", "ALA"),
+        f"链编号变化时仍建立残基对应：{mapping}",
+    )
+    numbered_compare = pose_compare_module.compare(reference_pose, numbered_pose)
+    check(
+        numbered_compare["comparability"]["comparable"] is True
+        and numbered_compare["comparability"]["mode"] == "chain",
+        f"链编号不同仍可整链叠合：{numbered_compare['comparability']}",
+    )
+    check(
+        abs(numbered_compare["metrics"]["mapping"]["rmsd"]) < 0.01,
+        f"链编号不同且坐标相同时 RMSD 为 0：{numbered_compare['metrics']['mapping']}",
+    )
+
+    # 插入码：同一链上的残基带插入码也能配对。
+    insertion_rows = []
+    for index, (number, icode) in enumerate(((1, ""), (1, "A"), (2, ""), (3, ""), (4, ""))):
+        insertion_rows.append(
+            _pdb_atom(index * 2 + 1, "N", "ALA", "A", number, 3.8 * index, 0.0, 0.0,
+                      element=" N", icode=icode or " ")
+        )
+        insertion_rows.append(
+            _pdb_atom(index * 2 + 2, "CA", "ALA", "A", number, 3.8 * index, 1.5, 0.0,
+                      icode=icode or " ")
+        )
+    insertion_text = "".join(insertion_rows)
+    insertion_mapping = align_module.residue_correspondence(
+        insertion_text, insertion_text, "A", "A"
+    )
+    check(
+        ("A", "1", "A", "ALA") in insertion_mapping,
+        f"插入码进入残基键：{insertion_mapping}",
+    )
+
+    # 局部口袋叠合不足时退回整链叠合；强制 pocket 时不可比。
+    one_pocket = [{"chain": "A", "resseq": 1, "resname": "ALA"}]
+    fallback = pose_compare_module.assess_comparability(
+        reference_pose, numbered_pose, alignment="auto", pocket_residues=one_pocket
+    )
+    check(
+        fallback.get("comparable") is True and fallback.get("mode") == "chain",
+        f"口袋残基不足时退回整链叠合：{fallback}",
+    )
+    check(
+        any("口袋叠合" in reason for reason in fallback.get("reasons") or []),
+        f"退回整链时写明原因：{fallback.get('reasons')}",
+    )
+    strict_pocket = pose_compare_module.assess_comparability(
+        reference_pose, numbered_pose, alignment="pocket", pocket_residues=one_pocket
+    )
+    check(
+        strict_pocket.get("comparable") is False,
+        f"强制口袋叠合但残基不足时不可比：{strict_pocket}",
+    )
+    good_pocket = [
+        {"chain": "A", "resseq": number, "resname": "ALA"}
+        for number in (1, 2, 3)
+    ]
+    pocket_result = pose_compare_module.assess_comparability(
+        reference_pose, numbered_pose, alignment="pocket", pocket_residues=good_pocket
+    )
+    check(
+        pocket_result.get("comparable") is True and pocket_result.get("mode") == "pocket",
+        f"口袋残基足够时做局部口袋叠合：{pocket_result}",
+    )
+
+    # 不同蛋白不可比。
+    other_text = receptor_text(sequence="WWWWW") + benzene_lines
+    _other_entry, other_pose = add_pose("other", other_text, fingerprint="fp-other")
+    different = pose_compare_module.assess_comparability(reference_pose, other_pose)
+    check(
+        different.get("comparable") is False
+        and different.get("mode") == "different_protein",
+        f"不同蛋白不可比：{different}",
+    )
+    unavailable = pose_compare_module.compare(reference_pose, other_pose)
+    check(
+        unavailable["metrics"]["shape"]["available"] is False,
+        "不可比时不计算依赖坐标的指标",
+    )
+
+    # 指标选择与对称原子交换。
+    only_shape = pose_compare_module.compare(
+        reference_pose, reference_pose, metrics=["shape"]
+    )
+    check(
+        set(only_shape["metrics"]) == {"shape"},
+        f"metrics 只算请求的模块：{list(only_shape['metrics'])}",
+    )
+    swapped = Chem.RenumberAtoms(benzene, list(reversed(range(benzene.GetNumAtoms()))))
+    symmetric_rmsd, symmetric_reason = pose_compare_module.symmetric_in_place_rmsd(
+        benzene, swapped
+    )
+    check(
+        symmetric_rmsd is not None and abs(symmetric_rmsd) < 1e-6,
+        f"对称原子交换后原地 RMSD 为 0：{symmetric_rmsd} {symmetric_reason}",
+    )
+    shifted = Chem.Mol(benzene)
+    shifted_conf = shifted.GetConformer()
+    for index in range(shifted.GetNumAtoms()):
+        point = shifted_conf.GetAtomPosition(index)
+        shifted_conf.SetAtomPosition(index, (point.x + 2.0, point.y, point.z))
+    shifted_rmsd, _shifted_reason = pose_compare_module.symmetric_in_place_rmsd(
+        benzene, shifted
+    )
+    check(
+        shifted_rmsd is not None and abs(shifted_rmsd - 2.0) < 1e-3,
+        f"整体平移按原地 RMSD 计入：{shifted_rmsd}",
+    )
+
+    def pose_from_mol(mol, *, source: str = "ref", atom_order: list[int] | None = None):
+        indices = list(range(mol.GetNumAtoms())) if atom_order is None else atom_order
+        conformer = mol.GetConformer()
+        rows = []
+        for serial, atom_index in enumerate(indices, start=1):
+            atom = mol.GetAtomWithIdx(int(atom_index))
+            point = conformer.GetAtomPosition(int(atom_index))
+            element = atom.GetSymbol().upper()
+            rows.append(
+                _pdb_atom(
+                    serial, f"{element}{serial}", "LIG", "A", 101,
+                    point.x, point.y, point.z, kind="HETATM", element=f"{element:>2}",
+                )
+            )
+        atoms = tuple(
+            atom for atom in pdbtext.parse("".join(rows)).atoms if pdbtext.is_heavy(atom)
+        )
+        atom_map = {
+            int(atom_index): position for position, atom_index in enumerate(indices)
+        }
+        return pose_resolver_module.ResolvedPose(
+            source_ref=source,
+            evidence_class="experimental_structure",
+            receptor_handle="receptor#1",
+            receptor_text="",
+            receptor_atoms=(),
+            ligand_id="LIG",
+            pose_index=None,
+            ligand_atoms=atoms,
+            ligand_mol=mol,
+            ligand_chem_source="pdb",
+            ligand_atom_map=atom_map,
+            coordinate_frame="frame",
+            ligand_text="".join(rows),
+        )
+
+    reordered_pose = pose_from_mol(
+        benzene, atom_order=list(reversed(range(benzene.GetNumAtoms())))
+    )
+    reordered_mapping = pose_compare_module.atom_mapping(reference_pose, reordered_pose)
+    check(
+        reordered_mapping.get("available") is True
+        and abs(reordered_mapping.get("rmsd", 9)) < 0.01,
+        f"原子顺序变化不影响映射 RMSD：{reordered_mapping}",
+    )
+
+    phenol = embed("c1ccccc1O")
+    toluene = embed("c1ccccc1C")
+    similar = pose_compare_module.atom_mapping(
+        pose_from_mol(phenol, source="phenol"),
+        pose_from_mol(toluene, source="toluene"),
+    )
+    check(
+        similar.get("available") is True
+        and similar.get("method") == "mcs"
+        and similar.get("matched_atoms", 0) >= 6
+        and similar.get("coverage_ref", 0) >= 0.5,
+        f"相似骨架给出 MCS 映射与覆盖率：{similar}",
+    )
+    small = pose_compare_module.atom_mapping(
+        pose_from_mol(embed("CC"), source="small"),
+        pose_from_mol(embed("CCC"), source="small2"),
+    )
+    check(
+        small.get("available") is False and small.get("rmsd") is None,
+        f"匹配原子不足时不给整体 RMSD：{small}",
+    )
+
+    # PLIP 一侧失败时只比较两侧都能算的类型，并标 partial。
+    original_compute = interactions_module.compute
+    call_count = {"value": 0}
+
+    def flaky_compute(receptor_text: str, pose_text: str, **kwargs: Any):
+        result = original_compute(receptor_text, pose_text, **kwargs)
+        call_count["value"] += 1
+        if call_count["value"] == 2:
+            return interactions_module.PoseInteractions(
+                result.contacts, result.interactions, result.clashes, False, "模拟 PLIP 失败"
+            )
+        return result
+
+    interactions_module.compute = flaky_compute
+    try:
+        partial = pose_compare_module.interaction_similarity(
+            reference_pose, reference_pose
+        )
+    finally:
+        interactions_module.compute = original_compute
+    check(
+        partial.get("partial") is True and partial.get("available") is True,
+        f"一侧 PLIP 失败时标 partial：{partial}",
+    )
+    check(
+        partial.get("affected_types")
+        and any("PLIP" in item for item in partial.get("limitations") or []),
+        f"partial 写明受影响类型与限制：{partial.get('limitations')}",
+    )
+
+    # 人工碰撞位姿：质量检查要报出碰撞数与最近距离。
+    clash_rows = [
+        _pdb_atom(1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0),
+        _pdb_atom(2, "C1", "LIG", "A", 101, 0.5, 0.0, 0.0, kind="HETATM"),
+        _pdb_atom(3, "C2", "LIG", "A", 101, 5.0, 0.0, 0.0, kind="HETATM"),
+    ]
+    clash_path = work / "clash.pdb"
+    clash_path.write_text("".join(clash_rows), encoding="utf-8")
+    clash_entry = ledger.add(
+        "receptor", path=clash_path, summary="碰撞位姿", fingerprint="fp-clash",
+        meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+    clash_pose = pose_resolver_module.resolve_pose(
+        ledger, None,
+        pose_resolver_module.PoseRef(source=str(clash_entry.handle), ligand_id="LIG:A:101"),
+    )
+    clash_quality = pose_compare_module.quality(clash_pose, clash_pose)
+    check(
+        clash_quality["reference"]["clashes"] > 0
+        and clash_quality["reference"]["nearest_receptor_distance"] < 1.0,
+        f"人工碰撞位姿报告碰撞与最近距离：{clash_quality['reference']}",
+    )
+    check(
+        clash_quality.get("strain", {}).get("status") == "unavailable",
+        "构象应变标为不可用",
+    )
+
+    # 空间重叠参数与占据变化。
+    shape = pose_compare_module.shape_overlap(reference_pose, candidate_pose)
+    check(
+        shape["parameters"]["requested_spacing"] == 0.5
+        and shape["parameters"]["include_hydrogens"] is False
+        and shape["parameters"]["vdw_radii"],
+        f"空间重叠记录网格参数：{shape['parameters']}",
+    )
+    moved_candidate = pose_compare_module._move_pose(
+        candidate_pose,
+        comparable["transform"]["matrix"],
+        comparable["transform"]["offset"],
+    )
+    occupancy = pose_compare_module.occupancy_changes(reference_pose, moved_candidate)
+    check(
+        occupancy.get("available") is True
+        and "new_region_residues" in occupancy,
+        f"占据变化给出新占据区域的最近残基：{occupancy}",
+    )
+
+    # 产物约定：内容寻址复用、meta 字段与共享截断。
+    original_compare_dir = pose_compare_module.pose_comparisons_dir
+    original_profile_dir = pose_resolver_module.pose_profiles_dir
+    pose_compare_module.pose_comparisons_dir = lambda: work / "comparisons"
+    pose_resolver_module.pose_profiles_dir = lambda: work / "profiles"
+    try:
+        comparison_result = pose_compare_module.compare(reference_pose, candidate_pose)
+        comparison_handle, comparison_dir, comparison_reused = (
+            pose_compare_module.write_comparison(
+                ledger,
+                comparison_result,
+                reference_handle=str(_ref_entry.handle),
+                candidate_handle=str(_cand_entry.handle),
+                parents=[_ref_entry.handle, _cand_entry.handle],
+            )
+        )
+        repeated_handle, _same_dir, repeated_reused = pose_compare_module.write_comparison(
+            ledger,
+            comparison_result,
+            reference_handle=str(_ref_entry.handle),
+            candidate_handle=str(_cand_entry.handle),
+            parents=[_ref_entry.handle, _cand_entry.handle],
+        )
+        entry = ledger.get(comparison_handle)
+        check(
+            comparison_reused is False
+            and repeated_reused is True
+            and repeated_handle == comparison_handle
+            and (comparison_dir / "comparison.json").is_file()
+            and (comparison_dir / "params.json").is_file(),
+            f"比较产物按内容寻址复用：{comparison_handle} / {repeated_handle}",
+        )
+        check(
+            (entry.meta or {}).get("kind") == "pose_comparison"
+            and (entry.meta or {}).get("reference_handle") == str(_ref_entry.handle)
+            and (entry.meta or {}).get("comparability", {}).get("mode") == "chain"
+            and (entry.meta or {}).get("schema_version") == 1
+            and "quality" in (entry.meta or {})
+            and [str(parent) for parent in entry.parents]
+            == [str(_ref_entry.handle), str(_cand_entry.handle)],
+            f"比较产物 meta 与血缘齐全：{entry.meta}",
+        )
+        profile_handle, profile_dir, profile_reused = pose_resolver_module.write_pose_profile(
+            ledger,
+            {"ligand": {"ligand_id": "LIG:A:101"}, "quality": {"limitations": []}},
+            source_handle=str(_ref_entry.handle),
+            evidence_class="experimental_structure",
+            parents=[_ref_entry.handle],
+        )
+        _again, _dir, profile_reused_again = pose_resolver_module.write_pose_profile(
+            ledger,
+            {"ligand": {"ligand_id": "LIG:A:101"}, "quality": {"limitations": []}},
+            source_handle=str(_ref_entry.handle),
+            evidence_class="experimental_structure",
+            parents=[_ref_entry.handle],
+        )
+        profile_entry = ledger.get(profile_handle)
+        check(
+            profile_reused is False
+            and profile_reused_again is True
+            and (profile_dir / "profile.json").is_file()
+            and (profile_entry.meta or {}).get("kind") == "pose_profile"
+            and (profile_entry.meta or {}).get("evidence_class")
+            == "experimental_structure",
+            f"画像产物写出并复用：{profile_handle}",
+        )
+        bounded = pose_compare_module.bounded_lines(
+            [f"第 {index} 条" for index in range(1, 16)],
+            limit=3,
+            hint="完整记录见 pose_comparison 产物",
+        )
+        check(
+            len(bounded) == 4
+            and "另有 12 条未显示" in bounded[-1]
+            and "pose_comparison" in bounded[-1],
+            f"共享截断写明剩余条数与取法：{bounded}",
+        )
+    finally:
+        pose_compare_module.pose_comparisons_dir = original_compare_dir
+        pose_resolver_module.pose_profiles_dir = original_profile_dir
+
+
+async def check_pose_profile() -> None:
+    """位姿画像：共晶与对接 profile、产物复用与截断、歧义与缺失化学信息。"""
+    import math as _math
+
+    work = PROBE / "pose_profile"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    rows = []
+    serial = 1
+    for index in range(12):
+        angle = 2.0 * _math.pi * index / 12
+        rows.append(
+            _pdb_atom(
+                serial, "CA", "ALA", "A", index + 1,
+                3.0 * _math.cos(angle), 3.0 * _math.sin(angle), 0.0,
+            )
+        )
+        serial += 1
+    rows.append(
+        _pdb_atom(
+            serial, "C1", "LIG", "A", 101, 0.0, 0.0, 0.0, kind="HETATM", element=" C"
+        )
+    )
+    serial += 1
+    rows.append(
+        _pdb_atom(
+            serial, "C2", "LIG", "A", 101, 1.0, 0.0, 0.0, kind="HETATM", element=" C"
+        )
+    )
+    receptor_path = work / "receptor.pdb"
+    receptor_path.write_text("".join(rows), encoding="utf-8")
+    receptor = ledger.add(
+        "receptor", path=receptor_path, summary="单配体受体",
+        fingerprint="fp-profile-receptor", meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+
+    dock_dir = work / "dock"
+    dock_dir.mkdir(parents=True, exist_ok=True)
+    pose_lines = [
+        "MODEL 1",
+        _pdb_atom(1, "C1", "LIG", "A", 101, 0.0, 0.0, 0.0, kind="HETATM", element=" C"),
+        _pdb_atom(2, "C2", "LIG", "A", 101, 1.0, 0.0, 0.0, kind="HETATM", element=" C"),
+        "ENDMDL",
+    ]
+    (dock_dir / "poses.pdbqt").write_text("\n".join(pose_lines) + "\n", encoding="utf-8")
+    products_module.write_json_atomic(
+        dock_dir / analysis_module.docking.MANIFEST_FILE,
+        {
+            "kind": "docking",
+            "stage": "docking",
+            "receptor": {
+                "handle": str(receptor.handle),
+                "box": {"center": [0.0, 0.0, 0.0], "size": [10.0, 10.0, 10.0]},
+            },
+            "results": [
+                {
+                    "id": "mol1",
+                    "name": "benzene",
+                    "score": -8.0,
+                    "smiles": "",
+                    "pose_pdbqt": "poses.pdbqt",
+                    "pose_pdb": "",
+                }
+            ],
+        },
+    )
+    docking_entry = ledger.add(
+        "artifact", path=dock_dir, summary="对接产物", fingerprint="fp-profile-dock",
+        meta={"kind": "docking", "stage": "docking"}, link_current_receptor=False,
+    )
+
+    multi_path = work / "multi.pdb"
+    multi_rows = [
+        _pdb_atom(1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0),
+        _pdb_atom(2, "C1", "LIG", "A", 101, 1.0, 0.0, 0.0, kind="HETATM", element=" C"),
+        _pdb_atom(3, "C2", "LIG", "A", 101, 1.5, 0.0, 0.0, kind="HETATM", element=" C"),
+        _pdb_atom(4, "C1", "XXX", "A", 202, 2.0, 0.0, 0.0, kind="HETATM", element=" C"),
+        _pdb_atom(5, "C2", "XXX", "A", 202, 2.5, 0.0, 0.0, kind="HETATM", element=" C"),
+    ]
+    multi_path.write_text("".join(multi_rows), encoding="utf-8")
+    multi = ledger.add(
+        "receptor", path=multi_path, summary="多配体受体",
+        fingerprint="fp-profile-multi", meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+
+    pose_tool = analysis_module.PoseTool()
+    original_profile_dir = pose_resolver_module.pose_profiles_dir
+    pose_resolver_module.pose_profiles_dir = lambda: work / "profiles"
+    try:
+        source_args = {
+            "action": "profile",
+            "source": {"source": str(receptor.handle), "ligand_id": "LIG:A:101"},
+        }
+        first = await pose_tool.execute(source_args, context=ledger)
+        check(not first.failed, f"共晶配体画像跑得通：{first.output[:240]}")
+        handle = str(first.meta.get("handle") or "")
+        profile_entry = ledger.get(handle)
+        check(
+            handle.startswith("artifact#")
+            and (profile_entry.meta or {}).get("kind") == "pose_profile"
+            and (profile_entry.meta or {}).get("evidence_class")
+            == "experimental_structure",
+            f"画像登记为 pose_profile：{profile_entry.meta}",
+        )
+        profile_json = json.loads(
+            (Path(str(profile_entry.path)) / "profile.json").read_text(encoding="utf-8")
+        )
+        check(
+            list(profile_json["modules"])
+            == [
+                "ligand", "geometry", "contacts", "polar", "aromatic",
+                "hydrophobic", "occupancy", "features", "quality",
+            ],
+            f"九个模块齐全：{profile_json.get('modules')}",
+        )
+        check(
+            profile_json["contacts"]["count"] == 12,
+            f"接触残基计数正确：{profile_json['contacts']}",
+        )
+        check(
+            "另有 4 条未显示" in first.output and "profile.json" in first.output,
+            f"文本按条数截断并指向完整产物：{first.output}",
+        )
+        check(
+            profile_json["geometry"]["box_status"] == "not_applicable"
+            and profile_json["occupancy"]["voxel_count"] > 0
+            and profile_json["quality"]["strain"]["status"] == "unavailable",
+            f"几何、占据与质量模块有数据：{profile_json['geometry']}",
+        )
+
+        second = await pose_tool.execute(source_args, context=ledger)
+        check(
+            second.meta.get("reused") is True
+            and second.meta.get("handle") == handle
+            and "复用已有产物" in second.output,
+            f"同参数画像复用同一产物：{second.meta}",
+        )
+
+        dock_profile = await pose_tool.execute(
+            {"action": "profile", "docking": str(docking_entry.handle), "molecule": "mol1"},
+            context=ledger,
+        )
+        check(not dock_profile.failed, f"对接位姿画像跑得通：{dock_profile.output[:240]}")
+        dock_entry = ledger.get(str(dock_profile.meta.get("handle") or ""))
+        dock_json = json.loads(
+            (Path(str(dock_entry.path)) / "profile.json").read_text(encoding="utf-8")
+        )
+        check(
+            dock_json["ligand"]["evidence_class"] == "prediction"
+            and dock_json["ligand"]["pose_index"] == 1
+            and dock_json["quality"]["box_status"] == "available",
+            f"对接画像保留预测来源、模式号与盒子状态：{dock_json['ligand']}",
+        )
+        check(
+            dock_json["features"]["available"] is False
+            and "smiles" in dock_json["features"]["reason"]
+            and any("smiles" in item for item in dock_json["quality"]["limitations"]),
+            f"缺失化学信息标 unavailable 并说明原因：{dock_json['features']}",
+        )
+
+        by_source = await pose_tool.execute(
+            {
+                "action": "profile",
+                "source": {"source": str(docking_entry.handle), "molecule": "mol1"},
+            },
+            context=ledger,
+        )
+        check(
+            not by_source.failed
+            and by_source.meta.get("handle") == dock_profile.meta.get("handle"),
+            f"source 与旧 docking 参数指向同一份产物：{by_source.meta}",
+        )
+
+        ambiguous = await pose_tool.execute(
+            {"action": "profile", "source": {"source": str(multi.handle)}},
+            context=ledger,
+        )
+        check(
+            ambiguous.failed and "用 ligand_id 选择" in ambiguous.output,
+            f"多配体不选择时列出候选：{ambiguous.output}",
+        )
+        selected = await pose_tool.execute(
+            {
+                "action": "profile",
+                "source": {"source": str(multi.handle), "ligand_id": "LIG:A:101"},
+            },
+            context=ledger,
+        )
+        check(not selected.failed, f"多配体按 ligand_id 选择成功：{selected.output[:160]}")
+
+        conflict = await pose_tool.execute(
+            {
+                "action": "profile",
+                "docking": str(docking_entry.handle),
+                "molecule": "mol1",
+                "source": {"source": str(receptor.handle), "ligand_id": "LIG:A:101"},
+            },
+            context=ledger,
+        )
+        check(
+            conflict.failed and "二选一" in conflict.output,
+            f"source 与 docking/molecule 同时出现要拒绝：{conflict.output}",
+        )
+
+        contacts = await pose_tool.execute(
+            {
+                "action": "contacts",
+                "source": {"source": str(receptor.handle), "ligand_id": "LIG:A:101"},
+            },
+            context=ledger,
+        )
+        check(
+            not contacts.failed and "接触残基" in contacts.output,
+            f"contacts 支持 source 来源：{contacts.output[:160]}",
+        )
+        contacts_part = Part(
+            type=PartType.TOOL,
+            tool_name="pose",
+            tool_status=ToolStatus.COMPLETED,
+            tool_input={
+                "action": "contacts",
+                "source": {"source": str(receptor.handle), "ligand_id": "LIG:A:101"},
+            },
+            tool_output=contacts.output,
+            tool_meta=contacts.meta,
+        )
+        check(
+            evidence_ref_of(contacts_part, contacts.meta, pose_tool) == "pose",
+            f"contacts 走 source 时证据引用回退工具名：{evidence_ref_of(contacts_part, contacts.meta, pose_tool)}",
+        )
+        profile_part = Part(
+            type=PartType.TOOL,
+            tool_name="pose",
+            tool_status=ToolStatus.COMPLETED,
+            tool_input=source_args,
+            tool_output=first.output,
+            tool_meta=first.meta,
+        )
+        check(
+            handle in evidence_ref_of(profile_part, first.meta, pose_tool),
+            f"profile 证据引用走产物 handle：{evidence_ref_of(profile_part, first.meta, pose_tool)}",
+        )
+
+        listed = await pose_tool.execute(
+            {"action": "list", "docking": str(docking_entry.handle)},
+            context=ledger,
+        )
+        check(
+            not listed.failed and "mol1" in listed.output,
+            f"旧动作输出保持兼容：{listed.output[:160]}",
+        )
+    finally:
+        pose_resolver_module.pose_profiles_dir = original_profile_dir
+
+
+async def check_compare_poses() -> None:
+    """两位姿比较新接口：共晶与对接、跨结构口袋叠合、不可比、指标选择与产物。"""
+    import math as _math
+
+    work = PROBE / "compare_poses"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+
+    def transform_point(
+        x: float, y: float, z: float, *, angle: float, offset: tuple[float, float, float]
+    ) -> tuple[float, float, float]:
+        cosine = _math.cos(angle)
+        sine = _math.sin(angle)
+        return (
+            x * cosine - y * sine + offset[0],
+            x * sine + y * cosine + offset[1],
+            z + offset[2],
+        )
+
+    def ligand_rows(
+        *, chain: str = "A", number: int = 101, angle: float = 0.0,
+        offset: tuple[float, float, float] = (0.0, 0.0, 0.0), center=(0.0, 0.0, 0.0),
+    ) -> list[str]:
+        rows = []
+        for index in range(6):
+            theta = _math.pi / 3 * index
+            x = center[0] + 1.4 * _math.cos(theta)
+            y = center[1] + 1.4 * _math.sin(theta)
+            z = center[2]
+            xr, yr, zr = transform_point(x, y, z, angle=angle, offset=offset)
+            rows.append(
+                _pdb_atom(
+                    index + 1, f"C{index + 1}", "LIG", chain, number,
+                    xr, yr, zr, kind="HETATM", element=" C",
+                )
+            )
+        return rows
+
+    def receptor_rows(
+        *, chain: str = "A", start: int = 1, resname: str = "ALA",
+        angle: float = 0.0, offset: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    ) -> list[str]:
+        rows = []
+        serial = 1
+        for index in range(5):
+            x = 3.8 * index
+            y = 0.0
+            xr, yr, zr = transform_point(x, y, 0.0, angle=angle, offset=offset)
+            rows.append(
+                _pdb_atom(
+                    serial, "CA", resname, chain, start + index, xr, yr, zr,
+                )
+            )
+            serial += 1
+        return rows
+
+    receptor_path = work / "receptor.pdb"
+    receptor_path.write_text(
+        "".join(receptor_rows() + ligand_rows(center=(7.6, 2.0, 0.0))),
+        encoding="utf-8",
+    )
+    receptor = ledger.add(
+        "receptor", path=receptor_path, summary="参考受体",
+        fingerprint="fp-compare-receptor", meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+
+    angle = _math.pi / 2
+    shift = (12.0, -4.0, 3.0)
+    receptor2_path = work / "receptor2.pdb"
+    receptor2_path.write_text(
+        "".join(
+            receptor_rows(chain="B", start=11, angle=angle, offset=shift)
+            + ligand_rows(
+                chain="B", number=201, angle=angle, offset=shift,
+                center=(7.6, 2.0, 0.0),
+            )
+        ),
+        encoding="utf-8",
+    )
+    receptor2 = ledger.add(
+        "receptor", path=receptor2_path, summary="变换后受体",
+        fingerprint="fp-compare-receptor2", meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+
+    receptor3_path = work / "receptor3.pdb"
+    receptor3_path.write_text(
+        "".join(
+            receptor_rows(resname="GLY")
+            + ligand_rows(center=(7.6, 2.0, 0.0))
+        ),
+        encoding="utf-8",
+    )
+    receptor3 = ledger.add(
+        "receptor", path=receptor3_path, summary="不同蛋白",
+        fingerprint="fp-compare-receptor3", meta={"source": "rcsb", "stage": "raw"},
+        link_current_receptor=False,
+    )
+
+    dock_dir = work / "dock"
+    dock_dir.mkdir(parents=True, exist_ok=True)
+    (dock_dir / "pose.pdb").write_text(
+        "".join(ligand_rows(center=(7.6, 2.0, 0.0))), encoding="utf-8"
+    )
+    products_module.write_json_atomic(
+        dock_dir / analysis_module.docking.MANIFEST_FILE,
+        {
+            "kind": "docking",
+            "stage": "docking",
+            "receptor": {
+                "handle": str(receptor.handle),
+                "box": {"center": [7.6, 2.0, 0.0], "size": [10.0, 10.0, 10.0]},
+            },
+            "results": [
+                {
+                    "id": "cand",
+                    "name": "benzene",
+                    "score": -8.5,
+                    "smiles": "c1ccccc1",
+                    "pose_pdb": "pose.pdb",
+                }
+            ],
+        },
+    )
+    docking = ledger.add(
+        "artifact", path=dock_dir, summary="对接产物", fingerprint="fp-compare-dock",
+        meta={"kind": "docking", "stage": "docking"}, link_current_receptor=False,
+    )
+
+    pocket_dir = work / "pocket"
+    pocket_dir.mkdir(parents=True, exist_ok=True)
+    products_module.write_json_atomic(
+        pocket_dir / "pocket.json",
+        {
+            "center": [7.6, 2.0, 0.0],
+            "residues": [
+                {"chain": "A", "resseq": index, "resname": "ALA"}
+                for index in range(1, 6)
+            ],
+        },
+    )
+    pocket = ledger.add(
+        "artifact", path=pocket_dir, summary="口袋", fingerprint="fp-compare-pocket",
+        meta={"kind": "pocket", "center": [7.6, 2.0, 0.0]},
+        link_current_receptor=False,
+    )
+
+    tool = analysis_module.ComparePosesTool()
+    original_compare_dir = pose_compare_module.pose_comparisons_dir
+    pose_compare_module.pose_comparisons_dir = lambda: work / "comparisons"
+    try:
+        args = {
+            "reference": {
+                "source": str(receptor.handle),
+                "ligand_id": "LIG:A:101",
+            },
+            "candidate": {
+                "source": str(docking.handle),
+                "molecule": "cand",
+            },
+        }
+        result = await tool.execute(args, context=ledger)
+        check(not result.failed, f"共晶与对接比较跑得通：{result.output[:240]}")
+        handle = str(result.meta.get("handle") or "")
+        entry = ledger.get(handle)
+        check(
+            handle.startswith("artifact#")
+            and (entry.meta or {}).get("kind") == "pose_comparison"
+            and (entry.meta or {}).get("reference_handle") == str(receptor.handle)
+            and (entry.meta or {}).get("candidate_handle") == str(docking.handle),
+            f"比较产物登记与来源 handle：{entry.meta}",
+        )
+        check(
+            (entry.meta or {}).get("comparability", {}).get("comparable") is True
+            and (entry.meta or {}).get("schema_version") == 1
+            and "quality" in (entry.meta or {}),
+            f"比较产物 meta 含可比性与版本：{entry.meta}",
+        )
+        check(
+            str(receptor.handle) in [str(parent) for parent in entry.parents]
+            and str(docking.handle) in [str(parent) for parent in entry.parents],
+            f"比较产物 parents 写两侧来源：{entry.parents}",
+        )
+        comparison_json = json.loads(
+            (Path(str(entry.path)) / "comparison.json").read_text(encoding="utf-8")
+        )
+        check(
+            comparison_json.get("schema_version") == 1
+            and comparison_json.get("algorithm_version") == 1
+            and comparison_json.get("comparability", {}).get("comparable") is True,
+            f"comparison.json 完整：{comparison_json.get('comparability')}",
+        )
+        for fragment in ("可比性：", "空间重叠：", "原子映射：", "相互作用：", "药效特征：", "质量："):
+            check(fragment in result.output, f"新比较文本包含 {fragment}")
+        check("pose_comparison" in result.output or handle in result.output, "文本给出产物 handle")
+
+        again = await tool.execute(args, context=ledger)
+        check(
+            again.meta.get("reused") is True
+            and again.meta.get("handle") == handle
+            and "复用已有产物" in again.output,
+            f"同参数比较复用同一产物：{again.meta}",
+        )
+
+        pocket_args = {
+            "reference": {
+                "source": str(receptor.handle),
+                "ligand_id": "LIG:A:101",
+            },
+            "candidate": {
+                "source": str(receptor2.handle),
+                "ligand_id": "LIG:B:201",
+            },
+            "alignment": "pocket",
+            "pocket": str(pocket.handle),
+        }
+        cross = await tool.execute(pocket_args, context=ledger)
+        check(not cross.failed, f"跨结构口袋叠合比较跑得通：{cross.output[:240]}")
+        cross_json = json.loads(
+            (
+                Path(str(ledger.get(str(cross.meta.get("handle"))).path))
+                / "comparison.json"
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            cross_json["comparability"]["comparable"] is True
+            and cross_json["comparability"]["mode"] == "pocket"
+            and cross_json["comparability"]["transform"]["paired"] == 5,
+            f"跨结构按局部口袋叠合：{cross_json['comparability']}",
+        )
+
+        different = await tool.execute(
+            {
+                "reference": {
+                    "source": str(receptor.handle),
+                    "ligand_id": "LIG:A:101",
+                },
+                "candidate": {
+                    "source": str(receptor3.handle),
+                    "ligand_id": "LIG:A:101",
+                },
+            },
+            context=ledger,
+        )
+        check(not different.failed, f"不可比也要返回产物：{different.output[:200]}")
+        check(
+            different.meta.get("comparable") is False
+            and "不可比" in different.output
+            and "未计算变换" in different.output,
+            f"不同蛋白判不可比：{different.output}",
+        )
+        different_json = json.loads(
+            (
+                Path(str(ledger.get(str(different.meta.get("handle"))).path))
+                / "comparison.json"
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            different_json["comparability"]["mode"] == "different_protein"
+            and different_json["metrics"]["shape"]["available"] is False,
+            f"不可比时不计算依赖坐标的指标：{different_json['metrics']}",
+        )
+
+        selected = await tool.execute(
+            {
+                **args,
+                "metrics": ["shape"],
+            },
+            context=ledger,
+        )
+        check(not selected.failed, f"指标选择跑得通：{selected.output[:200]}")
+        selected_json = json.loads(
+            (
+                Path(str(ledger.get(str(selected.meta.get("handle"))).path))
+                / "comparison.json"
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            list(selected_json["metrics"]) == ["shape"]
+            and "原子映射" not in selected.output,
+            f"只算请求的模块：{selected_json['metrics']}",
+        )
+
+        conflict = await tool.execute(
+            {
+                **args,
+                "docking_a": str(docking.handle),
+                "molecule_a": "cand",
+                "docking_b": str(docking.handle),
+                "molecule_b": "cand",
+            },
+            context=ledger,
+        )
+        check(
+            conflict.failed and "二选一" in conflict.output,
+            f"新旧两套参数同时给要拒绝：{conflict.output}",
+        )
+        missing = await tool.execute({}, context=ledger)
+        check(
+            missing.failed and "缺少参数" in missing.output,
+            f"两套参数都没给要说明：{missing.output}",
+        )
+
+        original_runs = export_module.runs_dir
+        export_module.runs_dir = lambda: work / "runs"
+        try:
+            page_tool = export_module.RecordViewPageTool()
+            viewer = types.SimpleNamespace(port=8860)
+            overlay = await page_tool.execute(
+                {"run": str(result.meta["handle"])},
+                context=ledger,
+                viewer=viewer,
+            )
+            check(not overlay.failed, f"构象比较能登记叠合视图页：{overlay.output}")
+            check(
+                overlay.meta.get("view_kind") == "overlay"
+                and str(overlay.meta.get("route") or "").startswith("#/overlay/"),
+                f"叠合页路由正确：{overlay.meta}",
+            )
+            page_entry = ledger.get(str(overlay.meta["handle"]))
+            page_dir = Path(str(page_entry.path))
+            overlay_json = json.loads(
+                (page_dir / "overlay.json").read_text(encoding="utf-8")
+            )
+            check(
+                overlay_json.get("kind") == "overlay"
+                and (overlay_json.get("reference") or {}).get("file") == "reference.pdb"
+                and (overlay_json.get("candidate") or {}).get("file") == "candidate.pdb"
+                and overlay_json.get("comparison") == str(result.meta["handle"]),
+                f"叠合数据含参考与候选：{overlay_json.get('reference')} / {overlay_json.get('candidate')}",
+            )
+            check(
+                (page_dir / "receptor.pdb").is_file()
+                and (page_dir / "reference.pdb").is_file()
+                and (page_dir / "candidate.pdb").is_file(),
+                "叠合页写出受体与两侧配体坐标",
+            )
+            check(
+                isinstance(overlay_json.get("interactions"), list)
+                and isinstance((overlay_json.get("features") or {}).get("pairs"), list),
+                f"叠合数据含相互作用与特征匹配：{sorted(overlay_json)}",
+            )
+            if (overlay_json.get("features") or {}).get("pairs"):
+                check(
+                    (page_dir / "features.pdb").is_file(),
+                    "有药效匹配对时写出特征点坐标",
+                )
+            again_overlay = await page_tool.execute(
+                {"run": str(result.meta["handle"])},
+                context=ledger,
+                viewer=viewer,
+            )
+            check(
+                again_overlay.meta.get("reused") is True
+                and again_overlay.meta.get("handle") == overlay.meta.get("handle"),
+                f"同一比较复用叠合页：{again_overlay.meta}",
+            )
+            blocked_overlay = await page_tool.execute(
+                {"run": str(result.meta["handle"]), "pocket": "P1"},
+                context=ledger,
+                viewer=viewer,
+            )
+            check(
+                blocked_overlay.failed and "不接受 pocket" in blocked_overlay.output,
+                f"叠合页拒绝 pocket 参数：{blocked_overlay.output}",
+            )
+            writer = export_module.WriteRunTool()
+            written = await writer.execute(
+                {
+                    "receptor": str(receptor.handle),
+                    "comparison": str(result.meta["handle"]),
+                    "view": "structure",
+                    "run_id": "overlay-run",
+                },
+                context=ledger,
+                task_state=TaskState(),
+            )
+            check(not written.failed, f"运行目录可带叠合元数据：{written.output[:200]}")
+            run_entry = ledger.get(str(written.meta["handle"]))
+            run_meta = json.loads(
+                (Path(str(run_entry.path)) / "meta.json").read_text(encoding="utf-8")
+            )
+            check(
+                (run_meta.get("provenance") or {}).get("overlay", {}).get("comparison")
+                == str(result.meta["handle"]),
+                f"运行目录 provenance 写入叠合来源：{run_meta.get('provenance', {}).get('overlay')}",
+            )
+        finally:
+            export_module.runs_dir = original_runs
+    finally:
+        pose_compare_module.pose_comparisons_dir = original_compare_dir
+
+
+async def check_compare_poses_batch() -> None:
+    """批量位姿比较：多参考多候选、上限、失败隔离、产物矩阵与参考侧复用。"""
+    import math as _math
+
+    work = PROBE / "compare_poses_batch"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+    original_compare_dir = pose_compare_module.pose_comparisons_dir
+    pose_compare_module.pose_comparisons_dir = lambda: work / "comparisons"
+    try:
+        def ligand_rows() -> list[str]:
+            rows = []
+            for index in range(6):
+                angle = _math.pi / 3 * index
+                rows.append(
+                    _pdb_atom(
+                        index + 1,
+                        f"C{index + 1}",
+                        "LIG",
+                        "A",
+                        101,
+                        7.6 + 1.4 * _math.cos(angle),
+                        2.0 + 1.4 * _math.sin(angle),
+                        0.0,
+                        kind="HETATM",
+                        element=" C",
+                    )
+                )
+            return rows
+
+        def receptor_rows() -> list[str]:
+            rows = []
+            for index in range(5):
+                rows.append(
+                    _pdb_atom(
+                        index + 1,
+                        "CA",
+                        "ALA",
+                        "A",
+                        index + 1,
+                        3.8 * index,
+                        0.0,
+                        0.0,
+                    )
+                )
+            return rows
+
+        receptor_path = work / "receptor.pdb"
+        receptor_path.write_text(
+            "".join(receptor_rows() + ligand_rows()), encoding="utf-8"
+        )
+        receptor = ledger.add(
+            "receptor",
+            path=receptor_path,
+            summary="参考受体",
+            fingerprint="fp-batch-receptor",
+            meta={"source": "rcsb", "stage": "raw"},
+            link_current_receptor=False,
+        )
+
+        dock_dir = work / "dock"
+        (dock_dir / "poses").mkdir(parents=True)
+        for name in ("cand1", "cand2"):
+            (dock_dir / "poses" / f"{name}.pdb").write_text(
+                "".join(ligand_rows()), encoding="utf-8"
+            )
+        products_module.write_json_atomic(
+            dock_dir / analysis_module.docking.MANIFEST_FILE,
+            {
+                "kind": "docking",
+                "stage": "docking",
+                "receptor": {
+                    "handle": str(receptor.handle),
+                    "box": {"center": [7.6, 2.0, 0.0], "size": [10.0, 10.0, 10.0]},
+                },
+                "results": [
+                    {
+                        "id": "cand1",
+                        "name": "cand1",
+                        "score": -8.5,
+                        "smiles": "c1ccccc1",
+                        "pose_pdb": "poses/cand1.pdb",
+                    },
+                    {
+                        "id": "cand2",
+                        "name": "cand2",
+                        "score": -8.0,
+                        "smiles": "c1ccccc1",
+                        "pose_pdb": "poses/cand2.pdb",
+                    },
+                ],
+            },
+        )
+        docking = ledger.add(
+            "artifact",
+            path=dock_dir,
+            summary="对接产物",
+            fingerprint="fp-batch-dock",
+            meta={"kind": "docking", "stage": "docking"},
+            link_current_receptor=False,
+        )
+
+        ref_co = {"source": str(receptor.handle), "ligand_id": "LIG:A:101"}
+        ref_dock = {"source": str(docking.handle), "molecule": "cand1"}
+        tool = analysis_module.ComparePosesTool()
+
+        batch_args = {
+            "references": [ref_co, ref_dock],
+            "candidates": [
+                {"source": str(docking.handle), "molecules": ["cand1", "cand2"]}
+            ],
+        }
+        result = await tool.execute(batch_args, context=ledger)
+        check(not result.failed, f"批量比较跑得通：{result.output}")
+        check(
+            result.meta.get("kind") == pose_compare_module.BATCH_KIND
+            and result.meta.get("references") == 2
+            and result.meta.get("candidates") == 2
+            and result.meta.get("pairs") == 4
+            and result.meta.get("failed") == 0,
+            f"批量结果计数正确：{result.meta}",
+        )
+        handle = str(result.meta.get("handle") or "")
+        entry = ledger.get(handle)
+        check(
+            handle.startswith("artifact#")
+            and (entry.meta or {}).get("kind") == pose_compare_module.BATCH_KIND
+            and (entry.meta or {}).get("reference_count") == 2
+            and (entry.meta or {}).get("candidate_count") == 2
+            and (entry.meta or {}).get("pair_count") == 4,
+            f"批量产物登记与索引：{entry.meta}",
+        )
+        payload = json.loads(
+            (Path(str(entry.path)) / pose_compare_module.BATCH_FILE).read_text(
+                encoding="utf-8"
+            )
+        )
+        check(
+            payload.get("schema_version") == 1
+            and len(payload.get("pairs") or []) == 4
+            and payload.get("failed_count") == 0
+            and all(
+                pair.get("status") == "ok" and pair.get("summary")
+                for pair in payload["pairs"]
+            ),
+            f"批量产物包含完整逐对矩阵：{payload.get('failed_count')}",
+        )
+        check(
+            "批量位姿比较" in result.output
+            and "pose_comparison_batch" in result.output
+            and "cand1" in result.output
+            and handle in result.output,
+            f"文本输出汇总表与 handle：{result.output}",
+        )
+        again = await tool.execute(batch_args, context=ledger)
+        check(
+            again.meta.get("reused") is True and again.meta.get("handle") == handle,
+            f"同参数批量比较复用产物：{again.meta}",
+        )
+        truncated = await tool.execute({**batch_args, "top": 1}, context=ledger)
+        check(
+            "另有 3 对未显示" in truncated.output,
+            f"文本行数按 top 截断并写明剩余：{truncated.output}",
+        )
+
+        too_many_refs = await tool.execute(
+            {
+                "references": [ref_co] * 13,
+                "candidates": [{"source": str(docking.handle), "molecules": ["cand1"]}],
+            },
+            context=ledger,
+        )
+        check(
+            too_many_refs.failed and "最多 12" in too_many_refs.output,
+            f"参考超过上限要拒绝：{too_many_refs.output}",
+        )
+        too_many_candidates = await tool.execute(
+            {
+                "references": [ref_co],
+                "candidates": [
+                    {
+                        "source": str(docking.handle),
+                        "molecules": [f"m{index}" for index in range(25)],
+                    }
+                ],
+            },
+            context=ledger,
+        )
+        check(
+            too_many_candidates.failed and "最多 24" in too_many_candidates.output,
+            f"候选超过上限要拒绝：{too_many_candidates.output}",
+        )
+        too_many_pairs = await tool.execute(
+            {
+                "references": [ref_co] * 5,
+                "candidates": [
+                    {"source": str(docking.handle), "molecule": "cand1"}
+                ] * 5,
+            },
+            context=ledger,
+        )
+        check(
+            too_many_pairs.failed and "24 对" in too_many_pairs.output,
+            f"组合超过上限要拒绝：{too_many_pairs.output}",
+        )
+
+        mixed_single = await tool.execute(
+            {
+                **batch_args,
+                "reference": ref_co,
+                "candidate": {"source": str(docking.handle), "molecule": "cand1"},
+            },
+            context=ledger,
+        )
+        check(
+            mixed_single.failed and "只能二选一" in mixed_single.output,
+            f"批量与单对接口互斥：{mixed_single.output}",
+        )
+        mixed_old = await tool.execute(
+            {
+                **batch_args,
+                "docking_a": str(docking.handle),
+                "molecule_a": "cand1",
+                "docking_b": str(docking.handle),
+                "molecule_b": "cand2",
+            },
+            context=ledger,
+        )
+        check(
+            mixed_old.failed and "只能二选一" in mixed_old.output,
+            f"批量与旧写法互斥：{mixed_old.output}",
+        )
+        source_array = await tool.execute(
+            {
+                "references": [ref_co],
+                "candidates": [
+                    {"source": str(docking.handle), "molecule": "cand1"},
+                    {"source": str(receptor.handle), "ligand_id": "LIG:A:101"},
+                ],
+            },
+            context=ledger,
+        )
+        check(
+            not source_array.failed
+            and source_array.meta.get("candidates") == 2
+            and source_array.meta.get("pairs") == 2,
+            f"candidates 也接受来源对象数组：{source_array.meta}",
+        )
+
+        original_compare = pose_compare_module.compare
+
+        def flaky_compare(reference, candidate, **kwargs):
+            if str(candidate.ligand_id) == "cand2":
+                raise ToolError("模拟指标失败")
+            return original_compare(reference, candidate, **kwargs)
+
+        pose_compare_module.compare = flaky_compare
+        try:
+            partial = await tool.execute(
+                {
+                    "references": [ref_co],
+                    "candidates": [
+                        {"source": str(docking.handle), "molecules": ["cand1", "cand2"]}
+                    ],
+                },
+                context=ledger,
+            )
+        finally:
+            pose_compare_module.compare = original_compare
+        check(
+            not partial.failed
+            and partial.meta.get("pairs") == 2
+            and partial.meta.get("failed") == 1,
+            f"单候选指标失败不中断整批：{partial.meta}",
+        )
+        partial_payload = json.loads(
+            (
+                Path(str(ledger.get(str(partial.meta["handle"])).path))
+                / pose_compare_module.BATCH_FILE
+            ).read_text(encoding="utf-8")
+        )
+        partial_pairs = partial_payload.get("pairs") or []
+        check(
+            partial_pairs[0].get("status") == "ok"
+            and partial_pairs[1].get("status") == "failed"
+            and "模拟指标失败" in str(partial_pairs[1].get("error") or ""),
+            f"失败候选记入产物：{partial_pairs}",
+        )
+        check(
+            "失败：模拟指标失败" in partial.output,
+            f"文本输出标出失败候选：{partial.output}",
+        )
+
+        original_features = pose_compare_module._interaction_features
+        feature_counts = {"reference": 0, "total": 0}
+
+        def counting_features(pose, *, inverse_mapping, cutoff):
+            feature_counts["total"] += 1
+            if pose.evidence_class == "experimental_structure":
+                feature_counts["reference"] += 1
+            return original_features(
+                pose, inverse_mapping=inverse_mapping, cutoff=cutoff
+            )
+
+        pose_compare_module._interaction_features = counting_features
+        try:
+            reused_reference = await tool.execute(
+                {
+                    "references": [ref_co],
+                    "candidates": [
+                        {"source": str(docking.handle), "molecules": ["cand1", "cand2"]}
+                    ],
+                    "metrics": ["interaction"],
+                },
+                context=ledger,
+            )
+        finally:
+            pose_compare_module._interaction_features = original_features
+        check(
+            not reused_reference.failed
+            and feature_counts["reference"] == 1
+            and feature_counts["total"] == 3,
+            f"参考侧相互作用只算一次：{feature_counts}",
+        )
+
+        original_resolve = pose_resolver_module.resolve_pose
+        resolve_counts: dict[str, int] = {}
+
+        def counting_resolve(ledger_arg, workspace_arg, ref):
+            key = str(ref.source)
+            resolve_counts[key] = resolve_counts.get(key, 0) + 1
+            return original_resolve(ledger_arg, workspace_arg, ref)
+
+        pose_resolver_module.resolve_pose = counting_resolve
+        try:
+            await tool.execute(
+                {
+                    "references": [ref_co],
+                    "candidates": [
+                        {"source": str(docking.handle), "molecules": ["cand1", "cand2"]}
+                    ],
+                },
+                context=ledger,
+            )
+        finally:
+            pose_resolver_module.resolve_pose = original_resolve
+        check(
+            resolve_counts.get(str(receptor.handle)) == 1,
+            f"参考位姿只解析一次：{resolve_counts}",
+        )
+
+        single_args = {
+            "reference": ref_co,
+            "candidate": {"source": str(docking.handle), "molecule": "cand1"},
+        }
+        single = await tool.execute(single_args, context=ledger)
+        batch_one = await tool.execute(
+            {
+                "references": [ref_co],
+                "candidates": [
+                    {"source": str(docking.handle), "molecule": "cand1"}
+                ],
+            },
+            context=ledger,
+        )
+        check(not single.failed and not batch_one.failed, f"{single.output} / {batch_one.output}")
+        single_payload = json.loads(
+            (
+                Path(str(ledger.get(str(single.meta["handle"])).path))
+                / "comparison.json"
+            ).read_text(encoding="utf-8")
+        )
+        batch_payload = json.loads(
+            (
+                Path(str(ledger.get(str(batch_one.meta["handle"])).path))
+                / pose_compare_module.BATCH_FILE
+            ).read_text(encoding="utf-8")
+        )
+        check(
+            batch_payload["pairs"][0]["result"]["metrics"]
+            == single_payload["metrics"],
+            "批量单对结果与单对接口一致",
+        )
+    finally:
+        pose_compare_module.pose_comparisons_dir = original_compare_dir
 
 
 async def check_align_structures() -> None:
@@ -17811,17 +20619,65 @@ async def check_hypothesis() -> None:
     check(old.rivals == [], "旧会话没有 rivals 键时是空表")
 
     # ---- 三、update / close 的边界 ----
-    updated = await call({"action": "update", "id": "hyp#2", "expected": "IC50 > 500 nM"})
-    check("expected" in updated.output, f"能改预期：{updated.output}")
-    bad_update = await call({"action": "update", "id": "hyp#2", "expected": "会变好"})
-    check(bad_update.failed, "改预期也过同一道校验")
+    updated = await call({"action": "update", "id": "hyp#2", "claim": "机制假设 0 的措辞说明"})
+    check("claim" in updated.output, f"能改措辞：{updated.output}")
+    blocked_update = await call({"action": "update", "id": "hyp#2", "expected": "IC50 > 500 nM"})
+    check(
+        blocked_update.failed and "revision_of" in blocked_update.output,
+        f"实质字段不能用 update 改：{blocked_update.output}",
+    )
+    blocked_test = await call({"action": "update", "id": "hyp#2", "test": "换一种实验"})
+    check(blocked_test.failed and "revision_of" in blocked_test.output, "检验方式变化走修订")
     unknown_id = await call({"action": "close", "id": "hyp#99", "status": "refuted"})
     check(unknown_id.failed and "hyp#1" in unknown_id.output,
           f"编号不存在时列出已有的：{unknown_id.output}")
-    closed = await call(
+    no_result = await call({"action": "close", "id": "hyp#2", "status": "refuted"})
+    check(no_result.failed and "result" in no_result.output, f"结案要写依据：{no_result.output}")
+    plain_close = await call(
         {"action": "close", "id": "hyp#2", "status": "refuted", "result": "突变体仍活跃"}
     )
+    check(
+        plain_close.failed and "不能" in plain_close.output,
+        f"纯文本说明不能直接结案：{plain_close.output}",
+    )
+    from vsagent.core.agent.research.evidence_registry import add as add_evidence
+
+    weak = add_evidence(
+        ws, evidence_class="prediction", key="mutant-dock", source="docking",
+        refs=["dock-1"], refutes=["hyp#2"],
+    )
+    weak_close = await call(
+        {"action": "close", "id": "hyp#2", "status": "refuted", "result": weak.id}
+    )
+    check(
+        weak_close.failed and "不能用来结案" in weak_close.output,
+        f"非实验证据不能结案：{weak_close.output}",
+    )
+    missing_close = await call(
+        {"action": "close", "id": "hyp#2", "status": "refuted",
+         "result": "evidence:not-there"}
+    )
+    check(
+        missing_close.failed and "不在" in missing_close.output,
+        f"不存在的引用不能结案：{missing_close.output}",
+    )
+    note = add_evidence(
+        ws, evidence_class="user_data", key="mutant-activity", source="用户提供",
+        label="突变体仍活跃", refs=["用户实验记录"], refutes=["hyp#2"],
+    )
+    closed = await call(
+        {"action": "close", "id": "hyp#2", "status": "refuted", "result": note.id}
+    )
     check(state.find_hypothesis("hyp#2").status == "refuted", f"close 改了状态：{closed.output}")
+    check(state.find_hypothesis("hyp#2").result_ref == note.id, "结案记下实验依据")
+    inconclusive = await call(
+        {"action": "close", "id": "hyp#6", "status": "inconclusive",
+         "result": "现有数据判不了，待补实验"}
+    )
+    check(
+        not inconclusive.failed and state.find_hypothesis("hyp#6").status == "inconclusive",
+        f"inconclusive 可以写文字说明：{inconclusive.output}",
+    )
     frozen = await call({"action": "update", "id": "hyp#2", "claim": "改个说法"})
     check(frozen.failed and "已经结案" in frozen.output,
           f"结案之后不再改内容：{frozen.output}")
@@ -18303,7 +21159,235 @@ async def check_pharmacophore() -> None:
         screen_module.candidates_dir = original_candidates
 
 
-def check_identity_floor() -> None:
+async def check_build_pharmacophore() -> None:
+    """位姿药效团：共晶构象集合、跨受体叠合、样本警告、少于 2 个拒绝与特征一致。"""
+    import math as _math
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    work = PROBE / "build_pharmacophore"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = pharmacophore_module.pharmacophore_dir
+    original_compare = pose_compare_module.pose_comparisons_dir
+    pharmacophore_module.pharmacophore_dir = lambda: work / "pharm"
+    pose_compare_module.pose_comparisons_dir = lambda: work / "comparisons"
+    try:
+        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
+        mol = Chem.AddHs(Chem.MolFromSmiles("c1ccc(O)cc1"))
+        AllChem.EmbedMolecule(mol, randomSeed=7)
+        mol = Chem.RemoveHs(mol)
+        conformer = mol.GetConformer()
+
+        def transform(
+            x: float, y: float, z: float, *, angle: float, shift: tuple[float, float, float]
+        ) -> tuple[float, float, float]:
+            cosine = _math.cos(angle)
+            sine = _math.sin(angle)
+            return (
+                x * cosine - y * sine + shift[0],
+                x * sine + y * cosine + shift[1],
+                z + shift[2],
+            )
+
+        def ligand_lines(
+            *, angle: float = 0.0, shift: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        ) -> str:
+            rows = []
+            for index, atom in enumerate(mol.GetAtoms()):
+                position = conformer.GetAtomPosition(index)
+                x, y, z = transform(
+                    position.x, position.y, position.z, angle=angle, shift=shift
+                )
+                element = atom.GetSymbol().upper()
+                rows.append(
+                    _pdb_atom(
+                        index + 1,
+                        f"{element}{index + 1}",
+                        "LIG",
+                        "A",
+                        101,
+                        x,
+                        y,
+                        z,
+                        kind="HETATM",
+                        element=f"{element:>2}",
+                    )
+                )
+            return "".join(rows)
+
+        def receptor_text(
+            *, angle: float = 0.0, shift: tuple[float, float, float] = (0.0, 0.0, 0.0)
+        ) -> str:
+            rows = []
+            serial = 1
+            for index in range(5):
+                number = 1 + index
+                x = 3.8 * index
+                nx, ny, nz = transform(x, 0.0, 0.0, angle=angle, shift=shift)
+                rows.append(
+                    _pdb_atom(serial, "N", "ALA", "A", number, nx, ny, nz, element=" N")
+                )
+                serial += 1
+                cx, cy, cz = transform(x, 1.5, 0.0, angle=angle, shift=shift)
+                rows.append(
+                    _pdb_atom(serial, "CA", "ALA", "A", number, cx, cy, cz)
+                )
+                serial += 1
+            return "".join(rows)
+
+        receptor_a_path = work / "receptor_a.pdb"
+        receptor_a_path.write_text(
+            receptor_text() + ligand_lines(), encoding="utf-8"
+        )
+        receptor_a = ledger.add(
+            "receptor",
+            path=receptor_a_path,
+            summary="参考复合物",
+            fingerprint="fp-pharm-a",
+            meta={"source": "rcsb", "stage": "raw"},
+            link_current_receptor=False,
+        )
+        angle = _math.pi / 2
+        shift = (12.0, -4.0, 3.0)
+        receptor_b_path = work / "receptor_b.pdb"
+        receptor_b_path.write_text(
+            receptor_text(angle=angle, shift=shift)
+            + ligand_lines(angle=angle, shift=shift),
+            encoding="utf-8",
+        )
+        receptor_b = ledger.add(
+            "receptor",
+            path=receptor_b_path,
+            summary="变换后复合物",
+            fingerprint="fp-pharm-b",
+            meta={"source": "rcsb", "stage": "raw"},
+            link_current_receptor=False,
+        )
+        poses = [
+            {"source": str(receptor_a.handle), "ligand_id": "LIG:A:101"},
+            {"source": str(receptor_b.handle), "ligand_id": "LIG:A:101"},
+        ]
+        build = pharmacophore_module.BuildPharmacophoreTool()
+        result = await build.execute(
+            {"poses": poses, "min_support": 0.5}, context=ledger
+        )
+        check(not result.failed, f"共晶构象药效团生成成功：{result.output}")
+        check(
+            result.meta.get("mode") == "poses" and result.meta.get("n_actives") == 2,
+            f"位姿路径计数正确：{result.meta}",
+        )
+        check(
+            "说明：" in result.output and "少于 5" in result.output,
+            f"少于 5 个构象要标样本警告：{result.output}",
+        )
+        entry = ledger.get(result.meta["handle"])
+        check(
+            entry.meta.get("kind") == "pharmacophore"
+            and entry.meta.get("mode") == "poses"
+            and entry.meta.get("sample_warning")
+            and "少于 5" in str(entry.meta.get("sample_warning")),
+            f"产物记录样本警告：{entry.meta.get('sample_warning')}",
+        )
+        alignment = entry.meta.get("alignment") or {}
+        check(
+            alignment.get("mode") == "superposed"
+            and len(alignment.get("transforms") or []) == 1
+            and (alignment.get("transforms") or [{}])[0].get("mode") in ("chain", "pocket"),
+            f"跨受体叠合与变换来源写入产物：{alignment}",
+        )
+        check(
+            "按受体叠合" in result.output,
+            f"输出说明叠合方式：{result.output}",
+        )
+        check(
+            len(entry.meta.get("poses") or []) == 2,
+            f"产物记录使用的构象：{entry.meta.get('poses')}",
+        )
+        parents = [str(parent) for parent in entry.parents]
+        check(
+            str(receptor_a.handle) in parents and str(receptor_b.handle) in parents,
+            f"血缘包含两份受体：{parents}",
+        )
+        payload = products_module.read_json(Path(str(entry.path)) / "pharmacophore.json")
+        check(
+            payload.get("alignment", {}).get("mode") == "superposed"
+            and payload.get("sample_warning")
+            and len(payload.get("poses") or []) == 2,
+            f"药效团产物字段齐全：{sorted(payload)}",
+        )
+
+        reference_pose = pose_resolver_module.resolve_pose(
+            ledger,
+            None,
+            pose_resolver_module.PoseRef(
+                source=str(receptor_a.handle), ligand_id="LIG:A:101"
+            ),
+        )
+        expected_points = pharmacophore_module.feature_points(reference_pose.ligand_mol)
+        built = entry.meta.get("features") or []
+        check(
+            built
+            and {item["type"] for item in built}
+            == {kind for kind, _point in expected_points},
+            f"特征类型与共享特征点一致：{built} / {expected_points}",
+        )
+        for kind, point in expected_points:
+            check(
+                any(
+                    item["type"] == kind
+                    and _math.dist((item["x"], item["y"], item["z"]), point) < 1.0
+                    for item in built
+                ),
+                f"特征位置与共享特征点一致：{kind} {point} / {built}",
+            )
+        compare_tool = analysis_module.ComparePosesTool()
+        compared = await compare_tool.execute(
+            {
+                "reference": poses[0],
+                "candidate": poses[1],
+                "metrics": ["pharmacophore"],
+            },
+            context=ledger,
+        )
+        check(not compared.failed, f"构象比较药效特征跑得通：{compared.output}")
+        comparison_payload = json.loads(
+            (
+                Path(str(ledger.get(str(compared.meta["handle"])).path))
+                / "comparison.json"
+            ).read_text(encoding="utf-8")
+        )
+        pharm = comparison_payload["metrics"]["pharmacophore"]
+        check(
+            pharm.get("available") is True
+            and pharm.get("ref_feature_count") == len(expected_points)
+            and pharm.get("matched_count") == len(expected_points),
+            f"药效团特征与 compare_poses 口径一致：{pharm}",
+        )
+
+        too_few = await build.execute({"poses": [poses[0]]}, context=ledger)
+        check(
+            too_few.failed and "少于 2" in too_few.output,
+            f"少于 2 个位姿直接拒绝：{too_few.output}",
+        )
+        conflict = await build.execute(
+            {"poses": poses, "actives": str(receptor_a.handle)}, context=ledger
+        )
+        check(
+            conflict.failed and "二选一" in conflict.output,
+            f"actives 与 poses 互斥：{conflict.output}",
+        )
+        missing = await build.execute({}, context=ledger)
+        check(
+            missing.failed and "缺少参数" in missing.output,
+            f"两个来源都没给要说明：{missing.output}",
+        )
+    finally:
+        pharmacophore_module.pharmacophore_dir = original_dir
+        pose_compare_module.pose_comparisons_dir = original_compare
+
+
+async def check_identity_floor() -> None:
     """同一性口径：截短构建体不能误杀，一小段不能混进来（P0-1）。
 
     三件必须成立的事：
@@ -23078,9 +26162,12 @@ async def check_research_intelligence() -> None:
 
     prior_calls: list[dict[str, str]] = []
     prior_payload: dict | None = None
+    prior_sequence: list[dict | None] = []
 
     def complete_json(prompt: str, schema_hint: str = "", timeout: float | None = None):
         prior_calls.append({"prompt": prompt, "schema": schema_hint})
+        if prior_sequence:
+            return prior_sequence.pop(0)
         return prior_payload
 
     originals = (
@@ -23185,6 +26272,7 @@ async def check_research_intelligence() -> None:
             verify("ResearchDossier", ledger=ledger) is not None,
             "只有口袋情报时还没有调研档案",
         )
+        valid_prior_payload = prior_payload
 
         # ---- 模型不可用：直接失败，不给替代答案，也不登记 ----
         before = len(ledger.entries())
@@ -23235,6 +26323,33 @@ async def check_research_intelligence() -> None:
             f"等距排列的关键残基被拒：{spaced.output[:200]}",
         )
         check(len(ledger.entries()) == before, "等距残基的先验不登记")
+
+        # 首次等距被拒后带校验原因重问一次；第二次给出可核对残基时正常登记。
+        prior_sequence.extend(
+            [
+                {
+                    "overview": "说明",
+                    "pockets": [
+                        {
+                            "name": "孔道",
+                            "confidence": "high",
+                            "key_residues": ["Y362", "F366", "S370", "L374"],
+                            "overview": "说明",
+                        }
+                    ],
+                },
+                valid_prior_payload,
+            ]
+        )
+        calls_before = len(prior_calls)
+        retried = await pocket_tool.execute({"target": "P00533"}, context=ledger)
+        check(not retried.failed, f"带校验原因重问后可以成功：{retried.output[:160]}")
+        check(
+            len(prior_calls) == calls_before + 2
+            and "未通过校验" in prior_calls[-1]["prompt"]
+            and "等距" in prior_calls[-1]["prompt"],
+            f"只重问一次并把校验原因带回提示词：{len(prior_calls) - calls_before}",
+        )
 
         # ---- 调研档案：目标层级可交，先验口袋接进交付合同 ----
         prior_pocket = {
@@ -28711,8 +31826,8 @@ async def check_task_compiler() -> None:
     ).task
     check(
         [row["goal"] for row in rewritten.subgoals]
-        == ["pocket 这一段", "补一张口袋理化画像"],
-        f"延续任务给同一角色新增子目标时旧步骤保留：{rewritten.subgoals}",
+        == ["补一张口袋理化画像"],
+        f"延续任务给同一角色重写子目标时旧步骤被替换：{rewritten.subgoals}",
     )
 
     try:
@@ -28801,6 +31916,32 @@ async def check_task_compiler() -> None:
     check(
         guessed.required_inputs_for("mechanism") == (),
         "没声明输入的机制不预设上游",
+    )
+    carried = compiler.compile(
+        IntentSpec(
+            goal="解释 EGFR 的结合模式",
+            operations=("mechanism",),
+            subgoals=(
+                {"agent": "mechanism", "goal": "解释结合模式", "inputs": ["docking_result"]},
+            ),
+        )
+    ).task
+    rebound = compiler.compile(
+        IntentSpec(
+            goal="继续",
+            task_relation="continue",
+            operations=("mechanism",),
+            subgoals=({"agent": "mechanism", "goal": "基于文献写一条假设"},),
+        ),
+        current=carried,
+    ).task
+    check(
+        [row["goal"] for row in rebound.subgoals] == ["基于文献写一条假设"],
+        f"延续任务替换机制子目标：{rebound.subgoals}",
+    )
+    check(
+        rebound.required_inputs_for("mechanism") == (),
+        f"旧子目标的 docking_result 不残留：{rebound.required_inputs_for('mechanism')}",
     )
 
     validation = TaskSpec(
@@ -29030,6 +32171,36 @@ def check_projection_single_source() -> None:
     check(
         all(row["kind"] == "handle_registered" for row in prepare.acceptance_criteria),
         "准备角色的两件交付物按句柄验收",
+    )
+    quality_spec = TaskSpec(
+        task_id="task_proj",
+        objective="从口袋走到候选集",
+        subgoals=[{"agent": "docking", "goal": "跑一轮对接"}],
+        required_outputs=("CandidateSet",),
+        acceptance_criteria=[
+            {
+                "kind": "batch_quality",
+                "target": "PreparedLigandSet",
+                "output": "PreparedLigandSet",
+                "metric": "ok_rate",
+                "expected": 0.9,
+                "min_rate": 0.8,
+            },
+        ],
+    )
+    quality = [
+        row
+        for row in project(plan, quality_spec, role_plans=plans)
+        .slice_for("prepare")
+        .acceptance_criteria
+        if row["kind"] == "batch_quality"
+    ]
+    check(
+        len(quality) == 1
+        and quality[0].get("metric") == "ok_rate"
+        and quality[0].get("expected") == 0.9
+        and quality[0].get("min_rate") == 0.8,
+        f"验收条件保留阈值字段：{quality}",
     )
     check(
         filled.slice_for("pocket").goals == ("找出口袋",),
@@ -30666,6 +33837,102 @@ async def check_reports() -> None:
     check(len(huge) == 40 and huge.endswith("…"), f"摘要按上限截断：{huge}")
 
 
+async def check_report_read_context() -> None:
+    """派发摘要、报告目录与 read 补读的配合。"""
+    from vsagent.core.agent.execution import reports as reports_module
+    from vsagent.core.agent.execution.coordinator import Campaign
+    from vsagent.core.agent.execution.spawn import _campaign_result, _report_markdown
+    from vsagent.core.agent.tools import ReadTool
+
+    original_root = reports_module.report_root
+    probe_reports = ROOT / ".probe" / "reports_read_context"
+    reports_module.report_root = lambda: probe_reports
+    try:
+        parent = Session(id="ses_report_read_parent", title="父会话")
+        child = Session(
+            id="ses_report_read_child",
+            title="子任务",
+            status="done",
+            agent_role="research",
+            last_exit_reason="exhausted",
+        )
+        answer = Message(role="assistant", session_id=child.id)
+        answer.add_part(Part(type=PartType.TEXT, text="结论第一行\n结论第二行"))
+        child.add_message(answer)
+        markdown = _report_markdown(parent, child)
+        sections = reports_module.section_lines(markdown)
+        check("## 目录" in markdown, "报告文件开头带章节目录")
+        check(
+            [title for title, _, _ in sections][:2] == ["结论", "报告摘要"],
+            f"报告章节顺序固定：{sections}",
+        )
+        rows = markdown.splitlines()
+        for title, start, end in sections:
+            check(
+                rows[start - 1].strip() == f"## {title}",
+                f"目录行号对得上标题 {title}：{start}",
+            )
+            check(
+                f"- {title}：第 {start}-{end} 行" in markdown,
+                f"目录列出章节范围 {title}：{start}-{end}",
+            )
+        campaign = Campaign(plan=AgentPlan(task_id="task_read_context"), tasks=())
+        text, _ = _campaign_result(parent, [child], campaign)
+        check(
+            "摘要已列出结论、限制与章节目录" in text,
+            f"派发结果提示摘要与目录优先：{text[:160]}",
+        )
+        check("限制：本轮以 exhausted 结束" in text, "派发结果保留报告限制")
+        check("章节目录：" in text and "结论 第" in text, "派发结果带报告章节目录")
+        path = str(probe_reports / parent.id / f"{child.id}.md")
+        check(path in text, f"派发结果给出报告文件路径：{path}")
+        check(len(text) <= MODEL_OUTPUT_LIMIT, f"派发结果不触发压缩：{len(text)}")
+        check(
+            DEEP_MARK not in text and OMISSION_MARK not in text,
+            "派发结果无需压缩即可读完",
+        )
+        state = TaskState()
+        state.record_completion(
+            {
+                "role": "research",
+                "goal_id": "goal_read_context",
+                "goals": ["查靶点"],
+                "outputs": ["artifact#1"],
+                "status": "done",
+                "summary": "结论",
+                "limitations": ["本轮以 exhausted 结束"],
+                "report_path": path,
+                "report_status": "completed",
+            }
+        )
+        rendered = state.render(
+            {
+                "subgoals": [
+                    {"agent": "research", "goal_id": "goal_read_context", "goal": "查靶点"}
+                ]
+            }
+        )
+        check(
+            "限制：本轮以 exhausted 结束" in rendered and path in rendered,
+            f"任务状态摘要保留限制与报告路径：{rendered}",
+        )
+        read = ReadTool(cwd=ROOT)
+        conclusion = next(row for row in sections if row[0] == "结论")
+        piece = await read.run(
+            {
+                "path": path,
+                "offset": conclusion[1],
+                "limit": conclusion[2] - conclusion[1] + 1,
+            }
+        )
+        check(
+            not piece.failed and "## 结论" in piece.output and "结论第二行" in piece.output,
+            f"按目录范围读取结论段能取到对应内容：{piece.output[:120]}",
+        )
+    finally:
+        reports_module.report_root = original_root
+
+
 async def check_validators() -> None:
     """校验器：计划外的族被拦、任务状态与缺输入、shadow 只记录不阻止。"""
     from vsagent.core.agent.planning.task_compiler import TaskCompiler
@@ -31461,6 +34728,19 @@ async def check_route_intent(server: FakeModelServer) -> None:
     """每轮第一步只发 route_intent；调用后任务写回，漏调只提醒一次。"""
     from vsagent.core.agent.planning.route_adapter import RouteAdapter
     from vsagent.core.agent.planning.route_tool import RouteIntentTool
+    from vsagent.core.agent.roles.contracts import ObjectRef
+    from vsagent.core.agent.roles.contracts.base import ContractError
+
+    try:
+        ObjectRef(type="pocket", label="旧口袋", origin="existing")
+    except ContractError as error:
+        message = str(error)
+        check(
+            "ref" in message and "origin 改成 new" in message,
+            f"缺 ref 时说明怎么改写：{message}",
+        )
+    else:
+        raise AssertionError("已有引用缺 ref 时应当拒绝")
 
     config = ProviderConfig(base_url=server.base_url, api_key="secret", model="fake-model")
     registry = ToolRegistry()
@@ -33938,6 +37218,28 @@ async def check_dispatch() -> None:
     )
     check(len(host.calls) == 2, f"重试不额外 spawn：{len(host.calls)}")
 
+    from vsagent.core.models import INTERRUPTED_STATUS_NOTE
+
+    stale_parent = Session(id="ses_dispatch_stale")
+    stale_host = _Host()
+    stale_dispatcher = AgentDispatcher(stale_host)
+    stale_old = stale_dispatcher.dispatch(
+        stale_parent,
+        AgentTask(task_id="task_stale", role="mechanism", objective="解释结合模式"),
+    ).session
+    stale_old.status = "idle"
+    stale_old.status_note = INTERRUPTED_STATUS_NOTE
+    stale_new = stale_dispatcher.dispatch(
+        stale_parent,
+        AgentTask(task_id="task_stale", role="mechanism", objective="解释结合模式"),
+    )
+    check(stale_new.created, "重启中断留下的 idle 子会话不复用")
+    check(stale_new.session.id != stale_old.id, "中断的 idle 不再被当成本轮子会话")
+    check(
+        stale_new.session.task_id == "task_stale#2",
+        f"中断后重派开新一代任务号：{stale_new.session.task_id}",
+    )
+
     def refusal(call: Any, label: str) -> str:
         try:
             call()
@@ -35147,6 +38449,53 @@ async def check_campaign_dispatch() -> None:
             "预检拒绝之后不建子会话",
         )
 
+        # 单值输入给了多个句柄时不能静默取第一个，预览与确认都要拦下。
+        (Path(raw) / "prepared_ligands_2").mkdir(parents=True, exist_ok=True)
+        second_ligands = seeded.add(
+            "ligandset",
+            path=Path(raw) / "prepared_ligands_2",
+            summary="第二份准备好的配体集",
+            fingerprint="",
+            meta={"stage": "prepared"},
+            link_current_receptor=False,
+        )
+        unbound_spec = spec_for("task_unbound")
+        unbound_spec.available_inputs = {
+            "prepared_ligand_set": [
+                str(prepared_ligands.handle),
+                str(second_ligands.handle),
+            ]
+        }
+        unbound_session = manager.new_session("多句柄输入")
+        unbound_session.task_spec = unbound_spec.to_dict()
+        unbound_preview = await tool.execute(
+            {"confirm": False},
+            session=unbound_session,
+            spawner=host,
+            context=seeded,
+        )
+        check(
+            unbound_preview.meta.get("blocked") is True
+            and "输入绑定没有通过" in unbound_preview.output,
+            f"多句柄输入在预演就被拦下：{unbound_preview.output}",
+        )
+        before_unbound = len(host.children_of(unbound_session.id))
+        try:
+            await tool.execute(
+                {"confirm": True, "constraints": {}},
+                session=unbound_session,
+                spawner=host,
+                context=seeded,
+            )
+        except ToolError as error:
+            check("输入绑定没有通过" in str(error), f"确认时拒绝多句柄输入：{error}")
+        else:
+            raise AssertionError("多句柄输入确认时应当被拒")
+        check(
+            len(host.children_of(unbound_session.id)) == before_unbound,
+            "多句柄输入拒绝之后不建子会话",
+        )
+
         # 没有任务规格时不猜要做什么。
         bare = manager.new_session("没有规格")
         try:
@@ -35440,6 +38789,42 @@ async def check_campaign_dispatch() -> None:
             raise AssertionError("计划外的角色不应当被接受")
         check(not host.children_of(grown.id), "被拒之后不建子会话")
 
+        # 所有角色已完成时计划里没有待派角色：提示复用与 task_patch，避免空列表文案。
+        finished = manager.new_session("全部完成")
+        finished.task_spec = TaskSpec(
+            task_id="task_finished",
+            objective="找口袋",
+            subgoals=[{"goal": "找口袋", "agent": "pocket"}],
+        ).to_dict()
+        finished.task_state.record_completion(
+            {
+                "role": "pocket",
+                "goal_id": "goal_pocket_done",
+                "goals": ["找口袋"],
+                "inputs": {},
+                "outputs": ["PocketCatalog"],
+                "fingerprints": {},
+                "status": "done",
+            }
+        )
+        try:
+            await tool.execute(
+                {"confirm": False, "roles": ["prepare"]},
+                session=finished,
+                spawner=host,
+            )
+        except ToolError as error:
+            message = str(error)
+            check(
+                "已完成并复用" in message
+                and "pocket" in message
+                and "task_patch" in message
+                and "只有 。" not in message,
+                f"空计划提示复用角色与补子目标路径：{message}",
+            )
+        else:
+            raise AssertionError("计划为空时派计划外角色应当被拒")
+
         # 任务修订：意图解析没识别出的新工作，可以在派发前补进任务规格。
         revise = manager.new_session("修订")
         revise.task_spec = TaskSpec(
@@ -35647,6 +39032,10 @@ async def check_campaign_dispatch() -> None:
             "配体接口超时" in " ".join(outcomes["task_camp:research"]["problems"]),
             f"失败原因从子会话带回来：{outcomes['task_camp:research']}",
         )
+        check(
+            "问题：" in started.output and "报告缺结论" in started.output,
+            f"验收与失败明细进父会话结果：{started.output}",
+        )
         full_files = sorted((report_root / root.id).glob("ses_*.md"))
         check(len(full_files) == 2, f"每个子 agent 都有一份全文：{full_files}")
         check(
@@ -35696,6 +39085,13 @@ async def check_campaign_dispatch() -> None:
         check(
             any("调研：失败" in item for item in root.task_state.blockers),
             f"失败的角色写进卡住：{root.task_state.blockers}",
+        )
+        check(
+            any(
+                "research：报告partial" in item and "报告缺结论" in item
+                for item in root.task_state.blockers
+            ),
+            f"阻塞明细带上验收失败原因：{root.task_state.blockers}",
         )
         check(root.task_state.version > 0, "任务状态版本号涨了")
 
@@ -35903,6 +39299,13 @@ async def check_campaign_state() -> None:
     from vsagent.core.agent.execution import campaign_state as cs
     from vsagent.core.agent.execution.host import AgentHost
     from vsagent.core.session_manager import SessionManager
+
+    async def close_host(host: Any) -> None:
+        tasks = list(host._tasks.values())
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await host._live_writer.flush()
+        host.shutdown()
 
     # 主链路每一格都走得通。起点是「还没开始」，所以第一格也要过一遍。
     chain = [
@@ -36937,6 +40340,676 @@ async def check_mechanism_report() -> None:
         mechanism_module.mechanism_report_dir = original_dir
 
 
+async def check_mechanism_report_v2() -> None:
+    """机制报告 v2：参考结合模式、结合模式比较、索引元数据、血缘与跨轮查询。"""
+    from vsagent.core.agent.domain import mechanism_report as mechanism_module
+    from vsagent.core.agent.domain.listing import RegistryTool
+    from vsagent.core.agent.domain.mechanism_report import (
+        SubmitMechanismReportTool,
+        ValidateMechanismReportTool,
+    )
+    from vsagent.core.agent.research.research_workspace import ResearchWorkspace
+    from vsagent.core.agent.state.adopt import AdoptHypothesisTool
+    from vsagent.core.models import Hypothesis, TaskState
+
+    work = PROBE / "mechanism_report_v2"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    original_dir = mechanism_module.mechanism_report_dir
+    mechanism_module.mechanism_report_dir = lambda: work / "reports"
+    try:
+        ledger = SessionLedger(
+            session_id="ses_mech_v2", snapshot_path=work / "ledger.json"
+        )
+        workspace = ResearchWorkspace(
+            session_id="ses_mech_v2", path=work / "objects.json"
+        )
+        session = Session(id="ses_mech_v2")
+        state = TaskState()
+        state.hypotheses.append(
+            Hypothesis(
+                id="hyp#1",
+                claim="候选分子通过疏水作用结合。",
+                mechanism="疏水基团进入亚位点。",
+                evidence="共晶结构支持。",
+                test="合成类似物测 IC50。",
+                expected="活性下降 ≥10 倍",
+            )
+        )
+
+        def ligand_lines(smiles: str, *, number: int = 101) -> str:
+            from rdkit import Chem
+            from rdkit.Chem import AllChem
+
+            mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
+            AllChem.EmbedMolecule(mol, randomSeed=7)
+            mol = Chem.RemoveHs(mol)
+            conformer = mol.GetConformer()
+            rows = []
+            for index, atom in enumerate(mol.GetAtoms()):
+                position = conformer.GetAtomPosition(index)
+                element = atom.GetSymbol().upper()
+                rows.append(
+                    _pdb_atom(
+                        index + 1,
+                        f"{element}{index + 1}",
+                        "LIG",
+                        "A",
+                        number,
+                        position.x,
+                        position.y,
+                        position.z,
+                        kind="HETATM",
+                        element=f"{element:>2}",
+                    )
+                )
+            return "".join(rows)
+
+        def receptor_text(ligand: str) -> str:
+            rows = []
+            for index in range(5):
+                number = 1 + index
+                x = 3.8 * index
+                rows.append(
+                    _pdb_atom(index * 2 + 1, "N", "ALA", "A", number, x, 0.0, 0.0, element=" N")
+                )
+                rows.append(
+                    _pdb_atom(index * 2 + 2, "CA", "ALA", "A", number, x, 1.5, 0.0)
+                )
+            return "".join(rows) + ligand
+
+        receptor_path = work / "receptor.pdb"
+        receptor_path.write_text(receptor_text(ligand_lines("c1ccccc1")), encoding="utf-8")
+        receptor = ledger.add(
+            "receptor",
+            path=receptor_path,
+            summary="实验结构",
+            fingerprint="fp-v2-receptor",
+            meta={"source": "rcsb", "stage": "raw"},
+            link_current_receptor=False,
+        )
+
+        docking_dir = work / "docking"
+        (docking_dir / "poses").mkdir(parents=True, exist_ok=True)
+        (docking_dir / "poses" / "mol1.pdb").write_text(
+            ligand_lines("c1ccccc1"), encoding="utf-8"
+        )
+        products_module.write_json_atomic(
+            docking_dir / "manifest.json",
+            {
+                "kind": "docking",
+                "stage": "docking",
+                "receptor": {
+                    "handle": str(receptor.handle),
+                    "box": {"center": [0, 0, 0], "size": [20, 20, 20]},
+                },
+                "results": [
+                    {
+                        "id": "mol1",
+                        "smiles": "c1ccccc1",
+                        "pose_pdb": "poses/mol1.pdb",
+                        "score": -8.0,
+                    }
+                ],
+            },
+        )
+        docking = ledger.add(
+            "artifact",
+            path=docking_dir,
+            summary="对接产物",
+            fingerprint="fp-v2-docking",
+            meta={"kind": "docking", "stage": "docking"},
+            link_current_receptor=False,
+        )
+
+        comparison_dir = work / "comparison"
+        comparison_dir.mkdir(parents=True, exist_ok=True)
+        products_module.write_json_atomic(
+            comparison_dir / "comparison.json",
+            {
+                "schema_version": 1,
+                "candidate": {"ligand_id": "mol1", "pose_index": 1},
+            },
+        )
+        comparison = ledger.add(
+            "artifact",
+            path=comparison_dir,
+            summary="构象比较",
+            fingerprint="fp-v2-comparison",
+            meta={"kind": "pose_comparison", "file": "comparison.json"},
+            link_current_receptor=False,
+        )
+
+        target = workspace.register("target", "PTP1B", label="蛋白酪氨酸磷酸酶 1B")
+        pocket = workspace.register(
+            "pocket", "receptor#1:p1", label="活性口袋"
+        )
+
+        def base_report(*, version: int = 2) -> dict[str, Any]:
+            return {
+                "schema_version": version,
+                "question": "候选分子如何与靶点结合？",
+                "claim_scope": "binding",
+                "mechanism_level": "interaction",
+                "subjects": [
+                    {
+                        "subject_id": "S1",
+                        "molecule": {"id": "mol1", "source": str(docking.handle)},
+                        "role": "candidate",
+                    }
+                ],
+                "observations": [
+                    {
+                        "observation_id": "obs_1",
+                        "subject_refs": ["S1"],
+                        "text": "位姿显示苯环进入疏水口袋。",
+                        "evidence_class": "computed",
+                        "evidence_refs": [str(docking.handle)],
+                    }
+                ],
+                "proposed_hypotheses": [],
+                "competing_explanations": [],
+                "selectivity": {
+                    "off_targets": [],
+                    "assessment": "未评估反靶点。",
+                    "evidence_refs": [],
+                    "risks": ["缺少选择性数据"],
+                },
+                "validation_plan": [],
+                "conclusions": [
+                    {
+                        "text": "现有计算支持疏水占据口袋。",
+                        "grade": "inferred",
+                        "evidence_refs": [str(docking.handle)],
+                    }
+                ],
+                "unexplained": ["功能后果还没有实验数据。"],
+                "evidence_refs": [str(docking.handle)],
+                "limitations": ["只有对接结果。"],
+            }
+
+        def reference_block() -> dict[str, Any]:
+            return {
+                "target_ref": target.id,
+                "pocket_ref": pocket.id,
+                "reference_structures": [str(receptor.handle)],
+                "modes": [
+                    {
+                        "mode_id": "mode_core",
+                        "description": "苯环占据疏水口袋。",
+                        "reference_poses": [
+                            {
+                                "source": str(receptor.handle),
+                                "ligand_id": "LIG:A:101",
+                            }
+                        ],
+                        "recognition_features": [
+                            {
+                                "feature_id": "feature_hydrophobic",
+                                "description": "疏水核心填满亚位点。",
+                                "evidence_refs": [str(receptor.handle)],
+                                "support": "conserved",
+                            }
+                        ],
+                        "modifiable_regions": ["苯环对位可引入小取代基"],
+                        "limitations": ["只有一份复合物"],
+                    }
+                ],
+                "limitations": ["参考结构数量有限"],
+            }
+
+        def comparison_block(ref_handle: str) -> dict[str, Any]:
+            return {
+                "reference_report": ref_handle,
+                "reference_mode": "mode_core",
+                "comparison_artifacts": [str(comparison.handle)],
+                "hypothesis_refs": ["hyp#1"],
+                "candidates": [
+                    {
+                        "molecule": "mol1",
+                        "pose_index": 1,
+                        "relation": "conserved",
+                        "retained_features": ["feature_hydrophobic"],
+                        "changed_features": [],
+                        "missing_features": [],
+                        "new_features": [],
+                        "interpretation": "候选保留疏水核心。",
+                        "limitations": ["只有单一构象"],
+                    }
+                ],
+                "summary": "候选构象保留核心结合模式。",
+            }
+
+        async def submit(payload: dict[str, Any]) -> ToolResult:
+            return await SubmitMechanismReportTool().execute(
+                payload,
+                context=ledger,
+                task_state=state,
+                session=session,
+                workspace=workspace,
+            )
+
+        async def validate(payload: dict[str, Any]) -> ToolResult:
+            return await ValidateMechanismReportTool().execute(
+                {"report": payload},
+                context=ledger,
+                task_state=state,
+                session=session,
+                workspace=workspace,
+            )
+
+        def has_problem(result: ToolResult, path: str, code: str) -> bool:
+            records = result.meta.get("problems") or result.meta.get("errors") or []
+            return any(
+                item.get("path") == path and item.get("code") == code
+                for item in records
+            )
+
+        # v1 报告行为不变：不带新块，索引里没有 report_type。
+        v1_payload = base_report(version=1)
+        v1_result = await submit(v1_payload)
+        check(not v1_result.failed, f"v1 报告仍能提交：{v1_result.output}")
+        v1_handle = str(v1_result.meta.get("handle") or "")
+        check(
+            v1_result.meta.get("schema_version") == 1
+            and "report_type" not in v1_result.meta,
+            f"v1 报告不写 v2 索引字段：{v1_result.meta}",
+        )
+
+        # v1 报告带 v2 块要拒绝，schema_version 只能是 1 或 2。
+        v1_with_block = base_report(version=1)
+        v1_with_block["reference_binding_mode"] = reference_block()
+        rejected_v1 = await submit(v1_with_block)
+        check(
+            rejected_v1.failed
+            and has_problem(rejected_v1, "schema_version", "invalid_value"),
+            f"v1 不能携带参考结合模式块：{rejected_v1.output}",
+        )
+        bad_version = base_report()
+        bad_version["schema_version"] = 3
+        rejected_version = await submit(bad_version)
+        check(
+            rejected_version.failed
+            and has_problem(rejected_version, "schema_version", "invalid_value"),
+            f"schema_version 只能是 1 或 2：{rejected_version.output}",
+        )
+
+        # 参考结合模式报告：校验、索引字段、血缘与产物复用键。
+        ref_payload = base_report()
+        ref_payload["reference_binding_mode"] = reference_block()
+        ref_result = await submit(ref_payload)
+        check(not ref_result.failed, f"参考结合模式报告能提交：{ref_result.output}")
+        ref_handle = str(ref_result.meta.get("handle") or "")
+        check(
+            ref_result.meta.get("report_type") == "reference_binding_mode"
+            and ref_result.meta.get("target_ref") == target.id
+            and ref_result.meta.get("pocket_ref") == pocket.id
+            and ref_result.meta.get("mode_ids") == ["mode_core"]
+            and ref_result.meta.get("schema_version") == 2,
+            f"参考报告索引字段写入 meta：{ref_result.meta}",
+        )
+        check(
+            "参考结合模式：1 个模式（mode_core）" in ref_result.output,
+            f"输出摘要带参考模式：{ref_result.output}",
+        )
+        ref_entry = ledger.get(ref_handle)
+        check(
+            (ref_entry.meta or {}).get("report_type") == "reference_binding_mode"
+            and (ref_entry.meta or {}).get("target_ref") == target.id
+            and (ref_entry.meta or {}).get("pocket_ref") == pocket.id
+            and (ref_entry.meta or {}).get("mode_ids") == ["mode_core"],
+            f"登记条目的 meta 带参考报告索引：{ref_entry.meta}",
+        )
+        check(
+            str(docking.handle) in [str(parent) for parent in ref_entry.parents],
+            f"参考报告 parents 含证据 handle：{ref_entry.parents}",
+        )
+        ref_params = json.loads(
+            (Path(str(ref_entry.path)) / products_module.PARAMS_FILE).read_text(
+                encoding="utf-8"
+            )
+        )
+        check(
+            ref_params.get("reference_binding_mode", {})
+            .get("modes", [{}])[0]
+            .get("mode_id")
+            == "mode_core",
+            f"产物复用键包含参考模式块：{ref_params.get('reference_binding_mode')}",
+        )
+        repeated_ref = await submit(ref_payload)
+        check(
+            repeated_ref.meta.get("reused") is True
+            and repeated_ref.meta.get("handle") == ref_handle,
+            f"相同参考报告复用同一产物：{repeated_ref.meta}",
+        )
+        changed_ref = base_report()
+        changed_block = reference_block()
+        changed_block["modes"][0]["description"] = "苯环占据疏水口袋，并靠近极性残基。"
+        changed_ref["reference_binding_mode"] = changed_block
+        changed_result = await submit(changed_ref)
+        check(
+            not changed_result.failed
+            and changed_result.meta.get("reused") is False
+            and changed_result.meta.get("handle") != ref_handle,
+            f"参考模式内容变化产生新产物：{changed_result.meta}",
+        )
+
+        # 参考报告错误逐项带路径与错误码。
+        missing_field = base_report()
+        missing_block = reference_block()
+        del missing_block["target_ref"]
+        missing_field["reference_binding_mode"] = missing_block
+        missing_result = await submit(missing_field)
+        check(
+            missing_result.failed
+            and has_problem(
+                missing_result, "reference_binding_mode.target_ref", "missing"
+            ),
+            f"参考报告缺 target_ref 带路径与错误码：{missing_result.output}",
+        )
+        bad_target = base_report()
+        bad_target_block = reference_block()
+        bad_target_block["target_ref"] = "target:UNKNOWN"
+        bad_target["reference_binding_mode"] = bad_target_block
+        bad_target_result = await submit(bad_target)
+        check(
+            bad_target_result.failed
+            and has_problem(
+                bad_target_result,
+                "reference_binding_mode.target_ref",
+                "invalid_reference",
+            ),
+            f"参考报告 target_ref 不存在要报错：{bad_target_result.output}",
+        )
+        bad_structure = base_report()
+        bad_structure_block = reference_block()
+        bad_structure_block["reference_structures"] = ["receptor#999"]
+        bad_structure["reference_binding_mode"] = bad_structure_block
+        bad_structure_result = await submit(bad_structure)
+        check(
+            bad_structure_result.failed
+            and has_problem(
+                bad_structure_result,
+                "reference_binding_mode.reference_structures[0]",
+                "unknown_ref",
+            ),
+            f"参考结构 handle 不存在要报错：{bad_structure_result.output}",
+        )
+        bad_mode = base_report()
+        bad_mode_block = reference_block()
+        bad_mode_block["modes"][0]["mode_id"] = "core"
+        bad_mode["reference_binding_mode"] = bad_mode_block
+        bad_mode_result = await submit(bad_mode)
+        check(
+            bad_mode_result.failed
+            and has_problem(
+                bad_mode_result,
+                "reference_binding_mode.modes[0].mode_id",
+                "invalid_id",
+            ),
+            f"mode_id 格式错误要报错：{bad_mode_result.output}",
+        )
+        bad_feature = base_report()
+        bad_feature_block = reference_block()
+        bad_feature_block["modes"][0]["recognition_features"][0]["support"] = "maybe"
+        bad_feature["reference_binding_mode"] = bad_feature_block
+        bad_feature_result = await submit(bad_feature)
+        check(
+            bad_feature_result.failed
+            and has_problem(
+                bad_feature_result,
+                "reference_binding_mode.modes[0].recognition_features[0].support",
+                "invalid_enum",
+            ),
+            f"识别特征 support 非法要报错：{bad_feature_result.output}",
+        )
+        bad_feature_id = base_report()
+        bad_feature_id_block = reference_block()
+        bad_feature_id_block["modes"][0]["recognition_features"][0][
+            "feature_id"
+        ] = "hydrophobic"
+        bad_feature_id["reference_binding_mode"] = bad_feature_id_block
+        bad_feature_id_result = await submit(bad_feature_id)
+        check(
+            bad_feature_id_result.failed
+            and has_problem(
+                bad_feature_id_result,
+                "reference_binding_mode.modes[0].recognition_features[0].feature_id",
+                "invalid_id",
+            ),
+            f"feature_id 格式错误要报错：{bad_feature_id_result.output}",
+        )
+        bad_pose = base_report()
+        bad_pose_block = reference_block()
+        bad_pose_block["modes"][0]["reference_poses"] = [
+            {"source": str(docking.handle), "molecule": "nope"}
+        ]
+        bad_pose["reference_binding_mode"] = bad_pose_block
+        bad_pose_result = await submit(bad_pose)
+        check(
+            bad_pose_result.failed
+            and has_problem(
+                bad_pose_result,
+                "reference_binding_mode.modes[0].reference_poses[0]",
+                "invalid_reference",
+            ),
+            f"参考位姿不可解析要报错：{bad_pose_result.output}",
+        )
+
+        # 结合模式比较报告：校验、索引、血缘。
+        comparison_payload = base_report()
+        comparison_payload["binding_mode_comparison"] = comparison_block(ref_handle)
+        comparison_result = await submit(comparison_payload)
+        check(not comparison_result.failed, f"比较报告能提交：{comparison_result.output}")
+        comparison_handle = str(comparison_result.meta.get("handle") or "")
+        check(
+            comparison_result.meta.get("report_type") == "binding_mode_comparison"
+            and comparison_result.meta.get("reference_report") == ref_handle
+            and comparison_result.meta.get("reference_mode") == "mode_core"
+            and comparison_result.meta.get("candidate_count") == 1,
+            f"比较报告索引字段写入 meta：{comparison_result.meta}",
+        )
+        check(
+            f"结合模式比较：参考 {ref_handle} / mode_core，候选 1 条"
+            in comparison_result.output,
+            f"输出摘要带比较结论：{comparison_result.output}",
+        )
+        comparison_entry = ledger.get(comparison_handle)
+        comparison_parents = [str(parent) for parent in comparison_entry.parents]
+        check(
+            ref_handle in comparison_parents
+            and str(comparison.handle) in comparison_parents
+            and str(docking.handle) in comparison_parents,
+            f"比较报告 parents 含参考报告、比较产物与证据：{comparison_parents}",
+        )
+
+        # 比较报告错误：参考报告、模式编号、比较产物与候选一致性。
+        missing_ref = base_report()
+        missing_comparison = comparison_block(ref_handle)
+        del missing_comparison["reference_report"]
+        missing_ref["binding_mode_comparison"] = missing_comparison
+        missing_ref_result = await submit(missing_ref)
+        check(
+            missing_ref_result.failed
+            and has_problem(
+                missing_ref_result,
+                "binding_mode_comparison.reference_report",
+                "missing",
+            ),
+            f"比较报告缺 reference_report 要报错：{missing_ref_result.output}",
+        )
+        wrong_ref = base_report()
+        wrong_comparison = comparison_block(ref_handle)
+        wrong_comparison["reference_report"] = str(docking.handle)
+        wrong_ref["binding_mode_comparison"] = wrong_comparison
+        wrong_ref_result = await submit(wrong_ref)
+        check(
+            wrong_ref_result.failed
+            and has_problem(
+                wrong_ref_result,
+                "binding_mode_comparison.reference_report",
+                "invalid_reference",
+            ),
+            f"参考报告不是机制报告要报错：{wrong_ref_result.output}",
+        )
+        v1_ref = base_report()
+        v1_comparison = comparison_block(v1_handle)
+        v1_ref["binding_mode_comparison"] = v1_comparison
+        v1_ref_result = await submit(v1_ref)
+        check(
+            v1_ref_result.failed
+            and has_problem(
+                v1_ref_result,
+                "binding_mode_comparison.reference_report",
+                "invalid_reference",
+            ),
+            f"参考报告没有参考模式块要报错：{v1_ref_result.output}",
+        )
+        wrong_mode = base_report()
+        wrong_mode_comparison = comparison_block(ref_handle)
+        wrong_mode_comparison["reference_mode"] = "mode_other"
+        wrong_mode["binding_mode_comparison"] = wrong_mode_comparison
+        wrong_mode_result = await submit(wrong_mode)
+        check(
+            wrong_mode_result.failed
+            and has_problem(
+                wrong_mode_result,
+                "binding_mode_comparison.reference_mode",
+                "unknown_ref",
+            ),
+            f"参考模式编号不存在要报错：{wrong_mode_result.output}",
+        )
+        wrong_artifact = base_report()
+        wrong_artifact_comparison = comparison_block(ref_handle)
+        wrong_artifact_comparison["comparison_artifacts"] = [str(docking.handle)]
+        wrong_artifact["binding_mode_comparison"] = wrong_artifact_comparison
+        wrong_artifact_result = await submit(wrong_artifact)
+        check(
+            wrong_artifact_result.failed
+            and has_problem(
+                wrong_artifact_result,
+                "binding_mode_comparison.comparison_artifacts[0]",
+                "invalid_reference",
+            ),
+            f"比较产物类型不对要报错：{wrong_artifact_result.output}",
+        )
+        mismatch_candidate = base_report()
+        mismatch_comparison = comparison_block(ref_handle)
+        mismatch_comparison["candidates"][0]["molecule"] = "mol9"
+        mismatch_candidate["binding_mode_comparison"] = mismatch_comparison
+        mismatch_result = await submit(mismatch_candidate)
+        check(
+            mismatch_result.failed
+            and has_problem(
+                mismatch_result,
+                "binding_mode_comparison.candidates[0]",
+                "invalid_reference",
+            ),
+            f"候选未出现在比较产物里要报错：{mismatch_result.output}",
+        )
+        wrong_feature = base_report()
+        wrong_feature_comparison = comparison_block(ref_handle)
+        wrong_feature_comparison["candidates"][0]["retained_features"] = [
+            "feature_unknown"
+        ]
+        wrong_feature["binding_mode_comparison"] = wrong_feature_comparison
+        wrong_feature_result = await submit(wrong_feature)
+        check(
+            wrong_feature_result.failed
+            and has_problem(
+                wrong_feature_result,
+                "binding_mode_comparison.candidates[0].retained_features[0]",
+                "unknown_ref",
+            ),
+            f"候选引用了参考模式没有的特征要报错：{wrong_feature_result.output}",
+        )
+        wrong_hypothesis = base_report()
+        wrong_hypothesis_comparison = comparison_block(ref_handle)
+        wrong_hypothesis_comparison["hypothesis_refs"] = ["hyp#9"]
+        wrong_hypothesis["binding_mode_comparison"] = wrong_hypothesis_comparison
+        wrong_hypothesis_result = await submit(wrong_hypothesis)
+        check(
+            wrong_hypothesis_result.failed
+            and has_problem(
+                wrong_hypothesis_result,
+                "binding_mode_comparison.hypothesis_refs[0]",
+                "unknown_ref",
+            ),
+            f"比较报告引用不存在的假设要报错：{wrong_hypothesis_result.output}",
+        )
+        validated = await validate(mismatch_candidate)
+        check(
+            validated.failed
+            and has_problem(
+                validated,
+                "binding_mode_comparison.candidates[0]",
+                "invalid_reference",
+            ),
+            f"校验工具与提交共用 v2 诊断：{validated.output}",
+        )
+
+        # 跨轮查询：registry(meta=...) 按靶点与口袋列出参考报告。
+        registry = RegistryTool()
+        found = await registry.execute(
+            {
+                "kind": "artifact",
+                "meta": {
+                    "report_type": "reference_binding_mode",
+                    "target_ref": target.id,
+                    "pocket_ref": pocket.id,
+                },
+            },
+            context=ledger,
+        )
+        check(
+            not found.failed and ref_handle in found.output,
+            f"按 meta 查出参考报告：{found.output[:240]}",
+        )
+        changed_handle = str(changed_result.meta.get("handle") or "")
+        check(
+            found.meta.get("total") == 2
+            and changed_handle in found.output
+            and comparison_handle not in found.output,
+            f"meta 过滤只返回匹配的参考报告：{found.meta}",
+        )
+        bad_meta = await registry.execute({"meta": "reference_binding_mode"}, context=ledger)
+        check(
+            bad_meta.failed and "参数 meta" in bad_meta.output,
+            f"meta 不是对象要报错：{bad_meta.output}",
+        )
+
+        # adopt_hypothesis：参考模式报告无提案时返回说明，不产生假设。
+        adopt = AdoptHypothesisTool()
+
+        async def adopt_report(report: str, proposals: list[str]) -> ToolResult:
+            try:
+                return await adopt.execute(
+                    {"report": report, "proposals": proposals},
+                    context=ledger,
+                    task_state=state,
+                    workspace=workspace,
+                )
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+
+        before = len(state.hypotheses)
+        reference_adopt = await adopt_report(ref_handle, [])
+        check(
+            not reference_adopt.failed
+            and "参考结合模式报告" in reference_adopt.output
+            and "不产生正式假设" in reference_adopt.output,
+            f"参考模式报告无提案时给出说明：{reference_adopt.output}",
+        )
+        check(len(state.hypotheses) == before, "参考模式报告不产生正式假设")
+        comparison_adopt = await adopt_report(comparison_handle, [])
+        check(
+            comparison_adopt.failed and "proposals 不能为空" in comparison_adopt.output,
+            f"无提案的普通报告仍要求列提案：{comparison_adopt.output}",
+        )
+    finally:
+        mechanism_module.mechanism_report_dir = original_dir
+
+
 async def check_research_tools() -> None:
     """科研工作区工具：登记、证据分级、索引、假设评审，以及内核接线。"""
     from vsagent.core.agent.domain import research as research_module
@@ -37436,6 +41509,20 @@ async def check_subagent() -> None:
     check(
         saved is not None and "仍在运行" in saved.status_note,
         "复位时写明原因",
+    )
+
+    # 显式派发的标题不能被首轮封存的自动标题覆盖：任务书开头固定是
+    # 「[子 agent 任务]」，拿它当标题会让同一父会话下的子 agent 全部同名。
+    protected = app.host.spawn(
+        root_session, title="标题保护", task="核对结构清单", start=0, end=0, run=False
+    )
+    check(protected.title_source == "user", "派发标题记成受保护来源")
+    sealed = seal_range(protected, upto=len(protected.messages), force=True)
+    check(sealed is not None, "无步数的首段也能强制封存")
+    check(protected.title == "标题保护", f"封存后保留派发标题：{protected.title}")
+    check(
+        sealed is not None and "子 agent 任务" not in sealed.title,
+        f"自动主题标题不取任务书前缀：{sealed.title if sealed else ''}",
     )
 
     # --- 删子 agent：状态收成取消，家族的共享登记表不能清 ---
@@ -40429,6 +44516,21 @@ def check_screening_plan() -> None:
     check(same.task.revision == task.revision, "同一策略重复写入不涨版本")
     check(same.task.screening_plan == plan, "同一策略不被清空")
 
+    empty_plan_task = TaskSpec(
+        task_id="task_empty_screen",
+        objective="寻找 EGFR 候选分子",
+        roles=("analysis",),
+        subgoals=[{"agent": "analysis", "goal": "评价候选"}],
+    )
+    first_plan = TaskCompiler().apply_patch(
+        empty_plan_task, TaskPatch.from_dict({"set_screening_plan": plan})
+    )
+    check(
+        first_plan.task.screening_plan == plan
+        and first_plan.task.revision == empty_plan_task.revision + 1,
+        f"首次写入筛选策略可以省略 revision_note：{first_plan.task.screening_plan}",
+    )
+
     changed = {
         **plan,
         "primary_strategy": "similarity_based",
@@ -40733,7 +44835,9 @@ async def check_candidate_evaluation() -> None:
 
         tool = SubmitCandidateEvaluationTool()
 
-        def base(*, comparison: bool = False) -> dict[str, Any]:
+        def base(
+            *, comparison: bool = False, binding_mode: str = ""
+        ) -> dict[str, Any]:
             sources = {
                 "admet": str(admet.handle),
                 "interaction": str(interaction.handle),
@@ -40742,6 +44846,8 @@ async def check_candidate_evaluation() -> None:
             }
             if comparison:
                 sources["comparison"] = str(comparison_artifact.handle)
+            if binding_mode:
+                sources["binding_mode"] = binding_mode
             return {
                 "candidates_source": str(candidates.handle),
                 "question": "这一批候选里哪些值得继续，下一步做什么实验？",
@@ -40897,6 +45003,11 @@ async def check_candidate_evaluation() -> None:
             "相互作用产物覆盖 A",
         )
         check(
+            by_id["A"]["dimensions"]["binding_mode"]["available"] is False
+            and by_id["A"]["dimensions"]["binding_mode"]["usable"] is False,
+            f"没有构象比较产物时维度不可用：{by_id['A']['dimensions']['binding_mode']}",
+        )
+        check(
             report["source_relations"]["origin"] == "manifest",
             "没有比较产物时从 manifest 推导来源关系",
         )
@@ -40946,6 +45057,124 @@ async def check_candidate_evaluation() -> None:
             "same_input 不当作独立来源",
         )
 
+        pose_comparison = add_artifact(
+            "pose_comparison",
+            "pose_comparison",
+            "comparison.json",
+            {
+                "schema_version": 1,
+                "candidate": {"ligand_id": "A", "source_ref": str(dock.handle)},
+                "comparability": {"comparable": True, "mode": "direct"},
+                "metrics": {"shape": {"available": True, "jaccard": 0.9}},
+            },
+        )
+        single_binding = await tool.execute(
+            base(binding_mode=str(pose_comparison.handle)),
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not single_binding.failed, f"带构象比较产物能提交：{single_binding.output}")
+        single_entry = ledger.get(single_binding.meta["handle"])
+        single_report = json.loads(
+            (Path(str(single_entry.path)) / "candidate_evaluation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        single_dims = {item["id"]: item["dimensions"] for item in single_report["evaluations"]}
+        a_binding = single_dims["A"]["binding_mode"]
+        b_binding = single_dims["B"]["binding_mode"]
+        check(
+            a_binding["available"] is True
+            and a_binding["usable"] is True
+            and a_binding["data"].get("comparable") is True
+            and a_binding["data"].get("artifact") == str(pose_comparison.handle)
+            and a_binding["data"].get("relation") is None
+            and a_binding["data"]["feature_diffs"]["retained"] is None,
+            f"单对比较产物按候选填维度：{a_binding}",
+        )
+        check(
+            b_binding["available"] is False and "没有覆盖" in b_binding["summary"],
+            f"比较产物没覆盖的候选记不可用：{b_binding}",
+        )
+        check(
+            "结合模式：" in single_binding.output
+            and "构象比较" in single_binding.output,
+            f"渲染输出结合模式维度行：{single_binding.output}",
+        )
+
+        pose_batch = add_artifact(
+            "pose_comparison_batch",
+            "pose_batch",
+            "batch.json",
+            {
+                "schema_version": 1,
+                "pairs": [
+                    {
+                        "status": "ok",
+                        "candidate": {"molecule": "A", "source": str(dock.handle)},
+                        "candidate_label": "A",
+                        "reference_label": "ref1",
+                        "summary": {"comparable": True, "mode": "chain"},
+                    },
+                    {
+                        "status": "ok",
+                        "candidate": {"molecule": "B", "source": str(dock.handle)},
+                        "candidate_label": "B",
+                        "reference_label": "ref1",
+                        "summary": {"comparable": False, "mode": "different_protein"},
+                    },
+                    {
+                        "status": "failed",
+                        "candidate": {"molecule": "B", "source": str(dock.handle)},
+                        "candidate_label": "B",
+                        "reference_label": "ref2",
+                        "error": "指标失败",
+                    },
+                ],
+            },
+        )
+        batch_result = await tool.execute(
+            base(binding_mode=str(pose_batch.handle)),
+            context=ledger,
+            task_state=state,
+            workspace=workspace,
+            session=session,
+        )
+        check(not batch_result.failed, f"带批量比较产物能提交：{batch_result.output}")
+        batch_entry = ledger.get(batch_result.meta["handle"])
+        batch_report = json.loads(
+            (Path(str(batch_entry.path)) / "candidate_evaluation.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        batch_dims = {item["id"]: item["dimensions"] for item in batch_report["evaluations"]}
+        a_batch = batch_dims["A"]["binding_mode"]
+        b_batch = batch_dims["B"]["binding_mode"]
+        c_batch = batch_dims["C"]["binding_mode"]
+        check(
+            a_batch["available"] is True
+            and a_batch["data"].get("kind") == "pose_comparison_batch"
+            and len(a_batch["data"].get("pairs") or []) == 1
+            and a_batch["data"].get("comparable") is True,
+            f"批量比较按候选查找记录：{a_batch}",
+        )
+        check(
+            b_batch["available"] is True
+            and "失败 1 对" in b_batch["summary"]
+            and len(b_batch["data"].get("pairs") or []) == 2,
+            f"批量比较保留失败对：{b_batch}",
+        )
+        check(
+            c_batch["available"] is False,
+            f"批量比较没覆盖的候选记不可用：{c_batch}",
+        )
+        check(
+            "批量构象比较" in batch_result.output,
+            f"渲染输出批量构象比较：{batch_result.output}",
+        )
+
         async def invalid(arguments: dict[str, Any], label: str, expected: str) -> None:
             outcome = await tool.execute(
                 arguments,
@@ -40970,6 +45199,13 @@ async def check_candidate_evaluation() -> None:
         no_control = base()
         del no_control["evaluations"][0]["decisions"][2]["control_type"]
         await invalid(no_control, "对照没有类型要拒绝", "select_control")
+
+        bad_binding = base(binding_mode=str(dock.handle))
+        await invalid(
+            bad_binding,
+            "构象比较来源类型不对要拒绝",
+            "pose_comparison 或 pose_comparison_batch",
+        )
 
         bad_status = base()
         bad_status["evaluations"][0]["dimensions"] = {
@@ -41059,6 +45295,11 @@ async def check_candidate_evaluation() -> None:
             many_report["evaluations"][0]["dimensions"]["docking_affinity"]["available"]
             is False,
             "没有分数时维度记为不可用，不补零",
+        )
+        check(
+            many_report["evaluations"][0]["dimensions"]["binding_mode"]["available"]
+            is False,
+            "旧报告没有 binding_mode 来源时按不可用补齐",
         )
     finally:
         candidate_evaluation_module.candidate_evaluations_dir = original_dir
@@ -42037,6 +46278,15 @@ async def check_state_plan() -> None:
         and "部分完成正文不应继续展示" not in blocked_render,
         f"部分完成只留阻塞与下一步：{blocked_render}",
     )
+    repair_state = TaskState(repair_round=1, repair_attempts=[{"role": "prepare"}])
+    before_version = repair_state.version
+    check(
+        repair_state.reset_repair()
+        and repair_state.repair_round == 0
+        and repair_state.repair_attempts == []
+        and repair_state.version == before_version + 1,
+        f"整轮通过后清掉旧修复记录：{repair_state.to_dict()}",
+    )
 
     root = PROBE / "state_plan_fixture"
     shutil.rmtree(root, ignore_errors=True)
@@ -42734,6 +46984,11 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("interaction-knowledge", check_interaction_knowledge),
     ("computation-comparison", check_computation_comparison),
     ("candidate-evaluation", check_candidate_evaluation),
+    ("pose-resolver", check_pose_resolver),
+    ("pose-compare", check_pose_compare),
+    ("pose-profile", check_pose_profile),
+    ("compare-poses", check_compare_poses),
+    ("compare-poses-batch", check_compare_poses_batch),
     ("align-structures", check_align_structures),
     ("hydrophobic", check_hydrophobic),
     ("efficiency", check_efficiency),
@@ -42755,6 +47010,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("flow-hypothesis", check_flow_hypothesis),
     ("flow-research-decision", check_flow_research_decision),
     ("pharmacophore", check_pharmacophore),
+    ("build-pharmacophore", check_build_pharmacophore),
     ("identity", check_identity_floor),
     ("align-prior", check_align_and_prior),
     ("write-run", check_write_run),
@@ -42783,6 +47039,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("ingest-status", check_ingest_status),
     ("ligand-prep", check_ligand_prepare),
     ("docking", check_docking),
+    ("docking-gnina", check_docking_gnina),
     ("jobs", check_jobs),
     ("dock-subset", check_dock_subset),
     ("registry-detail", check_registry_detail),
@@ -42820,6 +47077,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("validators", check_validators),
     ("profiles", check_profiles),
     ("reports", check_reports),
+    ("report-read", check_report_read_context),
     ("dispatch", check_dispatch),
     ("scheduler", check_scheduler),
     ("coordinator", check_coordinator),
@@ -42829,6 +47087,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("hypothesis-review", check_hypothesis_review),
     ("hypothesis-evidence", check_hypothesis_evidence),
     ("mechanism-report", check_mechanism_report),
+    ("mechanism-report-v2", check_mechanism_report_v2),
     ("research-tools", check_research_tools),
     ("delivery", check_delivery),
     ("structured-acceptance", check_delivery),

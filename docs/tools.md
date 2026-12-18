@@ -117,34 +117,38 @@
 
 #### hypothesis
 
-**你的产出单位是假设，不是排名。** 一条假设必须能判真假：主张、机制、证据、检验方法、可量化的预期、否证条件。
+**产出单位是假设，不是排名。** 一条假设要能判真假：主张、机制、证据、检验、预期与否证条件。
 
-`test` 与 `expected` 是硬门槛，缺了就是印象；`expected` 要有数、阈值或对照（例如「IC50 < 100 nM」）。
+一个完整结合模式对应一条机制假设，局部相互作用作为模式特征写入报告；新构象先评价已有假设，整体模式或预期变化才用 propose 加 revision_of 新建。
 
-`kind` 按问题选：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子为什么活。只解释结合模式不必建假设；建假设时写清主张、预期与否证条件。
+`test` 与 `expected` 是硬门槛；`expected` 要有数、阈值或对照，没有实验阈值时写相对对照（例如「较母体下降 ≥10 倍」），不编造阈值。
 
-机制假设要带 `evidence_refs`，指向已登记的产物或科研对象；创建后不能改，后来结果用 add_evidence 挂上。
+`kind` 按问题选：`strategy` 是这一轮怎么筛，`mechanism` 是这批分子为什么活；只解释结合模式不必建假设。
 
-两条假设给出**不同预期**时写 `rivals` 与 `discriminator`；同一批竞争假设用 `action=group` 一次提出，组内用 key 互指，任何一条不合法就整组不写。
+机制假设要带 `evidence_refs`，创建后不能改，后来结果用 add_evidence 挂上；`update` 只改 claim、mechanism、evidence。
+
+两条假设预期不同时写 `rivals` 与 `discriminator`；同一批竞争假设用 `action=group` 一次提出。
+
+`close` 必须写 result；supported / refuted 要引用已登记的 experimental 或 user_data 证据对象或 assay 产物。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `action` | string | 是 | 可选值：`propose` / `group` / `update` / `close` / `list`。propose 新建一条 / group 一次新建 2–4 条互指假设 / update 修订未结的 / close 结案 / list 看全部 |
+| `action` | string | 是 | 可选值：`propose` / `group` / `update` / `close` / `list`。propose 新建 / group 一次新建 2–4 条互指假设 / update 改 claim、mechanism、evidence / close 结案 / list 查看 |
 | `id` | string | 否 | 假设编号，如 hyp#1；update / close 必填 |
 | `kind` | string | 否 | 可选值：`strategy` / `mechanism`。strategy（这一轮怎么筛）/ mechanism（为什么活） |
 | `mode` | string | 否 | 可选值：`expand` / `narrow`。策略假设必填：expand 组外找新骨架 / narrow 组内优化 |
-| `claim` | string | 否 | 主张，一句话，必须可判真假 |
-| `mechanism` | string | 否 | 机制：你认为它为什么成立 |
-| `evidence` | string | 否 | 为什么这些引用支持判断；引用写到 evidence_refs |
-| `evidence_refs` | array[string] | 否 | 创建时依据的已登记证据：artifact#N、receptor#N、ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。机制假设至少一项；创建后不能改，后来的结果走 add_evidence |
-| `revision_of` | string | 否 | propose 时修订已有假设：填 hyp#N。主张、机制、检验或预期有实质变化才新建一条，原假设保留原状态；只改措辞用 update |
-| `test` | string | 否 | 怎么检验：做什么实验或算什么 |
-| `expected` | string | 否 | 预期结果，要含数值、阈值或对照，例如「IC50 < 100 nM」 |
-| `rivals` | array[string] | 否 | 与之竞争的假设编号（如 hyp#2）。只在两条假设给出不同预期时填，且要写 discriminator 说明哪个结果能区分它们 |
-| `discriminator` | string | 否 | 与对手靠什么结果区分：什么结果支持本条、什么结果支持对手。写了 rivals 就必填；不要只写在 test 里 |
+| `claim` | string | 否 | 主张，一句话，可判真假 |
+| `mechanism` | string | 否 | 机制：为什么成立 |
+| `evidence` | string | 否 | 引用为何支持判断；引用写进 evidence_refs |
+| `evidence_refs` | array[string] | 否 | 创建时的已登记证据：artifact#N、receptor#N、ligandset#N 或 target:/pocket:/ligand:/evidence: 对象；机制假设至少一项，创建后不能改 |
+| `revision_of` | string | 否 | propose 修订已有假设时填 hyp#N；主张、机制、检验或预期有实质变化才新建，只改措辞用 update |
+| `test` | string | 否 | 怎么检验：做什么、看哪个量 |
+| `expected` | string | 否 | 预期结果，含数值、阈值或对照；没有实验阈值时写相对对照 |
+| `rivals` | array[string] | 否 | 竞争的假设编号；只在预期不同时填，并写 discriminator |
+| `discriminator` | string | 否 | 与对手靠什么结果区分；写了 rivals 就必填 |
 | `items` | array[object] | 否 | action=group 时的一组假设，2–4 条，一次写入；组内用 key 互指 |
-| `status` | string | 否 | 可选值：`supported` / `refuted` / `inconclusive`。close 时的结论：supported / refuted / inconclusive |
-| `result` | string | 否 | close 的依据：实验产物 handle 或一句话 |
+| `status` | string | 否 | 可选值：`supported` / `refuted` / `inconclusive`。close 的结论：supported / refuted / inconclusive |
+| `result` | string | 否 | close 的依据：实验证据对象 ID 或 assay 产物 handle；supported / refuted 必须引用，纯文本不能结案 |
 
 ### 1.3 会话历史
 
@@ -242,6 +246,7 @@
 | `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY,4HJO"）。给了它就不再按 UniProt 检索复合物 |
 | `pockets` | string | 否 | 口袋集 handle（detect_pockets 的产物）。给了就直接用它，不再自己算口袋——多路叠合的结果原样上网页 |
 | `affinity` | string | 否 | 亲和力产物 handle（kind=affinity，score_affinity 的产物）。与 docking 一起给；按分子 id 把 pK 写进 molecules[].affinity_pk |
+| `comparison` | string | 否 | 可选：pose_comparison 产物 handle，把叠合信息写入 provenance.overlay |
 | `interactions` | string | 否 | 可选值：`none` / `top` / `all`。接触与作用：top（默认）所有位姿算几何接触与几何氢键、前 8 个再算 PLIP；all 给全部位姿加 PLIP；none 不算 |
 | `view` | string | 否 | 可选值：`pockets` / `structure`。pockets（默认）算口袋；structure 只展示结构，不联网 |
 
@@ -263,9 +268,9 @@
 
 这个结构页面要作为交付物留下句柄吗？
 
-**输入：** run 填运行或结构全景 artifact，pocket 与 molecule 最多给一个，view 取 local 或 whole。
+**输入：** run 填运行、结构全景或 pose_comparison 产物；后两者之外可给 pocket 与 molecule（最多一个），view 取 local 或 whole。
 
-**输出：** kind=view 的 artifact，里面记页面路由、地址与查看条件，报告引用它的句柄。
+**输出：** kind=view 的 artifact，里面记页面路由、地址与查看条件；pose_comparison 生成参考与候选叠合页（含关键相互作用与药效匹配线），报告引用它的句柄。
 
 **边界：** 只登记页面，不改运行目录与结构数据；服务没启动时地址留空，路由仍可查。
 
@@ -371,22 +376,23 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 登记表里有哪些产物，某个编号指的是哪一份？
 
-**输入：** handles 填编号清单，留空则列清单；kind 与 include_archived 过滤。detail=summary/members/rows 读清单明细，status 过滤。
+**输入：** handles 编号清单，留空列清单；kind、meta 过滤。
 
-**输出：** 每行开头是可用 handle；members/rows 分页给 total、next_cursor。
+**输出：** 每行开头是可用 handle；detail 读明细，分页给 total、next_cursor。
 
 **边界：** 传参用 handle；明细一次一个。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `handles` | array[string] | 否 | 要展开的编号，如 ["receptor#1"]；留空列清单 |
-| `detail` | string | 否 | 可选值：`summary` / `members` / `rows` / `detail`。detail 逐个（默认）、summary 计数、members 配体逐条、rows 对接逐条 |
-| `status` | string | 否 | 过滤 ok/degraded/failed/skipped/unverified/no_pdb，留空不过滤 |
+| `detail` | string | 否 | 可选值：`summary` / `members` / `rows` / `detail`。逐个（默认）、summary 计数、members 配体、rows 对接 |
+| `status` | string | 否 | 过滤 ok/degraded/failed/skipped/unverified/no_pdb |
 | `limit` | integer | 否 | members/rows 每页条数，默认 20，上限 200 |
-| `cursor` | string | 否 | 上一页的 next_cursor，留空从头 |
+| `cursor` | string | 否 | 上一页的 next_cursor |
 | `kind` | string | 否 | 可选值：`receptor` / `ligandset` / `artifact`。只看某一类；留空全看 |
+| `meta` | object | 否 | 按 meta 键值筛选，如 {"report_type": "reference_binding_mode"} |
 | `include_archived` | boolean | 否 | 连搁置的旧条目一起列出 |
-| `include_inactive` | boolean | 否 | 连失效、被替代、待重新验证的条目一起列出 |
+| `include_inactive` | boolean | 否 | 连失效、被替代、待重验的条目一起列出 |
 | `include_lineage` | boolean | 否 | 展开是否回溯完整血缘，默认 true |
 
 #### switch_receptor
@@ -966,30 +972,34 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 已准备的受体和一组配体，对出来哪个位姿最可信？
 
-**输入：** receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制同时运行的 Vina 数，only_ids 或 exclude_ids 收窄到指定编号。
+**输入：** receptor 与 ligands 必须来自准备产物；backend 选 vina（默认）或 gnina；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制 Vina 并发，only_ids 或 exclude_ids 收窄编号。
 
-**输出：** 对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact；background=true 时立即返回作业编号。
+**输出：** 对接产物（位姿、分数与结果表），分数越低越好，登记成 artifact；background=true 立即返回作业编号。
 
-**边界：** 三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改；后台作业用 job 查看、取消或续跑。
+**边界：** Vina、GNINA 与不同力场的分数互不可比，不跨受体或盒子比较，不混排；gnina 可用 GPU（device、gpu_id），CNN 分数另记；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定；后台作业用 job 查看、取消或续跑。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `receptor` | string | 是 | 已准备的受体 handle，例如 receptor#2；不要传原始结构 |
 | `ligands` | string | 是 | 已准备的配体集 handle，例如 ligandset#3；不要传原始配体集 |
-| `scoring` | string | 否 | 可选值：`vina` / `vinardo` / `ad4`。力场，默认 vina。vinardo 是 vina 的改良版；ad4 是 AutoDock4 力场（要 autogrid4 先算图）。三者分数不能互相比较 |
-| `exhaustiveness` | integer | 否 | Vina 搜索强度，默认 8，范围 1–64 |
-| `num_modes` | integer | 否 | 每个配体最多保留多少个位姿，默认 9，范围 1–20 |
-| `seed` | integer | 否 | Vina 随机种子，默认 42；0 表示随机 |
-| `cpu` | integer | 否 | 每个 Vina 任务的 CPU 线程数，默认 0：jobs=1 时交给 Vina 用全部，jobs>1 时按 VSA_DOCK_CPU_BUDGET 的预算均分；范围 0–256 |
-| `jobs` | integer | 否 | 同时运行几个 Vina，默认 1，范围 1–64。jobs × cpu 不能超过 VSA_DOCK_CPU_BUDGET 的预算；limit 是批大小，不控制并发 |
-| `energy_range` | number | 否 | 保留位姿的能量窗口（kcal/mol），默认 3，范围 0.1–100 |
-| `limit` | integer | 否 | 本次最多对接多少个配体，默认 50，上限 500 |
-| `offset` | integer | 否 | 从第几个配体开始对接（按配体集顺序），默认 0；大库分批用 |
-| `only_ids` | array[string] | 否 | 只对接这些编号，与 exclude_ids 二选一。先按编号收窄，再应用 offset 与 limit；未知编号报错 |
+| `backend` | string | 否 | 可选值：`vina` / `gnina`。对接引擎，默认 vina；gnina 支持 GPU 与 CNN 打分 |
+| `scoring` | string | 否 | 可选值：`vina` / `vinardo` / `ad4`。力场，默认 vina；vinardo 是改良版；ad4 需 autogrid4。不同力场分数不可比 |
+| `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。设备，默认 auto；vina 只能用 auto/cpu；gnina 自动选 GPU 或 CPU |
+| `gpu_id` | integer | 否 | gnina 用哪张卡，默认 0，范围 0–15；同一卡独占执行 |
+| `cnn_scoring` | string | 否 | 可选值：`none` / `rescore` / `refinement` / `all`。gnina 的 CNN 打分模式，默认 rescore；vina 只接受默认值或省略 |
+| `exhaustiveness` | integer | 否 | 搜索强度，默认 8，范围 1–64 |
+| `num_modes` | integer | 否 | 每个配体最多保留的位姿数，默认 9，范围 1–20 |
+| `seed` | integer | 否 | 随机种子，默认 42；0 为随机 |
+| `cpu` | integer | 否 | 每个任务的 CPU 线程数，默认 0；vina jobs=1 时用全部，范围 0–256，受 VSA_DOCK_CPU_BUDGET 约束 |
+| `jobs` | integer | 否 | 同时运行的 Vina 进程数，默认 1，范围 1–64；GNINA 固定 1；总线程受 VSA_DOCK_CPU_BUDGET 约束 |
+| `energy_range` | number | 否 | 保留位姿的能量窗口 kcal/mol，默认 3，范围 0.1–100；GNINA 不使用 |
+| `limit` | integer | 否 | 本批最多对接几个配体，默认 50，上限 500 |
+| `offset` | integer | 否 | 从第几个配体开始（按配体集顺序），默认 0 |
+| `only_ids` | array[string] | 否 | 只对接这些编号，与 exclude_ids 二选一；未知编号报错 |
 | `exclude_ids` | array[string] | 否 | 跳过这些编号，与 only_ids 二选一；未知编号报错 |
-| `force` | boolean | 否 | true 时忽略已有同输入产物，新建一个执行版本；默认 false 复用已有结果 |
-| `timeout` | number | 否 | 单个配体的超时秒数，默认 300，范围 10–3600；超时只跳过该配体 |
-| `background` | boolean | 否 | true 时立即返回作业编号，对接在后台继续；用 job 查看、取消或续跑 |
+| `force` | boolean | 否 | true 时忽略已有同输入产物新建执行版本；默认 false 复用 |
+| `timeout` | number | 否 | 单条超时秒数，默认 900，范围 10–3600；只跳过该配体 |
+| `background` | boolean | 否 | true 时立即返回作业编号，进度用 job 查看 |
 
 ### 2.19 `jobs` 后台作业（1 个）
 
@@ -1006,7 +1016,8 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `action` | string | 是 | 可选值：`status` / `cancel` / `retry` / `resume`。status 只看；cancel 停；retry 原参数重来；resume 从剩余部分继续 |
-| `job_id` | string | 是 | 提交时返回的作业编号，如 dock-1a2b3c4d5e6f-ab12cd |
+| `job_id` | string | 是 | 提交时返回的作业编号 |
+| `wait` | number | 否 | status 等待秒数（默认 30，0 立即返回，上限 600） |
 
 ### 2.20 `finetune` 微调亲和力模型（1 个）
 
@@ -1121,17 +1132,18 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 这个位姿靠什么撑住、还有没有别的摆法、整份产物挤在哪、高分是不是虚的？
 
-**输入：** action 选一种读法，docking 填对接产物；contacts、alternatives、hydrophobic 还要 molecule（id，不是序号），coverage、list 不要。
+**输入：** action 选 list / contacts / alternatives / coverage / hydrophobic / profile；docking 填对接产物（contacts 与 profile 可改用 source 对象，字段 source / ligand_id / molecule / pose_index，与 docking/molecule 二选一）；contacts、alternatives、hydrophobic 还要 molecule，coverage、list 不要。
 
-**输出：** list 按分数分页列出 id、分数、位姿数与有没有 PDB；contacts 给接触残基、氢键与冲突；alternatives 按占据空间把多个模式聚簇；coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账。
+**输出：** list 按分数分页；contacts 给接触残基、氢键与冲突；alternatives 按占据空间聚簇；coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账；profile 给配体、几何、接触、极性/芳香/疏水作用、占据、药效特征与质量九个模块，登记 pose_profile 产物并返回 handle，缺数据写 unavailable 与原因。
 
-**边界：** 只读位姿文件，不登记；距离由代码算；单个位姿的相互作用指纹用 contacts，整批分子的口袋分布用 coverage。
+**边界：** 只读动作不登记；profile 写出产物明细；距离由代码算；单个位姿的相互作用指纹用 contacts，整批分子的口袋分布用 coverage。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `action` | string | 是 | 可选值：`list` / `contacts` / `alternatives` / `coverage` / `hydrophobic`。list 分页列分子；contacts 接触与氢键；alternatives 多模式聚簇；coverage 整份产物的接触频次表；hydrophobic 疏水匹配 |
-| `docking` | string | 是 | 对接产物的 handle，如 artifact#3 |
+| `action` | string | 是 | 可选值：`list` / `contacts` / `alternatives` / `coverage` / `hydrophobic` / `profile`。list 分页列分子；contacts 接触与氢键；alternatives 多模式聚簇；coverage 整份产物的接触频次表；hydrophobic 疏水匹配；profile 位姿画像 |
+| `docking` | string | 否 | 对接产物的 handle，如 artifact#3；profile/contacts 可用 source 代替 |
 | `molecule` | string | 否 | 分子 id（dock 产物里的 id 列）；coverage、list 不需要 |
+| `source` | object | 否 | 位姿来源：受体 handle、对接产物 handle 或 pose:对象 ID；与 docking/molecule 二选一 |
 | `offset` | integer | 否 | action=list：从第几条开始，默认 0 |
 | `limit` | integer | 否 | action=list：本页几条，默认 20 |
 | `cutoff` | number | 否 | 接触判据（埃），默认 4，范围 2.5–6；contacts、alternatives、coverage 用 |
@@ -1197,18 +1209,23 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 同一个受体里，两个位姿差在哪？
 
-**输入：** docking_a / molecule_a 与 docking_b / molecule_b 各一组，两组对接必须用同一份受体。
+**输入：** 旧写法 docking_a / molecule_a 与 docking_b / molecule_b 各一组；新写法 reference 与 candidate 各给来源对象（source / ligand_id / molecule / pose_index，受体、对接产物或 pose:对象）；批量写法 references 与 candidates（candidates 可给 molecules 展开）。可加 alignment（auto/chain/pocket）、pocket 口袋 handle、metrics 选 shape/mapping/interaction/pharmacophore/quality，省略时全部计算；三种写法互斥。
 
-**输出：** 配体 RMSD（不叠合，直接在同一坐标系里量）、共有与各自独有的接触残基、氢键的共有与差异。
+**输出：** 旧写法给配体 RMSD、接触残基与氢键差异；单对给可比性、叠合方式、空间重叠、原子映射、相互作用差异、药效特征匹配、质量限制与 pose_comparison 产物 handle；批量给逐对汇总表与 pose_comparison_batch 产物 handle；不同骨架不给整体 RMSD。
 
-**边界：** RMSD 按原子顺序配对，不做对称等价原子校正；原子数不同时不给整体 RMSD；接触只算重原子，距离判据可调。
+**边界：** 比较的是蛋白坐标系里的空间关系，不做配体自由叠合；只给比较证据，不给综合分数。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `docking_a` | string | 是 | 第一份对接产物的 handle |
-| `molecule_a` | string | 是 | 第一份里的分子 id |
-| `docking_b` | string | 是 | 第二份对接产物的 handle |
-| `molecule_b` | string | 是 | 第二份里的分子 id |
+| `docking_a` | string | 否 | 旧写法：第一份对接产物的 handle |
+| `molecule_a` | string | 否 | 旧写法：第一份里的分子 id |
+| `docking_b` | string | 否 | 旧写法：第二份对接产物的 handle |
+| `molecule_b` | string | 否 | 旧写法：第二份里的分子 id |
+| `reference` | object | 否 | 新写法：参考位姿来源对象，字段 source / ligand_id / molecule / pose_index |
+| `candidate` | object | 否 | 新写法：候选位姿来源对象，字段同 reference |
+| `alignment` | string | 否 | 可选值：`auto` / `chain` / `pocket`。叠合方式：auto 自动选择，chain 整链 CA，pocket 局部口袋；默认 auto |
+| `pocket` | string | 否 | 口袋产物 handle，用于局部口袋叠合与占据变化；可省略 |
+| `metrics` | array[string] | 否 | 要算的模块，省略时全部计算 |
 | `cutoff` | number | 否 | 接触判据（埃），默认 4，范围 2.5–6 |
 | `top` | integer | 否 | 每类差异最多列几条，默认 20 |
 
@@ -1235,7 +1252,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 **输入：** docking 填一份或多份对接产物；cocrystal 填带 ligand.pdb 的受体；molecules 只筛对接 id；cutoff 是接触判据；top 控制文本行数。
 
-**输出：** 按证据类别与受体分组的残基覆盖率、来源（geometry / plip）与最近距离；登记为 interaction_knowledge 产物并返回 handle。
+**输出：** 按证据类别与受体分组的残基覆盖率（结构、配体、骨架三种分母）、来源与最近距离，以及复合物 × 特征矩阵；登记为 interaction_knowledge 产物并返回 handle。
 
 **边界：** 对接位姿标 prediction，共晶配体标 experimental_structure，两组不合并覆盖率；每个分子只取一条记录位姿；共同相互作用不等于结合机制或结合能贡献。
 
@@ -1318,17 +1335,18 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 #### build_pharmacophore
 
-这组已知活性分子有哪些共同的特征点？
+这组已知活性分子或实验构象有哪些共同的特征点？
 
-**输入：** actives 填活性配体集；给 docking 就用对接位姿，否则现场生成构象并叠到第一个分子；min_support 是共识阈值。
+**输入：** actives 填活性配体集；或用 poses 填共晶/对接位姿来源对象数组（与 actives 二选一，至少 2 个）；给 docking 就用对接位姿，否则现场生成构象并叠到第一个分子；min_support 是共识阈值。
 
-**输出：** 药效团产物，含疏水、氢键供体、氢键受体、芳香四类特征点。
+**输出：** 药效团产物，含疏水、氢键供体、氢键受体、芳香四类特征点；poses 路径记录叠合方式、变换与使用的构象。
 
-**边界：** 少于 5 个可用分子直接拒绝；叠不上的分子会列出来，不静默丢掉；筛的时候不叠合，共识只用来定特征与距离。
+**边界：** actives 少于 5 个可用分子直接拒绝；poses 允许 2 个以上并标样本警告；叠不上的分子会列出来，不静默丢掉；筛的时候不叠合，共识只用来定特征与距离。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `actives` | string | 是 | 参考活性集的 handle |
+| `actives` | string | 否 | 参考活性集的 handle |
+| `poses` | array[object] | 否 | 共晶或对接位姿来源对象数组，与 actives 二选一，至少 2 个 |
 | `docking` | string | 否 | 可选：对接产物 handle，用它里面同名分子的位姿当 3D |
 | `min_support` | number | 否 | 一个点至少要在多少比例的分子里出现，默认 0.6 |
 | `tolerance` | number | 否 | 同类型特征聚类的距离上限（埃），默认 1.5 |
@@ -1429,13 +1447,15 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 **输入：** question、claim_scope、mechanism_level、subjects、observations、proposed_hypotheses、selectivity、conclusions、unexplained、evidence_refs、limitations；conclusions 每条带 grade 与 evidence_refs；验证计划只写实验组织与读出，预期与否证条件留给假设。
 
-**输出：** 内容寻址的 mechanism_report artifact，带正式假设引用与提案清单。
+**输出：** 内容寻址的 mechanism_report artifact，带正式假设引用与提案清单；schema_version=2 可带 reference_binding_mode 与 binding_mode_comparison。
 
 **边界：** 不修改正式假设状态；提案不是结论，必须由主控用 adopt_hypothesis 导入；functional 结论要有实验或文献观察；computed 与 experimental 分开写；字段缺失或证据失效时整份不写；先用 validate_mechanism_report 自检可提前看到问题。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `schema_version` | integer | 是 | 可选值：`1`。 |
+| `schema_version` | integer | 是 | 可选值：`1` / `2`。1 基础报告；2 可带参考结合模式或结合模式比较块 |
+| `reference_binding_mode` | object | 否 | 参考结合模式：靶点、口袋、实验复合物与模式特征 |
+| `binding_mode_comparison` | object | 否 | 候选构象与参考结合模式的比较结论 |
 | `question` | string | 是 | 这份报告回答的问题 |
 | `claim_scope` | string | 是 | 可选值：`binding` / `functional`。binding 只解释结合，functional 要解释功能后果 |
 | `mechanism_level` | string | 是 | 可选值：`site` / `pose` / `interaction` / `functional`。site 位点 / pose 构象 / interaction 相互作用 / functional 功能 |
@@ -1470,7 +1490,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 已有候选结果怎么整理成一份能支持研究决策的报告？
 
-**输入：** candidates_source 填候选表 handle；criteria 写评价维度与方向；evaluations 逐候选写用途、档位、各维度评价与建议动作。sources 可选，分别填 ADMET、相互作用、比较、Pareto 与机制报告产物。
+**输入：** candidates_source 填候选表 handle；criteria 写评价维度与方向；evaluations 逐候选写用途、档位、各维度评价与建议动作。sources 可选，分别填 ADMET、相互作用、构象比较、计算比较、Pareto 与机制报告产物。
 
 **输出：** candidate_evaluation 产物，完整记录写入 artifact，返回摘要。
 

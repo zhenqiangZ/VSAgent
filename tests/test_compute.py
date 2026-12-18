@@ -180,7 +180,7 @@ async def check_parallel() -> None:
     def on_event(payload: dict) -> None:
         events.append((time.monotonic(), payload))
 
-    items = [{"id": f"m{index}", "sleep": 0.2} for index in range(6)]
+    items = [{"id": f"m{index}", "sleep": 0.5} for index in range(6)]
     serial_started = time.monotonic()
     await manager.run(
         "probe",
@@ -237,7 +237,16 @@ async def check_parallel_resume() -> None:
             jobs=2,
         )
     )
-    await asyncio.sleep(0.45)
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if any(
+            protocol.read_records(path.parent)
+            for path in work.glob("shards/**/records.jsonl")
+        ):
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError("并行任务在取消前没有写出任何分片记录")
     task.cancel()
     try:
         await task

@@ -22,7 +22,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from vsagent.core.agent.state.ledger import (
     LigandSetHandle,
@@ -42,6 +42,8 @@ from ..tools import (
     release_pipes,
     terminate_tree,
 )
+from ..compute import device as compute_device
+from ..compute import lease as compute_lease
 from . import computation_quality, jobs, products
 from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
@@ -52,6 +54,7 @@ PROGRESS_FILE = "progress.json"
 POSE_DIR = "poses"
 LOG_DIR = "logs"
 VINA_ENV = "VSA_VINA_BIN"
+GNINA_ENV = "VSA_GNINA_BIN"
 CPU_BUDGET_ENV = "VSA_DOCK_CPU_BUDGET"
 
 VINA_INSTALL_HINT = (
@@ -59,6 +62,21 @@ VINA_INSTALL_HINT = (
     f"放进主环境的 bin 目录，或用 {VINA_ENV} 指向它的绝对路径。"
     "对接引擎不随本应用打包。"
 )
+GNINA_INSTALL_HINT = (
+    "本机没有找到 GNINA。装 GNINA 并放进 PATH、放进主环境的 bin 目录，"
+    f"或用 {GNINA_ENV} 指向它的绝对路径；没有 GNINA 时继续用 backend=vina。"
+    "对接引擎不随本应用打包。"
+)
+
+BACKENDS: tuple[str, ...] = ("vina", "gnina")
+DEFAULT_BACKEND = "vina"
+DEVICES: tuple[str, ...] = ("auto", "cpu", "cuda")
+DEFAULT_DEVICE = "auto"
+DEFAULT_GPU_ID = 0
+MAX_GPU_ID = 15
+CNN_SCORINGS: tuple[str, ...] = ("none", "rescore", "refinement", "all")
+DEFAULT_CNN_SCORING = "rescore"
+GNINA_DEFAULT_CNN_WEIGHTS = "default"
 
 AUTOGRID_ENV = "VSA_AUTOGRID_BIN"
 AUTOGRID_INSTALL_HINT = (
@@ -128,7 +146,9 @@ MAX_LIMIT = 500
 # offset 是「配体集里的第几条」，上限跟导入上限同量级（库最多 5 万条）。
 # 与 limit 绑定会让 500 之后的分子永远对不到——那正是这次要修的问题。
 MAX_OFFSET = 50_000
-DEFAULT_TIMEOUT = 300.0
+# 大配体、多链受体与较高的 exhaustiveness 下 300 秒会在第一条就整批超时；
+# 默认放宽到 900 秒，单条仍可用 timeout 收窄。
+DEFAULT_TIMEOUT = 900.0
 MIN_TIMEOUT = 10.0
 MAX_TIMEOUT = 3600.0
 GRID_TIMEOUT = 600.0
@@ -166,6 +186,10 @@ class Box:
 @dataclass(frozen=True, slots=True)
 class DockParams:
     scoring: str = DEFAULT_SCORING
+    backend: str = DEFAULT_BACKEND
+    device: str = DEFAULT_DEVICE
+    gpu_id: int = DEFAULT_GPU_ID
+    cnn_scoring: str = DEFAULT_CNN_SCORING
     exhaustiveness: int = DEFAULT_EXHAUSTIVENESS
     num_modes: int = DEFAULT_NUM_MODES
     seed: int = DEFAULT_SEED
@@ -182,6 +206,10 @@ class DockParams:
     def as_dict(self) -> dict[str, Any]:
         return {
             "scoring": self.scoring,
+            "backend": self.backend,
+            "device": self.device,
+            "gpu_id": self.gpu_id,
+            "cnn_scoring": self.cnn_scoring,
             "exhaustiveness": self.exhaustiveness,
             "num_modes": self.num_modes,
             "seed": self.seed,
@@ -194,9 +222,10 @@ class DockParams:
         }
 
     def cache_dict(self) -> dict[str, Any]:
-        """并发数不改变每个配体的结果，不能进入复用指纹；切 jobs 应继续复用。"""
+        """并发、线程数与卡号不改变单个配体的结果，不能进入复用指纹。"""
         values = self.as_dict()
-        values.pop("jobs")
+        for key in ("jobs", "cpu", "gpu_id"):
+            values.pop(key)
         return values
 
 
@@ -229,6 +258,7 @@ class DockPlan:
     pose_pdbqt_relative: str
     pose_pdb_relative: str
     argv: tuple[str, ...]
+    backend: str = DEFAULT_BACKEND
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +273,13 @@ class VinaMode:
     score: float
     rmsd_lb: float
     rmsd_ub: float
+
+
+@dataclass(frozen=True, slots=True)
+class GninaMode:
+    affinity: float | None
+    cnn_score: float | None
+    cnn_affinity: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +359,27 @@ async def vina_version(binary: str) -> str:
 
     text = decode_output(raw or b"").strip()
     return text.splitlines()[0] if text else "unknown"
+
+
+def resolve_gnina() -> VinaBinary:
+    """与 `resolve_vina` 同一套定位规则，显式配置不可用时直接失败。"""
+    raw = os.environ.get(GNINA_ENV, "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            raise DependencyError(f"{GNINA_ENV} 指向的文件不存在：{path}。{GNINA_INSTALL_HINT}")
+        if os.name != "nt" and not os.access(path, os.X_OK):
+            raise DependencyError(f"{GNINA_ENV} 指向的文件不可执行：{path}。{GNINA_INSTALL_HINT}")
+        return VinaBinary(str(path))
+
+    found = shutil.which("gnina") or _venv_binary("gnina")
+    if not found:
+        raise DependencyError(GNINA_INSTALL_HINT)
+    return VinaBinary(found)
+
+
+async def gnina_version(binary: str) -> str:
+    return await vina_version(binary)
 
 
 def grids_dir() -> Path:
@@ -602,11 +660,73 @@ def build_command(
     ]
 
 
+def build_gnina_command(
+    binary: str,
+    receptor_pdbqt: Path,
+    ligand_pdbqt: Path,
+    out_pdbqt: Path,
+    box: Box,
+    params: DockParams,
+) -> list[str]:
+    """GNINA 的命令行数组。GPU 卡号由租约的 CUDA_VISIBLE_DEVICES 限定为 0 号可见卡。"""
+    argv = [
+        binary,
+        "--receptor",
+        str(receptor_pdbqt),
+        "--ligand",
+        str(ligand_pdbqt),
+        "--scoring",
+        params.scoring,
+        "--cnn_scoring",
+        params.cnn_scoring,
+        "--center_x",
+        f"{box.center[0]:.3f}",
+        "--center_y",
+        f"{box.center[1]:.3f}",
+        "--center_z",
+        f"{box.center[2]:.3f}",
+        "--size_x",
+        f"{box.size[0]:.3f}",
+        "--size_y",
+        f"{box.size[1]:.3f}",
+        "--size_z",
+        f"{box.size[2]:.3f}",
+        "--exhaustiveness",
+        str(params.exhaustiveness),
+        "--num_modes",
+        str(params.num_modes),
+        "--seed",
+        str(params.seed),
+        "--out",
+        str(out_pdbqt),
+    ]
+    if params.cpu > 0:
+        argv.extend(["--cpu", str(params.cpu)])
+    if params.device == "cuda":
+        argv.extend(["--device", "0"])
+    else:
+        argv.append("--no_gpu")
+    return argv
+
+
 async def run_vina(
     argv: Sequence[str], *, cwd: Path, timeout: float, log_path: Path
 ) -> VinaRun:
-    """跑一次 Vina。超时/取消都终止整棵进程树，输出落到日志文件。"""
+    """跑一次 Vina。超时/取消都终止整棵进程树，输出写到日志文件。"""
     return await _run_subprocess(argv, cwd=cwd, timeout=timeout, log_path=log_path)
+
+
+async def run_gnina(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    log_path: Path,
+    env: Mapping[str, str] | None = None,
+) -> VinaRun:
+    return await _run_subprocess(
+        argv, cwd=cwd, timeout=timeout, log_path=log_path, env=env
+    )
 
 
 async def run_autogrid(
@@ -618,14 +738,21 @@ async def run_autogrid(
 
 
 async def _run_subprocess(
-    argv: Sequence[str], *, cwd: Path, timeout: float, log_path: Path
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    timeout: float,
+    log_path: Path,
+    env: Mapping[str, str] | None = None,
 ) -> VinaRun:
     extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
+    child_env = {**os.environ, **env} if env else None
     process = await asyncio.create_subprocess_exec(
         *argv,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         cwd=str(cwd),
+        env=child_env,
         **extra,
     )
     collect = asyncio.ensure_future(process.communicate())
@@ -672,6 +799,61 @@ def parse_vina_results(pdbqt_text: str) -> list[VinaMode]:
             )
         except ValueError:
             continue
+    return modes
+
+
+def parse_gnina_results(pdbqt_text: str) -> list[GninaMode]:
+    """按 MODEL 块读取 GNINA 的 minimizedAffinity、CNNscore 与 CNNaffinity。
+
+    GNINA 不写 `REMARK VINA RESULT`，也没有 RMSD 字段；缺失的分数保持 None。
+    """
+    fields = {
+        "minimizedAffinity": "affinity",
+        "CNNscore": "cnn_score",
+        "CNNaffinity": "cnn_affinity",
+    }
+    modes: list[GninaMode] = []
+    current: dict[str, float | None] | None = None
+
+    def finish(values: dict[str, float | None] | None) -> None:
+        if values is None:
+            return
+        modes.append(
+            GninaMode(
+                affinity=values.get("affinity"),
+                cnn_score=values.get("cnn_score"),
+                cnn_affinity=values.get("cnn_affinity"),
+            )
+        )
+
+    for raw_line in pdbqt_text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("MODEL"):
+            finish(current)
+            current = {}
+            continue
+        if line.startswith("ENDMDL"):
+            finish(current)
+            current = None
+            continue
+        if not line.startswith("REMARK"):
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        key = fields.get(parts[1])
+        if key is None:
+            continue
+        if current is None:
+            current = {}
+        try:
+            value = float(parts[2])
+        except ValueError:
+            value = None
+        if value is not None and not math.isfinite(value):
+            value = None
+        current[key] = value
+    finish(current)
     return modes
 
 
@@ -926,9 +1108,12 @@ def _dock_failure_kind(reason: str) -> str:
         return "environment_error"
     if reason in ("no_output", "no_result"):
         return "tool_error"
-    if reason.startswith("vina_exit_"):
+    prefix = next(
+        (item for item in ("vina_exit_", "gnina_exit_") if reason.startswith(item)), ""
+    )
+    if prefix:
         try:
-            code = int(reason.removeprefix("vina_exit_"))
+            code = int(reason.removeprefix(prefix))
         except ValueError:
             return "tool_error"
         if code < 0 or code in (126, 127, 134, 139):
@@ -939,7 +1124,28 @@ def _dock_failure_kind(reason: str) -> str:
     return "molecule_error"
 
 
-async def _dock_one(plan: DockPlan, *, target: Path, timeout: float) -> DockOutcome:
+async def _dock_one(
+    plan: DockPlan,
+    *,
+    target: Path,
+    timeout: float,
+    gpu_env: Mapping[str, str] | None = None,
+    cnn_scoring: str = DEFAULT_CNN_SCORING,
+) -> DockOutcome:
+    if plan.backend == "gnina":
+        return await _dock_gnina(
+            plan,
+            target=target,
+            timeout=timeout,
+            gpu_env=gpu_env,
+            cnn_scoring=cnn_scoring,
+        )
+    return await _dock_vina(plan, target=target, timeout=timeout)
+
+
+async def _dock_vina(
+    plan: DockPlan, *, target: Path, timeout: float
+) -> DockOutcome:
     try:
         run = await run_vina(
             plan.argv, cwd=target, timeout=timeout, log_path=plan.log_path
@@ -1048,6 +1254,134 @@ async def _dock_one(plan: DockPlan, *, target: Path, timeout: float) -> DockOutc
     return DockOutcome(plan.index, result=result, failure=failure)
 
 
+async def _dock_gnina(
+    plan: DockPlan,
+    *,
+    target: Path,
+    timeout: float,
+    gpu_env: Mapping[str, str] | None,
+    cnn_scoring: str,
+) -> DockOutcome:
+    try:
+        run = await run_gnina(
+            plan.argv,
+            cwd=target,
+            timeout=timeout,
+            log_path=plan.log_path,
+            env=gpu_env,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="engine_error",
+                detail=f"起 GNINA 失败（{type(error).__name__}：{error}）",
+                log_relative=plan.log_relative,
+                log_text="",
+            ),
+        )
+
+    if run.timed_out:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="timeout",
+                detail=f"超过 {timeout:g} 秒，进程树已终止",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    if run.returncode != 0:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason=f"gnina_exit_{run.returncode}",
+                detail=f"GNINA 非零退出（{run.returncode}）",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    if not plan.out_pdbqt.is_file():
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_output",
+                detail=f"GNINA 退出 0，但没有写出 {plan.out_pdbqt.name}",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+    try:
+        text = plan.out_pdbqt.read_text(encoding="utf-8", errors="replace")
+    except OSError as error:
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_output",
+                detail=f"读 GNINA 输出失败（{type(error).__name__}：{error}）",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+
+    modes = parse_gnina_results(text)
+    best = modes[0] if modes else None
+    if best is None or best.affinity is None or not math.isfinite(best.affinity):
+        return DockOutcome(
+            plan.index,
+            failure=_failure(
+                plan.record,
+                reason="no_result",
+                detail="GNINA 输出里没有可解析的 minimizedAffinity",
+                log_relative=plan.log_relative,
+                log_text=run.output,
+            ),
+        )
+
+    converted = best_pose_to_pdb(plan.out_pdbqt, plan.pose_pdb)
+    result = {
+        "id": plan.record["id"],
+        "name": plan.record["name"],
+        "smiles": plan.record["smiles"],
+        "heavy_atoms": plan.record["heavy_atoms"],
+        "score": best.affinity,
+        "rmsd_lb": None,
+        "rmsd_ub": None,
+        "minimized_affinity": best.affinity,
+        "cnn_score": best.cnn_score,
+        "cnn_affinity": best.cnn_affinity,
+        "scoring": {
+            "vina_score": best.affinity,
+            "cnn_score": best.cnn_score,
+            "cnn_scoring_mode": cnn_scoring,
+        },
+        "ligand_efficiency": ligand_efficiency(best.affinity, plan.record["heavy_atoms"]),
+        "modes": len(modes),
+        "pose_pdbqt": plan.pose_pdbqt_relative,
+        "pose_pdb": plan.pose_pdb_relative if converted else "",
+        "log": plan.log_relative,
+        "status": "ok" if converted else "no_pdb",
+        "error": "" if converted else "最佳 pose 转不成 PDB",
+    }
+    failure = None
+    if not converted:
+        failure = _failure(
+            plan.record,
+            reason="no_pdb",
+            detail="GNINA 有分数，但最佳 pose 转不成 PDB（通常缺 REMARK SMILES）",
+            log_relative=plan.log_relative,
+            log_text=run.output,
+        )
+    return DockOutcome(plan.index, result=result, failure=failure)
+
+
 def _render_docked(
     *,
     handle: str,
@@ -1081,6 +1415,7 @@ def _render_docked(
         f"边长 ({size[0]:g}, {size[1]:g}, {size[2]:g})。"
     )
     scheduling = manifest.get("scheduling") or {}
+    execution = manifest.get("execution") or {}
     if int(scheduling.get("jobs") or 1) > 1:
         cpu_text = (
             "全部" if not scheduling.get("cpu_per_job") else str(scheduling.get("cpu_per_job"))
@@ -1089,10 +1424,22 @@ def _render_docked(
             f"并发：{scheduling.get('jobs')} 个 Vina，每个 {cpu_text} 核，"
             f"预算 {scheduling.get('cpu_budget')} 核。"
         )
-    lines.append(
-        f"分数是 {forcefield} 的，**不能**和另外两种力场的分数比较；换力场等于换一套数，"
-        "要整批重跑再比。"
-    )
+    if name.lower() == "gnina":
+        cnn_mode = str((manifest.get("scoring") or {}).get("cnn_scoring_mode") or "none")
+        lines.append(
+            f"执行：backend=gnina，设备 {execution.get('device') or 'cpu'}，"
+            f"CPU 线程 {execution.get('cpu_threads') or '自动'}，"
+            f"CNN 打分 {cnn_mode}。"
+        )
+        lines.append(
+            f"分数是 {forcefield} 力场的 minimizedAffinity，**不能**和 Vina 后端的分数比较；"
+            "CNNscore 与 CNNaffinity 是另一套量纲，也不能和 minimizedAffinity 互相替代或混排。"
+        )
+    else:
+        lines.append(
+            f"分数是 {forcefield} 的，**不能**和另外两种力场的分数比较；换力场等于换一套数，"
+            "要整批重跑再比。"
+        )
     lines.append(
         f"可打分 {counts.get('docked', 0)}、转出 PDB {counts.get('pdb', 0)}、"
         f"失败 {counts.get('failed', 0)}、未处理 {counts.get('remaining', 0)}；"
@@ -1169,6 +1516,8 @@ def _docking_meta(manifest: dict[str, Any]) -> dict[str, Any]:
         "execution_index": manifest.get("execution_index", 1),
         "selected_ids": list(manifest.get("selected_ids") or []),
         "engine": manifest.get("engine") or {},
+        "execution": manifest.get("execution") or {},
+        "scoring_config": manifest.get("scoring") or {},
         "scheduling": manifest.get("scheduling") or {},
         "receptor": (manifest.get("receptor") or {}).get("handle") or "",
         "ligands": (manifest.get("ligands") or {}).get("handle") or "",
@@ -1300,10 +1649,12 @@ def _release_cores(cores: int) -> None:
 def _resolve_scheduling(params: DockParams, selected_count: int) -> Scheduling:
     budget = cpu_budget()
     requested = params.jobs
+    if params.backend == "gnina" and requested != 1:
+        raise ToolError("GNINA 后端固定 jobs=1，不支持同时跑多个进程。")
     if params.cpu > 0:
         cpu_per_job = params.cpu
     elif requested == 1:
-        cpu_per_job = 0
+        cpu_per_job = budget if params.backend == "gnina" else 0
     else:
         cpu_per_job = budget // requested
         if cpu_per_job < 1:
@@ -1342,6 +1693,44 @@ def _scoring_argument(arguments: dict[str, Any]) -> str:
     return text
 
 
+def _backend_argument(arguments: dict[str, Any]) -> str:
+    value = arguments.get("backend")
+    if value is None:
+        return DEFAULT_BACKEND
+    text = str(value).strip().lower()
+    if text not in BACKENDS:
+        raise ToolError(f"参数 backend 只能是 {' / '.join(BACKENDS)}（现在是 {value!r}）")
+    return text
+
+
+def _device_argument(arguments: dict[str, Any]) -> str:
+    value = arguments.get("device")
+    if value is None:
+        return DEFAULT_DEVICE
+    text = str(value).strip().lower()
+    if text not in DEVICES:
+        raise ToolError(f"参数 device 只能是 {' / '.join(DEVICES)}（现在是 {value!r}）")
+    return text
+
+
+def _cnn_scoring_argument(arguments: dict[str, Any], backend: str) -> str:
+    value = arguments.get("cnn_scoring")
+    text = (
+        DEFAULT_CNN_SCORING
+        if value is None or str(value).strip() == ""
+        else str(value).strip().lower()
+    )
+    if text not in CNN_SCORINGS:
+        raise ToolError(
+            f"参数 cnn_scoring 只能是 {' / '.join(CNN_SCORINGS)}（现在是 {value!r}）"
+        )
+    if backend == "vina" and text != DEFAULT_CNN_SCORING:
+        raise ToolError(
+            "cnn_scoring 只对 backend=gnina 有效；backend=vina 只接受默认值或省略。"
+        )
+    return text
+
+
 def _id_argument(arguments: dict[str, Any], name: str) -> tuple[str, ...]:
     raw = arguments.get(name)
     if raw is None or raw == "":
@@ -1366,15 +1755,37 @@ def _dock_params(arguments: dict[str, Any]) -> DockParams:
             "only_ids 与 exclude_ids 只能给一个：前者只跑这些，后者跳过这些。"
             "两者同时给会让「跑哪些」自相矛盾。"
         )
+    backend = _backend_argument(arguments)
+    scoring = _scoring_argument(arguments)
+    if backend == "gnina" and scoring == "ad4":
+        raise ToolError(
+            "GNINA 后端不支持 scoring=ad4；改用 vina 或 vinardo，"
+            "或把 backend 设为 vina 走 autogrid4。"
+        )
+    device = _device_argument(arguments)
+    if backend == "vina" and device == "cuda":
+        raise ToolError(
+            "backend=vina 只用 CPU，不能指定 device=cuda；"
+            "要用 GPU 请改 backend=gnina，或把 device 设为 auto / cpu。"
+        )
+    jobs = _int_argument(arguments, "jobs", DEFAULT_JOBS, 1, MAX_JOBS)
+    if backend == "gnina" and jobs != DEFAULT_JOBS:
+        raise ToolError("GNINA 后端固定 jobs=1，不支持同时跑多个进程。")
     return DockParams(
-        scoring=_scoring_argument(arguments),
+        scoring=scoring,
+        backend=backend,
+        device=device,
+        gpu_id=_int_argument(
+            arguments, "gpu_id", DEFAULT_GPU_ID, 0, MAX_GPU_ID
+        ),
+        cnn_scoring=_cnn_scoring_argument(arguments, backend),
         exhaustiveness=_int_argument(
             arguments, "exhaustiveness", DEFAULT_EXHAUSTIVENESS, 1, MAX_EXHAUSTIVENESS
         ),
         num_modes=_int_argument(arguments, "num_modes", DEFAULT_NUM_MODES, 1, MAX_NUM_MODES),
         seed=_int_argument(arguments, "seed", DEFAULT_SEED, 0, 2_147_483_647),
         cpu=_int_argument(arguments, "cpu", DEFAULT_CPU, 0, MAX_CPU),
-        jobs=_int_argument(arguments, "jobs", DEFAULT_JOBS, 1, MAX_JOBS),
+        jobs=jobs,
         energy_range=_float_argument(
             arguments, "energy_range", DEFAULT_ENERGY_RANGE, 0.1, 100.0
         ),
@@ -1524,9 +1935,9 @@ class DockTool(Tool):
         name="dock",
         description=(
             "已准备的受体和一组配体，对出来哪个位姿最可信？\n"
-            "输入：receptor 与 ligands 都必须来自确认过的准备产物；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制同时运行的 Vina 数，only_ids 或 exclude_ids 收窄到指定编号。\n"
-            "输出：对接产物（每个分子的位姿、分数与结果表），分数越低越好，登记成 artifact；background=true 时立即返回作业编号。\n"
-            "边界：三种力场的分数互不可比，也不能跨受体、跨盒子、跨靶点比较；vina 与 vinardo 没有显式静电，疏水而体积大的分子容易拿到更好的分数；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定，不替用户改；后台作业用 job 查看、取消或续跑。"
+            "输入：receptor 与 ligands 必须来自准备产物；backend 选 vina（默认）或 gnina；scoring 选 vina（默认）、vinardo 或 ad4；limit 与 offset 分批，jobs 控制 Vina 并发，only_ids 或 exclude_ids 收窄编号。\n"
+            "输出：对接产物（位姿、分数与结果表），分数越低越好，登记成 artifact；background=true 立即返回作业编号。\n"
+            "边界：Vina、GNINA 与不同力场的分数互不可比，不跨受体或盒子比较，不混排；gnina 可用 GPU（device、gpu_id），CNN 分数另记；ad4 需要 autogrid4 且盒子边长不超过 40 埃；参数由用户定；后台作业用 job 查看、取消或续跑。"
         ),
         parameters={
             "type": "object",
@@ -1539,60 +1950,75 @@ class DockTool(Tool):
                     "type": "string",
                     "description": "已准备的配体集 handle，例如 ligandset#3；不要传原始配体集",
                 },
+                "backend": {
+                    "type": "string",
+                    "enum": list(BACKENDS),
+                    "description": "对接引擎，默认 vina；gnina 支持 GPU 与 CNN 打分",
+                },
                 "scoring": {
                     "type": "string",
                     "enum": list(SCORINGS),
-                    "description": (
-                        "力场，默认 vina。vinardo 是 vina 的改良版；ad4 是 AutoDock4 力场"
-                        "（要 autogrid4 先算图）。三者分数不能互相比较"
-                    ),
+                    "description": "力场，默认 vina；vinardo 是改良版；ad4 需 autogrid4。不同力场分数不可比",
+                },
+                "device": {
+                    "type": "string",
+                    "enum": list(DEVICES),
+                    "description": "设备，默认 auto；vina 只能用 auto/cpu；gnina 自动选 GPU 或 CPU",
+                },
+                "gpu_id": {
+                    "type": "integer",
+                    "description": "gnina 用哪张卡，默认 0，范围 0–15；同一卡独占执行",
+                },
+                "cnn_scoring": {
+                    "type": "string",
+                    "enum": list(CNN_SCORINGS),
+                    "description": "gnina 的 CNN 打分模式，默认 rescore；vina 只接受默认值或省略",
                 },
                 "exhaustiveness": {
                     "type": "integer",
-                    "description": f"Vina 搜索强度，默认 {DEFAULT_EXHAUSTIVENESS}，范围 1–{MAX_EXHAUSTIVENESS}",
+                    "description": f"搜索强度，默认 {DEFAULT_EXHAUSTIVENESS}，范围 1–{MAX_EXHAUSTIVENESS}",
                 },
                 "num_modes": {
                     "type": "integer",
-                    "description": f"每个配体最多保留多少个位姿，默认 {DEFAULT_NUM_MODES}，范围 1–{MAX_NUM_MODES}",
+                    "description": f"每个配体最多保留的位姿数，默认 {DEFAULT_NUM_MODES}，范围 1–{MAX_NUM_MODES}",
                 },
                 "seed": {
                     "type": "integer",
-                    "description": f"Vina 随机种子，默认 {DEFAULT_SEED}；0 表示随机",
+                    "description": f"随机种子，默认 {DEFAULT_SEED}；0 为随机",
                 },
                 "cpu": {
                     "type": "integer",
                     "description": (
-                        f"每个 Vina 任务的 CPU 线程数，默认 {DEFAULT_CPU}：jobs=1 时交给 Vina 用全部，"
-                        f"jobs>1 时按 {CPU_BUDGET_ENV} 的预算均分；范围 0–{MAX_CPU}"
+                        f"每个任务的 CPU 线程数，默认 {DEFAULT_CPU}；vina jobs=1 时用全部，"
+                        f"范围 0–{MAX_CPU}，受 {CPU_BUDGET_ENV} 约束"
                     ),
                 },
                 "jobs": {
                     "type": "integer",
                     "description": (
-                        f"同时运行几个 Vina，默认 {DEFAULT_JOBS}，范围 1–{MAX_JOBS}。"
-                        f"jobs × cpu 不能超过 {CPU_BUDGET_ENV} 的预算；"
-                        "limit 是批大小，不控制并发"
+                        f"同时运行的 Vina 进程数，默认 {DEFAULT_JOBS}，范围 1–{MAX_JOBS}；"
+                        f"GNINA 固定 1；总线程受 {CPU_BUDGET_ENV} 约束"
                     ),
                 },
                 "energy_range": {
                     "type": "number",
-                    "description": f"保留位姿的能量窗口（kcal/mol），默认 {DEFAULT_ENERGY_RANGE:g}，范围 0.1–100",
+                    "description": (
+                        f"保留位姿的能量窗口 kcal/mol，默认 {DEFAULT_ENERGY_RANGE:g}，"
+                        "范围 0.1–100；GNINA 不使用"
+                    ),
                 },
                 "limit": {
                     "type": "integer",
-                    "description": f"本次最多对接多少个配体，默认 {DEFAULT_LIMIT}，上限 {MAX_LIMIT}",
+                    "description": f"本批最多对接几个配体，默认 {DEFAULT_LIMIT}，上限 {MAX_LIMIT}",
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "从第几个配体开始对接（按配体集顺序），默认 0；大库分批用",
+                    "description": "从第几个配体开始（按配体集顺序），默认 0",
                 },
                 "only_ids": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "只对接这些编号，与 exclude_ids 二选一。先按编号收窄，"
-                        "再应用 offset 与 limit；未知编号报错"
-                    ),
+                    "description": "只对接这些编号，与 exclude_ids 二选一；未知编号报错",
                 },
                 "exclude_ids": {
                     "type": "array",
@@ -1601,21 +2027,18 @@ class DockTool(Tool):
                 },
                 "force": {
                     "type": "boolean",
-                    "description": (
-                        "true 时忽略已有同输入产物，新建一个执行版本；"
-                        "默认 false 复用已有结果"
-                    ),
+                    "description": "true 时忽略已有同输入产物新建执行版本；默认 false 复用",
                 },
                 "timeout": {
                     "type": "number",
                     "description": (
-                        f"单个配体的超时秒数，默认 {DEFAULT_TIMEOUT:g}，"
-                        f"范围 {MIN_TIMEOUT:g}–{MAX_TIMEOUT:g}；超时只跳过该配体"
+                        f"单条超时秒数，默认 {DEFAULT_TIMEOUT:g}，"
+                        f"范围 {MIN_TIMEOUT:g}–{MAX_TIMEOUT:g}；只跳过该配体"
                     ),
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "true 时立即返回作业编号，对接在后台继续；用 job 查看、取消或续跑",
+                    "description": "true 时立即返回作业编号，进度用 job 查看",
                 },
             },
             "required": ["receptor", "ligands"],
@@ -1683,33 +2106,31 @@ class DockTool(Tool):
         except Exception as error:
             return ToolResult(output=str(error), failed=True)
 
-        if arguments.get("background"):
-            return await jobs.submit(
-                self,
-                arguments,
-                kind="dock",
-                fingerprint=(
-                    f"{receptor_entry.fingerprint or raw_receptor}"
-                    f"|{ligand_entry.fingerprint or raw_ligands}"
-                ),
-                inputs={
-                    "receptor": raw_receptor,
-                    "receptor_fingerprint": str(receptor_entry.fingerprint or ""),
-                    "ligands": raw_ligands,
-                    "ligands_fingerprint": str(ligand_entry.fingerprint or ""),
-                },
-            )
-
         try:
             params = _dock_params(arguments)
         except ToolError as error:
             return error.as_result()
 
         try:
-            binary = resolve_vina()
+            if params.backend == "gnina":
+                binary = resolve_gnina()
+                version = binary.version or await gnina_version(binary.path)
+            else:
+                binary = resolve_vina()
+                version = binary.version or await vina_version(binary.path)
         except ToolError as error:
             return error.as_result()
-        version = binary.version or await vina_version(binary.path)
+
+        try:
+            if params.backend == "gnina":
+                resolved_device = compute_device.resolve_device(
+                    params.device, params.gpu_id
+                )
+            else:
+                resolved_device = "cpu"
+        except compute_device.DeviceError as error:
+            return ToolResult(output=str(error), failed=True)
+        cnn_mode = params.cnn_scoring if params.backend == "gnina" else "none"
 
         try:
             receptor_pdbqt, box = _receptor_inputs(receptor_entry)
@@ -1747,6 +2168,23 @@ class DockTool(Tool):
                     "或者 PDBQT 文件都不在了。重新跑 prepare_ligands。"
                 ),
                 failed=True,
+            )
+
+        if arguments.get("background"):
+            return await jobs.submit(
+                self,
+                arguments,
+                kind="dock",
+                fingerprint=(
+                    f"{receptor_entry.fingerprint or raw_receptor}"
+                    f"|{ligand_entry.fingerprint or raw_ligands}"
+                ),
+                inputs={
+                    "receptor": raw_receptor,
+                    "receptor_fingerprint": str(receptor_entry.fingerprint or ""),
+                    "ligands": raw_ligands,
+                    "ligands_fingerprint": str(ligand_entry.fingerprint or ""),
+                },
             )
 
         known = set(inventory["known"])
@@ -1798,12 +2236,17 @@ class DockTool(Tool):
             scheduling = _resolve_scheduling(params, len(selected))
         except ToolError as error:
             return error.as_result()
-        effective_params = replace(params, cpu=scheduling.cpu_per_job)
+        effective_params = replace(
+            params,
+            cpu=scheduling.cpu_per_job,
+            device=resolved_device,
+            cnn_scoring=cnn_mode,
+        )
 
         # AD4 要先有亲和力图。放在这里而不是 run 的开头：图只依赖「受体 + 盒子 + 这一批
         # 配体的原子类型」，所以要先知道 selected 才谈得上复用。
         grid_prefix: Path | None = None
-        if params.scoring == "ad4":
+        if params.backend == "vina" and params.scoring == "ad4":
             oversized = [edge for edge in box.size if edge > AD4_MAX_BOX_EDGE]
             if oversized:
                 return ToolResult(
@@ -1855,6 +2298,14 @@ class DockTool(Tool):
                     failed=True,
                 )
 
+        engine_cache: dict[str, Any] = {
+            "name": params.backend,
+            "version": version,
+            "scoring": params.scoring,
+        }
+        if params.backend == "gnina":
+            engine_cache["cnn_scoring"] = cnn_mode
+            engine_cache["cnn_weights"] = GNINA_DEFAULT_CNN_WEIGHTS
         cache_params: dict[str, Any] = {
             "receptor_fingerprint": str(receptor_entry.fingerprint or ""),
             "ligandset_fingerprint": str(ligand_entry.fingerprint or ""),
@@ -1862,9 +2313,9 @@ class DockTool(Tool):
                 "center": [round(item, 3) for item in box.center],
                 "size": [round(item, 3) for item in box.size],
             },
-            "engine": {"name": "vina", "version": version, "scoring": params.scoring},
+            "engine": engine_cache,
             "selected_ids": [record["id"] for record in selected],
-            **params.cache_dict(),
+            **effective_params.cache_dict(),
         }
         input_key = "sha256:" + fingerprint_parts(cache_params, length=64)
         stem = products.safe_stem(
@@ -1928,15 +2379,25 @@ class DockTool(Tool):
             out_pdbqt = target / POSE_DIR / f"{safe_name}_out.pdbqt"
             pose_pdb = target / POSE_DIR / f"{safe_name}.pdb"
             log_path = target / LOG_DIR / f"{safe_name}.log"
-            argv = build_command(
-                binary.path,
-                receptor_pdbqt,
-                record["source"],
-                out_pdbqt,
-                box,
-                effective_params,
-                maps=str(grid_prefix) if grid_prefix is not None else "",
-            )
+            if effective_params.backend == "gnina":
+                argv = build_gnina_command(
+                    binary.path,
+                    receptor_pdbqt,
+                    record["source"],
+                    out_pdbqt,
+                    box,
+                    effective_params,
+                )
+            else:
+                argv = build_command(
+                    binary.path,
+                    receptor_pdbqt,
+                    record["source"],
+                    out_pdbqt,
+                    box,
+                    effective_params,
+                    maps=str(grid_prefix) if grid_prefix is not None else "",
+                )
             plans.append(
                 DockPlan(
                     index=index,
@@ -1948,6 +2409,7 @@ class DockTool(Tool):
                     pose_pdbqt_relative=_relative(target, out_pdbqt),
                     pose_pdb_relative=_relative(target, pose_pdb),
                     argv=tuple(argv),
+                    backend=effective_params.backend,
                 )
             )
 
@@ -2028,6 +2490,8 @@ class DockTool(Tool):
         ):
             queue.put_nowait(plan)
 
+        gpu_env: Mapping[str, str] | None = None
+
         async def worker() -> None:
             while not breaker["paused"]:
                 try:
@@ -2038,7 +2502,11 @@ class DockTool(Tool):
                 write_progress()
                 try:
                     outcome = await _dock_one(
-                        plan, target=target, timeout=params.timeout
+                        plan,
+                        target=target,
+                        timeout=params.timeout,
+                        gpu_env=gpu_env,
+                        cnn_scoring=cnn_mode,
                     )
                 finally:
                     progress["current"].discard(plan.record["id"])
@@ -2059,30 +2527,45 @@ class DockTool(Tool):
                         breaker["paused"] = True
                 write_progress()
 
+        gpu_lease: compute_lease.GpuLease | None = None
+        if params.backend == "gnina" and resolved_device == "cuda":
+            try:
+                gpu_lease = await compute_lease.acquire(
+                    params.gpu_id,
+                    purpose="docking_gnina",
+                    timeout=params.timeout,
+                )
+            except (compute_lease.LeaseError, compute_device.DeviceError) as error:
+                return ToolResult(output=str(error), failed=True)
+            gpu_env = gpu_lease.env
         reserved = _reserved_cores(scheduling)
         try:
-            _reserve_cores(reserved, scheduling)
-        except ToolError as error:
-            return error.as_result()
-        try:
-            workers = [
-                asyncio.create_task(worker())
-                for _ in range(min(scheduling.effective_jobs, len(plans)))
-            ]
             try:
-                await asyncio.gather(*workers)
-            except asyncio.CancelledError:
-                for task in workers:
-                    task.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
-                raise
-            except Exception:
-                for task in workers:
-                    task.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
-                raise
+                _reserve_cores(reserved, scheduling)
+            except ToolError as error:
+                return error.as_result()
+            try:
+                workers = [
+                    asyncio.create_task(worker())
+                    for _ in range(min(scheduling.effective_jobs, len(plans)))
+                ]
+                try:
+                    await asyncio.gather(*workers)
+                except asyncio.CancelledError:
+                    for task in workers:
+                        task.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+                    raise
+                except Exception:
+                    for task in workers:
+                        task.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+                    raise
+            finally:
+                _release_cores(reserved)
         finally:
-            _release_cores(reserved)
+            if gpu_lease is not None:
+                gpu_lease.release()
         progress["current"].clear()
         write_progress()
 
@@ -2175,7 +2658,12 @@ class DockTool(Tool):
             result_status="warn" if result_issues else "ok",
             result_issues=result_issues,
             scope=(
-                f"{FORCEFIELD_LABELS.get(params.scoring, params.scoring)} 力场下的对接结果；"
+                (
+                    "GNINA "
+                    if params.backend == "gnina"
+                    else ""
+                )
+                + f"{FORCEFIELD_LABELS.get(params.scoring, params.scoring)} 力场下的对接结果；"
                 "同一受体与盒子内可比"
             ),
             limits=computation_quality.scope_limits(
@@ -2191,7 +2679,7 @@ class DockTool(Tool):
         }
         protocol = computation_quality.protocol_signature(
             method="docking",
-            engine="vina",
+            engine=params.backend,
             engine_version=version,
             receptor_fingerprint=str(receptor_entry.fingerprint or ""),
             pocket_or_box={
@@ -2200,6 +2688,9 @@ class DockTool(Tool):
                 "source": box.source,
             },
             scoring_function=params.scoring,
+            model_fingerprint=(
+                GNINA_DEFAULT_CNN_WEIGHTS if params.backend == "gnina" else ""
+            ),
             parameter_fingerprint=fingerprint_parts(cache_params, length=16),
         )
         provenance = computation_quality.provenance(
@@ -2210,6 +2701,42 @@ class DockTool(Tool):
             ],
             shared_receptor_refs=[str(receptor_entry.fingerprint or "")],
         )
+        engine_meta: dict[str, Any] = {
+            "name": params.backend,
+            "binary": binary.path,
+            "version": version,
+            "scoring": params.scoring,
+            **(
+                {"cnn_scoring": cnn_mode, "cnn_weights": GNINA_DEFAULT_CNN_WEIGHTS}
+                if params.backend == "gnina"
+                else {}
+            ),
+            **(
+                {"maps": str(grid_prefix.parent), "grid_reused": grid_reused}
+                if grid_prefix is not None
+                else {}
+            ),
+        }
+        use_gpu = params.backend == "gnina" and resolved_device == "cuda"
+        execution_meta: dict[str, Any] = {
+            "backend": params.backend,
+            "device": f"cuda:{params.gpu_id}" if use_gpu else resolved_device,
+            "requested_device": params.device,
+            "gpu_id": params.gpu_id if use_gpu else None,
+            "cpu_threads": scheduling.cpu_per_job if scheduling.cpu_per_job > 0 else None,
+            "jobs": scheduling.jobs,
+        }
+        scoring_meta: dict[str, Any] = {
+            "engine": params.backend,
+            "forcefield": params.scoring,
+            "score_field": (
+                "minimizedAffinity" if params.backend == "gnina" else "VINA RESULT"
+            ),
+            "score_direction": "lower_is_better",
+            "cnn_scoring_mode": cnn_mode,
+        }
+        if params.backend == "gnina":
+            scoring_meta["cnn_score_direction"] = "higher_is_better"
 
         manifest = {
             "schema_version": 1,
@@ -2220,17 +2747,9 @@ class DockTool(Tool):
             "execution_index": execution_index,
             "selected_ids": [record["id"] for record in selected],
             "unusable_ids": list(not_usable),
-            "engine": {
-                "name": "vina",
-                "binary": binary.path,
-                "version": version,
-                "scoring": params.scoring,
-                **(
-                    {"maps": str(grid_prefix.parent), "grid_reused": grid_reused}
-                    if grid_prefix is not None
-                    else {}
-                ),
-            },
+            "engine": engine_meta,
+            "execution": execution_meta,
+            "scoring": scoring_meta,
             "receptor": {
                 "handle": str(receptor_entry.handle),
                 "fingerprint": str(receptor_entry.fingerprint or ""),
@@ -2291,6 +2810,8 @@ def _docking_summary(manifest: dict[str, Any]) -> str:
     engine = manifest.get("engine") or {}
     scoring = str(engine.get("scoring") or "vina")
     label = FORCEFIELD_LABELS.get(scoring, scoring)
+    if str(engine.get("name") or "vina").lower() == "gnina":
+        label = f"GNINA {label}"
     best = counts.get("best_score")
     if isinstance(best, (int, float)):
         return (
@@ -2305,11 +2826,19 @@ def _docking_meta_result(
 ) -> dict[str, Any]:
     counts = manifest.get("counts") or {}
     engine = manifest.get("engine") or {}
+    execution = manifest.get("execution") or {}
     meta = {
         "handle": handle,
         "fingerprint": fingerprint,
         "input_key": manifest.get("input_key") or "",
         "execution_index": manifest.get("execution_index", 1),
+        "backend": str(
+            execution.get("backend") or engine.get("name") or "vina"
+        ),
+        "device": str(execution.get("device") or "cpu"),
+        "cnn_scoring": str(
+            (manifest.get("scoring") or {}).get("cnn_scoring_mode") or "none"
+        ),
         "scoring": str(engine.get("scoring") or "vina"),
         "docked": counts.get("docked", 0),
         "pdb": counts.get("pdb", 0),

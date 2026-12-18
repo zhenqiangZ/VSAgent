@@ -5,9 +5,9 @@
 ## 1. 现状与基线
 
 - 机器：NVIDIA RTX PRO 5000 Blackwell，约 48 GB 显存，驱动 580.105.08，CUDA 13.0，64 个逻辑核。机器上已有其他进程占用约 1.5 GB 显存。
-- DTA 环境：`models/DTA/.venv`，Python 3.10，`torch 2.2.1+cpu`、`DGL 2.1.0`，当前没有 CUDA。
-- `score_affinity` 已支持 `device=auto/cpu/cuda`，`models/DTA/virtual_screen.py` 能把 `auto` 解析到 CUDA。
-- `fit_affinity` 在 `vsagent/core/agent/domain/finetune.py` 里把训练设备固定成 `cpu`。
+- DTA 环境：主环境 `.venv`，`torch 2.2.1+cu121`（CUDA 12.1）、`DGL 2.1.0`，当前机器 CUDA 可用。
+- `score_affinity` 支持 `device=auto/cpu/cuda`，`models/DTA/virtual_screen.py` 在 `auto` 下解析到 CUDA。
+- `fit_affinity` 同样支持 `device=auto/cpu/cuda`，走 GPU 时领取独占租约；torch 不可用时 `auto` 回退 CPU。
 - 构象生成使用 RDKit 的 ETKDGv3 加 MMFF/UFF，见 `vsagent/core/agent/domain/finetune.py:159` 和 `vsagent/core/agent/domain/ligand.py:318`。这条路径只有 CPU 实现，Meeko 也是 CPU。
 - `vsagent/core/agent/compute/manager.py:61` 当前一个任务只起一个 worker，`worker.py` 按 items 串行处理。
 - Docking 的 Vina 路径已有 `jobs` 与 `cpu` 参数，`jobs * cpu` 受 `VSA_DOCK_CPU_BUDGET` 约束；GNINA 后端尚未接入。
@@ -321,3 +321,9 @@ Vina 与 GNINA 各自记录，不合并成一个排名。
 - 用 artifact#13 对 receptor#3 + ligandset#2 真实打分成功：artifact#14（2 个配体）、artifact#15（3 个配体，最佳 pK 8.09）；模型能加载推理，口袋残基数报为 78，与训练一致。
 - `python tools/check_all.py` 11 条判据全部通过（agent 5685、compute 39、smoke 6614）。
 - 修复打包版 affinity 训练失败：`fit_train.py` 在 `_MEI` 下按 `__file__` 推算不到 `models/DTA`；训练启动现在把解析出的 DTA 根作为 `VSA_DTA_ROOT` 注入子进程，并保留 GPU 租约环境。
+
+2026-12-17：
+
+- 阶段 3 已完成：`dock` 增加 GNINA 后端与 `backend/device/gpu_id/cnn_scoring`，Vina CPU 路径保持不变；GNINA CPU 用 `--no_gpu`，GPU 走独占租约并以 `CUDA_VISIBLE_DEVICES` 限定卡号，结束、失败或取消均释放。
+- GNINA 输出解析读取 `minimizedAffinity`、`CNNscore`、`CNNaffinity`，缺失字段记 `None`；manifest 记录 `engine`、`execution`、`scoring`，分析侧按后端、设备与 CNN 模式区分批次，导出记录来源。
+- 新增 `docking-gnina` 判据并完成离线验证；本机已安装 `gnina v1.3`，CPU 冒烟通过，阶段 3 剩余的真实 GPU 端到端冒烟待在实际 GPU 任务中执行。

@@ -43,14 +43,14 @@ Python 3.12，依赖在仓库根 `.venv/`。不要引入 pyproject / setup.py / 
 - 没有必填环境变量，应用可直接启动。`.env` 在仓库根、已 gitignore、没有示例文件；`vsagent/env.py:load_env()` 用 `override=False`，真实环境变量优先。打包产物留在仓库里时（`dist/VSAgent`）读仓库根这一份，被挪出仓库后读 exe 旁边那一份，`vsagent.spec` 打包时会把仓库根 `.env` 复制过去。
 - 模型接口不读 `.env`：应用内 `/model` 写入 `~/.vsagent/connection.toml`（权限 0600）。
 - 核心依赖：`uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r requirements.txt` 一次安装化学、语义、亲和力与 Linux 打包依赖；语义模型还要显式下载 `python -m vsagent.core.embed download`（约 255MB，不自动下载）；`vina` 与 `autogrid4` 放在 PATH 或 `.venv/bin`；亲和力模型代码与权重放在 `models/DTA`，与主环境共用 `.venv`，不再单独建环境。
-- 外部程序用 `VSA_VINA_BIN`、`VSA_AUTOGRID_BIN`、`VSA_DTA_*` 指定；缺失时对应工具返回安装指引。网页端口用 `VSA_WEB_PORT`。对接总 CPU 预算用 `VSA_DOCK_CPU_BUDGET`（默认逻辑核数），`jobs × cpu` 不得超过它；配体准备与构象生成的并行预算用 `VSA_COMPUTE_CPU_BUDGET`（默认 8），两者同时运行时相加。GPU 租约根用 `VSA_COMPUTE_HOME`（默认 `~/.vsagent/compute`），GPU 发现命令用 `VSA_NVIDIA_SMI`。
+- 外部程序用 `VSA_VINA_BIN`、`VSA_GNINA_BIN`、`VSA_AUTOGRID_BIN`、`VSA_DTA_*` 指定；缺失时对应工具返回安装指引。网页端口用 `VSA_WEB_PORT`。对接总 CPU 预算用 `VSA_DOCK_CPU_BUDGET`（默认逻辑核数），`jobs × cpu` 不得超过它；配体准备与构象生成的并行预算用 `VSA_COMPUTE_CPU_BUDGET`（默认 8），两者同时运行时相加。GPU 租约根用 `VSA_COMPUTE_HOME`（默认 `~/.vsagent/compute`），GPU 发现命令用 `VSA_NVIDIA_SMI`。
 
 ## 架构红线
 
 - `core/` 不 import textual；`core/agent/` 不认识界面，只通过 `EventBus` 发事件，界面翻译在 `ChatScreen`。
 - 领域层重依赖（rdkit / meeko / gemmi / fastembed / torch）不在顶层 import；`domain/chemistry.py` 是守门人，`tests/test_agent.py` 用 AST 断言这一条。DTA 用主环境解释器通过子进程调用，主仓不 import torch。
 - CPU 密集的配体准备与构象生成走 `core/agent/compute/`：具体计算在 worker 进程里，父进程只读进度与登记产物；`jobs>1` 时按重原子数分片、各分片跑独立 worker，父进程汇总记录并把分片产物复制回根目录。预览性质统计（最多 32 条）在主进程，直接文件清洗、筛库与叠合走 `asyncio.to_thread`。同步循环里不要直接 `await`；单条超时靠看门狗终止进程组，`asyncio.wait_for` 拦不住。打包后 worker 走隐藏入口 `--compute-worker`。
-- GPU 只给亲和力训练与打分：先 `compute/lease.py` 拿原子租约，再通过 `CUDA_VISIBLE_DEVICES` 限定卡号，结束在 `finally` 释放；没有租约不要直接起 GPU 进程，也不要自行改 `nvidia-smi` 探测。
+- GPU 只给亲和力训练与打分、GNINA 对接：先 `compute/lease.py` 拿原子租约，再通过 `CUDA_VISIBLE_DEVICES` 限定卡号，结束在 `finally` 释放；没有租约不要直接起 GPU 进程，也不要自行改 `nvidia-smi` 探测。
 - `domain/http.py` 是领域工具的唯一网络出口，测试整体替换它；新增领域请求走这里。
 - `core/paths.py:project_root()`：源码运行是仓库根，打包后是启动目录，不能按 `__file__` 算；`corpus/`、`runs/`、`logs/` 都以它为根。
 - 状态真相是 `~/.vsagent/state.toml`，写入走原子替换；网页端每个请求重新读磁盘，没有 websocket。

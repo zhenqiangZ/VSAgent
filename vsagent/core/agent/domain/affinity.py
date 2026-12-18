@@ -271,12 +271,14 @@ class ScoreParams:
     timeout: float = DEFAULT_TIMEOUT
     device: str = "auto"
     gpu_id: int = 0
+    offset: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "aff_unit": self.aff_unit,
             "pocket_radius": self.pocket_radius,
             "limit": self.limit,
+            "offset": self.offset,
             "timeout": self.timeout,
             "device": self.device,
         }
@@ -318,6 +320,7 @@ def _params(arguments: dict[str, Any]) -> ScoreParams:
         aff_unit=unit,
         pocket_radius=_number_argument(arguments, "pocket_radius", DEFAULT_RADIUS,
                                        MIN_RADIUS, MAX_RADIUS),
+        offset=_int_argument(arguments, "offset", 0, 0, 2**63 - 1),
         limit=_int_argument(arguments, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT),
         timeout=_number_argument(arguments, "timeout", DEFAULT_TIMEOUT,
                                  MIN_TIMEOUT, MAX_TIMEOUT),
@@ -549,6 +552,12 @@ def _render_scored(*, handle: str, reused: bool, target: Path, manifest: dict[st
         )
     else:
         lines.append(f"模型：{model.get('handle')}，未记录训练规模。")
+    page = manifest.get("counts") or {}
+    if "offset" in page:
+        lines.append(
+            f"可评分记录 {page['requested']} 条，本页起点 {page['offset']}，"
+            f"后续 {page['remaining']} 条，next_offset={page['next_offset']}。"
+        )
     for warning in (manifest.get("applicability") or {}).get("warnings") or []:
         lines.append(f"适用性：{warning}")
     quality_block = manifest.get("quality") or {}
@@ -635,6 +644,8 @@ def _meta_result(manifest, handle, fingerprint, ledger_reused) -> dict[str, Any]
         "input": counts.get("input", 0),
         "scored": counts.get("scored", 0),
         "failed": counts.get("failed", 0),
+        "next_offset": counts.get("next_offset"),
+        "remaining": counts.get("remaining"),
         "best_pk": results[0]["pk"] if results else None,
         "best_id": results[0]["id"] if results else "",
         "aff_unit": (manifest.get("params") or {}).get("aff_unit"),
@@ -685,6 +696,10 @@ class ScoreAffinityTool(Tool):
                         f"口袋半径（埃），默认 {DEFAULT_RADIUS:g}，范围 "
                         f"{MIN_RADIUS:g}–{MAX_RADIUS:g}；以受体盒子的中心为球心截残基"
                     ),
+                },
+                "offset": {
+                    "type": "integer", "minimum": 0,
+                    "description": "可评分记录的起点，从 0 开始，同一输入续用 next_offset",
                 },
                 "limit": {
                     "type": "integer",
@@ -840,8 +855,12 @@ class ScoreAffinityTool(Tool):
                        "（需要 prepared 且 status=ok 的条目）。",
                 failed=True)
 
-        requested = len(records)
-        selected = records[:params.limit]
+        from .affinity_checks import score_page
+
+        try:
+            selected, page = score_page(records, params.offset, params.limit)
+        except ValueError as error:
+            return ToolResult(output=str(error), failed=True)
 
         cache_params: dict[str, Any] = {
             "receptor_fingerprint": str(receptor_entry.fingerprint or ""),
@@ -975,8 +994,7 @@ class ScoreAffinityTool(Tool):
             "input": len(selected),
             "scored": len(results),
             "failed": max(len(selected) - len(results), 0),
-            "requested": requested,
-            "remaining": max(requested - len(selected), 0),
+            **page,
         }
         input_issues = list(applicability_warnings)
         if not str(receptor_entry.fingerprint or ""):
@@ -1082,7 +1100,8 @@ class ScoreAffinityTool(Tool):
                 "handle": str(ligand_entry.handle),
                 "fingerprint": str(ligand_entry.fingerprint or ""),
                 "source": source_kind,
-                "requested": requested,
+                "requested": page["requested"],
+                "selected_ids": [item["id"] for item in selected],
                 "used": len(selected),
             },
             "pocket": {

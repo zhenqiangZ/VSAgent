@@ -1325,7 +1325,7 @@ def _normalize_reference_mode_item(
     workspace: Any,
     seen: set[str],
 ) -> tuple[dict[str, Any] | None, list[ReportProblem]]:
-    from .pose_resolver import PoseRef, parse_pose_ref, resolve_pose
+    from .pose_resolver import parse_pose_ref, resolve_pose
 
     problems: list[ReportProblem] = []
     if not isinstance(raw, Mapping):
@@ -2447,7 +2447,7 @@ class SubmitMechanismReportTool(Tool):
                                 "type": "string",
                                 "description": (
                                     "报告内短名，字母开头、至多 16 位字母数字下划线或连字符，"
-                                    "如 9SL、cand_1；不要写 ligandset#1 或 6J8G:9SL"
+                                    "如 lig_9SL、cand_1；不要写 ligandset#1 或 6J8G:9SL"
                                 ),
                             },
                             "molecule": {

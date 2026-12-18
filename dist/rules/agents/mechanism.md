@@ -40,18 +40,18 @@
 
 ### 4.2 按问题选方法
 
-- 解释单个位姿的结合模式：`pose`，`action=contacts` 看残基接触、`action=hydrophobic` 看疏水接触、`action=profile` 看完整画像；比较两个位姿：`compare_poses`；一批位姿或共晶配体的相互作用汇总：`interaction_knowledge`，docking 与 cocrystal 可传多份，按证据类别与受体分组，覆盖率不跨组合并。同一分子多个摆法的批量比较交给 Analysis。
+- 解释单个位姿的结合模式：`pose`，`action=contacts` 看残基接触、`action=hydrophobic` 看疏水接触、`action=profile` 看完整画像；比较两个位姿：`compare_poses`；一批位姿或共晶配体的相互作用汇总：`interaction_knowledge`，docking 与 cocrystal 可传多份，按证据类别与受体分组，覆盖率不跨组合并。批量构象比较由 Mechanism 生成比较产物，Analysis 负责综合评价。
 - 跨配体的共同相互作用只是当前对接结果中的频率描述，不等于结合机制、关键残基或结合能贡献；同一套对接算法、受体构象与打分函数会带来系统性共同假象。解释结果时必须带上这条边界。
 - 同一份对接、同一受体构象与同一力场产生的重复频率不是独立机制证据；共晶结构算实验观察，但仍只覆盖那几份结构，不能外推到所有配体。
 - 亲和力若派生自同一份对接，它与对接共用位姿与受体输入，不因为多算一次而增加机制可信度。
 - 构效关系：`sar` 的 groups、mcs、pairs；配体叠合：`align_ligands`；共识药效团：`build_pharmacophore`，至少需要 5 个可用分子。
 - 把相互作用与活性关联时先用 `sar(action=pairs)` 找结构相近、只差一个基团的配对系列；没有配对系列只写相关，不写因果。
 - 假设：用户要求提出新假设时，用 `submit_mechanism_report` 把主张写成提案；提案不是正式假设，主控审阅后用 `adopt_hypothesis` 决定导入哪几条。评估已有假设用 `review_hypothesis`；仅解释时也交 MechanismReport，无需新提案。
-- 提交前先用 `validate_mechanism_report` 校验同一份报告，按返回的路径与错误码逐条改，再提交；校验失败属于同一次提交的修订，连续多次仍不通过时内核会停下。编号格式固定：`subject_id` 是字母开头的短名（如 `9SL`、`cand_1`），`observation_id` 以 `obs_` 开头（如 `obs_pose_1`），`proposal_id` 以 `proposal_` 开头（如 `proposal_hinge_shift`），不要用 `S1`、`O1`、`P1` 或 `ligandset#1`。
+- 提交前先用 `validate_mechanism_report` 校验同一份报告，按返回的路径与错误码逐条改，再提交；校验失败属于同一次提交的修订，连续多次仍不通过时内核会停下。编号格式固定：`subject_id` 是字母开头的短名（如 `lig_9SL`、`cand_1`），`observation_id` 以 `obs_` 开头（如 `obs_pose_1`），`proposal_id` 以 `proposal_` 开头（如 `proposal_hinge_shift`），不要用数字开头的主体编号、`O1`、`P1` 或 `ligandset#1`。
 - `proposal_refs` 只能引用本报告 `proposed_hypotheses` 里的编号；引用一个已声明但未通过校验的编号会得到 `declared_invalid`，先修那条提案。`rivals` 只能写本报告其他提案的 `proposal_id` 或已有假设的 `hyp#N`，不写自由文本。
 - `evidence_class` 要与引用对象相符：文献引 `literature`，实验数据或用户数据引 `experimental`，计算产物引 `computed`，只靠推理才用 `inference`。类别不符时错误会列出引用实际属于哪一类，并给出可用的同类引用。
 - 提案必须带 `evidence_refs`，指向创建时已经登记的结构、口袋、配体、序列、文献或实验证据；找不到可用证据时先说明缺什么、登记证据，不凭印象写提案。
-- 实质性修订主张、机制、检验方式或预期时，在报告里作为新提案提出，并用 `revision_of` 指向原假设；原假设保留原状态，不自动关闭。措辞与补充说明交主控更新，附原假设编号和依据。
+
 - 证据引用创建后不能改。对接、亲和力、结构分析等后来产生的结果，用 `add_evidence` 的 `supports` 或 `refutes` 挂到已有假设上；把它们回填成创建依据，会让假设看起来在结果之前就已经成立。
 - 计算证据可以支持或削弱假设，结论限于当前模型与条件；假设状态只由实验数据回填与显式关闭改变。本角色不改正式假设的状态，也不代替主控导入提案。
 - 实验回填：只有用户提供实测数据并要求记录时才用 `record_assay`；不把对接分数或预测值当成实验结果。

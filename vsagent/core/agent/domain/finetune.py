@@ -47,7 +47,6 @@ from vsagent.core.agent.state.ledger import (
     SessionLedger,
     expect_handle,
     fingerprint_parts,
-    fingerprint_path,
 )
 from ..compute import device as compute_device
 from ..compute import lease as compute_lease
@@ -55,6 +54,7 @@ from ..compute import limits as compute_limits
 from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
 from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
+from .affinity_checks import validate_binding_ki
 from . import affinity, ligand, pdbtext, products
 from .compatibility import box_of, check_pocket_receptor, frame_of
 from .docking import read_box
@@ -305,15 +305,16 @@ def read_actives(path: Path) -> list[dict[str, Any]]:
         reader = csv.DictReader(handle)
         if not reader.fieldnames or "pchembl_value" not in reader.fieldnames:
             return []
-        for row in reader:
+        for line, row in enumerate(reader, 2):
             smiles = str(row.get("smiles") or "").strip()
             raw = row.get("pchembl_value")
             try:
                 pk = float(raw)  # type: ignore[arg-type]
             except (TypeError, ValueError):
                 continue
-            if not smiles or pk != pk:
+            if not smiles:
                 continue
+            validate_binding_ki(row, pk, line)
             identifier = str(row.get("parent_molecule_chembl_id")
                              or row.get("molecule_chembl_id") or "").strip()
             # 没有 ChEMBL 号时给一个按结构算出的安全编号，不把 SMILES 当
@@ -494,7 +495,7 @@ class FitAffinityTool(Tool):
         name="fit_affinity",
         description=(
             "这个靶点的实测活性够不够微调一个亲和力模型？\n"
-            "输入：receptor 填已准备的受体，ligands 填带 pchembl 的活性配体集，pocket 填定义好的口袋；confirm=true 才真训。\n"
+            "输入：receptor 填已准备的受体，ligands 填带实测结合 Ki 的活性配体集，pocket 填定义好的口袋；confirm=true 才真训。\n"
             "输出：kind=model 的 artifact，之后交给 score_affinity 推理。\n"
             "边界：至少要 40 个去重后的化合物，重复测定先取中位数合并；不给 pocket 时受体必须留了共晶配体；给了 pocket 时按它的中心与盒子边长截，要求口袋与受体在同一条结构线上、坐标参照一致、来源结构指纹相同，不兼容直接报错，不改用共晶配体，也不自动换口袋；只对训练时的受体与口袋有效，训练单位固定 Ki，换受体、换口袋或换单位都要重训；40–100 个活性时排序力有限，结论要报样本量。"
         ),
@@ -518,7 +519,7 @@ class FitAffinityTool(Tool):
                     "type": "string",
                     "description": (
                         "带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；"
-                        "必须有 pchembl 列"
+                        "需要 pchembl_value、standard_type=Ki、standard_units=nM、assay_type=B"
                     ),
                 },
                 "mode": {
@@ -816,6 +817,7 @@ class FitAffinityTool(Tool):
         if resolved_device != "cpu":
             # CPU 训练沿用旧指纹，已有模型还能复用；GPU 是另一条科学条件。
             fingerprint_inputs["device"] = resolved_device
+        fingerprint_inputs["label_policy"] = "binding_ki_nm_v1"
         if split_name != DEFAULT_SPLIT:
             fingerprint_inputs["split"] = split_name
         if batch != DEFAULT_BATCH:
@@ -1051,6 +1053,7 @@ class FitAffinityTool(Tool):
                 },
                 # 训练标签是 pChEMBL 换算出的 Ki；预测时换单位等于换了条件。
                 "aff_unit": "Ki",
+                "label_policy": "binding_ki_nm_v1",
                 "training": {
                     "raw": raw_count,
                     "unique": len(actives),

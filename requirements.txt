@@ -22,11 +22,12 @@ tokenizers==0.22.2
 
 # 亲和力：torch 2.2.x 是 dgl 2.1.0 graphbolt 的硬要求；主环境直接运行，不再单独建环境。
 # NumPy 停在 1.x：torch 2.2.1 与 scipy 1.14.1 按 NumPy 1.x 编译。
---extra-index-url https://download.pytorch.org/whl/cpu
+# 选 CUDA 12.1 构建，没有 GPU 的机器仍可按 CPU 运行；CPU-only 会装不到。
+--extra-index-url https://download.pytorch.org/whl/cu121
 numpy==1.26.4
 scipy==1.14.1
 pandas==2.2.3
-torch==2.2.1+cpu
+torch==2.2.1+cu121
 torchdata==0.7.1
 dgl==2.1.0
 pydantic

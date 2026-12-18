@@ -86,11 +86,13 @@ CI 只有一个 `.github/workflows/ci.yml`：Linux 上两个 job——内核 job
 模型缓存 `~/.vsagent/models/`，**不进仓、不进 exe**——单模型就 255MB，
 超过方案稿 §8.4 的 +80MB 预算，所以打包走「用户另装」这条路。
 
-**亲和力（`score_affinity` / `fit_affinity`）不再单独建环境**：torch 2.2.1+cpu、
+**亲和力（`score_affinity` / `fit_affinity`）不再单独建环境**：torch 2.2.1+cu121（CUDA 12.1）、
 torchdata 0.7.1、dgl 2.1.0、transformers、omegaconf、lmdb、pandas、pydantic 已装进主环境
 `.venv`，NumPy 与 SciPy 固定在 `1.26.4` / `1.14.1`。主仓一行都不 import torch——
 工具仍**起子进程**跑 `models/DTA/virtual_screen.py`，解释器默认就是当前主环境；
-缺少 `models/DTA` 的模型代码或权重时，工具返回安装指引。
+缺少 `models/DTA` 的模型代码或权重时，工具返回安装指引。训练与打分默认 `device=auto`：
+有 GPU 且主环境 torch 的 CUDA 可用时走 GPU 并领取独占租约，否则走 CPU；显式 `device=cuda`
+不可用时直接失败。没有 GPU 的机器仍可安装 cu121 版按 CPU 运行。
 
 `models/DTA/` **整个目录不进版本控制**（模型代码与权重），
 `.gitignore` 里一行 `models/DTA/` 挡住。它不能放进 `vsagent/` 里面：

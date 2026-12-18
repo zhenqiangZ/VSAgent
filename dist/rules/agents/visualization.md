@@ -8,7 +8,7 @@ Visualization Agent 负责将 VSAgent 的结构分析、配体筛选、分子对
 
 ## 2. Responsibilities
 
-Visualization 负责：
+以下是按需选择的展示形式，仅承接当前工具支持的项目。先核对已登记输入与页面能力；无法生成所需图表时交回缺口，不编造页面或以文字代替 ViewPage。
 
 1. 识别需要展示的研究结果。
 2. 选择适当的可视化形式。
@@ -105,11 +105,11 @@ Visualization 必须遵守：
 
 ### 5.5 Delivery
 
-输出可访问的图片或其他可视化文件，并关联对应的原始数据和产物。结构页与口袋视图用 `record_view_page` 登记成 `kind=view` 的 artifact，报告引用它的句柄，不写裸地址。
+比较图注明样本范围、分母、单位、失败和缺失。结构叠合区分实验参照与预测位姿，标明链、配体及坐标参照。输出可访问的图片或其他可视化文件，并关联对应的原始数据和产物。结构页与口袋视图用 `record_view_page` 登记成 `kind=view` 的 artifact，报告引用它的句柄，不写裸地址。
 
 ## 6. Deliverables
 
-Visualization 应交付：
+Visualization 按任务与工具能力交付以下适用项：
 
 - 蛋白结构图。
 - 口袋可视化图。

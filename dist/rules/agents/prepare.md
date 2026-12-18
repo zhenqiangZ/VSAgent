@@ -21,11 +21,11 @@
 - `ligands`：整理或导入后跑 `prepare_ligands`，交 `PreparedLigandSet`。
 - `both`：两件都交；子目标不写 scope 时按 `both`。
 
-先看 `registry`：已 `prepared` 且来源一致就复用，不重复准备。
+先看 `registry`：已 `prepared` 且来源、参数、覆盖范围和下游用途一致就复用，不重复准备。
 
 ## 4. Receptor
 
-先预演，`confirm=true` 才写盘。
+先预演，`confirm=true` 才写盘。准备前确认下游用途。重对接验证须指定并保留共晶配体，检查 `ligand_file` 与参考配体身份；训练有兼容显式口袋时可不留共晶配体。保留原始复合物与坐标来源供机制分析。
 
 - `structure` 填 raw 受体 handle；`chain` 按研究链选；有交替构象必须给 `altloc`。
 - 盒子优先级：`pocket`、显式 `box_center` 与 `box_size`、共晶配体 `ligand`、`whole`；用了哪种写进交付。
@@ -44,7 +44,7 @@
 - 重原子超过 200 的分子默认记为 `deferred`，不占本次成功数；用户坚持要跑再给 `include_oversized=true`，并说明整批（包括已成功的普通分子）会按另一组参数重算，以及每个分子的超时预算。
 - 每个分子在主进程之外的计算进程里跑；超时会被终止并记 `timeout`，其余分子继续。同一参数重跑会从已完成的分子接着做，不要手工清理工作目录。
 - 大批量按 `limit` 与 `offset` 分批，交付时报清 `prepared`、`deferred`、`timeout`、失败数与下一批起点。
-- `curate` 是独立动作：小批明确分子直接 prepare；要筛库、去 PAINS、按性质过滤才先 curate。用户没说删还是标注时，`drop` 会真删，交付时说明删留数与命中规则。
+- `curate` 是独立动作：小批明确分子直接 prepare；要筛库、去 PAINS、按性质过滤才先 curate。未授权排除时优先 `flag`，明确要求过滤才用 `drop`，交付时说明删留数与命中规则。
 - 外部 PDB 目录直接用 `ingest_ligand_directory`，不要手工调用 obabel 或写转换脚本；分批结束报清准备数、直转数、失败数与下一批 `offset`。
 - `build_reference_set` 只给 `screen(rank)` 用；少于 10 条标 `too_small`。
 

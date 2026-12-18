@@ -41,7 +41,7 @@ Analysis 必须遵守：
 
 - 不得将不同物理意义的评分直接相加。
 - 不得将缺失数据视为零。
-- 不得仅凭单一指标确定最终候选分子。
+- 不得仅凭单一指标确定最终实验候选。用户仅要求按分数排序时按指定指标交付，说明协议和范围，无需补做其他维度。
 - 不得忽略不同计算方法之间的冲突。
 - 不得删除不支持当前结论的证据。
 - 不得将计算综合评价描述为实验验证。
@@ -126,7 +126,7 @@ Pareto 前沿只说明哪些候选没有被其他候选同时支配，不等于�
 
 机制探针必须带假设编号与预期读出。没有假设时，`mechanism_probe` 为空是合法情况，不要求每轮都设计探针。同一分子可以同时属于多个用途，不强行归入单一类别。机制报告里还没导入的提案不是正式假设，不能直接拿提案编号当 `hypothesis_refs`。
 
-用途要写进候选表：用 `annotate_candidates` 给具体分子标 `purpose`，不要只在叙述报告里分组。标 `mechanism_probe` 时必须同时给 `hypothesis_refs` 与 `expected_readout`；没有假设就标成 `hit_discovery` 或先建假设。
+用途要写进候选表：用 `annotate_candidates` 给具体分子标 `purpose`，不要只在叙述报告里分组。标 `mechanism_probe` 时必须同时给 `hypothesis_refs` 与 `expected_readout`；没有假设就标成 `hit_discovery` 或请主控先审阅并导入假设。
 
 #### 5.3.3 Exclusion accounting
 
@@ -201,7 +201,9 @@ Pareto 前沿只说明哪些候选没有被其他候选同时支配，不等于�
 
 ## 6. Deliverables
 
-Analysis 应交付：
+实验名额有限时，分别说明发现候选、区分机制的探针与对照占用的名额。考虑可获得性、成本、骨架重复与适用范围，列出入选理由和有价值的反例。比较不同策略时固定候选池和名额，报告名单重叠；未经测试的分子不作阴性。
+
+Analysis 交 ScoringReport，按问题选取以下内容，多路合并判断另交 CandidateEvaluationReport：
 
 - 综合分析报告。
 - 候选分子比较表。

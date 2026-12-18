@@ -124,6 +124,14 @@ def _claim_outputs(
             if name not in claimed[sinks[0]]:
                 claimed[sinks[0]].append(name)
             continue
+        from vsagent.core.agent.roles import catalog
+
+        if any(
+            name in template_for(role).required_outputs
+            for role in catalog.AGENTS
+            if role not in chosen
+        ):
+            continue
         notes.append(
             Note(
                 "output_unclaimed",
@@ -188,7 +196,10 @@ def _criteria_for(
         if not key[0] or not key[1] or key in seen:
             return
         seen.add(key)
-        entry = {"kind": key[0], "target": key[1], "output": output}
+        entry: dict[str, Any] = {"kind": key[0], "target": key[1], "output": output}
+        for extra in ("metric", "expected", "min_rate"):
+            if extra in row and row[extra] is not None:
+                entry[extra] = row[extra]
         if row.get("source"):
             entry["source"] = str(row["source"])
         out.append(entry)

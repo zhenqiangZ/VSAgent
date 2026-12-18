@@ -248,6 +248,9 @@ class AgentHost:
             status="idle",
             spawned_at=time.time(),
         )
+        # 派发时定下的标题已经区分了同一父会话下的各个子 agent，首轮封存
+        # 不能拿任务书标题把它统一覆盖掉。
+        child.title_source = "user"
         # 子会话沿用父会话当前的 Agent（Build / Plan）与模型，避免 Plan 下派出去的
         # 子 agent 突然能写文件。
         child.agent_name = parent.agent_name

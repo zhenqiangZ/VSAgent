@@ -645,6 +645,13 @@ def _report_summary_lines(row: dict[str, Any]) -> list[str]:
     if summary:
         lines.append("  摘要：")
         lines.extend(f"    {line}" for line in summary.splitlines() if line.strip())
+    limits = [
+        str(item).strip()
+        for item in row.get("limitations") or ()
+        if str(item).strip()
+    ]
+    if limits:
+        lines.append("  限制：" + "；".join(limits[:2]))
     pending = [
         str(item).strip()
         for item in row.get("unresolved_questions") or ()
@@ -1103,6 +1110,15 @@ class TaskState:
             for item in self.repair_attempts
         )
 
+    def reset_repair(self) -> bool:
+        """整轮通过后清掉旧的修复记录，下一件新失败仍从第一轮开始。"""
+        if not self.repair_round and not self.repair_attempts:
+            return False
+        self.repair_round = 0
+        self.repair_attempts.clear()
+        self.version += 1
+        return True
+
     def invalidate_completed(self, roles: Iterable[str], reason: str) -> bool:
         """把指定角色的完成记录标成失效。
 
@@ -1501,6 +1517,9 @@ class Event:
         )
 
 
+INTERRUPTED_STATUS_NOTE = "上次退出时仍在运行"
+
+
 @dataclass
 class Session:
     """一个会话，持有消息列表与元信息。"""
@@ -1508,8 +1527,8 @@ class Session:
     id: str = field(default_factory=new_session_id)
     title: str = "New Session"
     # 标题是谁写的。`default` 是占位、`placeholder` 是首句截断、`auto` 是模型
-    # 按主题起的、`user` 是手改。封存时只替换前两种：模型起的名字写一次就够，
-    # 人改过的名字不能被下一轮覆盖。
+    # 按主题起的、`user` 是人改或派发时明确给定的。封存时只替换前两种：模型
+    # 起的名字写一次就够，人改过或派发给定的名字不能被覆盖。
     title_source: str = "default"
     messages: list[Message] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)

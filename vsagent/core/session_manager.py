@@ -15,7 +15,7 @@ import tomli_w
 
 from . import atomic
 from .file_log import record as log_read
-from .models import Session, new_session_id, sync_sequences
+from .models import INTERRUPTED_STATUS_NOTE, Session, new_session_id, sync_sequences
 from .paths import config_home
 
 STATE_VERSION = 2
@@ -661,7 +661,7 @@ class SessionManager:
             # 一个永远转圈的子 agent，而它其实没有任何任务在跑。
             if session.status == "running":
                 session.status = "idle"
-                session.status_note = "上次退出时仍在运行"
+                session.status_note = INTERRUPTED_STATUS_NOTE
             _settle_lost_campaign(session)
             self.sessions[session.id] = session
         self.current_session_id = str(state.get("current_session_id", ""))

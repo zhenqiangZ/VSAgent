@@ -28,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-from vsagent.core.models import Session
+from vsagent.core.models import INTERRUPTED_STATUS_NOTE, Session
 from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.host import MAX_DEPTH
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
@@ -200,7 +200,11 @@ class AgentDispatcher:
                 )
             # 还在待发或在跑的会话直接沿用：这一轮已经派过一次了。跑完的会话
             # 不复用——用户再次派发要的是新的结果，把上一轮的结论端回来等于没跑。
-            if existing.status in ("idle", "running"):
+            # 上次退出时中断留下的 idle 没有执行者，不能当成待发会话再次复用。
+            if existing.status == "running" or (
+                existing.status == "idle"
+                and existing.status_note != INTERRUPTED_STATUS_NOTE
+            ):
                 return Dispatch(task=task, session=existing, created=False)
             run_task_id = _next_task_id(task.task_id, self.host.children_of(parent.id))
 

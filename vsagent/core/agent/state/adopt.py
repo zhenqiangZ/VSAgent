@@ -110,13 +110,28 @@ class AdoptHypothesisTool(Tool):
         }
 
         requested = arguments.get("proposals")
-        if not isinstance(requested, list) or not requested:
-            raise ToolError("proposals 不能为空：列出要导入的提案 ID。")
         selected_ids: list[str] = []
-        for item in requested:
-            value = str(item or "").strip()
-            if value and value not in selected_ids:
-                selected_ids.append(value)
+        if isinstance(requested, list):
+            for item in requested:
+                value = str(item or "").strip()
+                if value and value not in selected_ids:
+                    selected_ids.append(value)
+        elif requested is not None:
+            raise ToolError("proposals 要写成提案 ID 数组。")
+        if not selected_ids:
+            if not by_id and payload.get("reference_binding_mode") is not None:
+                return ToolResult(
+                    output=(
+                        f"{report_ref} 是参考结合模式报告，没有提案，不产生正式假设；"
+                        "直接使用它的 artifact handle 即可。"
+                    ),
+                    meta={
+                        "report": report_ref,
+                        "imported": {},
+                        "open": sum(1 for item in state.hypotheses if item.is_open()),
+                    },
+                )
+            raise ToolError("proposals 不能为空：列出要导入的提案 ID。")
         unknown = [value for value in selected_ids if value not in by_id]
         if unknown:
             raise ToolError(

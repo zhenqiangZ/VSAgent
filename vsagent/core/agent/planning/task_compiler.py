@@ -380,7 +380,11 @@ class TaskCompiler:
             else None
         )
         plan_changed = plan is not None and plan != current.screening_plan
-        if plan_changed and not str(plan.get("revision_note") or "").strip():
+        if (
+            plan_changed
+            and current.screening_plan
+            and not str(plan.get("revision_note") or "").strip()
+        ):
             raise ContractError(
                 "筛选策略变化时要在 set_screening_plan.revision_note 写清原因"
             )
@@ -544,9 +548,18 @@ class TaskCompiler:
             by_key[key] = item
             out.append(item)
 
-        if merge:
-            for row in current.subgoals:
-                add(row)
+        old_rows = list(current.subgoals) if merge and current is not None else []
+        if merge and not additive:
+            rewritten = {
+                str(row.get("agent") or "").strip() for row in intent.subgoals
+            }
+            old_rows = [
+                row
+                for row in old_rows
+                if str(row.get("agent") or "").strip() not in rewritten
+            ]
+        for row in old_rows:
+            add(row)
         for row in intent.subgoals:
             add(row)
         return out

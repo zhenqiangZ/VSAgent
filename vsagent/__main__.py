@@ -6,6 +6,7 @@ from typing import Callable
 from textual.drivers import web_driver
 
 from vsagent.app import VSAgentApp
+from vsagent.core.agent.domain.jobs import reconcile_all
 
 
 def _lenient_utf8_decoder(encoding: str) -> Callable[[], IncrementalDecoder]:
@@ -34,6 +35,7 @@ def main() -> None:
 
         raise SystemExit(worker_main(sys.argv[2:]))
     tolerate_invalid_input()
+    reconcile_all()
     VSAgentApp().run()
 
 

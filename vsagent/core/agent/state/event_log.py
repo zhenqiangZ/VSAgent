@@ -422,6 +422,8 @@ def _usable_ask(text: str) -> bool:
     判据是长度与内容：至少四个字符，并且含汉字或由两个以上的词组成。
     """
     value = " ".join(text.split())
+    if value.startswith("[子 agent 任务]"):
+        return False
     if len(value) < 4:
         return False
     if any("\u4e00" <= char <= "\u9fff" for char in value):
@@ -503,6 +505,9 @@ def _local_title(session: Session, start: tuple[int, int], end: tuple[int, int],
             "／".join(asks[:TITLE_ASKS]),
             f" 等 {len(asks)} 段" if len(asks) > TITLE_ASKS else "",
         )
+    goal = session.task_state.goal.strip()
+    if session.parent_id and _usable_ask(goal):
+        return _fit_title(goal)
     actions: list[str] = []
     for step in steps:
         for name in step.tools:

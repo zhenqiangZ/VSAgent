@@ -27,6 +27,7 @@ import time
 from typing import Any
 
 from vsagent.core.agent.research import references
+from vsagent.core.agent.research.evidence_registry import EXPERIMENTAL, LABELS
 from vsagent.core.models import (
     HYPOTHESIS_KINDS,
     HYPOTHESIS_MODES,
@@ -41,9 +42,82 @@ from .hypothesis_rules import (
     rivals_problem,
 )
 
-# `update` 能改的字段。`status` / `result_ref` 不在里面：那两样只能由 `close`
-# 或实验回填写，见模块说明。
-_EDITABLE = ("claim", "mechanism", "evidence", "test", "expected", "mode", "discriminator")
+# `update` 只能改措辞与说明。`test` / `expected` / `mode` / `rivals` /
+# `discriminator` 的变化属于实质修订，必须用 propose 加 revision_of 新建；
+# `status` / `result_ref` 只能由 `close` 或实验回填写，见模块说明。
+_EDITABLE = ("claim", "mechanism", "evidence")
+_REVISION_ONLY = ("test", "expected", "mode", "rivals", "discriminator")
+_CLOSE_CLASSES = frozenset(EXPERIMENTAL | {"user_data"})
+_CLOSE_REF = re.compile(r"^[^\s，,；;（(]+")
+
+
+def _close_token(text: str) -> str:
+    """取 result 开头的引用，后面可以跟一句说明。"""
+    match = _CLOSE_REF.match(str(text or "").strip())
+    return re.sub(r"\s*#\s*", "#", match.group(0)) if match else ""
+
+
+def _close_available(ledger: Any, workspace: Any, limit: int = 6) -> str:
+    """报错时列出可结案的实验引用，避免模型猜编号。"""
+    refs: list[str] = []
+    for obj in workspace.find("evidence"):
+        if obj.evidence_class in _CLOSE_CLASSES:
+            refs.append(f"{obj.id}（{LABELS.get(obj.evidence_class, obj.evidence_class)}）")
+    for entry in ledger.entries():
+        if str((entry.meta or {}).get("kind") or "") == "assay":
+            refs.append(f"{entry.handle}（实验数据）")
+    if not refs:
+        return (
+            "还没有可用的实验证据：先用 add_evidence 登记 experimental_activity、"
+            "experimental_structure 或 user_data，或用 record_assay 记录实验数据。"
+        )
+    tail = " 等" if len(refs) > limit else ""
+    return "可用：" + "、".join(refs[:limit]) + tail
+
+
+def _close_reference(
+    text: str, ledger: Any, workspace: Any
+) -> tuple[str, str]:
+    """解析结案引用；返回（规范化引用, 问题）。问题为空表示通过。"""
+    token = _close_token(text)
+    if not token:
+        return "", "close 的 result 要引用已登记的 experimental 或 user_data 证据对象或 assay 产物。"
+    resolved = references.resolve(token, ledger, workspace)
+    if isinstance(resolved, str):
+        looks_like_ref = bool(
+            re.match(r"^(receptor|ligandset|artifact)#\d+$|^[a-z_]+:.+$", token)
+        )
+        if not looks_like_ref:
+            return "", (
+                f"result 开头的「{token}」不是已登记引用；supported / refuted 需要引用 "
+                "experimental 或 user_data 证据对象或 assay 产物，纯文本说明不能直接结案。"
+                f"{_close_available(ledger, workspace)}"
+            )
+        return "", f"{resolved}。{_close_available(ledger, workspace)}"
+    if resolved.kind == "evidence":
+        obj = workspace.get(resolved.ref)
+        evidence_class = str(getattr(obj, "evidence_class", "") or "")
+        if evidence_class in _CLOSE_CLASSES:
+            return resolved.ref, ""
+        label = LABELS.get(evidence_class, evidence_class or "未知类别")
+        return "", (
+            f"{token} 是{label}，不能用来结案；supported / refuted 只认 "
+            "experimental_activity、experimental_structure 或 user_data 证据对象，"
+            f"或 assay 产物。{_close_available(ledger, workspace)}"
+        )
+    if resolved.kind == "artifact":
+        entry = ledger.get(resolved.ref)
+        if str((entry.meta or {}).get("kind") or "") == "assay":
+            return str(entry.handle), ""
+        return "", (
+            f"{token} 不是 assay 产物，不能用来结案；supported / refuted 只认 "
+            "experimental_activity、experimental_structure 或 user_data 证据对象，"
+            f"或 assay 产物。{_close_available(ledger, workspace)}"
+        )
+    return "", (
+        f"{token} 是{resolved.kind}，不是实验或用户数据证据对象，也不是 assay 产物；"
+        f"纯文本说明不能直接结案。{_close_available(ledger, workspace)}"
+    )
 
 
 def _rivals(
@@ -76,16 +150,20 @@ class HypothesisTool(Tool):
     spec = ToolSpec(
         name="hypothesis",
         description=(
-            "**你的产出单位是假设，不是排名。** 一条假设必须能判真假：主张、机制、证据、"
-            "检验方法、可量化的预期、否证条件。\n"
-            "`test` 与 `expected` 是硬门槛，缺了就是印象；`expected` 要有数、阈值或对照"
-            "（例如「IC50 < 100 nM」）。\n"
-            "`kind` 按问题选：`kind=strategy` 是这一轮该怎么筛，`kind=mechanism` 是这批分子"
-            "为什么活。只解释结合模式不必建假设；建假设时写清主张、预期与否证条件。\n"
-            "机制假设要带 `evidence_refs`，指向已登记的产物或科研对象；"
-            "创建后不能改，后来结果用 add_evidence 挂上。\n"
-            "两条假设给出**不同预期**时写 `rivals` 与 `discriminator`；同一批竞争假设用 "
-            "`action=group` 一次提出，组内用 key 互指，任何一条不合法就整组不写。"
+            "**产出单位是假设，不是排名。** 一条假设要能判真假：主张、机制、证据、"
+            "检验、预期与否证条件。\n"
+            "一个完整结合模式对应一条机制假设，局部相互作用作为模式特征写入报告；"
+            "新构象先评价已有假设，整体模式或预期变化才用 propose 加 revision_of 新建。\n"
+            "`test` 与 `expected` 是硬门槛；`expected` 要有数、阈值或对照，"
+            "没有实验阈值时写相对对照（例如「较母体下降 ≥10 倍」），不编造阈值。\n"
+            "`kind` 按问题选：`strategy` 是这一轮怎么筛，`mechanism` 是这批分子为什么活；"
+            "只解释结合模式不必建假设。\n"
+            "机制假设要带 `evidence_refs`，创建后不能改，后来结果用 add_evidence 挂上；"
+            "`update` 只改 claim、mechanism、evidence。\n"
+            "两条假设预期不同时写 `rivals` 与 `discriminator`；同一批竞争假设用 "
+            "`action=group` 一次提出。\n"
+            "`close` 必须写 result；supported / refuted 要引用已登记的 experimental 或 "
+            "user_data 证据对象或 assay 产物。"
         ),
         parameters={
             "type": "object",
@@ -94,8 +172,8 @@ class HypothesisTool(Tool):
                     "type": "string",
                     "enum": ["propose", "group", "update", "close", "list"],
                     "description": (
-                        "propose 新建一条 / group 一次新建 2–4 条互指假设 / "
-                        "update 修订未结的 / close 结案 / list 看全部"
+                        "propose 新建 / group 一次新建 2–4 条互指假设 / "
+                        "update 改 claim、mechanism、evidence / close 结案 / list 查看"
                     ),
                 },
                 "id": {"type": "string", "description": "假设编号，如 hyp#1；update / close 必填"},
@@ -109,47 +187,40 @@ class HypothesisTool(Tool):
                     "enum": list(HYPOTHESIS_MODES),
                     "description": "策略假设必填：expand 组外找新骨架 / narrow 组内优化",
                 },
-                "claim": {"type": "string", "description": "主张，一句话，必须可判真假"},
-                "mechanism": {"type": "string", "description": "机制：你认为它为什么成立"},
+                "claim": {"type": "string", "description": "主张，一句话，可判真假"},
+                "mechanism": {"type": "string", "description": "机制：为什么成立"},
                 "evidence": {
                     "type": "string",
-                    "description": "为什么这些引用支持判断；引用写到 evidence_refs",
+                    "description": "引用为何支持判断；引用写进 evidence_refs",
                 },
                 "evidence_refs": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "创建时依据的已登记证据：artifact#N、receptor#N、"
-                        "ligandset#N，或 target:/pocket:/ligand:/evidence: 对象 ID。"
-                        "机制假设至少一项；创建后不能改，后来的结果走 add_evidence"
+                        "创建时的已登记证据：artifact#N、receptor#N、ligandset#N "
+                        "或 target:/pocket:/ligand:/evidence: 对象；机制假设至少一项，创建后不能改"
                     ),
                 },
                 "revision_of": {
                     "type": "string",
                     "description": (
-                        "propose 时修订已有假设：填 hyp#N。主张、机制、检验或预期"
-                        "有实质变化才新建一条，原假设保留原状态；只改措辞用 update"
+                        "propose 修订已有假设时填 hyp#N；主张、机制、检验或预期"
+                        "有实质变化才新建，只改措辞用 update"
                     ),
                 },
-                "test": {"type": "string", "description": "怎么检验：做什么实验或算什么"},
+                "test": {"type": "string", "description": "怎么检验：做什么、看哪个量"},
                 "expected": {
                     "type": "string",
-                    "description": "预期结果，要含数值、阈值或对照，例如「IC50 < 100 nM」",
+                    "description": "预期结果，含数值、阈值或对照；没有实验阈值时写相对对照",
                 },
                 "rivals": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "与之竞争的假设编号（如 hyp#2）。只在两条假设给出不同预期时填，"
-                        "且要写 discriminator 说明哪个结果能区分它们"
-                    ),
+                    "description": "竞争的假设编号；只在预期不同时填，并写 discriminator",
                 },
                 "discriminator": {
                     "type": "string",
-                    "description": (
-                        "与对手靠什么结果区分：什么结果支持本条、什么结果支持对手。"
-                        "写了 rivals 就必填；不要只写在 test 里"
-                    ),
+                    "description": "与对手靠什么结果区分；写了 rivals 就必填",
                 },
                 "items": {
                     "type": "array",
@@ -161,10 +232,7 @@ class HypothesisTool(Tool):
                     "items": {
                         "type": "object",
                         "properties": {
-                            "key": {
-                                "type": "string",
-                                "description": "组内临时名",
-                            },
+                            "key": {"type": "string", "description": "组内临时名"},
                             "kind": {
                                 "type": "string",
                                 "enum": list(HYPOTHESIS_KINDS),
@@ -202,9 +270,15 @@ class HypothesisTool(Tool):
                 "status": {
                     "type": "string",
                     "enum": [item for item in HYPOTHESIS_STATUSES if item != "open"],
-                    "description": "close 时的结论：supported / refuted / inconclusive",
+                    "description": "close 的结论：supported / refuted / inconclusive",
                 },
-                "result": {"type": "string", "description": "close 的依据：实验产物 handle 或一句话"},
+                "result": {
+                    "type": "string",
+                    "description": (
+                        "close 的依据：实验证据对象 ID 或 assay 产物 handle；"
+                        "supported / refuted 必须引用，纯文本不能结案"
+                    ),
+                },
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -527,6 +601,15 @@ class HypothesisTool(Tool):
                 "用 add_evidence(supports=... 或 refutes=...) 挂到假设上；"
                 "回填成创建依据会让假设看起来在结果之前就已经成立。"
             )
+        blocked = [
+            name for name in _REVISION_ONLY
+            if arguments.get(name) is not None
+        ]
+        if blocked:
+            raise ToolError(
+                f"update 只改 claim / mechanism / evidence；{'、'.join(blocked)} "
+                "的变化要用 propose 加 revision_of 新建修订假设，原假设保留原状态。"
+            )
         item = self._require(state, arguments)
         if not item.is_open():
             raise ToolError(
@@ -534,30 +617,10 @@ class HypothesisTool(Tool):
                 "它现在是证据的一部分；要提新判断就 propose 一条新的。"
             )
         changed: list[str] = []
-        rivals = _rivals(state, arguments, self_id=item.id)
-        if rivals is not None:
-            test_text = str(arguments.get("test") or item.test or "")
-            discriminator = str(
-                arguments.get("discriminator") or item.discriminator or ""
-            ).strip()
-            if rivals:
-                _check_discriminator(discriminator, rivals, test_text)
-            if item.rivals != rivals:
-                item.rivals = rivals
-                changed.append("rivals")
         for name in _EDITABLE:
             if arguments.get(name) is None:
                 continue
             value = str(arguments.get(name) or "").strip()
-            if name == "mode":
-                if item.kind != "strategy":
-                    raise ToolError("mode 只用于策略假设。")
-                if value not in HYPOTHESIS_MODES:
-                    raise ToolError("mode 只能是 expand 或 narrow。")
-            if name == "expected":
-                problem = expected_problem(value)
-                if problem:
-                    raise ToolError(problem)
             if getattr(item, name) != value:
                 setattr(item, name, value)
                 changed.append(name)
@@ -577,12 +640,26 @@ class HypothesisTool(Tool):
             raise ToolError(
                 "close 需要 status：supported（被证实）/ refuted（被否掉）/ inconclusive（判不了）。"
             )
+        result = str(arguments.get("result") or "").strip()
+        if not result:
+            raise ToolError(
+                "close 需要 result：写明结案依据；supported / refuted 要引用已登记的 "
+                "experimental 或 user_data 证据对象或 assay 产物。"
+            )
+        if status in ("supported", "refuted"):
+            ref, problem = _close_reference(
+                result, arguments["ledger"], arguments["workspace"]
+            )
+            if problem:
+                raise ToolError(problem)
+        else:
+            ref = result
         if item.status == status:
             return ToolResult(output=f"{item.id} 已经是 {status}，没有变化。")
         item.status = status
-        item.result_ref = str(arguments.get("result") or "").strip() or item.result_ref
+        item.result_ref = ref
         state.version += 1
-        tail = f"（依据：{item.result_ref}）" if item.result_ref else "（没有写依据）"
+        tail = f"（依据：{item.result_ref}）"
         return ToolResult(
             output=f"{item.id} 记为 {status}{tail}：{item.claim}",
             meta={"id": item.id, "status": status},

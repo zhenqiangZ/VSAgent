@@ -354,3 +354,23 @@ def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
     lines.append("交付提示：结论说清就直接交付；有引用与产物一并带上，不必展开原始文件。")
     text = "\n".join(lines)
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def section_lines(text: str) -> list[tuple[str, int, int]]:
+    """按出现顺序列出二级章节与它覆盖的起止行号，供模型直接按区间读取。"""
+    rows = text.splitlines()
+    found: list[tuple[str, int]] = []
+    for number, line in enumerate(rows, 1):
+        stripped = line.strip()
+        if not stripped.startswith("## "):
+            continue
+        title = stripped[3:].strip()
+        if title and title != "目录":
+            found.append((title, number))
+    sections: list[tuple[str, int, int]] = []
+    for index, (title, start) in enumerate(found):
+        stop = found[index + 1][1] - 1 if index + 1 < len(found) else len(rows)
+        while stop > start and not rows[stop - 1].strip():
+            stop -= 1
+        sections.append((title, start, stop))
+    return sections

@@ -17,7 +17,7 @@ from . import products, uniprot
 
 __all__ = ["SearchPocketInformationTool", "domain_tools"]
 
-PROMPT_VERSION = "pocket-prior-4"
+PROMPT_VERSION = "pocket-prior-5"
 POCKET_FILE = "pocket_intel.json"
 MAX_PRIOR_POCKETS = 24
 MAX_KEY_RESIDUES = 20
@@ -57,33 +57,38 @@ def _name_key(name: str) -> str:
     return text.replace("bindingsite", "").replace("口袋", "").replace("位点", "")
 
 
-def _prior_prompt(accession: str) -> str:
-    return "\n".join(
-        [
-            f"靶点：UniProt {accession}。",
-            "只依据你训练中稳定的结构生物学知识，列出这个靶点所有已知或广泛报道的口袋，"
-            "包括正构位点、变构位点、孔道内腔、融合肽或茎部口袋等有腔体的位点。",
-            "每个候选先做空间检查：必须有可辨认的腔壁，能明确容纳小分子、肽段或抗体 CDR，"
-            "才算封闭或半封闭腔。",
-            "平坦或浅表表位、螺旋间凹槽、亚基界面、膜界面、胞内螺旋表面、门控残基带、"
-            "铰链与单个功能残基都不算口袋：不要单独列出，最多写进主口袋的关键残基、"
-            "特点或其他信息。",
-            "同一腔体只列一次；孔道内腔与其中的门控区是同一个口袋，门控残基写进特点，"
-            "不要拆成多条。",
-            "宁少勿多；没有合格腔体时 pockets 给空数组。每个口袋都要有依据。",
-            "每个口袋给出以下字段：",
-            "- name：口袋名；别名写进 other_information。",
-            "- structural_basis：结构依据，写 PDB 编号、共晶配体、文献或突变实验；"
-            "没有把握就留空串。",
-            "- group_preference：适用组别、亚型或物种；没有把握就留空串。",
-            "- key_residues：一字母氨基酸加序号，例如 K745；不知道就给空数组。",
-            "- overview：几何、理化性质、功能与成药性等特点。",
-            "- other_information：位置、已知配体或化合物、突变影响、争议、覆盖度等。",
-            "confidence 只能是 high、medium、low。最多列出 24 个口袋，"
-            "每个最多 20 个关键残基。",
-            "不编造 PDB 编号、配体、残基或活性数值。总说明不超过 4000 字。",
-        ]
-    )
+def _prior_prompt(accession: str, *, correction: str = "") -> str:
+    lines = [
+        f"靶点：UniProt {accession}。",
+        "只依据你训练中稳定的结构生物学知识，列出这个靶点所有已知或广泛报道的口袋，"
+        "包括正构位点、变构位点、孔道内腔、融合肽或茎部口袋等有腔体的位点。",
+        "每个候选先做空间检查：必须有可辨认的腔壁，能明确容纳小分子、肽段或抗体 CDR，"
+        "才算封闭或半封闭腔。",
+        "平坦或浅表表位、螺旋间凹槽、亚基界面、膜界面、胞内螺旋表面、门控残基带、"
+        "铰链与单个功能残基都不算口袋：不要单独列出，最多写进主口袋的关键残基、"
+        "特点或其他信息。",
+        "同一腔体只列一次；孔道内腔与其中的门控区是同一个口袋，门控残基写进特点，"
+        "不要拆成多条。",
+        "宁少勿多；没有合格腔体时 pockets 给空数组。每个口袋都要有依据。",
+        "每个口袋给出以下字段：",
+        "- name：口袋名；别名写进 other_information。",
+        "- structural_basis：结构依据，写 PDB 编号、共晶配体、文献或突变实验；"
+        "没有把握就留空串。",
+        "- group_preference：适用组别、亚型或物种；没有把握就留空串。",
+        "- key_residues：一字母氨基酸加序号，例如 K745；只列能逐条对照结构或文献的残基，"
+        "不要按固定步长推算或等距补全；不知道就给空数组。",
+        "- overview：几何、理化性质、功能与成药性等特点。",
+        "- other_information：位置、已知配体或化合物、突变影响、争议、覆盖度等。",
+        "confidence 只能是 high、medium、low。最多列出 24 个口袋，"
+        "每个最多 20 个关键残基。",
+        "不编造 PDB 编号、配体、残基或活性数值。总说明不超过 4000 字。",
+    ]
+    if correction:
+        lines.append(
+            f"上一次输出未通过校验：{correction}。"
+            "请逐条核对后重新生成完整 JSON，不要沿用未经验证的残基列表。"
+        )
+    return "\n".join(lines)
 
 
 def _optional_text(value: Any, label: str, limit: int) -> tuple[str, str]:
@@ -328,8 +333,9 @@ class SearchPocketInformationTool(Tool):
             return ToolResult(output=str(error), failed=True)
 
         model = local_llm.model_name()
+        prompt = _prior_prompt(accession)
         payload = local_llm.complete_json(
-            _prior_prompt(accession),
+            prompt,
             schema_hint=PRIOR_SCHEMA,
             # 列出全部口袋后响应常在 20～40 秒，30 秒默认值会擦边超时
             timeout=60.0,
@@ -345,6 +351,21 @@ class SearchPocketInformationTool(Tool):
                 failed=True,
             )
         validated, problem = _validate_prior(payload)
+        if problem:
+            retry = local_llm.complete_json(
+                _prior_prompt(accession, correction=problem),
+                schema_hint=PRIOR_SCHEMA,
+                timeout=60.0,
+            )
+            if retry is None:
+                return ToolResult(
+                    output=(
+                        f"模型先验不合规：{problem}；"
+                        "带着校验原因重问一次也没有得到可解析的 JSON。"
+                    ),
+                    failed=True,
+                )
+            validated, problem = _validate_prior(retry)
         if problem:
             return ToolResult(output=f"模型先验不合规：{problem}", failed=True)
         prior = {

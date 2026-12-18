@@ -16,6 +16,8 @@ from typing import Any, ClassVar
 
 from ..file_log import record as log_read
 from vsagent.core.agent.planning.context import page_lines, render_turn_text, split_turns, step_at
+from vsagent.core.agent.roles.prompt import MODEL_OUTPUT_LIMIT
+from vsagent.core.models import PartType
 
 # bash 一次调用的等待上限。
 #
@@ -383,6 +385,8 @@ class Tool(ABC):
     # 在哪」，工作区回答「我们在研究什么」。一个结构对象可以引用 `receptor#1`
     # 这个 handle，反过来不成立。混成一个口子，工具就得自己判断手里是哪一个。
     workspace_argument: ClassVar[str] = ""
+    # 工作区对有些工具只是「用 pose: 对象时需要」的可选项，不是每次调用都必须有。
+    workspace_optional: ClassVar[bool] = False
     # 收本轮意图运行时的参数名。只有 route_intent 声明。
     #
     # 它与会话、登记表都不同：是循环层在每轮开头现建的一份小对象，持有这一句
@@ -447,6 +451,8 @@ class Tool(ABC):
             if not name:
                 continue
             if value is None:
+                if name == self.workspace_argument and self.workspace_optional:
+                    continue
                 return ToolResult(
                     output=(
                         f"内核装配问题：{self.spec.name} 需要{what}，"
@@ -852,6 +858,59 @@ class BashTool(Tool):
         return stdout
 
 
+def _read_suffix(total: int, end: int) -> str:
+    if end >= total:
+        return ""
+    return f"\n（后面还有 {total - end} 行，接着读用 offset={end + 1}）"
+
+
+def _read_page(lines: list[str], offset: int, total: int) -> tuple[str, int, int]:
+    """按模型单次输出上限装下连续的完整行，返回正文、末行号与下一段的 offset。"""
+    chosen: list[str] = []
+    for line in lines:
+        candidate = [*chosen, line]
+        end = offset + len(candidate) - 1
+        body = number_lines("\n".join(candidate), start=offset)
+        if len(body) + len(_read_suffix(total, end)) <= MODEL_OUTPUT_LIMIT:
+            chosen = candidate
+            continue
+        if chosen:
+            break
+        # 单行本身就超过上限时只能截短这一行并说明原因，否则模型会在同一行上反复重读。
+        tail = f"；继续下一行用 offset={offset + 1}" if offset < total else ""
+        note = (
+            f"\n（第 {offset} 行本身超过 {MODEL_OUTPUT_LIMIT} 字符上限，"
+            f"已截断显示；请用 grep 或 bash 取其中一段{tail}）"
+        )
+        prefix = f"{offset:>{max(LINE_NUMBER_WIDTH, len(str(offset)))}} | "
+        room = max(MODEL_OUTPUT_LIMIT - len(prefix) - len(note), 0)
+        end = offset
+        next_offset = offset + 1 if offset < total else 0
+        return prefix + line[:room] + note, end, next_offset
+    if not chosen:
+        return "", offset - 1, 0
+    end = offset + len(chosen) - 1
+    body = number_lines("\n".join(chosen), start=offset)
+    if end < total:
+        return body + _read_suffix(total, end), end, end + 1
+    return body, end, 0
+
+
+def _session_step(session: Any) -> int:
+    """当前会话正在执行的步号；取不到时返回 0，调用方会省略步号。"""
+    if session is None:
+        return 0
+    for message in reversed(getattr(session, "messages", ()) or ()):
+        for part in reversed(getattr(message, "parts", ()) or ()):
+            if getattr(part, "type", None) is not PartType.STEP_START:
+                continue
+            raw = str(getattr(part, "text", "") or "").strip()
+            head = raw.split("·", 1)[0].strip()
+            if head.isdigit():
+                return int(head)
+    return 0
+
+
 class ReadTool(Tool):
     """读一个文本文件，输出带绝对行号。
 
@@ -884,10 +943,37 @@ class ReadTool(Tool):
         },
     )
     primary_argument = "path"
+    session_argument = "session"
 
     def __init__(self, cwd: Path | None = None, limit: int = READ_LIMIT) -> None:
         self.cwd = cwd
         self.limit = limit
+        self._reads: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
+
+    def _duplicate_result(self, path: Path, offset: int, seen: dict[str, Any]) -> ToolResult:
+        end = int(seen.get("end") or offset)
+        step = int(seen.get("step") or 0)
+        where = f"第 {step} 步" if step else "之前的步骤"
+        next_offset = int(seen.get("next_offset") or 0)
+        lines = [
+            f"同一会话已经读过 {path} 第 {offset}-{end} 行（{where}，文件未变化），结果仍在上文。",
+            (
+                f"接着读下一段用 offset={next_offset}；"
+                if next_offset
+                else "该范围已经读完并留在上文；"
+            ),
+            "只有核对具体数值、原文或引文时再按行号补读缺失区间，不要从同一个 offset 重读。",
+        ]
+        return ToolResult(
+            output="\n".join(lines),
+            meta={
+                "duplicate": True,
+                "path": str(path),
+                "offset": offset,
+                "end": end,
+                "next_offset": next_offset,
+            },
+        )
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """读出文件内容。"""
@@ -905,7 +991,8 @@ class ReadTool(Tool):
             # 设备节点与管道会一直读下去，读之前先确认是普通文件。
             log_read(path, purpose="tool.read", ok=False, detail="不是普通文件")
             return ToolResult(output=f"{path} 不是普通文件，读不出来", failed=True)
-        size = path.stat().st_size
+        stat_result = path.stat()
+        size = stat_result.st_size
         if size > MAX_READ_BYTES:
             log_read(path, purpose="tool.read", ok=False, size=size, detail="超过读取上限")
             return ToolResult(
@@ -928,6 +1015,13 @@ class ReadTool(Tool):
             raise ToolError("参数 limit 应当是大于 0 的整数")
         if limit is None:
             limit = self.limit
+        session = arguments.get("session")
+        session_key = str(getattr(session, "id", "") or "")
+        fingerprint = (stat_result.st_size, stat_result.st_mtime_ns)
+        if session_key:
+            seen = self._reads.get(session_key, {}).get(str(path), {}).get(offset)
+            if seen is not None and seen.get("fingerprint") == fingerprint:
+                return self._duplicate_result(path, offset, seen)
         try:
             blob = path.read_bytes()
         except OSError as error:
@@ -950,11 +1044,22 @@ class ReadTool(Tool):
         window = lines[start : start + limit]
         if not window:
             return ToolResult(output="")
-        body = number_lines("\n".join(window), start=offset)
-        suffix = ""
-        if start + len(window) < total:
-            suffix = f"\n（后面还有 {total - start - len(window)} 行，接着读用 offset={start + len(window) + 1}）"
-        return ToolResult(output=body + suffix)
+        output, end, next_offset = _read_page(window, offset, total)
+        if session_key:
+            store = self._reads.setdefault(session_key, {})
+            if len(store) > 64:
+                store.pop(next(iter(store)))
+            by_offset = store.setdefault(str(path), {})
+            by_offset[offset] = {
+                "fingerprint": fingerprint,
+                "end": end,
+                "next_offset": next_offset,
+                "step": _session_step(session),
+            }
+        return ToolResult(
+            output=output,
+            meta={"offset": offset, "end": end, "next_offset": next_offset},
+        )
 
 
 class WriteTool(Tool):

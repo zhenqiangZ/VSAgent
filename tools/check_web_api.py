@@ -38,7 +38,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from vsagent.core import index, live
 from vsagent.core.models import PartType
-from vsagent.core.session_manager import SessionManager, default_state_path
+from vsagent.core.session_manager import SESSIONS_DIRECTORY, SessionManager, default_state_path
 
 FIXTURE_DIR = PROJECT_ROOT / ".probe" / "web-runs"
 STATE_COPY = PROJECT_ROOT / ".probe" / "web-state" / "state.toml"
@@ -147,9 +147,15 @@ def free_port():
 
 
 def prepare_state_copy():
-    """复制一份状态文件，测并发时写的是副本。"""
+    """复制一份状态文件与正文目录，测并发时写的是副本。"""
     STATE_COPY.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy(default_state_path(), STATE_COPY)
+    source = default_state_path()
+    sessions_copy = STATE_COPY.parent / SESSIONS_DIRECTORY
+    shutil.rmtree(sessions_copy, ignore_errors=True)
+    shutil.copy(source, STATE_COPY)
+    sessions_source = source.parent / SESSIONS_DIRECTORY
+    if sessions_source.is_dir():
+        shutil.copytree(sessions_source, sessions_copy)
     return STATE_COPY
 
 

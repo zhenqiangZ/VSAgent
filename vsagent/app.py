@@ -1434,7 +1434,7 @@ class VSAgentApp(App[None]):
         if was_current:
             if chat is not None:
                 chat.rebuild_session()
-            elif isinstance(self.screen, HomeScreen):
+            elif self.screen_stack and isinstance(self.screen, HomeScreen):
                 self.screen.refresh_tasks()
         return True
 

@@ -260,7 +260,7 @@ def compression_hint(
     """
     parts = [
         "这段输出的中间被压短了，完整内容还留在会话记录里，没有删除。",
-        "要全文：read <path> offset=0 limit=2000 分段读，或 grep 定位关键行。"
+        "要全文：read <path> offset=1 limit=2000 分段读，或 grep 定位关键行。"
         f"单次最多给 {MODEL_OUTPUT_LIMIT} 字符——重读同一个文件也一样。",
     ]
     target = ""

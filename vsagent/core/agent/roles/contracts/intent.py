@@ -221,7 +221,8 @@ class ObjectRef:
         if self.origin != "new" and not reference:
             raise ContractError(
                 f"ObjectRef({self.type}, {self.label}) 标成了 {self.origin}，"
-                "却没有写已有的 ref"
+                "却没有写已有的 ref；已有引用请在 ref 填具体编号，"
+                "本轮新提的对象把 origin 改成 new"
             )
         object.__setattr__(self, "ref", reference)
 

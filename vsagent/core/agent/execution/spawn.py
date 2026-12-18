@@ -16,6 +16,7 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable
 
 from vsagent.core.models import Message, Part, PartType, Session, TaskState
@@ -32,7 +33,7 @@ from vsagent.core.agent.roles.contracts.task import (
     SCREENING_STRATEGIES,
     screening_plan_line,
 )
-from vsagent.core.agent.roles.prompt import estimate_tokens, translate_message
+from vsagent.core.agent.roles.prompt import MODEL_OUTPUT_LIMIT, estimate_tokens, translate_message
 from vsagent.core.agent.roles.templates import outputs_for
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
@@ -588,6 +589,10 @@ class DispatchCampaignTool(Tool):
             used_preview, entry = _resolve_preview(session, base_spec, preview_id_arg)
             if entry is not None:
                 raw_patch = entry.get("patch")
+                if preview_id_arg:
+                    arguments = dict(arguments)
+                    for key, value in (entry.get("options") or {}).items():
+                        arguments.setdefault(key, value)
         affected: tuple[str, ...] = ()
         if raw_patch is not None:
             # 修订只算在这一次调用里；预览与确认都按修订后的规格排，写盘留到确认之后。
@@ -669,9 +674,21 @@ class DispatchCampaignTool(Tool):
                 role for role in roles if role not in routing.plan.selected_agents
             ]
             if outside:
+                plan_roles = "、".join(routing.plan.selected_agents)
+                reused_text = "、".join(reused)
+                suffix = (
+                    f"（已完成并复用：{reused_text}；先补新子目标再派）"
+                    if reused_text
+                    else ""
+                )
+                plan_line = (
+                    f"这次计划只有 {plan_roles}"
+                    if plan_roles
+                    else "这份计划里没有待派的角色"
+                )
                 raise ToolError(
                     f"这个角色不在这份计划里：{'、'.join(outside)}。"
-                    f"这次计划只有 {'、'.join(routing.plan.selected_agents)}。"
+                    f"{plan_line}{suffix}。"
                     "要加角色，用 task_patch 把对应的子目标写进任务规格，"
                     "不要用 roles 硬加。"
                 )
@@ -837,13 +854,40 @@ class DispatchCampaignTool(Tool):
                     },
                 )
             raise ToolError(blocked_text)
+        unbound = [
+            str(item)
+            for item in warnings
+            if getattr(item, "code", "") == "input_unbound"
+        ]
+        if unbound:
+            blocked_text = (
+                "**不可派发：输入绑定没有通过**\n- "
+                + "\n- ".join(unbound)
+                + "\n按每条保留一个有效句柄，或改对输入键后再预览或确认。"
+            )
+            preview = preview + "\n\n" + blocked_text
+            if not arguments.get("confirm"):
+                return ToolResult(
+                    output=preview,
+                    meta={
+                        "confirm": False,
+                        "agents": len(tasks),
+                        "blocked": True,
+                    },
+                )
+            raise ToolError(blocked_text)
         # 计划编出来了：这一步就是「排计划」。预演也算——它确实排了一遍。
         _advance_state(session, campaign_state.PLANNING)
         if not arguments.get("confirm"):
             # 没有补丁的预览也要留编号：模型确认时需要一个能回传的凭据，
             # 只给「计划 task_xxx」会让它把任务编号当成预览编号。
             preview_id = _store_preview(
-                session, base_spec, raw_patch, affected=affected, tasks=tasks
+                session,
+                base_spec,
+                raw_patch,
+                affected=affected,
+                tasks=tasks,
+                arguments=arguments,
             )
             preview += (
                 f"\n预览编号：{preview_id}。确认时带上它；"
@@ -1120,14 +1164,24 @@ def _campaign_result(
     # 先给每一份报告写文件：下面的条目会被 1500 token 的预算整段切掉，
     # 磁盘上的那份不会。超过 MAX_REPORTS 的子 agent 也因此有全文可读。
     paths, built, index = _write_reports(session, children, campaign.plan.task_id)
+    schedule = getattr(campaign, "schedule", None)
+    outcomes_by_session = {
+        str(outcome.session_id): outcome
+        for outcome in (getattr(schedule, "outcomes", {}) or {}).values()
+        if str(getattr(outcome, "session_id", "") or "")
+    }
     lines: list[str] = [
         f"已全部结束：{campaign.dispatched()} 个角色（计划 {campaign.plan.task_id}）",
-        f"全文索引：{index}（每个子 agent 的全文路径写在索引里，用 read 读）",
+        (
+            f"全文索引：{index}（摘要已列出结论、限制与章节目录；"
+            "只有核对具体数值、原文或引文时，才按行号用 read 读取对应区间）"
+        ),
     ]
     evidence: list[dict] = []
     for child in children[:MAX_REPORTS]:
         status = "待开始" if child.has_pending_prompt else _status_text(child.status)
         report = built.get(child.id)
+        outcome = outcomes_by_session.get(child.id)
         if (
             child.status == "failed"
             and report is not None
@@ -1143,6 +1197,11 @@ def _campaign_result(
         )
         if child.status_note:
             lines.append(f"  说明：{child.status_note}")
+        if outcome is not None:
+            if outcome.problems:
+                lines.append("  问题：" + "；".join(outcome.problems[:3]))
+            if outcome.advisories:
+                lines.append("  提示：" + "；".join(outcome.advisories[:2]))
         result = _last_result(child)
         lines.append(
             "  结论：" + (result.replace("\n", "\n  ") if result else "（还没有回复）")
@@ -1150,6 +1209,12 @@ def _campaign_result(
         if child.agent_role and child.status in ("done", "failed", "cancelled"):
             lines.extend(_report_lines(child, built[child.id]))
             evidence.extend(_report_evidence(child, built[child.id]))
+        path = paths.get(child.id, "")
+        if path:
+            lines.append(f"  报告文件：{path}")
+            directory = _report_directory_line(path)
+            if directory:
+                lines.append("  " + directory)
         files = _output_files(child)
         if files:
             shown = "、".join(files[:5])
@@ -1389,19 +1454,27 @@ def _store_preview(
     *,
     affected: Iterable[str],
     tasks: list[Any],
+    arguments: dict[str, Any] | None = None,
 ) -> str:
     """把这次预览暂存下来，返回预览编号。
 
     有补丁时存补丁，没有补丁时也留一条基准记录：确认要能核对规格版本，
     不能让模型拿任务编号当预览编号猜。确认时按当前规格重算，规格变了就拒绝旧预览。
+    显式传入的确认参数一并保留，带预览编号确认时不必整段重传。
     """
     _prune_previews(session)
     preview_id = f"pv_{uuid.uuid4().hex[:8]}"
     now = time.time()
+    options = {
+        key: arguments[key]
+        for key in ("constraints", "plans", "roles", "task", "timeout")
+        if arguments is not None and key in arguments
+    }
     session.preview_cache[preview_id] = {
         "task_id": str(getattr(base, "task_id", "") or ""),
         "revision": int(getattr(base, "revision", 0) or 0),
         "patch": dict(patch) if isinstance(patch, dict) else None,
+        "options": options,
         "affected": list(affected),
         "agents": len(tasks),
         "created_at": now,
@@ -1451,7 +1524,11 @@ def _resolve_preview(
     if not matching:
         return "", None
     signatures = {
-        json.dumps(cache[key].get("patch"), ensure_ascii=False, sort_keys=True)
+        json.dumps(
+            cache[key].get("patch"),
+            ensure_ascii=False,
+            sort_keys=True,
+        )
         for key in matching
     }
     if len(signatures) > 1:
@@ -1537,7 +1614,12 @@ def _campaign_preview(
     if warnings:
         lines.extend(f"注意：{item}" for item in warnings)
     dispatched = {task.role for task in tasks}
-    pending = [role for role in plan.selected_agents if role not in dispatched]
+    reused_set = set(reused)
+    pending = [
+        role
+        for role in plan.selected_agents
+        if role not in dispatched and role not in reused_set
+    ]
     if pending:
         # 按子集派发时，计划里剩下的角色不会自己跑；不说的话，主 agent 会以为
         # 整场已经跑完（2026-11-13 的 HA2 会话就是这样漏掉准备与对接的）。
@@ -1662,6 +1744,56 @@ def _merge_campaigns(first: Any, second: Any) -> Any:
     )
 
 
+def _role_tokens(role: str) -> tuple[str, ...]:
+    from vsagent.core.agent.roles.profiles import role_label
+
+    return tuple(dict.fromkeys((role, role_label(role))))
+
+
+def _kernel_done_line(text: str) -> bool:
+    from vsagent.core.agent.roles import catalog
+
+    return any(text == f"{token}：完成" for role in catalog.AGENTS for token in _role_tokens(role))
+
+
+def _kernel_todo_line(text: str) -> bool:
+    from vsagent.core.agent.roles import catalog
+
+    if text.startswith("计划里还没派："):
+        return True
+    return any(
+        text == f"{token}：没来得及跑"
+        for role in catalog.AGENTS
+        for token in _role_tokens(role)
+    )
+
+
+def _kernel_blocker_line(text: str) -> bool:
+    from vsagent.core.agent.execution.coordinator import STATUS_WORDS
+    from vsagent.core.agent.roles import catalog
+
+    if text.startswith(("预检：", "验收：", "修复计划：", "待用户决定：")):
+        return True
+    words = (*STATUS_WORDS.values(), "完成")
+    for role in catalog.AGENTS:
+        for token in _role_tokens(role):
+            if text in {f"{token}：{word}" for word in words}:
+                return True
+            if text.startswith(f"{token}：报告"):
+                return True
+    return False
+
+
+def _merge_unique(*groups: Iterable[str]) -> list[str]:
+    out: list[str] = []
+    for group in groups:
+        for item in group:
+            text = str(item).strip()
+            if text and text not in out:
+                out.append(text)
+    return out
+
+
 def _record_campaign(
     session: Session,
     campaign: Any,
@@ -1670,10 +1802,11 @@ def _record_campaign(
     spec: Any = None,
     bindings: Any = None,
 ) -> None:
-    """把这次执行的结果写进任务状态。只追加，不清掉模型自己记的进度。
+    """把这次执行的结果写进任务状态，并收掉上一场留下的内核进度。
 
+    模型自己写的进度条目保留；内核按角色生成的完成、失败、预检、验收与修复
+    条目按当前这一场重算，避免上一轮的阻塞在问题消失后继续挂在状态里。
     完成记录只收 `done`：`partial` 没通过验收，下一轮仍应留在活动角色里。
-    `failed` 与 `cancelled` 同理，写进记录会让它被误当成可复用。
     """
     done, todo, blocked = campaign.progress()
     pending = [str(role) for role in getattr(campaign, "pending", ()) or ()]
@@ -1691,7 +1824,11 @@ def _record_campaign(
                 continue
             detail = "；".join(
                 str(item).strip()
-                for item in (*report.limitations[:2], *report.unresolved_questions[:2])
+                for item in (
+                    *outcome.problems,
+                    *report.limitations[:2],
+                    *report.unresolved_questions[:2],
+                )
                 if str(item).strip()
             )
             line = f"{task.role}：报告{report.status}"
@@ -1700,14 +1837,18 @@ def _record_campaign(
             if line not in blocked:
                 blocked.append(line)
     state = session.task_state
-    updates: dict[str, list[str]] = {}
-    for name, fresh in (("done", done), ("todo", todo), ("blockers", blocked)):
-        if not fresh:
-            continue
-        current = list(getattr(state, name))
-        updates[name] = current + [item for item in fresh if item not in current]
-    if updates:
-        state.apply(**updates)
+    kept_done = [item for item in state.done if not _kernel_done_line(item)]
+    kept_todo = [item for item in state.todo if not _kernel_todo_line(item)]
+    kept_blocked = [
+        item for item in state.blockers if not _kernel_blocker_line(item)
+    ]
+    state.apply(
+        done=_merge_unique(kept_done, done),
+        todo=_merge_unique(kept_todo, todo),
+        blockers=_merge_unique(kept_blocked, blocked),
+    )
+    if schedule is not None and not campaign.unfinished() and not pending:
+        state.reset_repair()
 
     if schedule is not None:
         fingerprints: dict[str, str] = {}
@@ -1892,12 +2033,12 @@ COMPLETION_LIST_LIMIT = 5
 # 可以直接用 `read` 取。没列出的那些也有文件，不缺入口。
 MAX_REPORTS = 8
 REPORT_LIMIT = 800
-# 一份报告整段进父会话上下文的上限（token）。
+# 一份报告整段进父会话上下文的上限（token）与字符上限。
 #
 # 单条的 800 字是「别把结论全文抄过来」；这个总数管的是「八个子 agent 一起报」：
-# 8 × 800 字最坏约 3K token，等于把子 agent 的结论抄了四份进父会话。
-# 1500 是计划里给「父会话只多一条消息」定的量级，超出的写一句去哪看全文。
-REPORT_TOKENS = 1500
+# 摘要、报告路径与章节目录进去后，常见的一场仍要能留在同一条结果里而不被压缩。
+# 字符上限与模型输出预算相同，超过时先丢后列条目，并保留去哪看全文的尾注。
+REPORT_TOKENS = 2400
 
 
 def _status_text(status: str) -> str:
@@ -1921,7 +2062,7 @@ def _last_result(session: Session) -> str:
 
     text = answer_text(session)
     if len(text) > REPORT_LIMIT:
-        text = text[:REPORT_LIMIT] + "…（已截断，全文见上面的索引）"
+        text = text[:REPORT_LIMIT] + "…（预览已截断；结论与限制见摘要，完整原文按章节目录补读）"
     return text
 
 
@@ -1943,6 +2084,23 @@ def _output_files(session: Session) -> list[str]:
             if path not in found:
                 found.append(path)
     return found
+
+
+def _inline_text(value: Any) -> str:
+    return " ".join(str(value).split())
+
+
+def _report_directory_line(path: str) -> str:
+    from vsagent.core.agent.execution.reports import section_lines
+
+    sections = section_lines(Path(path).read_text(encoding="utf-8"))
+    if not sections:
+        return ""
+    parts = []
+    for title, start, end in sections:
+        span = f"{start}-{end}" if end > start else str(start)
+        parts.append(f"{title} 第 {span} 行")
+    return "章节目录：" + "；".join(parts)
 
 
 def _report_lines(child: Session, built: Any = None) -> list[str]:
@@ -1968,6 +2126,20 @@ def _report_lines(child: Session, built: Any = None) -> list[str]:
         lines.append(f"  产物句柄：{'、'.join(report.artifact_refs[:5])}")
     if report.evidence_refs:
         lines.append(f"  证据：{'、'.join(report.evidence_refs[:3])}")
+    limits = [
+        _inline_text(item)
+        for item in getattr(report, "limitations", ())[:3]
+        if _inline_text(item)
+    ]
+    if limits:
+        lines.append("  限制：" + "；".join(limits))
+    pending = [
+        _inline_text(item)
+        for item in getattr(report, "unresolved_questions", ())[:3]
+        if _inline_text(item)
+    ]
+    if pending:
+        lines.append("  未决：" + "；".join(pending))
     from vsagent.core.agent.execution.reports import failed_calls
 
     failures = failed_calls(child, limit=3)
@@ -1987,8 +2159,7 @@ def _report_markdown(
     """写进磁盘的那一份：交付正文全文，不受上下文预算限制。"""
     from vsagent.core.agent.execution.reports import answer_blocks, failed_calls
 
-    text = answer_blocks(child)
-    lines = [
+    header = [
         f"# {child.title or child.id}",
         "",
         f"会话：{child.id}",
@@ -1997,25 +2168,40 @@ def _report_markdown(
         f"状态：{_status_text(child.status)}",
     ]
     if child.status_note:
-        lines.append(f"说明：{child.status_note}")
-    if text:
-        lines.extend(["", "## 结论", text])
-    else:
-        lines.extend(["", "## 结论", "（还没有回复）"])
+        header.append(f"说明：{child.status_note}")
+    sections: list[tuple[str, list[str]]] = []
+    text = answer_blocks(child)
+    sections.append(("结论", text.splitlines() if text else ["（还没有回复）"]))
     if child.agent_role and child.status in ("done", "failed", "cancelled"):
-        lines.append("")
-        lines.extend(line.strip() for line in _report_lines(child, built))
+        report_lines = [line.strip() for line in _report_lines(child, built)]
+        if report_lines:
+            sections.append(("报告摘要", report_lines))
     failures = failed_calls(child)
     if failures:
-        lines.extend(["", "## 失败的工具调用"])
-        for item in failures:
-            lines.append(
-                f"- {item['tool']}（{item['failure_kind']}）：{item['reason']}"
+        sections.append(
+            (
+                "失败的工具调用",
+                [
+                    f"- {item['tool']}（{item['failure_kind']}）：{item['reason']}"
+                    for item in failures
+                ],
             )
+        )
     files = _output_files(child)
     if files:
-        lines.extend(["", "## 产出文件"])
-        lines.extend(f"- {path}" for path in files)
+        sections.append(("产出文件", [f"- {path}" for path in files]))
+    directory: list[str] = []
+    placements: list[tuple[str, list[str], int]] = []
+    cursor = len(header) + len(sections) + 4
+    for title, content in sections:
+        end = cursor + len(content)
+        span = f"{cursor}-{end}" if end > cursor else str(cursor)
+        directory.append(f"- {title}：第 {span} 行")
+        placements.append((title, content, cursor))
+        cursor = end + 2
+    lines = [*header, "", "## 目录", *directory]
+    for title, content, _ in placements:
+        lines.extend(["", f"## {title}", *content])
     return "\n".join(lines) + "\n"
 
 
@@ -2039,20 +2225,25 @@ def _cap_report(text: str, limit: int = REPORT_TOKENS, index: str = "") -> str:
     不按字符截：报告是「一行一个子 agent」的结构，切在半行上会留下半句结论，
     读的人分不清那一行说的是谁。全文在磁盘上，尾注给出 `read` 能用的路径。
     """
-    if estimate_tokens(text) <= limit:
+    if estimate_tokens(text) <= limit and len(text) <= MODEL_OUTPUT_LIMIT:
         return text
     if index:
-        note = f"\n（报告已截断；全部子 agent 的全文见 {index}，用 read 读）"
+        note = (
+            f"\n（报告已截断；全文索引见 {index}，先看已列摘要与章节目录，"
+            "只有核对具体数值、原文或引文时才按行号补读）"
+        )
     else:
-        note = "\n（报告已截断；完整内容在各子 agent 的报告文件里）"
+        note = "\n（报告已截断；先看已列摘要与章节目录，完整内容在各子 agent 的报告文件里）"
     kept: list[str] = []
     used = estimate_tokens(note)
+    chars = len(note)
     for line in text.splitlines():
         cost = estimate_tokens(line) + 1
-        if used + cost > limit:
+        if used + cost > limit or chars + len(line) + 1 > MODEL_OUTPUT_LIMIT:
             break
         kept.append(line)
         used += cost
+        chars += len(line) + 1
     return "\n".join(kept) + note
 
 

@@ -67,11 +67,11 @@ _OBJECT = {
             "description": "科研对象类型",
         },
         "label": {"type": "string", "description": "用户说的名字"},
-        "ref": {"type": "string", "description": "现场里已有的引用，新对象留空"},
+        "ref": {"type": "string", "description": "已有引用；existing 或 current 时必填，只有 new 可留空"},
         "origin": {
             "type": "string",
             "enum": list(OBJECT_ORIGINS),
-            "description": "existing 已有引用、new 本轮新提、current 当前任务正在用",
+            "description": "existing 已有引用、new 本轮新提、current 当前任务正在用（必须带 ref）",
         },
     },
     "required": ["type", "label"],

@@ -27,6 +27,9 @@ from . import products
 ACTIVE_STATUSES = frozenset({"pending", "running", "cancelling"})
 RESUMABLE_STATUSES = frozenset({"paused", "partial", "failed", "cancelled"})
 FINAL_STATUSES = frozenset({"done", "partial", "failed", "cancelled"})
+# 查询正在跑的作业时默认等一段时间：调用方立刻返回会连着空转，长任务一轮就烧掉很多步。
+DEFAULT_STATUS_WAIT = 30.0
+MAX_STATUS_WAIT = 600.0
 
 _CURRENT = contextvars.ContextVar("vsagent_job_id", default="")
 _TASKS: dict[str, asyncio.Task[Any]] = {}
@@ -236,7 +239,8 @@ async def submit(
             return ToolResult(
                 output=(
                     f"{kind} 作业 {job_id} 已在跑，参数与这次完全相同，不再另起一份。"
-                    f"用 job(action=status, job_id={job_id}) 看进度{hint}。"
+                    f"用 job(action=status, job_id={job_id}, wait={int(MAX_STATUS_WAIT)}) "
+                    f"等结束或等待到期后再看{hint}。"
                 ),
                 meta={
                     "job_id": job_id,
@@ -251,8 +255,9 @@ async def submit(
     return ToolResult(
         output=(
             f"已提交 {kind} 作业 {job_id}（后台执行）。"
-            f"用 job(action=status, job_id={job_id}) 查看进度；"
-            f"取消用 job(action=cancel, job_id={job_id})。"
+            f"用 job(action=status, job_id={job_id}, wait={int(MAX_STATUS_WAIT)}) "
+            "等结束或等待到期后再看；取消用 job(action=cancel, job_id="
+            f"{job_id})。"
         ),
         meta={"job_id": job_id, "status": "running", "kind": kind, "background": True},
     )
@@ -370,7 +375,7 @@ async def resume(job_id: str, ledger: Any) -> ToolResult:
     tool = _tool_for(kind)
     launch(job_id, tool, arguments, ledger)
     return ToolResult(
-        output=f"作业 {job_id} 已从剩余部分继续（后台执行）；用 job(action=status) 查看。",
+        output=f"作业 {job_id} 已从剩余部分继续（后台执行）；用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。",
         meta={"job_id": job_id, "status": "running", "kind": kind},
     )
 
@@ -400,7 +405,7 @@ async def retry(job_id: str, ledger: Any) -> ToolResult:
     tool = _tool_for(kind)
     launch(job_id, tool, arguments, ledger)
     return ToolResult(
-        output=f"作业 {job_id} 已按原参数重试（后台执行）；用 job(action=status) 查看。",
+        output=f"作业 {job_id} 已按原参数重试（后台执行）；用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。",
         meta={"job_id": job_id, "status": "running", "kind": kind},
     )
 
@@ -418,6 +423,11 @@ def reconcile(record: dict[str, Any]) -> dict[str, Any]:
             errors=["进程重启或任务已丢失，作业停在 paused；resume 可继续剩余部分。"],
         )
     return record
+
+
+def reconcile_all() -> list[dict[str, Any]]:
+    """启动时回收上一进程留下的「运行中」作业，避免界面与状态永远停在跑。"""
+    return [reconcile(record) for record in list_jobs()]
 
 
 def _brief_ids(ids: list[str], limit: int = 20) -> str:
@@ -443,12 +453,83 @@ def _brief_failures(
     return "\n".join(lines)
 
 
+def _status_signature(record: dict[str, Any]) -> str:
+    """只跟踪作业状态与错误，不跟踪逐条进度。
+
+    进度会在每个配体完成时变化；把它放进签名会让模型每次等待只拿到一个
+    配体（约几秒）的结果，反复调用耗尽步骤，还会把这种返回误读成已经等待
+    了很久。模型需要的是等到结束或状态变化，进度可以等等待到期后再看。
+    """
+    return json.dumps(
+        {
+            "status": record.get("status"),
+            "errors": record.get("errors"),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+
+
+async def wait_for_status(job_id: str, seconds: float) -> dict[str, Any]:
+    """等作业状态变化或结束，最多等 `seconds` 秒；进度变化不提前返回。"""
+    initial = _status_signature(reconcile(read_job(job_id)))
+    deadline = time.monotonic() + max(0.0, seconds)
+    while True:
+        record = reconcile(read_job(job_id))
+        if str(record.get("status") or "") not in ACTIVE_STATUSES:
+            return record
+        if _status_signature(record) != initial:
+            return record
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return record
+        await asyncio.sleep(min(0.5, remaining))
+
+
+def _timing_text(record: dict[str, Any]) -> list[str]:
+    """写出已运行时间与按当前吞吐估算的剩余时间。
+
+    模型只能看到两次工具返回的进度差，却不知道中间真实过了多久；不给出
+    墙钟时间与速度时，它会把「17/131」外推成十余小时。估算放在代码里，
+    只用已落盘的 started_at 与 done，不靠模型心算。
+    """
+    started = record.get("started_at") or record.get("created_at")
+    if not isinstance(started, (int, float)):
+        return []
+    now = time.time()
+    finished = record.get("finished_at")
+    end = float(finished) if isinstance(finished, (int, float)) else now
+    elapsed = max(0.0, end - float(started))
+    lines = [f"耗时：已运行 {elapsed:.0f} 秒（约 {elapsed / 60:.1f} 分钟）。"]
+    if str(record.get("status") or "") not in ACTIVE_STATUSES:
+        return lines
+    progress = record.get("progress") or {}
+    total = progress.get("total")
+    done = progress.get("done")
+    if not isinstance(total, int) or not isinstance(done, int) or total <= 0:
+        return lines
+    remaining = max(total - done, 0)
+    if done <= 0 or elapsed <= 0:
+        lines.append("还没有完成的条目，暂时无法估算剩余时间。")
+        return lines
+    rate = done / elapsed
+    if remaining:
+        lines.append(
+            f"吞吐：平均 {rate:.2f} 个/秒；按此速度剩余 {remaining} 个约需 {remaining / rate:.0f} 秒。"
+        )
+    else:
+        lines.append(f"吞吐：平均 {rate:.2f} 个/秒；条目已算完，正在收尾。")
+    return lines
+
+
 def _status_text(record: dict[str, Any]) -> str:
     progress = record.get("progress") or {}
     result = record.get("result") or {}
     lines = [
         f"作业 {record['job_id']}：{record['kind']}，状态 {record['status']}。"
     ]
+    lines.extend(_timing_text(record))
     if progress:
         parts = [
             f"{key}={progress[key]}"
@@ -481,6 +562,12 @@ def _status_text(record: dict[str, Any]) -> str:
         lines.append(f"错误：{error}")
     if record["status"] in RESUMABLE_STATUSES:
         lines.append("可以 job(action=resume) 接着跑，或 job(action=retry) 按原参数重来。")
+    if record["status"] in ACTIVE_STATUSES:
+        lines.append(
+            f"作业还在跑；继续等待用 job(action=status, wait={int(MAX_STATUS_WAIT)})，"
+            "期间进度变化不会提前返回，只在结束、状态变化或等待到期时返回；"
+            "按上面的已运行时间与预计剩余判断，不要连续立即轮询。"
+        )
     return "\n".join(lines)
 
 
@@ -507,7 +594,14 @@ class JobTool(Tool):
                 },
                 "job_id": {
                     "type": "string",
-                    "description": "提交时返回的作业编号，如 dock-1a2b3c4d5e6f-ab12cd",
+                    "description": "提交时返回的作业编号",
+                },
+                "wait": {
+                    "type": "number",
+                    "description": (
+                        f"status 等待秒数（默认 {DEFAULT_STATUS_WAIT:g}，0 立即返回，"
+                        f"上限 {MAX_STATUS_WAIT:g}）"
+                    ),
                 },
             },
             "required": ["action", "job_id"],
@@ -529,7 +623,23 @@ class JobTool(Tool):
             return ToolResult(output=f"读不到作业 {job_id}：{error}", failed=True)
 
         if action == "status":
+            wait = arguments.get("wait")
+            if wait is None:
+                seconds = DEFAULT_STATUS_WAIT
+            elif isinstance(wait, bool) or not isinstance(wait, (int, float)):
+                return ToolResult(output="wait 要写成秒数。", failed=True)
+            else:
+                seconds = float(wait)
+                if not 0 <= seconds <= MAX_STATUS_WAIT:
+                    return ToolResult(
+                        output=(
+                            f"wait 要在 0 到 {MAX_STATUS_WAIT:g} 秒之间（现在是 {wait}）。"
+                        ),
+                        failed=True,
+                    )
             record = reconcile(record)
+            if seconds > 0 and str(record.get("status") or "") in ACTIVE_STATUSES:
+                record = await wait_for_status(job_id, seconds)
             return ToolResult(output=_status_text(record), meta=dict(record))
         if action == "cancel":
             record = request_cancel(job_id)

@@ -618,6 +618,39 @@ export async function showInteractions(
   return interactionCount;
 }
 
+// 按显式结构引用画一组线：叠合页里参考与候选各是一个独立结构，
+// 药效特征匹配线也来自两份特征点结构，不能沿用 showInteractions 的固定两侧。
+export async function showInteractionSchemas(
+  items: Array<{
+    kind: string;
+    aStructureRef: string;
+    bStructureRef: string;
+    a: Record<string, unknown>;
+    b: Record<string, unknown>;
+    description?: string;
+  }>
+): Promise<number> {
+  const current = requirePlugin();
+  await clearInteractions();
+  if (!items.length) return 0;
+  const deps = Array.from(
+    new Set(items.flatMap((item) => [item.aStructureRef, item.bStructureRef]))
+  );
+  const update = current.build();
+  const builder = update
+    .toRoot()
+    .apply(CustomInteractions, { interactions: items } as any, { dependsOn: deps })
+    .apply(InteractionsShape)
+    .apply(ShapeRepresentation3D, {});
+  await update.commit();
+  interactionRef = builder.ref;
+  const data = builder.selector?.data as
+    | { interactions?: { elements?: unknown[] } }
+    | undefined;
+  interactionCount = data?.interactions?.elements?.length ?? items.length;
+  return interactionCount;
+}
+
 // 判据读的数：结构加载了没有、有几个单元、相机在哪。
 // 判据要能分辨「界面上按钮按了但渲染没跟着变」，所以读的必须是渲染真正用的那份值。
 //

@@ -20,7 +20,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from vsagent.core.paths import config_home
-from ..tools import FailureKind, Tool, ToolResult, ToolSpec
+from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
 from . import products
 
 __all__ = [
@@ -72,6 +72,60 @@ TOP_FIELDS = {
     "evidence_refs",
     "limitations",
 }
+V2_TOP_FIELDS = TOP_FIELDS | {"reference_binding_mode", "binding_mode_comparison"}
+REFERENCE_MODE_FIELDS = {
+    "target_ref",
+    "pocket_ref",
+    "reference_structures",
+    "modes",
+    "limitations",
+}
+MODE_FIELDS = {
+    "mode_id",
+    "description",
+    "reference_poses",
+    "recognition_features",
+    "modifiable_regions",
+    "limitations",
+}
+FEATURE_FIELDS = {"feature_id", "description", "evidence_refs", "support"}
+COMPARISON_FIELDS = {
+    "reference_report",
+    "reference_mode",
+    "comparison_artifacts",
+    "hypothesis_refs",
+    "candidates",
+    "summary",
+}
+CANDIDATE_FIELDS = {
+    "molecule",
+    "pose_index",
+    "relation",
+    "retained_features",
+    "changed_features",
+    "missing_features",
+    "new_features",
+    "interpretation",
+    "limitations",
+}
+MAX_REFERENCE_STRUCTURES = 12
+MAX_REFERENCE_MODES = 4
+MAX_REFERENCE_POSES = 12
+MAX_RECOGNITION_FEATURES = 12
+MAX_MODIFIABLE_REGIONS = 8
+MAX_REGION_CHARS = 240
+MAX_COMPARISON_ARTIFACTS = 24
+MAX_COMPARISON_CANDIDATES = 20
+MODE_ID_PATTERN = re.compile(r"^mode_[A-Za-z0-9_-]{1,24}$")
+FEATURE_ID_PATTERN = re.compile(r"^feature_[A-Za-z0-9_-]{1,24}$")
+FEATURE_SUPPORT = ("conserved", "variable", "uncertain")
+CANDIDATE_RELATIONS = (
+    "conserved",
+    "extended",
+    "alternative",
+    "unreliable",
+    "unresolved",
+)
 SUBJECT_FIELDS = {"subject_id", "molecule", "role", "note"}
 MOLECULE_FIELDS = {"id", "source"}
 OBSERVATION_FIELDS = {
@@ -262,6 +316,52 @@ def _ref_kind(ref: str, ledger: SessionLedger, workspace: Any) -> tuple[str, str
     return "", ""
 
 
+def _ref_entry(ref: str, ledger: SessionLedger) -> Any | None:
+    if "#" in ref and ref.split("#", 1)[0] in {"receptor", "ligandset", "artifact"}:
+        try:
+            return ledger.get(ref)
+        except LedgerError:
+            return None
+    return None
+
+
+def _report_payload(entry: Any) -> dict[str, Any] | None:
+    meta = dict(getattr(entry, "meta", {}) or {})
+    path = Path(str(getattr(entry, "path", "") or ""))
+    filename = str(meta.get("file") or REPORT_FILE)
+    target = path / filename if path.is_dir() else path
+    try:
+        payload = products.read_json(target)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _artifact_payload(entry: Any, default_file: str) -> dict[str, Any] | None:
+    meta = dict(getattr(entry, "meta", {}) or {})
+    path = Path(str(getattr(entry, "path", "") or ""))
+    filename = str(meta.get("file") or default_file)
+    target = path / filename if path.is_dir() else path
+    try:
+        payload = products.read_json(target)
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _report_is_experimental(entry: Any) -> bool:
+    meta = dict(getattr(entry, "meta", {}) or {})
+    if str(meta.get("kind") or "") != "mechanism_report":
+        return False
+    payload = _report_payload(entry)
+    if payload is None:
+        return False
+    return any(
+        isinstance(item, dict) and str(item.get("evidence_class") or "") == "experimental"
+        for item in (payload.get("observations") or [])
+    )
+
+
 def _is_literature(ref: str, ledger: SessionLedger, workspace: Any) -> bool:
     kind, evidence_class = _ref_kind(ref, ledger, workspace)
     return kind == "evidence" and evidence_class == "literature"
@@ -271,7 +371,24 @@ def _is_experimental(ref: str, ledger: SessionLedger, workspace: Any) -> bool:
     kind, evidence_class = _ref_kind(ref, ledger, workspace)
     if kind == "evidence":
         return evidence_class in EXPERIMENTAL or evidence_class == "user_data"
-    return kind == "artifact" and evidence_class == "assay"
+    entry = _ref_entry(ref, ledger)
+    if entry is None:
+        return False
+    from .pose_resolver import structure_evidence_class
+
+    if structure_evidence_class(entry, ledger) == "experimental_structure":
+        return True
+    if kind == "artifact":
+        if evidence_class in ("assay", "experimental_structure", "experimental"):
+            return True
+        if str(getattr(entry, "evidence_class", "") or "") in (
+            "experimental_structure",
+            "experimental",
+        ):
+            return True
+        if evidence_class == "mechanism_report" and _report_is_experimental(entry):
+            return True
+    return False
 
 
 def _is_computed(ref: str, ledger: SessionLedger, workspace: Any) -> bool:
@@ -1148,6 +1265,8 @@ def _render(
     subjects: Sequence[Mapping[str, Any]],
     conclusions: Sequence[Mapping[str, Any]],
     selectivity: Mapping[str, Any],
+    reference_block: Mapping[str, Any] | None = None,
+    comparison_block: Mapping[str, Any] | None = None,
 ) -> str:
     lines = [
         f"机制报告已登记为 {handle}。",
@@ -1180,7 +1299,743 @@ def _render(
             lines.append("这些结论只有推断或尚未解决，不能当作实验确认。")
     if selectivity.get("assessment"):
         lines.append(f"选择性：{selectivity['assessment']}")
+    if reference_block:
+        modes = reference_block.get("modes") or []
+        ids = "、".join(
+            str(item.get("mode_id") or "")
+            for item in modes
+            if isinstance(item, Mapping)
+        )
+        lines.append(f"参考结合模式：{len(modes)} 个模式（{ids}）。")
+    if comparison_block:
+        lines.append(
+            f"结合模式比较：参考 {comparison_block.get('reference_report')}"
+            f" / {comparison_block.get('reference_mode')}，"
+            f"候选 {len(comparison_block.get('candidates') or [])} 条。"
+        )
     return "\n".join(lines)
+
+
+def _normalize_reference_mode_item(
+    raw: Any,
+    *,
+    index: int,
+    base: str,
+    ledger: SessionLedger,
+    workspace: Any,
+    seen: set[str],
+) -> tuple[dict[str, Any] | None, list[ReportProblem]]:
+    from .pose_resolver import PoseRef, parse_pose_ref, resolve_pose
+
+    problems: list[ReportProblem] = []
+    if not isinstance(raw, Mapping):
+        return None, [ReportProblem(base, "invalid_type", "mode 应当是对象")]
+    problem = _extra(raw, MODE_FIELDS, f"reference_binding_mode.modes 第 {index} 条")
+    if problem:
+        return None, [ReportProblem(base, "unknown_field", problem)]
+    mode_id = str(raw.get("mode_id") or "").strip()
+    if not MODE_ID_PATTERN.fullmatch(mode_id):
+        problems.append(
+            ReportProblem(
+                f"{base}.mode_id",
+                "invalid_id",
+                f"mode_id 不合法（{mode_id!r}）：用 mode_ 开头、至多 29 位字母数字下划线或连字符",
+            )
+        )
+    elif mode_id in seen:
+        problems.append(
+            ReportProblem(f"{base}.mode_id", "duplicate_id", f"mode_id 重复：{mode_id}")
+        )
+    else:
+        seen.add(mode_id)
+    description, problem = _text(raw.get("description"), f"{base}.description")
+    if problem:
+        problems.append(ReportProblem(f"{base}.description", "missing", problem))
+
+    raw_poses = raw.get("reference_poses")
+    poses: list[dict[str, Any]] = []
+    if not isinstance(raw_poses, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.reference_poses",
+                "invalid_type",
+                "reference_poses 应当是来源对象数组",
+            )
+        )
+    elif not 1 <= len(raw_poses) <= MAX_REFERENCE_POSES:
+        problems.append(
+            ReportProblem(
+                f"{base}.reference_poses",
+                "invalid_length",
+                f"reference_poses 要有 1–{MAX_REFERENCE_POSES} 项",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_poses, 1):
+            path = f"{base}.reference_poses[{offset - 1}]"
+            try:
+                ref = parse_pose_ref(value, label=path)
+                resolve_pose(ledger, workspace, ref)
+            except ToolError as error:
+                problems.append(ReportProblem(path, "invalid_reference", str(error)))
+                continue
+            pose: dict[str, Any] = {"source": ref.source}
+            if ref.ligand_id is not None:
+                pose["ligand_id"] = ref.ligand_id
+            if ref.molecule is not None:
+                pose["molecule"] = ref.molecule
+            if ref.pose_index is not None:
+                pose["pose_index"] = ref.pose_index
+            poses.append(pose)
+
+    raw_features = raw.get("recognition_features")
+    features: list[dict[str, Any]] = []
+    feature_ids: set[str] = set()
+    if not isinstance(raw_features, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.recognition_features",
+                "invalid_type",
+                "recognition_features 应当是数组",
+            )
+        )
+    elif len(raw_features) > MAX_RECOGNITION_FEATURES:
+        problems.append(
+            ReportProblem(
+                f"{base}.recognition_features",
+                "invalid_length",
+                f"recognition_features 至多 {MAX_RECOGNITION_FEATURES} 条",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_features, 1):
+            path = f"{base}.recognition_features[{offset - 1}]"
+            if not isinstance(value, Mapping):
+                problems.append(ReportProblem(path, "invalid_type", "识别特征应当是对象"))
+                continue
+            problem = _extra(value, FEATURE_FIELDS, f"recognition_features 第 {offset} 条")
+            if problem:
+                problems.append(ReportProblem(path, "unknown_field", problem))
+                continue
+            feature_id = str(value.get("feature_id") or "").strip()
+            if not FEATURE_ID_PATTERN.fullmatch(feature_id):
+                problems.append(
+                    ReportProblem(
+                        f"{path}.feature_id",
+                        "invalid_id",
+                        f"feature_id 不合法（{feature_id!r}）：用 feature_ 开头、至多 32 位字母数字下划线或连字符",
+                    )
+                )
+                continue
+            if feature_id in feature_ids:
+                problems.append(
+                    ReportProblem(
+                        f"{path}.feature_id",
+                        "duplicate_id",
+                        f"feature_id 重复：{feature_id}",
+                    )
+                )
+                continue
+            feature_ids.add(feature_id)
+            feature_description, problem = _text(
+                value.get("description"), f"{path}.description"
+            )
+            if problem:
+                problems.append(
+                    ReportProblem(f"{path}.description", "missing", problem)
+                )
+                continue
+            support = str(value.get("support") or "").strip().lower()
+            if support not in FEATURE_SUPPORT:
+                problems.append(
+                    ReportProblem(
+                        f"{path}.support",
+                        "invalid_enum",
+                        f"support 只能是 {' / '.join(FEATURE_SUPPORT)}",
+                    )
+                )
+                continue
+            ref_problems, resolved = references.check(
+                value.get("evidence_refs"),
+                ledger,
+                workspace,
+                required=True,
+                label=f"{path}.evidence_refs",
+            )
+            if ref_problems:
+                problems.extend(
+                    ReportProblem(f"{path}.evidence_refs", "unknown_ref", item)
+                    for item in ref_problems
+                )
+                continue
+            features.append(
+                {
+                    "feature_id": feature_id,
+                    "description": feature_description,
+                    "evidence_refs": [item.ref for item in resolved],
+                    "support": support,
+                }
+            )
+
+    raw_regions = raw.get("modifiable_regions")
+    regions: list[str] = []
+    if raw_regions is None:
+        raw_regions = []
+    if not isinstance(raw_regions, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.modifiable_regions",
+                "invalid_type",
+                "modifiable_regions 应当是字符串数组",
+            )
+        )
+    elif len(raw_regions) > MAX_MODIFIABLE_REGIONS:
+        problems.append(
+            ReportProblem(
+                f"{base}.modifiable_regions",
+                "invalid_length",
+                f"modifiable_regions 至多 {MAX_MODIFIABLE_REGIONS} 条",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_regions, 1):
+            path = f"{base}.modifiable_regions[{offset - 1}]"
+            if not isinstance(value, str) or not value.strip():
+                problems.append(
+                    ReportProblem(path, "invalid_type", "可修改区域要写成非空字符串")
+                )
+                continue
+            text = value.strip()
+            if len(text) > MAX_REGION_CHARS:
+                problems.append(
+                    ReportProblem(
+                        path,
+                        "invalid_length",
+                        f"可修改区域说明至多 {MAX_REGION_CHARS} 字符",
+                    )
+                )
+                continue
+            regions.append(text)
+
+    limitations, problem = _text_list(
+        raw.get("limitations") or [], f"{base}.limitations"
+    )
+    if problem:
+        problems.append(ReportProblem(f"{base}.limitations", "invalid_type", problem))
+    if problems:
+        return None, problems
+    return (
+        {
+            "mode_id": mode_id,
+            "description": description,
+            "reference_poses": poses,
+            "recognition_features": features,
+            "modifiable_regions": regions,
+            "limitations": limitations,
+        },
+        [],
+    )
+
+
+def _normalize_reference_mode(
+    raw: Any,
+    *,
+    ledger: SessionLedger,
+    workspace: Any,
+) -> tuple[dict[str, Any] | None, list[ReportProblem]]:
+    from .pose_resolver import PoseRef, resolve_pose
+
+    base = "reference_binding_mode"
+    problems: list[ReportProblem] = []
+    if not isinstance(raw, Mapping):
+        return None, [ReportProblem(base, "invalid_type", "reference_binding_mode 应当是对象")]
+    problem = _extra(raw, REFERENCE_MODE_FIELDS, base)
+    if problem:
+        return None, [ReportProblem(base, "unknown_field", problem)]
+
+    target_ref = str(raw.get("target_ref") or "").strip()
+    if not target_ref:
+        problems.append(
+            ReportProblem(f"{base}.target_ref", "missing", "target_ref 必填：填 target: 对象 ID")
+        )
+    else:
+        target = workspace.get(target_ref)
+        if target is None or getattr(target, "kind", "") != "target":
+            problems.append(
+                ReportProblem(
+                    f"{base}.target_ref",
+                    "invalid_reference",
+                    f"target_ref 要指向工作区里的 target 对象：{target_ref}",
+                )
+            )
+
+    pocket_ref = str(raw.get("pocket_ref") or "").strip()
+    if not pocket_ref:
+        problems.append(
+            ReportProblem(f"{base}.pocket_ref", "missing", "pocket_ref 必填：填 pocket: 对象 ID")
+        )
+    else:
+        pocket = workspace.get(pocket_ref)
+        if pocket is None or getattr(pocket, "kind", "") != "pocket":
+            problems.append(
+                ReportProblem(
+                    f"{base}.pocket_ref",
+                    "invalid_reference",
+                    f"pocket_ref 要指向工作区里的 pocket 对象：{pocket_ref}",
+                )
+            )
+
+    raw_structures = raw.get("reference_structures")
+    structures: list[str] = []
+    if not isinstance(raw_structures, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.reference_structures",
+                "invalid_type",
+                "reference_structures 应当是受体 handle 数组",
+            )
+        )
+    elif not 1 <= len(raw_structures) <= MAX_REFERENCE_STRUCTURES:
+        problems.append(
+            ReportProblem(
+                f"{base}.reference_structures",
+                "invalid_length",
+                f"reference_structures 要有 1–{MAX_REFERENCE_STRUCTURES} 个受体 handle",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_structures, 1):
+            path = f"{base}.reference_structures[{offset - 1}]"
+            handle = str(value or "").strip()
+            entry = _handle_entry(handle, ledger) if handle else None
+            if entry is None:
+                problems.append(
+                    ReportProblem(
+                        path,
+                        "unknown_ref",
+                        f"reference_structures 里的 handle 不在登记表里：{handle}",
+                    )
+                )
+                continue
+            if str(entry.handle.kind) != "receptor":
+                problems.append(
+                    ReportProblem(path, "invalid_reference", f"{handle} 不是受体 handle")
+                )
+                continue
+            try:
+                resolve_pose(ledger, workspace, PoseRef(source=handle))
+            except ToolError as error:
+                text = str(error)
+                if "用 ligand_id 选择" not in text:
+                    problems.append(
+                        ReportProblem(
+                            path,
+                            "invalid_reference",
+                            f"{handle} 里没有可解析的共晶配体：{text}",
+                        )
+                    )
+                    continue
+            structures.append(handle)
+
+    raw_modes = raw.get("modes")
+    modes: list[dict[str, Any]] = []
+    if not isinstance(raw_modes, list):
+        problems.append(ReportProblem(f"{base}.modes", "invalid_type", "modes 应当是数组"))
+    elif not 1 <= len(raw_modes) <= MAX_REFERENCE_MODES:
+        problems.append(
+            ReportProblem(
+                f"{base}.modes",
+                "invalid_length",
+                f"modes 要有 1–{MAX_REFERENCE_MODES} 项",
+            )
+        )
+    else:
+        seen_modes: set[str] = set()
+        for offset, item in enumerate(raw_modes, 1):
+            mode, section = _normalize_reference_mode_item(
+                item,
+                index=offset,
+                base=f"{base}.modes[{offset - 1}]",
+                ledger=ledger,
+                workspace=workspace,
+                seen=seen_modes,
+            )
+            problems.extend(section)
+            if mode is not None:
+                modes.append(mode)
+
+    limitations, problem = _text_list(
+        raw.get("limitations") or [], f"{base}.limitations"
+    )
+    if problem:
+        problems.append(ReportProblem(f"{base}.limitations", "invalid_type", problem))
+    if problems:
+        return None, problems
+    return (
+        {
+            "target_ref": target_ref,
+            "pocket_ref": pocket_ref,
+            "reference_structures": structures,
+            "modes": modes,
+            "limitations": limitations,
+        },
+        [],
+    )
+
+
+def _handle_entry(ref: str, ledger: SessionLedger) -> Any | None:
+    if not ref or not re.match(r"^(receptor|ligandset|artifact)#\d+$", ref):
+        return None
+    try:
+        return ledger.get(ref)
+    except LedgerError:
+        return None
+
+
+def _feature_list(
+    raw: Any,
+    label: str,
+    known: set[str],
+    *,
+    mode_id: str,
+) -> tuple[list[str], list[ReportProblem]]:
+    if raw is None:
+        return [], []
+    if not isinstance(raw, list):
+        return [], [ReportProblem(label, "invalid_type", f"{label} 应当是字符串数组")]
+    out: list[str] = []
+    problems: list[ReportProblem] = []
+    for offset, value in enumerate(raw, 1):
+        text = str(value or "").strip()
+        path = f"{label}[{offset - 1}]"
+        if not text:
+            problems.append(
+                ReportProblem(path, "invalid_type", "特征编号要写成非空字符串")
+            )
+            continue
+        if text not in known:
+            available = "、".join(sorted(known)) or "（没有识别特征）"
+            problems.append(
+                ReportProblem(
+                    path,
+                    "unknown_ref",
+                    f"特征 {text} 不在参考模式 {mode_id} 的 recognition_features 里；可用：{available}",
+                )
+            )
+            continue
+        out.append(text)
+    return out, problems
+
+
+def _normalize_comparison(
+    raw: Any,
+    *,
+    ledger: SessionLedger,
+    workspace: Any,
+    state: Any,
+) -> tuple[dict[str, Any] | None, list[ReportProblem]]:
+    base = "binding_mode_comparison"
+    problems: list[ReportProblem] = []
+    if not isinstance(raw, Mapping):
+        return None, [ReportProblem(base, "invalid_type", "binding_mode_comparison 应当是对象")]
+    problem = _extra(raw, COMPARISON_FIELDS, base)
+    if problem:
+        return None, [ReportProblem(base, "unknown_field", problem)]
+
+    reference_report = str(raw.get("reference_report") or "").strip()
+    reference_mode = str(raw.get("reference_mode") or "").strip()
+    mode_ids: set[str] = set()
+    mode_features: set[str] = set()
+    if not reference_report:
+        problems.append(
+            ReportProblem(
+                f"{base}.reference_report",
+                "missing",
+                "reference_report 必填：填参考结合模式报告的 artifact handle",
+            )
+        )
+    else:
+        entry = _handle_entry(reference_report, ledger)
+        if entry is None:
+            problems.append(
+                ReportProblem(
+                    f"{base}.reference_report",
+                    "unknown_ref",
+                    f"reference_report 不在登记表里：{reference_report}",
+                )
+            )
+        elif str(entry.handle.kind) != "artifact" or str(
+            (entry.meta or {}).get("kind") or ""
+        ) != "mechanism_report":
+            problems.append(
+                ReportProblem(
+                    f"{base}.reference_report",
+                    "invalid_reference",
+                    f"{reference_report} 不是 mechanism_report 产物",
+                )
+            )
+        else:
+            payload = _report_payload(entry)
+            ref_block = (
+                payload.get("reference_binding_mode")
+                if isinstance(payload, Mapping)
+                else None
+            )
+            if not isinstance(ref_block, Mapping) or not isinstance(
+                ref_block.get("modes"), list
+            ):
+                problems.append(
+                    ReportProblem(
+                        f"{base}.reference_report",
+                        "invalid_reference",
+                        f"{reference_report} 里没有 reference_binding_mode",
+                    )
+                )
+            else:
+                by_id: dict[str, Mapping[str, Any]] = {}
+                for item in ref_block.get("modes") or []:
+                    if isinstance(item, Mapping):
+                        value = str(item.get("mode_id") or "").strip()
+                        if value:
+                            by_id[value] = item
+                mode_ids = set(by_id)
+                if not reference_mode:
+                    problems.append(
+                        ReportProblem(
+                            f"{base}.reference_mode",
+                            "missing",
+                            "reference_mode 必填：写参考报告里的 mode_id",
+                        )
+                    )
+                elif reference_mode not in by_id:
+                    problems.append(
+                        ReportProblem(
+                            f"{base}.reference_mode",
+                            "unknown_ref",
+                            f"参考模式 {reference_mode} 不在 {reference_report} 里；"
+                            f"可用：{'、'.join(sorted(mode_ids)) or '（没有）'}",
+                        )
+                    )
+                else:
+                    for feature in by_id[reference_mode].get("recognition_features") or []:
+                        if isinstance(feature, Mapping):
+                            feature_id = str(feature.get("feature_id") or "").strip()
+                            if feature_id:
+                                mode_features.add(feature_id)
+
+    raw_artifacts = raw.get("comparison_artifacts")
+    artifacts: list[str] = []
+    artifact_records: list[tuple[str, Any]] = []
+    if not isinstance(raw_artifacts, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.comparison_artifacts",
+                "invalid_type",
+                "comparison_artifacts 应当是 pose_comparison 产物 handle 数组",
+            )
+        )
+    elif not 1 <= len(raw_artifacts) <= MAX_COMPARISON_ARTIFACTS:
+        problems.append(
+            ReportProblem(
+                f"{base}.comparison_artifacts",
+                "invalid_length",
+                f"comparison_artifacts 要有 1–{MAX_COMPARISON_ARTIFACTS} 个 handle",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_artifacts, 1):
+            path = f"{base}.comparison_artifacts[{offset - 1}]"
+            handle = str(value or "").strip()
+            entry = _handle_entry(handle, ledger)
+            if entry is None:
+                problems.append(
+                    ReportProblem(path, "unknown_ref", f"比较产物不在登记表里：{handle}")
+                )
+                continue
+            if str(entry.handle.kind) != "artifact" or str(
+                (entry.meta or {}).get("kind") or ""
+            ) != "pose_comparison":
+                problems.append(
+                    ReportProblem(path, "invalid_reference", f"{handle} 不是 pose_comparison 产物")
+                )
+                continue
+            payload = _artifact_payload(entry, "comparison.json")
+            if payload is None:
+                problems.append(
+                    ReportProblem(path, "invalid_reference", f"{handle} 的比较记录读不出来")
+                )
+                continue
+            candidate = payload.get("candidate")
+            if isinstance(candidate, Mapping):
+                artifact_records.append(
+                    (
+                        str(candidate.get("ligand_id") or ""),
+                        candidate.get("pose_index"),
+                    )
+                )
+            artifacts.append(handle)
+
+    raw_hypotheses = raw.get("hypothesis_refs") or []
+    hypothesis_refs: list[str] = []
+    if not isinstance(raw_hypotheses, list):
+        problems.append(
+            ReportProblem(
+                f"{base}.hypothesis_refs",
+                "invalid_type",
+                "hypothesis_refs 应当是假设编号数组",
+            )
+        )
+    else:
+        for offset, value in enumerate(raw_hypotheses, 1):
+            path = f"{base}.hypothesis_refs[{offset - 1}]"
+            text = str(value or "").strip()
+            if not HYPOTHESIS_PATTERN.fullmatch(text):
+                problems.append(
+                    ReportProblem(path, "invalid_id", f"假设编号要写成 hyp#N，收到 {text!r}")
+                )
+                continue
+            if getattr(state, "find_hypothesis", lambda _value: None)(text) is None:
+                problems.append(
+                    ReportProblem(path, "unknown_ref", f"假设不在当前会话里：{text}")
+                )
+                continue
+            hypothesis_refs.append(text)
+
+    raw_candidates = raw.get("candidates")
+    candidates: list[dict[str, Any]] = []
+    if not isinstance(raw_candidates, list):
+        problems.append(
+            ReportProblem(f"{base}.candidates", "invalid_type", "candidates 应当是数组")
+        )
+    elif not 1 <= len(raw_candidates) <= MAX_COMPARISON_CANDIDATES:
+        problems.append(
+            ReportProblem(
+                f"{base}.candidates",
+                "invalid_length",
+                f"candidates 要有 1–{MAX_COMPARISON_CANDIDATES} 条",
+            )
+        )
+    else:
+        for offset, item in enumerate(raw_candidates, 1):
+            path = f"{base}.candidates[{offset - 1}]"
+            if not isinstance(item, Mapping):
+                problems.append(ReportProblem(path, "invalid_type", "候选应当是对象"))
+                continue
+            problem = _extra(item, CANDIDATE_FIELDS, f"candidates 第 {offset} 条")
+            if problem:
+                problems.append(ReportProblem(path, "unknown_field", problem))
+                continue
+            molecule = str(item.get("molecule") or "").strip()
+            if not molecule:
+                problems.append(
+                    ReportProblem(f"{path}.molecule", "missing", "molecule 必填")
+                )
+                continue
+            pose_index = item.get("pose_index", 1)
+            if pose_index is None:
+                pose_index = 1
+            if (
+                isinstance(pose_index, bool)
+                or not isinstance(pose_index, int)
+                or pose_index < 1
+            ):
+                problems.append(
+                    ReportProblem(
+                        f"{path}.pose_index",
+                        "invalid_value",
+                        f"pose_index 要从 1 开始的整数，收到 {pose_index!r}",
+                    )
+                )
+                continue
+            relation = str(item.get("relation") or "").strip().lower()
+            if relation not in CANDIDATE_RELATIONS:
+                problems.append(
+                    ReportProblem(
+                        f"{path}.relation",
+                        "invalid_enum",
+                        f"relation 只能是 {' / '.join(CANDIDATE_RELATIONS)}",
+                    )
+                )
+                continue
+            interpretation, problem = _text(
+                item.get("interpretation"), f"{path}.interpretation"
+            )
+            if problem:
+                problems.append(
+                    ReportProblem(f"{path}.interpretation", "missing", problem)
+                )
+                continue
+            feature_sets: dict[str, list[str]] = {}
+            feature_problems: list[ReportProblem] = []
+            for key in (
+                "retained_features",
+                "changed_features",
+                "missing_features",
+                "new_features",
+            ):
+                values, section = _feature_list(
+                    item.get(key),
+                    f"{path}.{key}",
+                    mode_features,
+                    mode_id=reference_mode or "（未指定）",
+                )
+                feature_problems.extend(section)
+                feature_sets[key] = values
+            if feature_problems:
+                problems.extend(feature_problems)
+                continue
+            limitations, problem = _text_list(
+                item.get("limitations") or [], f"{path}.limitations"
+            )
+            if problem:
+                problems.append(
+                    ReportProblem(f"{path}.limitations", "invalid_type", problem)
+                )
+                continue
+            matched = any(
+                record_molecule == molecule
+                and (
+                    record_pose == pose_index
+                    or (record_pose is None and pose_index == 1)
+                )
+                for record_molecule, record_pose in artifact_records
+            )
+            if not matched:
+                problems.append(
+                    ReportProblem(
+                        path,
+                        "invalid_reference",
+                        f"候选 {molecule}（位姿 {pose_index}）没有出现在 comparison_artifacts 的记录里",
+                    )
+                )
+                continue
+            candidates.append(
+                {
+                    "molecule": molecule,
+                    "pose_index": pose_index,
+                    "relation": relation,
+                    **feature_sets,
+                    "interpretation": interpretation,
+                    "limitations": limitations,
+                }
+            )
+
+    summary, problem = _text(raw.get("summary"), f"{base}.summary")
+    if problem:
+        problems.append(ReportProblem(f"{base}.summary", "missing", problem))
+    if problems:
+        return None, problems
+    return (
+        {
+            "reference_report": reference_report,
+            "reference_mode": reference_mode,
+            "comparison_artifacts": artifacts,
+            "hypothesis_refs": hypothesis_refs,
+            "candidates": candidates,
+            "summary": summary,
+        },
+        [],
+    )
 
 
 def _validate_report(
@@ -1191,16 +2046,32 @@ def _validate_report(
     state: Any,
 ) -> tuple[list[str | ReportProblem], dict[str, Any] | None]:
     problems: list[str | ReportProblem] = []
+    raw_version = payload.get("schema_version")
+    if isinstance(raw_version, bool) or raw_version not in (1, 2):
+        problems.append(
+            ReportProblem("schema_version", "invalid_value", "schema_version 只能是 1 或 2。")
+        )
+        version = 1
+    else:
+        version = int(raw_version)
+    has_reference = "reference_binding_mode" in payload
+    has_comparison = "binding_mode_comparison" in payload
+    allowed_top = V2_TOP_FIELDS if version == 2 else TOP_FIELDS
     problem = _extra(
         payload,
-        TOP_FIELDS | {"ledger", "state", "workspace", "session", "report"},
+        allowed_top | {"ledger", "state", "workspace", "session", "report"},
         "机制报告",
     )
     if problem:
         problems.append(ReportProblem("", "unknown_field", problem))
-    if payload.get("schema_version") != 1:
+    if version == 1 and (has_reference or has_comparison):
         problems.append(
-            ReportProblem("schema_version", "invalid_value", "schema_version 只能是 1。")
+            ReportProblem(
+                "schema_version",
+                "invalid_value",
+                "schema_version=1 不能带 reference_binding_mode 或 "
+                "binding_mode_comparison；改用 schema_version=2。",
+            )
         )
     question, problem = _text(payload.get("question"), "question")
     if problem:
@@ -1332,10 +2203,28 @@ def _validate_report(
             )
         )
 
+    reference_block: dict[str, Any] | None = None
+    comparison_block: dict[str, Any] | None = None
+    if version == 2 and has_reference:
+        reference_block, section = _normalize_reference_mode(
+            payload.get("reference_binding_mode"),
+            ledger=ledger,
+            workspace=workspace,
+        )
+        problems.extend(section)
+    if version == 2 and has_comparison:
+        comparison_block, section = _normalize_comparison(
+            payload.get("binding_mode_comparison"),
+            ledger=ledger,
+            workspace=workspace,
+            state=state,
+        )
+        problems.extend(section)
+
     if problems:
         return problems, None
     report = {
-        "schema_version": 1,
+        "schema_version": version,
         "question": question,
         "claim_scope": claim_scope,
         "mechanism_level": mechanism_level,
@@ -1350,6 +2239,10 @@ def _validate_report(
         "evidence_refs": refs,
         "limitations": limitations,
     }
+    if reference_block is not None:
+        report["reference_binding_mode"] = reference_block
+    if comparison_block is not None:
+        report["binding_mode_comparison"] = comparison_block
     return [], report
 
 
@@ -1362,7 +2255,8 @@ class SubmitMechanismReportTool(Tool):
             "proposed_hypotheses、selectivity、conclusions、unexplained、evidence_refs、"
             "limitations；conclusions 每条带 grade 与 evidence_refs；"
             "验证计划只写实验组织与读出，预期与否证条件留给假设。\n"
-            "输出：内容寻址的 mechanism_report artifact，带正式假设引用与提案清单。\n"
+            "输出：内容寻址的 mechanism_report artifact，带正式假设引用与提案清单；"
+            "schema_version=2 可带 reference_binding_mode 与 binding_mode_comparison。\n"
             "边界：不修改正式假设状态；提案不是结论，必须由主控用 adopt_hypothesis 导入；"
             "functional 结论要有实验或文献观察；computed 与 experimental 分开写；"
             "字段缺失或证据失效时整份不写；先用 validate_mechanism_report 自检可提前看到问题。"
@@ -1370,7 +2264,169 @@ class SubmitMechanismReportTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "schema_version": {"type": "integer", "enum": [1]},
+                "schema_version": {
+                    "type": "integer",
+                    "enum": [1, 2],
+                    "description": "1 基础报告；2 可带参考结合模式或结合模式比较块",
+                },
+                "reference_binding_mode": {
+                    "type": "object",
+                    "description": "参考结合模式：靶点、口袋、实验复合物与模式特征",
+                    "properties": {
+                        "target_ref": {"type": "string", "description": "target: 对象 ID"},
+                        "pocket_ref": {"type": "string", "description": "pocket: 对象 ID"},
+                        "reference_structures": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "带共晶配体的受体 handle",
+                        },
+                        "modes": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 4,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "mode_id": {"type": "string"},
+                                    "description": {"type": "string"},
+                                    "reference_poses": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "source": {"type": "string"},
+                                                "ligand_id": {"type": "string"},
+                                                "molecule": {"type": "string"},
+                                                "pose_index": {"type": "integer"},
+                                            },
+                                            "required": ["source"],
+                                            "additionalProperties": False,
+                                        },
+                                    },
+                                    "recognition_features": {
+                                        "type": "array",
+                                        "maxItems": 12,
+                                        "items": {
+                                            "type": "object",
+                                            "properties": {
+                                                "feature_id": {"type": "string"},
+                                                "description": {"type": "string"},
+                                                "evidence_refs": {
+                                                    "type": "array",
+                                                    "items": {"type": "string"},
+                                                },
+                                                "support": {
+                                                    "type": "string",
+                                                    "enum": list(FEATURE_SUPPORT),
+                                                },
+                                            },
+                                            "required": [
+                                                "feature_id",
+                                                "description",
+                                                "evidence_refs",
+                                                "support",
+                                            ],
+                                            "additionalProperties": False,
+                                        },
+                                    },
+                                    "modifiable_regions": {
+                                        "type": "array",
+                                        "maxItems": MAX_MODIFIABLE_REGIONS,
+                                        "items": {"type": "string"},
+                                    },
+                                    "limitations": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": [
+                                    "mode_id",
+                                    "description",
+                                    "reference_poses",
+                                    "recognition_features",
+                                ],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "limitations": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                    },
+                    "required": [
+                        "target_ref",
+                        "pocket_ref",
+                        "reference_structures",
+                        "modes",
+                    ],
+                    "additionalProperties": False,
+                },
+                "binding_mode_comparison": {
+                    "type": "object",
+                    "description": "候选构象与参考结合模式的比较结论",
+                    "properties": {
+                        "reference_report": {
+                            "type": "string",
+                            "description": "参考结合模式报告 handle",
+                        },
+                        "reference_mode": {"type": "string"},
+                        "comparison_artifacts": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "hypothesis_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "candidates": {
+                            "type": "array",
+                            "maxItems": MAX_COMPARISON_CANDIDATES,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "molecule": {"type": "string"},
+                                    "pose_index": {"type": "integer"},
+                                    "relation": {
+                                        "type": "string",
+                                        "enum": list(CANDIDATE_RELATIONS),
+                                    },
+                                    "retained_features": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "changed_features": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "missing_features": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "new_features": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                    "interpretation": {"type": "string"},
+                                    "limitations": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": ["molecule", "relation", "interpretation"],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "summary": {"type": "string"},
+                    },
+                    "required": [
+                        "reference_report",
+                        "reference_mode",
+                        "comparison_artifacts",
+                        "candidates",
+                        "summary",
+                    ],
+                    "additionalProperties": False,
+                },
                 "question": {"type": "string", "description": "这份报告回答的问题"},
                 "claim_scope": {
                     "type": "string",
@@ -1702,7 +2758,51 @@ class SubmitMechanismReportTool(Tool):
         refs = report["evidence_refs"]
         limitations = report["limitations"]
         unexplained = report["unexplained"]
-        params = {**report, "schema_version": 1}
+        reference_block = report.get("reference_binding_mode")
+        comparison_block = report.get("binding_mode_comparison")
+        params = dict(report)
+        index_meta: dict[str, Any] = {}
+        if isinstance(reference_block, Mapping):
+            index_meta.update(
+                {
+                    "report_type": "reference_binding_mode",
+                    "target_ref": str(reference_block.get("target_ref") or ""),
+                    "pocket_ref": str(reference_block.get("pocket_ref") or ""),
+                    "mode_ids": [
+                        str(item.get("mode_id") or "")
+                        for item in reference_block.get("modes") or []
+                        if isinstance(item, Mapping)
+                    ],
+                }
+            )
+        if isinstance(comparison_block, Mapping):
+            index_meta.update(
+                {
+                    "report_type": "binding_mode_comparison",
+                    "reference_report": str(
+                        comparison_block.get("reference_report") or ""
+                    ),
+                    "reference_mode": str(
+                        comparison_block.get("reference_mode") or ""
+                    ),
+                    "candidate_count": len(
+                        comparison_block.get("candidates") or []
+                    ),
+                }
+            )
+        parent_refs: list[str] = []
+        for value in refs:
+            text = str(value)
+            if re.match(r"^(receptor|ligandset|artifact)#\d+$", text) and text not in parent_refs:
+                parent_refs.append(text)
+        if isinstance(comparison_block, Mapping):
+            for value in (
+                comparison_block.get("reference_report"),
+                *(comparison_block.get("comparison_artifacts") or []),
+            ):
+                text = str(value or "")
+                if text and text not in parent_refs:
+                    parent_refs.append(text)
         try:
             target, reused = products.content_dir(
                 mechanism_report_dir(),
@@ -1772,7 +2872,9 @@ class SubmitMechanismReportTool(Tool):
                     ),
                     "evidence_refs": refs,
                     "file": REPORT_FILE,
+                    **index_meta,
                 },
+                parents=parent_refs,
                 link_current_receptor=False,
             )
         handle = str(entry.handle)
@@ -1801,10 +2903,17 @@ class SubmitMechanismReportTool(Tool):
                 subjects=subjects,
                 conclusions=report["conclusions"],
                 selectivity=selectivity,
+                reference_block=reference_block
+                if isinstance(reference_block, Mapping)
+                else None,
+                comparison_block=comparison_block
+                if isinstance(comparison_block, Mapping)
+                else None,
             ),
             meta={
                 "handle": handle,
                 "task_id": task_id,
+                "schema_version": report["schema_version"],
                 "claim_scope": claim_scope,
                 "mechanism_level": mechanism_level,
                 "subject_ids": [item["subject_id"] for item in subjects],
@@ -1827,6 +2936,7 @@ class SubmitMechanismReportTool(Tool):
                 "selectivity": selectivity,
                 "file": str(target),
                 "reused": reused,
+                **index_meta,
             },
         )
 

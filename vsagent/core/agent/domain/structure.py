@@ -1933,7 +1933,7 @@ class AlignStructuresTool(Tool):
 
         fixed_xyz = np.array([fixed_ca[number] for number in wanted], dtype=float)
         moving_xyz = np.array([moving_ca[number] for number in wanted], dtype=float)
-        matrix, offset, rmsd = _kabsch(moving_xyz, fixed_xyz)
+        matrix, offset, rmsd = align.kabsch(moving_xyz, fixed_xyz)
         moved = (matrix @ moving_xyz.T).T + offset
         deltas = {
             number: float(np.linalg.norm(moved[index] - fixed_xyz[index]))
@@ -2041,24 +2041,6 @@ def _residue_numbers(raw: Any) -> set[int]:
         except ValueError:
             continue
     return numbers
-
-
-def _kabsch(moving: Any, fixed: Any) -> tuple[Any, Any, float]:
-    """求把 moving 搬到 fixed 的旋转与平移，返回 (3×3 矩阵, 平移向量, RMSD)。"""
-    import numpy as np
-
-    moving_center = moving.mean(axis=0)
-    fixed_center = fixed.mean(axis=0)
-    centered_moving = moving - moving_center
-    centered_fixed = fixed - fixed_center
-    covariance = centered_moving.T @ centered_fixed
-    left, _values, right = np.linalg.svd(covariance)
-    sign = 1.0 if np.linalg.det(right.T @ left.T) >= 0 else -1.0
-    matrix = right.T @ np.diag([1.0, 1.0, sign]) @ left.T
-    offset = fixed_center - matrix @ moving_center
-    moved = (matrix @ moving.T).T + offset
-    rmsd = float(np.sqrt(((moved - fixed) ** 2).sum(axis=1).mean()))
-    return matrix, offset, rmsd
 
 
 def domain_tools() -> list[Tool]:

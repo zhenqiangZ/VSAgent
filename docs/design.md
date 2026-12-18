@@ -6,6 +6,7 @@
 > `tools.md`（工具清单，由 `tools/gen_tools_doc.py` 生成）、
 > `ten-agent-design.md`（十个角色的职责与边界）、
 > `dist/rules/`（四档规则：全局、角色、阶段、参考）、
+> `binding-mode-plan.md`（结合模式推理与构象比较的逐项执行与待办清单）、
 > `archive/progress.md`（多 Agent 重构的逐阶段验收与问题台账）
 
 这份文件描述当前实现的形状与不变式。改代码之前先读它；知道「为什么」去看 `history.md`，
@@ -565,7 +566,8 @@ DTA 通道是另一条：`fit_affinity`（实测活性 → 模型产物）→ `s
 （同一批位姿 → 亲和力产物）。
 
 `finetune.py` 是唯一会训练模型的工具，用某个靶点上已测的活性把预训练权重微调一遍，
-训练交给 `domain/fit_train.py` 在主环境里通过子进程跑（5–10 分钟，CPU），主仓一行 torch
+训练交给 `domain/fit_train.py` 在主环境里通过子进程跑（5–10 分钟；默认 `device=auto`，
+GPU 可用时在 GPU 租约下训练，否则 CPU），主仓一行 torch
 都不 import。它只对这个口袋有效，换受体或换口袋要重训。实测与「ECFP4 + LightGBM」打平、
 不超越。DTA 通道固定走「微调 → 推理」，零样本不再是流程的一部分。
 
@@ -1155,3 +1157,319 @@ UNDERSTANDING → CLARIFICATION → SPECIFICATION → PLANNING → DELEGATING
 设计稿列的另外五项（意图准确率、用户意图保真、证据覆盖率、产物可追溯率、成本/延迟/token）
 需要真实模型或真实运行，脚本只打印「去哪儿测」，**不编数字**。Agent 数量、工具调用次数、
 输出长度明确不作为成功指标。
+
+---
+
+## 十三、结合模式推理与构象比较
+
+实施状态（2026-12-16）：阶段 0–4 已按 `docs/binding-mode-plan.md` 实施。位姿解析、共享几何与比较内核在 `pose_resolver.py` / `pose_compare.py`；`pose` 支持 `action=profile`，`compare_poses` 支持单对与批量接口；机制报告支持 `schema_version=2` 的参考结合模式与结合模式比较块，`registry` 可按 `meta` 跨轮查询；`interaction_knowledge` 提供逐来源明细、三种覆盖率口径与复合物 × 特征矩阵；候选评价增加 `binding_mode` 维度；`build_pharmacophore` 支持 `poses` 路径；`record_view_page` 可为 `pose_comparison` 生成 `#/overlay/<view_id>` 叠合页，`write_run` 可写入 `provenance.overlay`；真实靶点与留出复合物评测脚本为 `tools/eval_binding_mode.py`，不进入默认判据。
+
+状态：方案已定，尚未进入代码。逐项执行顺序、涉及文件与待办清单见 `docs/binding-mode-plan.md`。
+现行代码仍是 `pose` 只读对接位姿、`compare_poses` 只比较两份对接产物、机制报告
+`schema_version=1`、`interaction_knowledge` `schema_version=2` 的状态。
+
+### 13.1 定位与边界
+
+研究重心从「不断提出大量细碎的残基或相互作用假设」转到「以完整结合模式为研究单位」：
+从已知活性配体的实验复合物建立参考结合模式，再用候选对接构象与参考构象的比较评价和修订
+这一认识。三层内容分开记录：
+
+| 层次 | 内容 | 示例 |
+| --- | --- | --- |
+| Observation | 客观结构观察 | 配体与某残基存在氢键 |
+| Binding Model | 完整结合模式 | 配体通过极性锚点定位，并占据两个疏水亚口袋 |
+| Hypothesis | 待检验的科学判断 | 保留这一空间识别模式的其他骨架可能具有相似结合能力 |
+
+一份结合模式报告可以包含几十项结构观察，不意味着需要提出几十条假设。默认围绕一个完整
+分子识别模式提出一条机制假设；存在多个明确不同的实验结合模式时分别建立假设；证据不足时
+允许只建立参考结合模式而不提出正式假设。
+
+边界：
+
+- 复用现有多 Agent 架构、证据系统、假设管理系统与产物登记机制；不新增 Agent，不新增
+  `binding_mode` 科研对象类别，不增加假设字段。
+- 确定性工具只提供结构观察与比较数据，不给综合分数，不根据类似 `IFP > 0.7` 的阈值自动
+  判定活性或结合模式；关系分类与机制解释由 Mechanism Agent 完成。
+- 程序能可靠报告相互作用的存在、缺失与几何差异；某种作用能否在能量或功能上替代另一种
+  作用，需要 Agent 结合证据解释。
+- 工具说明仍受 900 字符与单参数 160 字符上限约束；角色工具开销与基础档额度仍受
+  `check_agents.py` 与 `check_toolset.py` 约束；orchestrator 当前余量只有 18 token。
+
+### 13.2 位姿解析（PoseResolver）
+
+新增内部模块 `vsagent/core/agent/domain/pose_resolver.py`，不登记工具。实验共晶配体与计算
+对接位姿由同一入口解析，避免各工具各自处理坐标、残基编号、原子映射与相互作用判据。
+
+```text
+PoseRef
+  source: str                 # receptor#N / artifact#N / pose:对象 ID
+  ligand_id: str | None       # 共晶配体选择器
+  molecule: str | None        # 对接产物里的分子 id
+  pose_index: int | None      # 从 1 开始，省略取 1
+
+ResolvedPose
+  source_ref: str
+  evidence_class: str         # experimental_structure / prediction / unknown
+  receptor_handle: str
+  receptor_text: str
+  receptor_atoms: tuple
+  ligand_id: str
+  pose_index: int | None
+  ligand_atoms: tuple
+  ligand_mol: object | None   # 带键级的 RDKit 分子
+  ligand_chem_source: str     # smiles / sdf / pdb
+  ligand_atom_map: dict[int, int] | None
+  coordinate_frame: str       # 受体 handle + 坐标指纹
+  residue_mapping: dict       # 初始为同受体恒等映射
+  provenance: dict            # 上游 handle 链、结构来源、文件
+  quality: dict               # 化学完整性、原子映射、缺氢、缺失说明
+```
+
+来源解析规则：
+
+- 准备后的受体：按 `meta.ligand_file` 读取唯一共晶配体；`ligand_id` 省略时取唯一配体，给出
+  时与 `meta.ligand_label` 或残基名匹配，不匹配时列出可用配体。准备后的受体产物只保留一个
+  `ligand.pdb` 与 `ligand_label`（`receptor.py:92`、`:1366`）。
+- 原始受体：没有 `ligand_file` 时按选择器从坐标中取 HETATM 配体，选择器支持 `LIG` 与
+  `LIG:A:123`；同名配体有多份且未写链与序号时报错并列出候选。
+- 对接位姿：从 docking manifest 的 `results` 取 `id / smiles / pose_pdbqt / pose_pdb`
+  （`docking.py:1024`）。`pose_index` 从 1 开始，与 `pose_geometry` 的模式编号一致；优先读
+  `pose_pdbqt` 的第 N 个模型，只有 `pose_pdb` 且 N 大于 1 时报错说明只能看第 1 个模式。
+- 化学来源：对接位姿用 manifest 的 `smiles` 经 RDKit 构造分子，再与位姿原子按拓扑匹配建立
+  映射；`smiles` 为空时 `ligand_mol=None`，质量标 `chemistry_unavailable`。共晶配体从
+  `ligand.pdb` 读分子，键级或 sanitize 失败时记录限制。
+- 已登记位姿对象：仅当工作区 `pose:` 对象的 `refs` 能解析到受体或对接 handle 且带分子 id
+  时接受，否则返回缺口说明。
+
+证据类别从产物来源确定，不能由模型自由声明。位姿来源沿用 `interaction_knowledge` 现有词表
+`experimental_structure / prediction`（`analysis.py:3140`），并增加 `unknown`。判定沿
+`entry.parents` 与 `ledger.lineage` 查找原始结构：`load_structure(source=pdb)` 为
+`experimental_structure`；`load_structure(source=alphafold)` 为 `prediction`；
+`load_structure(source=file)` 不自动判为实验结构，只有 `meta` 写明实验来源时才判为实验
+结构；准备后受体继承原始受体类别；血缘中断返回 `unknown`；docking 产物一律为 `prediction`。
+机制报告的 `evidence_class` 仍是 `literature / experimental / computed / inference`
+（`mechanism_report.py:37`），两套词表之间用一张明确映射连接：`experimental_structure`
+支撑 `experimental` 观察，`prediction` 支撑 `computed` 观察。`mechanism_report.py:265` 起的
+`_is_literature / _is_experimental / _is_computed / _ref_category` 改为使用来源判定，来自
+实验结构的受体与报告可作为 `experimental` 引用，docking、亲和力与比较产物仍归 `computed`。
+
+### 13.3 共享几何与可比性
+
+`vsagent/core/agent/domain/align.py` 是叠合与残基映射的唯一实现位置：
+
+- 把 `structure.py` 的 `_kabsch` 移入 `align.py`，提供 `kabsch`、`apply_transform`、
+  `transform_atoms`；`superpose` 与 `AlignStructuresTool` 都调用这一份，删除重复实现。
+- 新增 `residue_correspondence(fixed_text, moving_text, fixed_chain, moving_chain)`：用
+  gemmi 或 biopython 的序列比对（函数体内延迟导入）建立残基对应，键包含链、残基号、插入码、
+  残基名，支持链编号变化与插入码。现有 `align_structures` 的 `mode=residue` 只按残基号
+  相交（`structure.py` 的 `_ca_by_residue`），不能处理链编号变化，新函数补上这一能力。
+- 新增 `pocket_residues_of(entry, ledger)`，从口袋产物的 `meta` 或口袋文件读取 `residues[]`
+  与 `center`。新增局部口袋叠合辅助：取共同带 CA 的口袋残基，至少 3 个才做 Kabsch，返回
+  变换、口袋 CA RMSD、配对数量与残基映射；不足 3 个时返回原因，交给比较内核决定是否退回
+  整链叠合。
+
+比较前的可比性判断输出 `comparable`、`mode`、`reasons`、`identity`、`coverage`、
+`pocket_overlap`、`transform`：
+
+| 情况 | 处理方式 |
+| --- | --- |
+| 同一受体且坐标指纹一致 | 直接比较，不做变换 |
+| 同一蛋白、不同实验结构 | 先建残基对应；有口袋残基时做局部口袋叠合，否则用链 CA 叠合 |
+| 相同蛋白、链编号不同 | 走序列比对得到的残基对应表 |
+| 同源蛋白 | 按 `align.py` 现有同一性与覆盖度门槛判断，口袋对应不足时返回 `limited` 并保留限制 |
+| 不同口袋、不同蛋白或映射失败 | 返回 `comparable=False` 与原因，不计算依赖坐标的指标 |
+
+叠合只搬候选配体坐标，参考受体坐标系不动。任何情况下都不对两个配体做自由叠合来降低
+RMSD，比较的是它们在蛋白口袋中的真实空间关系。
+
+### 13.4 构象比较内核
+
+新增内部模块 `vsagent/core/agent/domain/pose_compare.py`，输入两个 `ResolvedPose` 与选项，
+返回确定性字典，不读写登记表，不生成结论性文字。结果带 `schema_version` 与
+`algorithm_version` 两个常量，口径变化时推进版本号，使产物缓存自动失效。
+
+| 模块 | 内容与约定 |
+| --- | --- |
+| `shape_overlap` | 网格体积 Jaccard、Dice、`coverage_ref`、`coverage_cand`；默认网格间距 0.5 埃、重原子 vdW 半径表、默认不计氢、包围盒取两侧配体坐标加半径外扩；体素超过 8,000,000 时自动放大间距并记录实际间距；参数写入结果 `parameters` |
+| `atom_mapping` | 同一分子：把 `analysis.py:5401` 起的拓扑匹配与对称等价最小 RMSD 抽成共享函数 `symmetric_in_place_rmsd`，重对接验证与比较共用；相似骨架：RDKit `rdFMCS.FindMCS`，固定 `ringMatchesRingOnly=True`、`completeRingsOnly=True`、原子按元素、键按键级，匹配原子少于 6 或任一侧覆盖率低于 0.5 时不给整体 RMSD 并写 `no_reliable_mapping`；不同骨架或化学信息缺失：`available=False` 与原因；所有 RMSD 都是蛋白坐标系下的原地 RMSD |
+| `interaction_similarity` | 调用 `interactions.compute`，特征规范化为 `(映射后残基, kind, role)`，氢键 `role` 从供受体信息提取，取不到时只用 `kind` 并在限制里说明；输出 `jaccard_ifp`、`ref_coverage`、`cand_coverage`、`retained_interactions`、`missing_interactions`、`changed_interactions`、`new_interactions`；同残基不同作用类型归入 `changed_interactions`；某一侧 PLIP 失败时只对两侧都能算的类型求指标，标 `partial` 并写明受影响类型 |
+| `pharmacophore_matches` | 从 RDKit 化学特征提取供体、受体、疏水中心、芳香中心、正负电荷中心，定义抽到 `pharmacophore.py` 一处共享；按类型分组做一对一匹配，默认距离容差 1.5 埃，用二分图最大匹配，记录匹配对、未匹配点与容差，不做配体再叠合 |
+| `quality` | 复用 `pose_clashes` 与 `_clashes` 报告碰撞与最近受体距离，记录对接盒子状态、化学完整性、原子映射完整性；构象应变标 `unavailable` 并说明需要力场计算；缺氢、缺金属、PLIP 失败逐项列入 `limitations` |
+| `occupancy_changes` | 输出参考独有与候选独有的体积分数、新增与丢失的残基接触、候选新进入的口袋残基；新占据区域按候选独有体素的最近受体残基统计，限制条数并写明取法 |
+
+产物约定：
+
+- `pose(profile)` 明细登记为 `pose_profile` 产物，文件为 `profile.json` 与 `params.json`；
+  `compare_poses` 明细登记为 `pose_comparison` 产物，文件为 `comparison.json` 与
+  `params.json`；批量比较登记为 `pose_comparison_batch`。
+- 使用 `products.content_dir` 做内容寻址复用；产物 `meta.kind` 写产物类型，`parents` 写两侧
+  来源 handle；`meta` 包含来源 handle、证据类别、可比性、指标版本、质量块。
+- 工具文本只放关键数字、差异摘要、限制与产物 handle；长列表按条数截断并写剩余条数与取法，
+  截断实现复用现有那一份。
+
+### 13.5 工具接口变化
+
+`pose`（`analysis.py:6111`）：
+
+- 保留 `docking` 参数与现有动作，增加可选 `source` 对象（`source / ligand_id / molecule /
+  pose_index`，`additionalProperties=false`）与 `profile` 动作；`required` 改为只要求
+  `action`，两套参数二选一，同时出现时报错。
+- `profile` 一次计算 `ligand / geometry / contacts / polar / aromatic / hydrophobic /
+  occupancy / features / quality` 九个模块，复用现有相互作用与冲突计算；缺数据时写
+  `unavailable` 与原因，不写零；明细写 `profile.json` 并登记 `pose_profile`，返回摘要与
+  handle。
+- `primary_argument` 保持 `docking`；`profile` 结果带 `handle` 后证据引用走产物 handle，
+  只读 `contacts` 走 `source` 时证据引用回退到工具名。
+- 不把 `pose_geometry` 或 `align_structures` 加入 mechanism 角色名单。
+
+`compare_poses`（`analysis.py:6463`）：
+
+- 增加 `reference`、`candidate` 来源对象参数，增加 `alignment`（`auto / chain / pocket`，
+  默认 `auto`）、`pocket`（可选口袋 handle）、`metrics`（可选数组，取值 `shape / mapping /
+  interaction / pharmacophore / quality`，省略时全部计算）。
+- 保留旧四参数 `docking_a / molecule_a / docking_b / molecule_b` 与 `cutoff / top`；
+  `required` 置空，由 `run()` 校验两套参数二选一，同时出现时报错。旧四参数路径保持原有
+  文本与 `meta` 键。
+- 批量接口增加 `references` 与 `candidates`（对象：`source` 为对接产物 handle，`molecules`
+  为分子 id 数组），与单对接口二选一；默认最多 12 个参考与 24 个候选组合，文本只输出按
+  候选汇总的表格，完整矩阵写 `pose_comparison_batch` 产物；参考侧只算一次，候选侧逐对
+  计算；单个候选的指标失败记入产物，不中断其他候选，输入参数错误则整批失败。
+
+`interaction_knowledge`（`analysis.py:3415`）：
+
+- `KNOWLEDGE_SCHEMA_VERSION` 与 `KNOWLEDGE_ALGORITHM_VERSION` 从 2 升到 3，使旧缓存自动
+  失效；产物 payload 增加逐来源明细，每个对接位姿或共晶配体记录 `handle / kind / molecule
+  或 ligand_label / evidence_class / interactions[]`，每条相互作用保留链、残基号、插入码、
+  残基名、作用类型、来源集合、最近距离、配体原子；配体官能团在能拿到 SMILES 时由 RDKit
+  推导，拿不到时标 `unavailable`。
+- 汇总输出保留现有覆盖率行，新增复合物 × 特征矩阵；分母增加结构覆盖率、配体覆盖率、骨架
+  覆盖率三种口径，配体身份用规范 SMILES 或 InChIKey 去重，骨架用 RDKit Murcko 骨架去重；
+  重复结构、重复配体与重复骨架分别记录。
+- 跨实验结构汇总前做可比性判断，不同实验构象与预测构象仍分组统计，不合并分母；PLIP 未算成
+  的对象在矩阵里标 `unavailable`，不当作「没有该作用」。
+
+`build_pharmacophore`（`pharmacophore.py`）：
+
+- 增加可选参数 `poses`（来源对象数组），与 `actives` 二选一；从 `PoseResolver` 取实验构象，
+  按 `align.py` 的叠合把多个受体的配体搬到第一份受体的坐标系。
+- `actives` 路径保持至少 5 个分子的拒绝规则；`poses` 路径允许 2 个以上并标
+  `sample_warning` 与质量警告，少于 2 个拒绝；特征定义与 `pose_compare` 共用
+  `feature_points`。
+
+`registry`（`listing.py:560`）：
+
+- 增加可选 `meta` 对象参数，按浅比较过滤，复用 `SessionLedger.find(meta_match=...)`
+  （`ledger.py:634`、`:1248`），用于按 `report_type / target_ref / pocket_ref` 查询参考
+  结合模式报告。
+- orchestrator 当前 8582 / 8600 token，新增参数前先压缩 orchestrator 名单中核心工具的
+  说明文字，至少腾出新增 schema 的 token 数；改完运行 `tools/check_toolset.py` 与
+  `tools/check_tool_descriptions.py`。
+
+### 13.6 机制报告 v2 与跨轮继承
+
+扩展现有 `mechanism_report` artifact，不新增独立科研对象类别。`schema_version` 允许 1 与 2：
+v1 校验与输出保持原样；v2 在顶层增加两个可选块 `reference_binding_mode` 与
+`binding_mode_comparison`，至少一个存在时走 v2 校验。现有校验器严格拒绝未知顶层字段并
+限定为 `schema_version == 1`（`mechanism_report.py:60`、`:1201`、`:1373`），需要按版本分支并
+给新块配置字段白名单、引用校验、数量上限与「路径 + 错误码」输出。
+
+`reference_binding_mode`：
+
+- `target_ref`、`pocket_ref` 必填，按 `target:` 与 `pocket:` 科研对象校验存在。
+- `reference_structures` 为带共晶配体的受体 handle 数组。
+- `modes` 1 到 4 项，`mode_id` 用正则（如 `^mode_[A-Za-z0-9_-]{1,24}$`），含 `description`、
+  `reference_poses`（来源对象数组，用 `PoseResolver` 校验可解析）、`recognition_features`
+  （上限 12，含 `feature_id` 正则、`description`、`evidence_refs` 走 `references.check`、
+  `support` 枚举 `conserved / variable / uncertain`）、`modifiable_regions`（条数与长度
+  上限）、`limitations`。
+- `recognition_features` 是整体结合模式的组成部分，不单独形成假设。
+
+`binding_mode_comparison`：
+
+- `reference_report` 必填，必须是已登记的 `mechanism_report` artifact，读取报告文件并确认
+  `reference_mode` 存在。
+- `comparison_artifacts` 必填，逐个校验是 `pose_comparison` artifact，并检查候选分子与位姿
+  出现在产物记录中。
+- `hypothesis_refs` 校验格式与存在性；`candidates` 上限 20，含 `molecule`、`pose_index`、
+  `relation`、`retained_features / changed_features / missing_features / new_features`、
+  `interpretation`、`limitations`；`summary` 必填。
+- `relation` 只有五个值：`conserved`（复现参考模式）、`extended`（保留核心并扩展模式）、
+  `alternative`（潜在不同的结合模式）、`unreliable`（构象质量或可比性存在问题）、
+  `unresolved`（证据不足以判断）。这些只是构象关系判断，不是活性等级。
+
+提交与索引：
+
+- 提交时 `params` 使用报告实际 `schema_version`，产物复用键包含新增块。
+- 产物 `meta` 增加索引字段：参考模式报告写 `report_type="reference_binding_mode"`、
+  `target_ref`、`pocket_ref`、`mode_ids`；比较报告写
+  `report_type="binding_mode_comparison"`、`reference_report`、`reference_mode`、
+  `candidate_count`。
+- `parents` 取报告 `evidence_refs` 中的登记表 handle、参考报告 handle 与比较产物 handle，
+  建立血缘；新版报告通过 `parents` 关联旧版，旧报告保留，不覆盖旧文件。
+- 跨轮继承范围限定在同一会话的研究线程：会话登记表与工作区跨轮保留；不同会话之间没有
+  共享登记表，需要在提示词里说明用已有 handle 引用或重新导入。
+- `adopt_hypothesis` 读取报告时兼容 v2；没有提案的参考模式报告不产生假设，返回说明。
+
+### 13.7 提示词、假设与候选评价
+
+提示词：
+
+- `dist/rules/agents/mechanism.md` 在现有中文规则上重写 Mission 与 Execution 中与结合模式
+  有关的部分，增加 Reference、Comparison、Refinement 三种工作内容及边界；保留现有协议
+  条款：`grade` 四级、`claim_scope`、编号格式、`evidence_class` 与引用类别匹配、先
+  `validate_mechanism_report` 后提交、`revision_of`、`add_evidence`、`record_assay`、机制
+  探针定义、计算与实验分开、重复对接频率不构成独立机制证据。
+- 新增整体假设粒度规则：一个完整结合模式对应一条假设，局部相互作用作为模式特征写入报告；
+  新构象优先评价已有假设；只有整体识别模式或检验预测变化时才用 `revision_of` 新建。
+- `dist/rules/agents/principal.md` 增加参考结合模式继承与派发原则；研究目标涉及结合机制且
+  存在适用实验复合物时优先使用已有参考模式，没有时按需派发 Mechanism 建立；候选对接后
+  涉及机制解释时优先比较候选与参考构象；派发时传靶点、口袋、参考报告、实验结构与对接
+  产物引用；不强制每次对接后派发 Mechanism。
+
+假设系统：
+
+- `hypothesis` 工具说明增加结合模式假设粒度说明，不新增字段。
+- `_close` 要求 `result` 非空；`supported / refuted` 需要引用已登记的 experimental 或
+  user_data 证据对象或 assay 产物，引用不存在或类别不符时报错并给出可用引用；纯文本说明
+  不能直接结案。
+- `_update` 禁止修改 `test / expected / mode / rivals / discriminator`，这些字段变化必须用
+  `propose(revision_of=...)` 新建修订假设；`claim / mechanism / evidence` 仍可通过 `update`
+  修订。
+- 保留 `hypothesis_rules.py` 的 `expected_problem` 校验，在提示词与工具描述里引导没有实验
+  阈值时写相对对照，避免编造数值阈值。
+- `review_hypothesis` 只按工作区里 `supports / refutes` 的证据强度给出意见
+  （`hypothesis_review.py:86`），不读取构象比较产物；比较产物登记为 `computed` 证据并通过
+  `add_evidence` 关联到假设后，评审自然纳入。
+
+候选评价（`candidate_evaluation.py`）：
+
+- `DIMENSIONS` 增加 `binding_mode` 维度；`SOURCE_KEYS` 增加 `binding_mode` 来源，指向
+  `pose_comparison` 或 `pose_comparison_batch` 产物 handle。
+- 自动维度读取比较产物，按候选查找记录，输出 `available / usable / status / summary /
+  evidence / data`；`data` 放可比性、`relation`、四类特征差异条数与产物 handle；没有比较
+  产物时返回不可用。
+- 读取旧候选评价产物时缺少 `binding_mode` 按不可用补齐；不改变 `DECISIONS` 与 `PURPOSES`
+  枚举，不引入综合排名分数。
+- `analysis.md` 增加一句：结合模式证据用于区分候选科研用途，不转成加权综合分数；
+  `mechanism.md` 增加一句：比较报告候选关系写入 `binding_mode_comparison`，由候选评价引用。
+
+### 13.8 判据与验收
+
+- 新增测试组：`pose-resolver`、`pose-compare`、`pose-profile`、`compare-poses`、
+  `mechanism-report-v2`、`interaction-knowledge`、`compare-poses-batch`、
+  `candidate-evaluation`、`build-pharmacophore`，全部登记到 `tests/test_agent.py` 末尾的
+  `GROUPS`。
+- 确定性计算用例：自身构象比较、刚体变换恢复、原子顺序变化、对称原子交换、链编号变化、
+  相似骨架 MCS RMSD 与覆盖率、不同骨架无整体 RMSD、不同口袋不可比、缺少化学信息标
+  `unavailable`、人工碰撞位姿报告质量问题。
+- 假设与报告用例：单个共晶配体有多项相互作用时形成完整模式而不形成多条假设；多个共晶
+  配体具有相同核心模式时优先建立统一模式；存在两类明显不同的实验构象时允许建立两种参考
+  模式；新构象只改变外围取代基时评价已有假设；只有预测结构时不冒充实验参考；原参考报告
+  跨轮复用；实验结果与原假设冲突时保留原假设及结果。
+- 工具与提示词检查：每次改动工具 schema 后运行 `tools/check_tool_descriptions.py`、
+  `tools/check_agents.py`、`tools/check_toolset.py`；提示词改动运行
+  `tests/test_agent.py --only rules`、`--only rules-tier` 与 `tools/check_prefix.py`；
+  工具或角色配置改动后运行 `tools/gen_tools_doc.py` 与 `tools/check_tools_doc.py`。
+- 真实靶点评测（PTP1B、EGFR、BRD4）与留出实验复合物评测写成独立脚本，默认不加入
+  `tools/check_all.py`；默认判据全程离线。本机完整 `tests/test_smoke.py` 此前停在密钥
+  文件权限 `0o777` 的既有环境限制，相关界面组用 `--only` 核对。

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from vsagent.core import atomic
-from vsagent.core.agent.state.ledger import fingerprint_parts
+from vsagent.core.agent.state.ledger import fingerprint_parts, fingerprint_path
 
 PARAMS_FILE = "params.json"
 MAX_PRODUCT_TRIES = 1000
@@ -100,3 +100,49 @@ def _read_params(directory: Path) -> Any:
         return read_json(directory / PARAMS_FILE)
     except (OSError, json.JSONDecodeError):
         return _MISSING
+
+
+def write_artifact(
+    ledger: Any,
+    root: Path,
+    stem: str,
+    params: dict[str, Any],
+    filename: str,
+    payload: Any,
+    *,
+    kind: str,
+    summary: str,
+    parents: Sequence[Any] = (),
+    meta: dict[str, Any] | None = None,
+) -> tuple[str, Path, bool]:
+    """写一份内容寻址的 artifact 产物并登记；返回 `(handle, 目录, 是否复用)`。
+
+    `params.json` 最后写，目录复用与指纹登记沿用各模块已有的口径。
+    """
+    target, reused = content_dir(root, stem, params, (filename, PARAMS_FILE))
+    if not reused:
+        write_json_atomic(target / filename, payload)
+        write_json_atomic(target / PARAMS_FILE, params)
+    fingerprint = fingerprint_path(target)
+    existing = ledger.find(
+        kind="artifact", fingerprint=fingerprint, include_archived=True
+    )
+    entry = next(
+        (
+            item
+            for item in existing
+            if str((item.meta or {}).get("kind") or "") == kind
+        ),
+        None,
+    )
+    if entry is None:
+        full_meta = {"kind": kind, "file": filename, **(meta or {})}
+        entry = ledger.add(
+            "artifact",
+            path=target,
+            summary=summary,
+            fingerprint=fingerprint,
+            parents=list(parents),
+            meta=full_meta,
+        )
+    return str(entry.handle), target, reused

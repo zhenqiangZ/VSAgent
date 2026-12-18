@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import math
 import statistics
 import tempfile
@@ -41,11 +42,24 @@ from vsagent.core.agent.state.ledger import (
     expect_handle,
     fingerprint_parts,
     fingerprint_path,
+    fingerprint_text,
 )
 from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
 from vsagent.core.paths import config_home
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import affinity, computation_quality, docking, export, pdbtext, products, screen
+from . import (
+    affinity,
+    align,
+    computation_quality,
+    docking,
+    export,
+    pdbtext,
+    pharmacophore,
+    pose_compare,
+    pose_resolver,
+    products,
+    screen,
+)
 
 __all__ = [
     "AlternativePosesTool",
@@ -215,8 +229,10 @@ COMBINE_CHOICES = ("best", "mean", "latest")
 
 
 def _batch_condition(manifest: Mapping[str, Any]) -> dict[str, Any]:
-    """一次对接的可比条件：引擎、力场、受体、盒子与评分参数。"""
+    """一次对接的可比条件：引擎、设备、CNN 模式、力场、受体、盒子与评分参数。"""
     engine = manifest.get("engine") or {}
+    execution = manifest.get("execution") or {}
+    scoring_block = manifest.get("scoring") or {}
     receptor = manifest.get("receptor") or {}
     box = receptor.get("box") or {}
     params = manifest.get("params") or {}
@@ -226,6 +242,13 @@ def _batch_condition(manifest: Mapping[str, Any]) -> dict[str, Any]:
             str(engine.get("version") or ""),
             str(engine.get("scoring") or ""),
         ],
+        "backend": str(execution.get("backend") or engine.get("name") or "vina"),
+        "device": str(execution.get("device") or "cpu"),
+        "cnn_scoring": str(
+            scoring_block.get("cnn_scoring_mode")
+            or engine.get("cnn_scoring")
+            or "none"
+        ),
         "receptor": str(receptor.get("fingerprint") or ""),
         "box": [box.get("center") or [], box.get("size") or []],
         "params": {key: params.get(key) for key in BATCH_PARAM_KEYS},
@@ -2210,7 +2233,7 @@ def _render_pose(
     *,
     molecule: str,
     name: str,
-    pose: Path,
+    pose: Path | str,
     contacts: Sequence[_Contact],
     hbonds: Sequence[_HBond],
     clashes: Sequence[tuple[str, str, str, float]],
@@ -2901,7 +2924,14 @@ class AlternativePosesTool(Tool):
                 failed=True,
             )
 
-        scores = docking.parse_vina_results(text)
+        if str((manifest.get("engine") or {}).get("name") or "").lower() == "gnina":
+            scores = [
+                mode.affinity for mode in docking.parse_gnina_results(text)
+            ]
+        else:
+            scores = [
+                mode.score for mode in docking.parse_vina_results(text)
+            ]
         voxels = {
             str(index): screen.pose_volume_cells([atom.coord for atom in atoms])
             for index, atoms in poses
@@ -2942,7 +2972,7 @@ class AlternativePosesTool(Tool):
             members = sorted(grouped[cluster_id])
             representative = representatives[cluster_id]
             score = (
-                scores[representative - 1].score
+                scores[representative - 1]
                 if representative - 1 < len(scores)
                 else None
             )
@@ -3135,13 +3165,28 @@ class ContactMapTool(Tool):
 # 相互作用知识：一批位姿里哪些残基以什么方式反复参与
 # ---------------------------------------------------------------------------
 KNOWLEDGE_FILE = "knowledge.json"
-KNOWLEDGE_SCHEMA_VERSION = 2
-KNOWLEDGE_ALGORITHM_VERSION = 2
+KNOWLEDGE_SCHEMA_VERSION = 3
+KNOWLEDGE_ALGORITHM_VERSION = 3
 KNOWLEDGE_PREDICTION = "prediction"
 KNOWLEDGE_COCRYSTAL = "experimental_structure"
 KNOWLEDGE_SHARED = 0.6
 KNOWLEDGE_RECURRENT = 0.3
 KNOWLEDGE_SMALL_SAMPLE = 5
+KNOWLEDGE_MATRIX_COLUMNS = 8
+_FUNCTIONAL_GROUP_SMARTS: tuple[tuple[str, str], ...] = (
+    ("羧酸", "[CX3](=O)[OX2H1]"),
+    ("酰胺", "[CX3](=O)[NX3]"),
+    ("酯", "[CX3](=O)[OX2][#6]"),
+    ("磺酰胺", "[SX4](=O)(=O)[NX3]"),
+    ("磺酰", "[SX4](=O)(=O)"),
+    ("腈", "[CX2]#N"),
+    ("羰基", "[CX3]=[OX1]"),
+    ("羟基", "[OX2H]"),
+    ("胺", "[NX3;H2,H1]"),
+    ("醚", "[OD2]([#6])[#6]"),
+    ("卤素", "[F,Cl,Br,I]"),
+    ("芳香环", "a"),
+)
 
 
 def knowledge_dir() -> Path:
@@ -3184,7 +3229,7 @@ def _interaction_identity(
 
 
 def _knowledge_rows(
-    poses: Sequence[tuple[str, Sequence[dict[str, Any]]]],
+    entries: Sequence[Mapping[str, Any]],
     used: int,
 ) -> list[dict[str, Any]]:
     """按身份聚合，分母是成功解析的位姿数。
@@ -3193,9 +3238,10 @@ def _knowledge_rows(
     来源另存成集合。
     """
     buckets: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
-    for molecule, records in poses:
+    for entry in entries:
+        molecule = str(entry["key"])
         seen: set[tuple[str, str, str, str, str]] = set()
-        for item in records:
+        for item in entry["records"]:
             parsed = _interaction_identity(item)
             if parsed is None:
                 continue
@@ -3257,6 +3303,415 @@ def _knowledge_rows(
     return rows
 
 
+def _functional_group_by_atom(mol: Any) -> dict[int, str]:
+    from rdkit import Chem
+
+    labels: dict[int, str] = {}
+    for name, smarts in _FUNCTIONAL_GROUP_SMARTS:
+        pattern = Chem.MolFromSmarts(smarts)
+        if pattern is None:
+            continue
+        for match in mol.GetSubstructMatches(pattern):
+            for index in match:
+                labels.setdefault(int(index), name)
+    return labels
+
+
+def _knowledge_chemistry(entry: Mapping[str, Any]) -> dict[str, Any]:
+    """从 SMILES 或配体坐标推规范配体身份、骨架与原子官能团。"""
+    unavailable = {
+        "available": False,
+        "ligand_identity": "",
+        "scaffold": "",
+        "functional_groups": None,
+    }
+    heavy_names = [
+        atom.name.strip()
+        for atom in entry["ligand_document"].atoms
+        if pdbtext.is_heavy(atom)
+    ]
+    if not heavy_names:
+        return unavailable
+    from rdkit import Chem
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+
+    smiles = str(entry.get("ligand_smiles") or "").strip()
+    mol = Chem.MolFromSmiles(smiles) if smiles else None
+    if mol is None:
+        try:
+            mol = Chem.MolFromPDBBlock(
+                str(entry.get("ligand_text") or ""), sanitize=True, removeHs=True
+            )
+        except Exception:
+            mol = None
+    if mol is None:
+        return unavailable
+    heavy_atoms = [atom for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1]
+    if len(heavy_atoms) != len(heavy_names):
+        return unavailable
+    groups = _functional_group_by_atom(mol)
+    functional_groups: dict[str, str] = {}
+    for index, name in enumerate(heavy_names):
+        key = name.upper()
+        if key not in functional_groups:
+            functional_groups[key] = groups.get(int(heavy_atoms[index].GetIdx()), "其他")
+    canonical = Chem.MolToSmiles(mol, canonical=True)
+    scaffold_mol = MurckoScaffold.GetScaffoldForMol(mol)
+    scaffold = (
+        Chem.MolToSmiles(scaffold_mol, canonical=True)
+        if scaffold_mol.GetNumAtoms() > 0
+        else "无环"
+    )
+    return {
+        "available": True,
+        "ligand_identity": canonical,
+        "scaffold": scaffold,
+        "functional_groups": functional_groups,
+    }
+
+
+def _knowledge_source_interactions(
+    entry: Mapping[str, Any], chemistry: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    groups = chemistry.get("functional_groups")
+    buckets: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    for item in entry["records"]:
+        parsed = _interaction_identity(item)
+        if parsed is None:
+            continue
+        key, info = parsed
+        ligand_atom = str(item.get("ligand_atom") or "").strip()
+        bucket_key = (*key, ligand_atom)
+        bucket = buckets.get(bucket_key)
+        if bucket is None:
+            bucket = {
+                **info,
+                "sources": set(),
+                "nearest_distance": math.inf,
+                "ligand_atom": ligand_atom or "unavailable",
+                "functional_group": (
+                    str(groups.get(ligand_atom.upper(), "其他"))
+                    if groups is not None and ligand_atom
+                    else "unavailable"
+                ),
+            }
+            buckets[bucket_key] = bucket
+        sources = item.get("sources") or [item.get("source")]
+        bucket["sources"].update(str(source) for source in sources if source)
+        distance = _number(item.get("distance"))
+        if distance is not None:
+            bucket["nearest_distance"] = min(bucket["nearest_distance"], distance)
+    rows: list[dict[str, Any]] = []
+    for bucket in buckets.values():
+        nearest = bucket["nearest_distance"]
+        rows.append(
+            {
+                "chain": bucket["chain"],
+                "residue_number": bucket["residue_number"],
+                "insertion_code": bucket["insertion_code"],
+                "resname": bucket["resname"],
+                "label": bucket["label"],
+                "kind": bucket["kind"],
+                "sources": sorted(bucket["sources"]),
+                "nearest_distance": (
+                    None if nearest == math.inf else round(float(nearest), 2)
+                ),
+                "ligand_atom": bucket["ligand_atom"],
+                "functional_group": bucket["functional_group"],
+            }
+        )
+    rows.sort(
+        key=lambda item: (
+            str(item["label"]),
+            str(item["kind"]),
+            str(item["ligand_atom"]),
+        )
+    )
+    return rows
+
+
+def _knowledge_feature_key(item: Mapping[str, Any]) -> tuple[str, str, str, str, str]:
+    return (
+        str(item["chain"]),
+        str(item["residue_number"]),
+        str(item["insertion_code"]),
+        str(item["resname"]),
+        str(item["kind"]),
+    )
+
+
+def _knowledge_coverage(
+    entries: Sequence[Mapping[str, Any]],
+    rows: list[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """结构、配体、骨架三种分母的覆盖率；缺化学信息时后两种标不可用。"""
+    total = len(entries)
+    structure_keys = [str(entry.get("structure") or "") for entry in entries]
+    ligand_available = all(
+        bool((entry.get("chemistry") or {}).get("available")) for entry in entries
+    )
+    ligand_keys = [
+        str((entry.get("chemistry") or {}).get("ligand_identity") or "")
+        for entry in entries
+    ]
+    scaffold_keys = [
+        str((entry.get("chemistry") or {}).get("scaffold") or "")
+        for entry in entries
+    ]
+    structures = sorted(set(structure_keys))
+    ligands = sorted(set(ligand_keys)) if ligand_available else []
+    scaffolds = sorted(set(scaffold_keys)) if ligand_available else []
+
+    def duplicate_groups(keys: Sequence[str]) -> list[dict[str, Any]]:
+        counts: dict[str, int] = {}
+        for key in keys:
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+        found = [
+            {"identity": key, "count": count}
+            for key, count in sorted(counts.items())
+            if count > 1
+        ]
+        return found[:MAX_IDS_SHOWN]
+
+    def summary(
+        keys: Sequence[str], *, available: bool, identity_label: str
+    ) -> dict[str, Any]:
+        unique = sorted(set(key for key in keys if key)) if available else []
+        return {
+            "available": available,
+            "identity": identity_label,
+            "total": total if available else None,
+            "unique": len(unique) if available else None,
+            "duplicates": (total - len(unique)) if available else None,
+            "duplicate_groups": duplicate_groups(keys) if available else [],
+        }
+
+    coverage = {
+        "structure": summary(
+            structure_keys, available=True, identity_label="receptor_handle"
+        ),
+        "ligand": summary(
+            ligand_keys,
+            available=ligand_available,
+            identity_label="canonical_smiles" if ligand_available else "unavailable",
+        ),
+        "scaffold": summary(
+            scaffold_keys,
+            available=ligand_available,
+            identity_label="murcko_scaffold" if ligand_available else "unavailable",
+        ),
+    }
+
+    entry_sets: list[set[tuple[str, str, str, str, str]]] = []
+    for entry in entries:
+        features: set[tuple[str, str, str, str, str]] = set()
+        for item in entry.get("source_interactions") or []:
+            features.add(_knowledge_feature_key(item))
+        entry_sets.append(features)
+
+    def count_units(
+        feature: tuple[str, str, str, str, str],
+        keys: Sequence[str],
+        *,
+        available: bool,
+    ) -> tuple[int | None, float | None]:
+        if not available:
+            return None, None
+        units = sorted(set(keys))
+        if not units:
+            return 0, 0.0
+        covered: set[str] = set()
+        for index, (entry, features) in enumerate(zip(entries, entry_sets)):
+            if feature not in features:
+                continue
+            covered.add(keys[index])
+        count = len(covered)
+        return count, round(count / len(units), 4)
+
+    updated: list[dict[str, Any]] = []
+    for row in rows:
+        feature = _knowledge_feature_key(row)
+        structure_count, structure_share = count_units(
+            feature, structure_keys, available=True
+        )
+        ligand_count, ligand_share = count_units(
+            feature, ligand_keys, available=ligand_available
+        )
+        scaffold_count, scaffold_share = count_units(
+            feature, scaffold_keys, available=ligand_available
+        )
+        updated.append(
+            {
+                **row,
+                "structure_units": structure_count,
+                "structure_share": structure_share,
+                "ligand_units": ligand_count,
+                "ligand_share": ligand_share,
+                "scaffold_units": scaffold_count,
+                "scaffold_share": scaffold_share,
+            }
+        )
+    return coverage, updated
+
+
+def _knowledge_matrix(
+    entries: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    columns: list[dict[str, Any]] = []
+    for entry in entries:
+        column: dict[str, Any] = {
+            "key": str(entry["key"]),
+            "handle": str(entry.get("handle") or ""),
+            "kind": str(entry.get("kind") or ""),
+            "evidence_class": str(entry.get("evidence_class") or ""),
+            "plip_ok": bool(entry.get("plip_ok")),
+        }
+        if entry.get("kind") == "cocrystal":
+            column["ligand_label"] = str(entry.get("ligand_label") or "")
+        else:
+            column["molecule"] = str(entry.get("molecule") or "")
+        columns.append(column)
+    entry_sets: list[set[tuple[str, str, str, str, str]]] = []
+    for entry in entries:
+        features: set[tuple[str, str, str, str, str]] = set()
+        for item in entry.get("source_interactions") or []:
+            features.add(_knowledge_feature_key(item))
+        entry_sets.append(features)
+    matrix_rows: list[dict[str, Any]] = []
+    for row in rows:
+        feature = _knowledge_feature_key(row)
+        cells: list[str] = []
+        for entry, features in zip(entries, entry_sets):
+            if feature in features:
+                cells.append("present")
+            elif not entry.get("plip_ok") and str(row["kind"]) != "hydrogen-bond":
+                cells.append("unavailable")
+            else:
+                cells.append("absent")
+        matrix_rows.append(
+            {
+                "label": row["label"],
+                "kind": row["kind"],
+                "chain": row["chain"],
+                "residue_number": row["residue_number"],
+                "insertion_code": row["insertion_code"],
+                "resname": row["resname"],
+                "cells": cells,
+            }
+        )
+    return {
+        "columns": columns,
+        "rows": matrix_rows,
+        "total_columns": len(columns),
+        "total_rows": len(matrix_rows),
+    }
+
+
+def _knowledge_matrix_text(
+    matrix: Mapping[str, Any],
+    *,
+    top: int,
+    handle: str,
+) -> list[str]:
+    rows = list(matrix.get("rows") or [])
+    columns = list(matrix.get("columns") or [])
+    if not rows or not columns:
+        return ["特征矩阵：没有可显示的特征。"]
+    shown_columns = columns[:KNOWLEDGE_MATRIX_COLUMNS]
+    lines = ["特征矩阵（+ 有，. 无，? 未算成）："]
+    headers: list[str] = []
+    for index, column in enumerate(shown_columns, start=1):
+        label = str(
+            column.get("molecule")
+            or column.get("ligand_label")
+            or column.get("key")
+            or ""
+        )
+        if len(label) > 12:
+            label = label[:11] + "…"
+        headers.append(f"{index}:{label}")
+    lines.append(
+        "特征                     " + "  ".join(f"{header:<12}" for header in headers)
+    )
+    symbols = {"present": "+", "absent": ".", "unavailable": "?"}
+    for row in rows[:top]:
+        label = f"{row.get('label')} {row.get('kind')}"
+        cells = [
+            symbols.get(str(cell), "?")
+            for cell in (row.get("cells") or [])[: len(shown_columns)]
+        ]
+        lines.append(
+            f"  {label:<26}" + "  ".join(f"{cell:<12}" for cell in cells)
+        )
+    if len(rows) > top:
+        lines.append(
+            f"  ……另有 {len(rows) - top} 个特征未显示（调大 top 或看产物 {handle}）。"
+        )
+    if len(columns) > len(shown_columns):
+        lines.append(
+            f"另有 {len(columns) - len(shown_columns)} 个复合物列未显示，"
+            f"完整矩阵见产物 {handle} 的 feature_matrix。"
+        )
+    return lines
+
+
+def _knowledge_comparability(
+    ledger: SessionLedger,
+    group_payloads: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """跨实验结构汇总前判断可比性：用残基对应与口袋/整链叠合。"""
+    from . import pose_compare, pose_resolver
+
+    handles: list[str] = []
+    for group in group_payloads:
+        if group.get("evidence_class") != KNOWLEDGE_COCRYSTAL:
+            continue
+        receptor = str(group.get("receptor") or "")
+        if receptor and receptor not in handles:
+            handles.append(receptor)
+    if len(handles) < 2:
+        return []
+    poses: dict[str, Any] = {}
+    for handle in handles:
+        try:
+            poses[handle] = pose_resolver.resolve_pose(
+                ledger, None, pose_resolver.PoseRef(source=handle)
+            )
+        except ToolError as error:
+            poses[handle] = str(error)
+    found: list[dict[str, Any]] = []
+    for index, first in enumerate(handles):
+        for second in handles[index + 1 :]:
+            pose_a = poses.get(first)
+            pose_b = poses.get(second)
+            if not hasattr(pose_a, "ligand_atoms") or not hasattr(
+                pose_b, "ligand_atoms"
+            ):
+                found.append(
+                    {
+                        "a": first,
+                        "b": second,
+                        "comparable": False,
+                        "mode": "unavailable",
+                        "reasons": ["位姿解析失败，无法判断可比性"],
+                    }
+                )
+                continue
+            result = pose_compare.assess_comparability(pose_a, pose_b)
+            found.append(
+                {
+                    "a": first,
+                    "b": second,
+                    "comparable": bool(result.get("comparable")),
+                    "mode": str(result.get("mode") or ""),
+                    "reasons": list(result.get("reasons") or []),
+                }
+            )
+    return found
+
+
 def _knowledge_text(
     rows: Sequence[dict[str, Any]],
     *,
@@ -3270,6 +3725,7 @@ def _knowledge_text(
     kind_labels: dict[str, str],
     evidence_class: str,
     heading: str = "",
+    matrix_lines: Sequence[str] = (),
 ) -> str:
     unit = "配体" if evidence_class == KNOWLEDGE_COCRYSTAL else "位姿"
     lines: list[str] = []
@@ -3320,6 +3776,8 @@ def _knowledge_text(
             )
         if len(rows) > top:
             lines.append(f"  ……另有 {len(rows) - top} 条未显示（调大 top 再看）")
+    if matrix_lines:
+        lines.extend(matrix_lines)
     if plip_failed:
         lines.append(
             f"边界：PLIP 没算成的{unit}上，盐桥、π 堆积、疏水、卤键、水桥与金属配位可能缺失；"
@@ -3346,7 +3804,21 @@ def _knowledge_handles(
         return [], None
     if isinstance(raw, str):
         text = raw.strip()
-        return ([text] if text else []), None
+        if text.startswith("[") and text.endswith("]"):
+            # 部分模型会把数组参数序列化成 JSON 字符串；这里解开再按数组校验，
+            # 避免同一份调用因为传输形态反复报非法 handle。
+            try:
+                decoded = json.loads(text)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, list):
+                raw = decoded
+            else:
+                return [], ToolResult(
+                    output=f"{label} 要写成 handle 或 handle 数组。", failed=True
+                )
+        else:
+            return ([text] if text else []), None
     if not isinstance(raw, (list, tuple)):
         return [], ToolResult(
             output=f"{label} 要写成 handle 或 handle 数组。", failed=True
@@ -3365,9 +3837,23 @@ def _knowledge_molecules(raw: Any) -> tuple[list[str] | None, ToolResult | None]
     if raw is None:
         return None, None
     if isinstance(raw, str):
-        return None, ToolResult(
-            output="molecules 要写成 id 的数组，不能是一段字符串。", failed=True
-        )
+        text = raw.strip()
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                decoded = json.loads(text)
+            except json.JSONDecodeError:
+                decoded = None
+            if isinstance(decoded, list):
+                raw = decoded
+            else:
+                return None, ToolResult(
+                    output="molecules 要写成 id 的数组，不能是一段字符串。",
+                    failed=True,
+                )
+        else:
+            return None, ToolResult(
+                output="molecules 要写成 id 的数组，不能是一段字符串。", failed=True
+            )
     if not isinstance(raw, (list, tuple)):
         return None, ToolResult(output="molecules 要写成 id 的数组。", failed=True)
     out: list[str] = []
@@ -3396,7 +3882,7 @@ def _knowledge_group(
             "sources": [],
             "source_fingerprints": [],
             "ligand_labels": [],
-            "poses": [],
+            "entries": [],
             "requested": 0,
             "skipped": 0,
             "plip_ok": 0,
@@ -3421,8 +3907,8 @@ class InteractionKnowledgeTool(Tool):
             "这一批位姿或共晶配体里，哪些残基以什么方式反复参与？\n"
             "输入：docking 填一份或多份对接产物；cocrystal 填带 ligand.pdb 的受体；"
             "molecules 只筛对接 id；cutoff 是接触判据；top 控制文本行数。\n"
-            "输出：按证据类别与受体分组的残基覆盖率、来源（geometry / plip）与最近距离；"
-            "登记为 interaction_knowledge 产物并返回 handle。\n"
+            "输出：按证据类别与受体分组的残基覆盖率（结构、配体、骨架三种分母）、"
+            "来源与最近距离，以及复合物 × 特征矩阵；登记为 interaction_knowledge 产物并返回 handle。\n"
             "边界：对接位姿标 prediction，共晶配体标 experimental_structure，两组不合并覆盖率；"
             "每个分子只取一条记录位姿；共同相互作用不等于结合机制或结合能贡献。"
         ),
@@ -3592,8 +4078,21 @@ class InteractionKnowledgeTool(Tool):
                     want_hbond=True,
                     want_plip=True,
                 )
-                group["poses"].append(
-                    (f"{entry.handle}:{molecule}", result.interactions)
+                group["entries"].append(
+                    {
+                        "key": f"{entry.handle}:{molecule}",
+                        "handle": str(entry.handle),
+                        "kind": "docking",
+                        "molecule": molecule,
+                        "evidence_class": KNOWLEDGE_PREDICTION,
+                        "structure": str(receptor.entry.handle),
+                        "records": result.interactions,
+                        "plip_ok": not result.plip_reason,
+                        "plip_reason": result.plip_reason,
+                        "ligand_smiles": str(record.get("smiles") or "").strip(),
+                        "ligand_text": pose_text,
+                        "ligand_document": document,
+                    }
                 )
                 if result.plip_reason:
                     group["plip_failed"] += 1
@@ -3689,7 +4188,24 @@ class InteractionKnowledgeTool(Tool):
                 want_hbond=True,
                 want_plip=True,
             )
-            group["poses"].append((f"{entry.handle}:{label}", result.interactions))
+            group["entries"].append(
+                {
+                    "key": f"{entry.handle}:{label}",
+                    "handle": str(entry.handle),
+                    "kind": "cocrystal",
+                    "ligand_label": label,
+                    "evidence_class": KNOWLEDGE_COCRYSTAL,
+                    "structure": str(entry.handle),
+                    "records": result.interactions,
+                    "plip_ok": not result.plip_reason,
+                    "plip_reason": result.plip_reason,
+                    "ligand_smiles": str(
+                        meta.get("ligand_smiles") or meta.get("smiles") or ""
+                    ).strip(),
+                    "ligand_text": ligand_text,
+                    "ligand_document": ligand_document,
+                }
+            )
             if result.plip_reason:
                 group["plip_failed"] += 1
                 if result.plip_reason not in group["plip_reasons"]:
@@ -3703,7 +4219,7 @@ class InteractionKnowledgeTool(Tool):
                 failed=True,
             )
         for group in groups.values():
-            if group["poses"]:
+            if group["entries"]:
                 continue
             cocrystal = group["evidence_class"] == KNOWLEDGE_COCRYSTAL
             unit = "配体" if cocrystal else "位姿"
@@ -3727,8 +4243,37 @@ class InteractionKnowledgeTool(Tool):
         }
         group_payloads: list[dict[str, Any]] = []
         for _, group in sorted(groups.items()):
-            used = len(group["poses"])
-            rows = _knowledge_rows(group["poses"], used)
+            used = len(group["entries"])
+            for item in group["entries"]:
+                chemistry = _knowledge_chemistry(item)
+                item["chemistry"] = chemistry
+                item["source_interactions"] = _knowledge_source_interactions(
+                    item, chemistry
+                )
+            rows = _knowledge_rows(group["entries"], used)
+            coverage, rows = _knowledge_coverage(group["entries"], rows)
+            matrix = _knowledge_matrix(group["entries"], rows)
+            entry_details: list[dict[str, Any]] = []
+            for item in group["entries"]:
+                detail: dict[str, Any] = {
+                    "key": item["key"],
+                    "handle": item["handle"],
+                    "kind": item["kind"],
+                    "evidence_class": item["evidence_class"],
+                    "plip_ok": item["plip_ok"],
+                    "plip_reason": item["plip_reason"],
+                    "ligand_chemistry": {
+                        "available": item["chemistry"]["available"],
+                        "ligand_identity": item["chemistry"]["ligand_identity"],
+                        "scaffold": item["chemistry"]["scaffold"],
+                    },
+                    "interactions": item["source_interactions"],
+                }
+                if item["kind"] == "cocrystal":
+                    detail["ligand_label"] = item["ligand_label"]
+                else:
+                    detail["molecule"] = item["molecule"]
+                entry_details.append(detail)
             unit = "配体" if group["evidence_class"] == KNOWLEDGE_COCRYSTAL else "位姿"
             sample_warning = ""
             if used < KNOWLEDGE_SMALL_SAMPLE:
@@ -3777,6 +4322,9 @@ class InteractionKnowledgeTool(Tool):
                     "sample_warning": sample_warning,
                     "plip_reasons": group["plip_reasons"],
                     "interactions": rows,
+                    "entries": entry_details,
+                    "coverage": coverage,
+                    "feature_matrix": matrix,
                     "limitations": limitations,
                 }
             )
@@ -3802,6 +4350,11 @@ class InteractionKnowledgeTool(Tool):
             for limitation in item["limitations"]:
                 if limitation not in overall_limitations:
                     overall_limitations.append(limitation)
+        comparability = _knowledge_comparability(ledger, group_payloads)
+        if any(not item["comparable"] for item in comparability):
+            overall_limitations.append(
+                "跨实验结构存在不可比或无法判断的组合，覆盖率仍按组统计，不合并分母。"
+            )
 
         identity = {
             "schema_version": KNOWLEDGE_SCHEMA_VERSION,
@@ -3917,6 +4470,7 @@ class InteractionKnowledgeTool(Tool):
                     "evidence_classes": evidence_classes,
                     "cutoff": cutoff,
                     "groups": group_payloads,
+                    "comparability": comparability,
                     "limitations": overall_limitations,
                     "protocol": protocol,
                     "provenance": provenance,
@@ -3935,6 +4489,9 @@ class InteractionKnowledgeTool(Tool):
                             "poses": item["poses"],
                             "sample_warning": item["sample_warning"],
                             "interactions": item["interactions"],
+                            "entries": item["entries"],
+                            "coverage": item["coverage"],
+                            "feature_matrix": item["feature_matrix"],
                         }
                     )
                 products.write_json_atomic(target / KNOWLEDGE_FILE, payload)
@@ -3987,9 +4544,29 @@ class InteractionKnowledgeTool(Tool):
                     kind_labels=kind_labels,
                     evidence_class=str(item["evidence_class"]),
                     heading=_knowledge_heading(item) if len(group_payloads) > 1 else "",
+                    matrix_lines=_knowledge_matrix_text(
+                        item["feature_matrix"],
+                        top=top,
+                        handle=str(artifact.handle),
+                    ),
                 )
             )
         output = "\n\n".join(texts)
+        if comparability:
+            comparability_lines = [
+                "跨实验结构可比性判断如下，覆盖率仍按组统计，不合并分母："
+            ]
+            for item in comparability:
+                status = "可比" if item["comparable"] else "不可比"
+                reason = (
+                    "；" + "；".join(str(text) for text in item["reasons"])
+                    if item["reasons"]
+                    else ""
+                )
+                comparability_lines.append(
+                    f"  {item['a']} vs {item['b']}：{status}（{item['mode']}）{reason}"
+                )
+            output = "\n".join(comparability_lines) + "\n\n" + output
         if len(group_payloads) > 1:
             output = (
                 f"共 {len(group_payloads)} 组来源，按证据类别与受体分开统计，"
@@ -5448,71 +6025,30 @@ def _rdkit_mol(path: Path):
 
 
 def _topology(mol):
-    """把分子压成**只有元素与连接**的图：所有键改单键、清掉芳香标记、不要隐式氢。
+    """把分子压成只有元素与连接关系的图；共享实现在 `pose_compare.topology`。"""
+    from .pose_compare import topology
 
-    不这么做的话「是不是同一个分子」这一问没有答案：PDB 里没有键级，键级是读文件
-    时按 CONECT 与距离猜出来的。实测同一份伊马替尼，从 Vina 位姿里读出来是
-    24 根芳香键 + 1 根双键（那份 PDB 带 35 行 CONECT），从共晶配体 `ligand.pdb`
-    里读出来是 41 根单键——按键级比，这两个「同一个分子」永远对不上，
-    而报出来的话是「连接图对不上」，把人指向错误的方向。
-
-    代价是分不出「同一张连接图、不同键级」的两种分子（比如芳香环与还原环）。
-    重对接要判的是「位姿有没有回到晶体位置」，不是「它是不是同一个互变异构体」；
-    这一层的取舍写在 `RMSD_METHOD` 里。
-    """
-    from rdkit import Chem
-
-    copy = Chem.RWMol(mol)
-    for bond in copy.GetBonds():
-        bond.SetBondType(Chem.BondType.SINGLE)
-        bond.SetIsAromatic(False)
-    for atom in copy.GetAtoms():
-        atom.SetIsAromatic(False)
-        atom.SetNoImplicit(True)
-    return copy.GetMol()
+    return topology(mol)
 
 
 def _rmsd(pose: Path, reference: Path) -> tuple[float | None, str]:
     """返回 `(rmsd, 失败原因)`。对不上时 rmsd 为 `None`，原因写清是哪一步不对。
 
-    **不用 `GetBestRMS`**：它先做刚体叠合再算 RMSD，于是「整体平移了 2 Å」会被算成 0。
-    重对接要的恰恰是**原地**偏差——位姿已经在受体坐标系里，任何再叠合都在替它作弊。
-    这里取所有对称等价映射里的最小值（`uniquify=False`），只做配对、不做旋转平移。
+    不做刚体叠合，只按拓扑配对并取对称等价映射里的最小值；共享实现在
+    `pose_compare.symmetric_in_place_rmsd`。
     """
-    from rdkit import Chem
-
     probe = _rdkit_mol(pose)
     target = _rdkit_mol(reference)
     if probe is None:
         return None, "位姿文件读不出分子"
     if target is None:
         return None, "共晶配体文件读不出分子"
-    if probe.GetNumAtoms() != target.GetNumAtoms():
-        return None, (
-            f"原子数不同（位姿 {probe.GetNumAtoms()}、共晶配体 {target.GetNumAtoms()}），"
-            "不是同一个分子，没法算重对接 RMSD"
-        )
-    probe = _topology(probe)
-    target = _topology(target)
-    matches = probe.GetSubstructMatches(target, uniquify=False, useChirality=False)
-    if not matches:
-        return None, "位姿与共晶配体的连接图对不上（不是同一个分子，或 PDB 的连接丢了）"
+    from .pose_compare import symmetric_in_place_rmsd
 
-    probe_conf = probe.GetConformer()
-    reference_conf = target.GetConformer()
-    best: float | None = None
-    for match in matches:
-        total = 0.0
-        for reference_index, probe_index in enumerate(match):
-            left = probe_conf.GetAtomPosition(probe_index)
-            right = reference_conf.GetAtomPosition(reference_index)
-            total += (left.x - right.x) ** 2 + (left.y - right.y) ** 2 + (left.z - right.z) ** 2
-        value = math.sqrt(total / len(match))
-        if best is None or value < best:
-            best = value
-    if best is None or not math.isfinite(best):
-        return None, "算出来的 RMSD 不是有限数"
-    return best, ""
+    value, reason = symmetric_in_place_rmsd(target, probe)
+    if value is None:
+        return None, reason
+    return value, ""
 
 
 def _render_validation(
@@ -6108,6 +6644,653 @@ class ListPosesTool(Tool):
         )
 
 
+PROFILE_MODULES = (
+    "ligand",
+    "geometry",
+    "contacts",
+    "polar",
+    "aromatic",
+    "hydrophobic",
+    "occupancy",
+    "features",
+    "quality",
+)
+PROFILE_CONTACTS_LIMIT = 8
+PROFILE_LIMITATIONS_LIMIT = 6
+
+_POLAR_KINDS = frozenset(
+    {"ionic", "hydrogen-bond", "halogen-bond", "water-bridge", "metal-coordination"}
+)
+_AROMATIC_KINDS = frozenset({"pi-stacking", "cation-pi"})
+_HYDROPHOBIC_KINDS = frozenset({"hydrophobic"})
+
+
+def _interaction_group(
+    items: Sequence[dict[str, Any]], kinds: frozenset[str]
+) -> list[dict[str, Any]]:
+    return [dict(item) for item in items if str(item.get("kind") or "") in kinds]
+
+
+def _build_pose_profile(pose: Any, *, cutoff: float) -> dict[str, Any]:
+    """单个位姿的九个模块；复用相互作用、冲突与疏水几何，缺数据不写零。"""
+    from . import interactions as interactions_module
+
+    ligand_atoms = tuple(pose.ligand_atoms)
+    receptor_atoms = tuple(pose.receptor_atoms)
+    provenance = dict(pose.provenance or {})
+    quality_source = dict(pose.quality or {})
+
+    ligand = {
+        "available": True,
+        "source_ref": pose.source_ref,
+        "evidence_class": pose.evidence_class,
+        "receptor_handle": pose.receptor_handle,
+        "ligand_id": pose.ligand_id,
+        "molecule": str(provenance.get("molecule") or ""),
+        "pose_index": pose.pose_index,
+        "heavy_atoms": len(ligand_atoms),
+        "chemistry_source": pose.ligand_chem_source,
+        "coordinate_frame": pose.coordinate_frame,
+        "provenance": provenance,
+    }
+
+    if ligand_atoms:
+        centroid = _centroid(ligand_atoms)
+        xs = [atom.coord[0] for atom in ligand_atoms]
+        ys = [atom.coord[1] for atom in ligand_atoms]
+        zs = [atom.coord[2] for atom in ligand_atoms]
+        box = provenance.get("box") if isinstance(provenance.get("box"), dict) else None
+        box_center = box.get("center") if box else None
+        box_size = box.get("size") if box else None
+        has_center = _is_vector3(box_center)
+        has_box = has_center and _is_vector3(box_size)
+        if has_box:
+            box_status = "available"
+        elif has_center:
+            box_status = "partial"
+        elif provenance.get("source") == "docking":
+            box_status = "unavailable"
+        else:
+            box_status = "not_applicable"
+        inside = None
+        distance_to_center = None
+        if has_center:
+            distance_to_center = round(_distance(centroid, box_center), 3)
+        if has_box:
+            inside = all(
+                abs(centroid[axis] - float(box_center[axis])) <= float(box_size[axis]) / 2
+                for axis in range(3)
+            )
+        geometry = {
+            "available": True,
+            "heavy_atoms": len(ligand_atoms),
+            "centroid": [round(value, 3) for value in centroid],
+            "bounding_box": {
+                "min": [round(min(xs), 3), round(min(ys), 3), round(min(zs), 3)],
+                "max": [round(max(xs), 3), round(max(ys), 3), round(max(zs), 3)],
+            },
+            "box_status": box_status,
+            "box_center": list(box_center) if has_center else None,
+            "box_size": list(box_size) if has_box else None,
+            "distance_to_box_center": distance_to_center,
+            "inside_box": inside,
+        }
+    else:
+        geometry = {"available": False, "reason": "位姿里没有重原子"}
+
+    if ligand_atoms and pose.ligand_text:
+        interaction_result = interactions_module.compute(
+            pose.receptor_text,
+            pose.ligand_text,
+            cutoff=cutoff,
+            want_hbond=True,
+            want_plip=True,
+        )
+        contacts = {
+            "available": True,
+            "cutoff": cutoff,
+            "count": len(interaction_result.contacts),
+            "items": [dict(item) for item in interaction_result.contacts],
+        }
+        interaction_items = [dict(item) for item in interaction_result.interactions]
+        plip_ok = bool(interaction_result.plip_ok)
+        plip_reason = str(interaction_result.plip_reason or "")
+    else:
+        interaction_result = None
+        contacts = {"available": False, "reason": "位姿里没有重原子或位姿文本"}
+        interaction_items = []
+        plip_ok = False
+        plip_reason = "位姿里没有重原子或位姿文本"
+
+    polar_items = _interaction_group(interaction_items, _POLAR_KINDS)
+    polar = {
+        "available": True,
+        "partial": not plip_ok,
+        "plip_ok": plip_ok,
+        "count": len(polar_items),
+        "items": polar_items,
+    }
+    if not plip_ok:
+        polar["plip_reason"] = plip_reason or "PLIP 未算成"
+
+    if plip_ok:
+        aromatic_items = _interaction_group(interaction_items, _AROMATIC_KINDS)
+        aromatic = {
+            "available": True,
+            "count": len(aromatic_items),
+            "items": aromatic_items,
+        }
+    else:
+        aromatic = {
+            "available": False,
+            "reason": plip_reason or "PLIP 未算成，芳香作用无法判断",
+        }
+
+    if ligand_atoms:
+        hydro_profile = _hydrophobic_profile(
+            receptor_atoms,
+            ligand_atoms,
+            _hbonds(receptor_atoms, ligand_atoms),
+            DEFAULT_HYDROPHOBIC_RADIUS,
+        )
+        hydrophobic_items = (
+            _interaction_group(interaction_items, _HYDROPHOBIC_KINDS) if plip_ok else []
+        )
+        hydrophobic = {
+            "available": True,
+            "radius": DEFAULT_HYDROPHOBIC_RADIUS,
+            "applicable": hydro_profile.total > 0,
+            "hp_pairs": hydro_profile.pairs,
+            "closest_contact": (
+                None if not hydro_profile.closest else round(hydro_profile.closest, 2)
+            ),
+            "hm_total": hydro_profile.total,
+            "hm_matched": hydro_profile.matched,
+            "hm_matched_fraction": (
+                round(hydro_profile.matched / hydro_profile.total, 3)
+                if hydro_profile.total
+                else None
+            ),
+            "unmatched": [
+                {"atom": name, "hydrophobic_fraction": round(fraction, 3)}
+                for name, fraction in hydro_profile.unmatched
+            ],
+            "buried_polar": [
+                {
+                    "atom": name,
+                    "contacts": contacts_count,
+                    "nearest_polar": nearest,
+                    "distance": round(distance, 2) if nearest else None,
+                }
+                for name, contacts_count, nearest, distance in hydro_profile.buried
+            ],
+            "satisfied_polar": list(hydro_profile.satisfied),
+            "note": "" if hydro_profile.total else "配体上没有疏水原子（HP / HM 不适用）",
+            "plip": (
+                {
+                    "available": True,
+                    "count": len(hydrophobic_items),
+                    "items": hydrophobic_items,
+                }
+                if plip_ok
+                else {"available": False, "reason": plip_reason or "PLIP 未算成，疏水作用无法判断"}
+            ),
+        }
+    else:
+        hydrophobic = {"available": False, "reason": "位姿里没有重原子"}
+
+    if ligand_atoms:
+        shape = pose_compare.shape_overlap(pose, pose)
+        if shape.get("available", True):
+            spacing = float((shape.get("parameters") or {}).get("spacing") or 0.0)
+            voxel_count = int(shape.get("ref_voxels") or 0)
+            receptor_heavy = [
+                atom
+                for atom in receptor_atoms
+                if not atom.is_hetero and pdbtext.is_heavy(atom)
+            ]
+            buried = sum(
+                1
+                for atom in ligand_atoms
+                if any(
+                    _distance(atom.coord, other.coord) <= cutoff
+                    for other in receptor_heavy
+                )
+            )
+            occupancy = {
+                "available": True,
+                "method": "重原子 vdW 网格体积（与 compare_poses 共用口径）与接触残基",
+                "voxel_count": voxel_count,
+                "voxel_volume": round(voxel_count * spacing**3, 2) if spacing else None,
+                "parameters": shape.get("parameters") or {},
+                "contact_residue_count": contacts.get("count") if contacts.get("available") else None,
+                "buried_atoms": buried,
+                "buried_atom_fraction": round(buried / len(ligand_atoms), 3),
+            }
+        else:
+            occupancy = {
+                "available": False,
+                "reason": str(shape.get("reason") or "网格体积算不出来"),
+            }
+    else:
+        occupancy = {"available": False, "reason": "位姿里没有重原子"}
+
+    if pose.ligand_mol is None:
+        features = {
+            "available": False,
+            "reason": str(quality_source.get("chemistry_note") or "化学信息不可用"),
+        }
+    else:
+        try:
+            points = pharmacophore.feature_points(pose.ligand_mol)
+        except Exception as error:  # noqa: BLE001 —— RDKit 化学特征失败按缺数据记
+            features = {
+                "available": False,
+                "reason": f"药效特征提取失败（{type(error).__name__}：{error}）",
+            }
+        else:
+            counts: dict[str, int] = {}
+            for kind, _coord in points:
+                counts[kind] = counts.get(kind, 0) + 1
+            features = {
+                "available": True,
+                "method": "RDKit BaseFeatures.fdef 六类特征点（与 compare_poses / 药效团共用）",
+                "count": len(points),
+                "counts": counts,
+                "points": [
+                    {
+                        "type": kind,
+                        "position": [round(float(value), 3) for value in coord],
+                    }
+                    for kind, coord in points
+                ],
+            }
+
+    receptor_heavy = [
+        atom for atom in receptor_atoms if not atom.is_hetero and pdbtext.is_heavy(atom)
+    ]
+    ligand_heavy = [atom for atom in ligand_atoms if pdbtext.is_heavy(atom)]
+    clashes = _clashes(receptor_atoms, ligand_atoms)
+    nearest_receptor: float | None = None
+    if receptor_heavy and ligand_heavy:
+        nearest_receptor = min(
+            _distance(receptor.coord, ligand.coord)
+            for receptor in receptor_heavy
+            for ligand in ligand_heavy
+        )
+    metals = sorted(
+        {
+            pdbtext.element_of(atom).upper()
+            for atom in receptor_atoms
+            if atom.is_hetero
+            and pdbtext.element_of(atom).upper() in pose_compare.METAL_ELEMENTS
+        }
+    )
+    box = provenance.get("box") if isinstance(provenance.get("box"), dict) else None
+    if provenance.get("source") == "docking":
+        box_status = "available" if box else "unavailable"
+    else:
+        box_status = "not_applicable"
+    limitations: list[str] = []
+
+    def _add_limitation(text: str) -> None:
+        if text and text not in limitations:
+            limitations.append(text)
+
+    for item in quality_source.get("limitations") or ():
+        _add_limitation(str(item))
+    if quality_source.get("hydrogens") == "absent":
+        _add_limitation("配体没有显式氢，氢键几何只按重原子近似")
+    if not metals:
+        _add_limitation("受体坐标里没有金属离子，金属配位作用无法判断")
+    if not plip_ok and plip_reason:
+        _add_limitation(f"PLIP 未算成：{plip_reason}")
+    quality = {
+        "available": True,
+        "clashes": len(clashes),
+        "clash_examples": [
+            {
+                "residue": label,
+                "receptor_atom": receptor_atom,
+                "ligand_atom": ligand_atom,
+                "distance": round(float(distance), 2),
+            }
+            for label, receptor_atom, ligand_atom, distance in clashes[:10]
+        ],
+        "nearest_receptor_distance": (
+            None if nearest_receptor is None else round(float(nearest_receptor), 3)
+        ),
+        "box_status": box_status,
+        "box": box,
+        "chemistry_available": quality_source.get("chemistry_available"),
+        "chemistry_source": quality_source.get("chemistry_source"),
+        "atom_mapping": quality_source.get("atom_mapping"),
+        "hydrogens": quality_source.get("hydrogens"),
+        "metals": metals,
+        "strain": {
+            "status": "unavailable",
+            "reason": "构象应变需要力场计算，这里没有做",
+        },
+        "limitations": limitations,
+    }
+
+    return {
+        "source_ref": pose.source_ref,
+        "evidence_class": pose.evidence_class,
+        "receptor_handle": pose.receptor_handle,
+        "ligand_id": pose.ligand_id,
+        "pose_index": pose.pose_index,
+        "cutoff": cutoff,
+        "modules": list(PROFILE_MODULES),
+        "ligand": ligand,
+        "geometry": geometry,
+        "contacts": contacts,
+        "polar": polar,
+        "aromatic": aromatic,
+        "hydrophobic": hydrophobic,
+        "occupancy": occupancy,
+        "features": features,
+        "quality": quality,
+    }
+
+
+def _render_pose_profile(
+    profile: Mapping[str, Any],
+    *,
+    handle: str,
+    target: Path,
+    reused: bool,
+) -> str:
+    ligand = profile["ligand"]
+    detail_hint = f"完整明细见 {handle} 的 {pose_resolver.PROFILE_FILE}"
+    header = (
+        f"位姿画像 · {ligand.get('ligand_id') or '未命名'}"
+        f"（来源 {ligand.get('source_ref')}；证据类别 {ligand.get('evidence_class')}）"
+    )
+    if reused:
+        header += " · 复用已有产物"
+    lines = [header]
+    pose_part = f"，模式 {ligand.get('pose_index')}" if ligand.get("pose_index") else ""
+    lines.append(
+        f"配体：{ligand.get('heavy_atoms')} 个重原子，"
+        f"化学来源 {ligand.get('chemistry_source') or '未知'}{pose_part}"
+    )
+
+    geometry = profile["geometry"]
+    if geometry.get("available"):
+        box_status = geometry.get("box_status")
+        if box_status == "available":
+            box_text = (
+                f"盒子中心 {_vector_text(geometry['box_center'])}，"
+                f"尺寸 {_vector_text(geometry['box_size'])}，"
+                f"距盒子中心 {geometry['distance_to_box_center']:.2f} Å，"
+                + ("在盒内" if geometry.get("inside_box") else "在盒外")
+            )
+        elif box_status == "partial":
+            box_text = f"只记了盒子中心 {_vector_text(geometry['box_center'])}，缺尺寸"
+        elif box_status == "unavailable":
+            box_text = "产物没记盒子，距离与内外判定不可用"
+        else:
+            box_text = "非对接位姿，不适用盒子判定"
+        lines.append(f"几何：质心 {_vector_text(geometry['centroid'])}；{box_text}")
+    else:
+        lines.append(f"几何：不可用（{geometry.get('reason')}）")
+
+    contacts = profile["contacts"]
+    if contacts.get("available"):
+        nearest = ""
+        if contacts["items"]:
+            nearest = f"，最近 {contacts['items'][0]['distance']:.2f} Å"
+        lines.append(
+            f"接触：{contacts['count']} 个残基（≤ {float(contacts['cutoff']):g} Å{nearest}）"
+        )
+        if contacts["items"]:
+            lines.extend(
+                pose_compare.bounded_lines(
+                    [
+                        f"  {item['residue']}  {float(item['distance']):.2f} Å  "
+                        f"{item['atoms']} 个原子"
+                        for item in contacts["items"]
+                    ],
+                    limit=PROFILE_CONTACTS_LIMIT,
+                    hint=detail_hint,
+                )
+            )
+    else:
+        lines.append(f"接触：不可用（{contacts.get('reason')}）")
+
+    polar = profile["polar"]
+    polar_note = "（PLIP 未算成，只含几何氢键，partial）" if polar.get("partial") else ""
+    lines.append(f"极性作用：{polar.get('count', 0)} 条{polar_note}")
+    aromatic = profile["aromatic"]
+    if aromatic.get("available"):
+        lines.append(f"芳香作用：{aromatic.get('count', 0)} 条")
+    else:
+        lines.append(f"芳香作用：不可用（{aromatic.get('reason')}）")
+
+    hydrophobic = profile["hydrophobic"]
+    if hydrophobic.get("available"):
+        plip_part = hydrophobic.get("plip") or {}
+        if plip_part.get("available"):
+            plip_text = f"PLIP 疏水 {plip_part.get('count', 0)} 条"
+        else:
+            plip_text = f"PLIP 疏水不可用（{plip_part.get('reason')}）"
+        if hydrophobic.get("applicable"):
+            lines.append(
+                f"疏水：HP 接触 {hydrophobic.get('hp_pairs')} 对，"
+                f"HM 匹配 {hydrophobic.get('hm_matched')}/{hydrophobic.get('hm_total')}"
+                f"（{float(hydrophobic.get('hm_matched_fraction') or 0) * 100:.0f}%），"
+                f"白埋极性 {len(hydrophobic.get('buried_polar') or [])} 个；{plip_text}"
+            )
+        else:
+            lines.append(f"疏水：{hydrophobic.get('note')}；{plip_text}")
+    else:
+        lines.append(f"疏水：不可用（{hydrophobic.get('reason')}）")
+
+    occupancy = profile["occupancy"]
+    if occupancy.get("available"):
+        lines.append(
+            f"占据：网格体积约 {occupancy.get('voxel_volume')} Å³"
+            f"（{occupancy.get('voxel_count')} 个体素），"
+            f"接触残基 {occupancy.get('contact_residue_count')} 个，"
+            f"埋藏原子比例 {float(occupancy.get('buried_atom_fraction') or 0) * 100:.0f}%"
+        )
+    else:
+        lines.append(f"占据：不可用（{occupancy.get('reason')}）")
+
+    features = profile["features"]
+    if features.get("available"):
+        counts = features.get("counts") or {}
+        detail = "、".join(f"{kind} {count}" for kind, count in sorted(counts.items()))
+        lines.append(
+            f"药效特征：{features.get('count')} 个" + (f"（{detail}）" if detail else "")
+        )
+    else:
+        lines.append(f"药效特征：不可用（{features.get('reason')}）")
+
+    quality = profile["quality"]
+    box_status = quality.get("box_status")
+    lines.append(
+        f"质量：冲突 {quality.get('clashes')} 处，"
+        f"最近受体重原子距离 {quality.get('nearest_receptor_distance')} Å，"
+        f"盒子状态 {box_status}，化学信息 {quality.get('chemistry_available')}，"
+        f"原子映射 {quality.get('atom_mapping')}，构象应变 {quality.get('strain', {}).get('status')}"
+    )
+    if quality.get("limitations"):
+        lines.extend(
+            pose_compare.bounded_lines(
+                [f"  限制：{item}" for item in quality["limitations"]],
+                limit=PROFILE_LIMITATIONS_LIMIT,
+                hint=detail_hint,
+            )
+        )
+    lines.append(f"完整明细：{handle}（{target / pose_resolver.PROFILE_FILE}）")
+    lines.append(
+        "下一步：用 compare_poses(reference=..., candidate=...) 把这个位姿与参考或候选比较。"
+    )
+    return "\n".join(lines)
+
+
+async def _run_pose_profile(
+    ledger: SessionLedger,
+    arguments: dict[str, Any],
+    *,
+    workspace: Any,
+) -> ToolResult:
+    try:
+        cutoff = _number_argument(
+            arguments, "cutoff", CONTACT_CUTOFF, MIN_CONTACT_CUTOFF, MAX_CONTACT_CUTOFF
+        )
+    except ToolError as error:
+        return ToolResult(output=str(error), failed=True)
+    source_raw = arguments.get("source")
+    try:
+        if source_raw is not None:
+            ref = pose_resolver.parse_pose_ref(source_raw, label="source")
+        else:
+            docking_raw = str(arguments.get("docking") or "").strip()
+            molecule_raw = str(arguments.get("molecule") or "").strip()
+            if not docking_raw:
+                return ToolResult(
+                    output="缺少参数：profile 需要 source，或 docking 加 molecule。",
+                    failed=True,
+                )
+            if not molecule_raw:
+                return ToolResult(
+                    output="缺少参数 molecule：对接产物要指定分子 id。", failed=True
+                )
+            ref = pose_resolver.PoseRef(source=docking_raw, molecule=molecule_raw)
+        pose = pose_resolver.resolve_pose(ledger, workspace, ref)
+    except ToolError as error:
+        return ToolResult(output=str(error), failed=True)
+
+    profile = _build_pose_profile(pose, cutoff=cutoff)
+    provenance = dict(pose.provenance or {})
+    source_handle = str(
+        provenance.get("docking") or provenance.get("receptor") or pose.receptor_handle
+    )
+    parents: list[str] = []
+    for candidate in (source_handle, pose.receptor_handle):
+        if candidate and "#" in candidate and candidate not in parents:
+            parents.append(candidate)
+    params = {
+        "source": pose.source_ref,
+        "source_handle": source_handle,
+        "ligand_id": pose.ligand_id,
+        "molecule": str(provenance.get("molecule") or ""),
+        "pose_index": pose.pose_index,
+        "coordinate_frame": pose.coordinate_frame,
+        "ligand_fingerprint": fingerprint_text(pose.ligand_text),
+        "cutoff": cutoff,
+        "schema_version": pose_resolver.PROFILE_SCHEMA_VERSION,
+        "algorithm_version": pose_resolver.PROFILE_ALGORITHM_VERSION,
+    }
+    meta = {
+        "source_ref": pose.source_ref,
+        "source_handle": source_handle,
+        "evidence_class": pose.evidence_class,
+        "ligand_id": pose.ligand_id,
+        "pose_index": pose.pose_index,
+        "cutoff": cutoff,
+        "limitations": profile["quality"].get("limitations") or [],
+    }
+    try:
+        handle, target, reused = pose_resolver.write_pose_profile(
+            ledger,
+            profile,
+            source_handle=source_handle,
+            evidence_class=pose.evidence_class,
+            parents=parents,
+            stem="pose-profile",
+            meta=meta,
+            params=params,
+            summary=f"位姿画像 · {pose.ligand_id}（{pose.evidence_class}）",
+        )
+    except OSError as error:
+        return ToolResult(output=f"写位姿画像产物失败：{error}", failed=True)
+    return ToolResult(
+        output=_render_pose_profile(profile, handle=handle, target=target, reused=reused),
+        meta={
+            "handle": handle,
+            "kind": pose_resolver.PROFILE_KIND,
+            "reused": reused,
+            "source_ref": pose.source_ref,
+            "evidence_class": pose.evidence_class,
+            "ligand_id": pose.ligand_id,
+            "pose_index": pose.pose_index,
+            "contacts": profile["contacts"].get("count"),
+            "clashes": profile["quality"].get("clashes"),
+            "limitations": profile["quality"].get("limitations") or [],
+        },
+    )
+
+
+async def _run_contacts_from_source(
+    ledger: SessionLedger,
+    arguments: dict[str, Any],
+    *,
+    workspace: Any,
+) -> ToolResult:
+    try:
+        cutoff = _number_argument(
+            arguments, "cutoff", CONTACT_CUTOFF, MIN_CONTACT_CUTOFF, MAX_CONTACT_CUTOFF
+        )
+        want_hbond = arguments.get("hbond")
+        if want_hbond is not None and not isinstance(want_hbond, bool):
+            raise ToolError("参数 hbond 应当是 true / false")
+        compute_hbond = True if want_hbond is None else want_hbond
+        want_plip = arguments.get("interactions")
+        if want_plip is not None and not isinstance(want_plip, bool):
+            raise ToolError("参数 interactions 应当是 true / false")
+        ref = pose_resolver.parse_pose_ref(arguments.get("source"), label="source")
+        pose = pose_resolver.resolve_pose(ledger, workspace, ref)
+    except ToolError as error:
+        return ToolResult(output=str(error), failed=True)
+
+    contacts = _contacts(pose.receptor_atoms, pose.ligand_atoms, cutoff)
+    clashes = _clashes(pose.receptor_atoms, pose.ligand_atoms)
+    hbonds = _hbonds(pose.receptor_atoms, pose.ligand_atoms) if compute_hbond else []
+    fingerprint: dict[str, list[_PlipHit]] | None = None
+    fingerprint_note = ""
+    if want_plip:
+        fingerprint, fingerprint_note = plip_fingerprint(
+            pose.receptor_text, pose.ligand_text
+        )
+    molecule = str(
+        pose.provenance.get("molecule") or pose.ligand_id or pose.source_ref
+    )
+    name = str(pose.provenance.get("ligand_label") or "")
+    meta: dict[str, Any] = {
+        "molecule": molecule,
+        "source_ref": pose.source_ref,
+        "evidence_class": pose.evidence_class,
+        "contacts": len(contacts),
+        "hbonds": len(hbonds),
+        "clashes": len(clashes),
+    }
+    if want_plip:
+        if fingerprint_note:
+            meta["interactions_error"] = fingerprint_note
+        else:
+            meta["interactions"] = {
+                kind: len(items) for kind, items in (fingerprint or {}).items() if items
+            }
+    return ToolResult(
+        output=_render_pose(
+            molecule=molecule,
+            name=name,
+            pose=pose.source_ref,
+            contacts=contacts,
+            hbonds=hbonds,
+            clashes=clashes,
+            cutoff=cutoff,
+            fingerprint=fingerprint,
+            fingerprint_note=fingerprint_note,
+        ),
+        meta=meta,
+    )
+
+
 class PoseTool(Tool):
     """按 action 分派单个位姿与整份产物的几种只读读法。"""
 
@@ -6115,32 +7298,66 @@ class PoseTool(Tool):
         name="pose",
         description=(
             "这个位姿靠什么撑住、还有没有别的摆法、整份产物挤在哪、高分是不是虚的？\n"
-            "输入：action 选一种读法，docking 填对接产物；contacts、alternatives、"
-            "hydrophobic 还要 molecule（id，不是序号），coverage、list 不要。\n"
-            "输出：list 按分数分页列出 id、分数、位姿数与有没有 PDB；contacts 给接触残基、"
-            "氢键与冲突；alternatives 按占据空间把多个模式聚簇；"
-            "coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账。\n"
-            "边界：只读位姿文件，不登记；距离由代码算；单个位姿的相互作用指纹用 contacts，"
-            "整批分子的口袋分布用 coverage。"
+            "输入：action 选 list / contacts / alternatives / coverage / hydrophobic / profile；"
+            "docking 填对接产物（contacts 与 profile 可改用 source 对象，字段 source / "
+            "ligand_id / molecule / pose_index，与 docking/molecule 二选一）；"
+            "contacts、alternatives、hydrophobic 还要 molecule，coverage、list 不要。\n"
+            "输出：list 按分数分页；contacts 给接触残基、氢键与冲突；alternatives 按占据空间聚簇；"
+            "coverage 给整份产物的残基接触频次表；hydrophobic 给疏水匹配与脱水账；"
+            "profile 给配体、几何、接触、极性/芳香/疏水作用、占据、药效特征与质量九个模块，"
+            "登记 pose_profile 产物并返回 handle，缺数据写 unavailable 与原因。\n"
+            "边界：只读动作不登记；profile 写出产物明细；距离由代码算；"
+            "单个位姿的相互作用指纹用 contacts，整批分子的口袋分布用 coverage。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "contacts", "alternatives", "coverage", "hydrophobic"],
+                    "enum": [
+                        "list",
+                        "contacts",
+                        "alternatives",
+                        "coverage",
+                        "hydrophobic",
+                        "profile",
+                    ],
                     "description": (
                         "list 分页列分子；contacts 接触与氢键；alternatives 多模式聚簇；"
-                        "coverage 整份产物的接触频次表；hydrophobic 疏水匹配"
+                        "coverage 整份产物的接触频次表；hydrophobic 疏水匹配；profile 位姿画像"
                     ),
                 },
                 "docking": {
                     "type": "string",
-                    "description": "对接产物的 handle，如 artifact#3",
+                    "description": "对接产物的 handle，如 artifact#3；profile/contacts 可用 source 代替",
                 },
                 "molecule": {
                     "type": "string",
                     "description": "分子 id（dock 产物里的 id 列）；coverage、list 不需要",
+                },
+                "source": {
+                    "type": "object",
+                    "description": "位姿来源：受体 handle、对接产物 handle 或 pose:对象 ID；与 docking/molecule 二选一",
+                    "properties": {
+                        "source": {
+                            "type": "string",
+                            "description": "受体 handle、对接产物 handle 或 pose:对象 ID",
+                        },
+                        "ligand_id": {
+                            "type": "string",
+                            "description": "共晶配体选择器，如 LIG 或 LIG:A:101",
+                        },
+                        "molecule": {
+                            "type": "string",
+                            "description": "对接位姿的分子 id",
+                        },
+                        "pose_index": {
+                            "type": "integer",
+                            "description": "对接位姿模式号，从 1 开始，默认 1",
+                        },
+                    },
+                    "required": ["source"],
+                    "additionalProperties": False,
                 },
                 "offset": {
                     "type": "integer",
@@ -6194,16 +7411,75 @@ class PoseTool(Tool):
                     ),
                 },
             },
-            "required": ["action", "docking"],
+            "required": ["action"],
             "additionalProperties": False,
         },
     )
     primary_argument = "docking"
     evidence_key = ("molecule",)
     context_argument = "ledger"
+    workspace_argument = "workspace"
+    workspace_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         action = str(arguments.get("action") or "").strip().lower()
+        if action not in (
+            "list",
+            "contacts",
+            "alternatives",
+            "coverage",
+            "hydrophobic",
+            "profile",
+        ):
+            return ToolResult(
+                output=(
+                    "action 只认 list / contacts / alternatives / coverage / hydrophobic / profile："
+                    "先看有哪些分子用 list，单看一个位姿用 contacts，比较多个摆法用 alternatives，"
+                    "看整份产物的口袋分布用 coverage，判断高分靠什么撑住用 hydrophobic，"
+                    "要完整位姿画像用 profile。"
+                ),
+                failed=True,
+            )
+        source_raw = arguments.get("source")
+        has_source = source_raw is not None
+        has_legacy = bool(
+            str(arguments.get("docking") or "").strip()
+            or str(arguments.get("molecule") or "").strip()
+        )
+        if has_source and has_legacy:
+            return ToolResult(
+                output=(
+                    "source 与 docking/molecule 只能二选一：共晶配体或 pose 对象用 source，"
+                    "对接位姿用 docking 加 molecule。"
+                ),
+                failed=True,
+            )
+        ledger = arguments.get("ledger")
+        workspace = arguments.get("workspace")
+        if action == "profile":
+            if not isinstance(ledger, SessionLedger):
+                return ToolResult(
+                    output="内核装配问题：pose 需要一个会话登记表，但这次调用没有拿到。",
+                    failed=True,
+                )
+            return await _run_pose_profile(ledger, arguments, workspace=workspace)
+        if has_source:
+            if action == "contacts":
+                if not isinstance(ledger, SessionLedger):
+                    return ToolResult(
+                        output="内核装配问题：pose 需要一个会话登记表，但这次调用没有拿到。",
+                        failed=True,
+                    )
+                return await _run_contacts_from_source(
+                    ledger, arguments, workspace=workspace
+                )
+            return ToolResult(
+                output=(
+                    f"action={action} 还不支持 source；用 docking 加 molecule，"
+                    "或 action=contacts / profile 配 source。"
+                ),
+                failed=True,
+            )
         if action == "list":
             return await ListPosesTool().run(arguments)
         if action == "contacts":
@@ -6214,14 +7490,7 @@ class PoseTool(Tool):
             return await ContactMapTool().run(arguments)
         if action == "hydrophobic":
             return await AnalyzeHydrophobicTool().run(arguments)
-        return ToolResult(
-            output=(
-                "action 只认 list / contacts / alternatives / coverage / hydrophobic："
-                "先看有哪些分子用 list，单看一个位姿用 contacts，比较多个摆法用 alternatives，"
-                "看整份产物的口袋分布用 coverage，判断高分靠什么撑住用 hydrophobic。"
-            ),
-            failed=True,
-        )
+        return ToolResult(output="不支持的 action", failed=True)
 
 
 class PoseGeometryTool(Tool):
@@ -6460,6 +7729,793 @@ def _vector_text(value: Sequence[float]) -> str:
     return "(" + ", ".join(f"{float(item):.2f}" for item in value) + ")"
 
 
+def _pose_source_handles(pose: Any) -> list[str]:
+    provenance = dict(pose.provenance or {})
+    handles: list[str] = []
+    for item in (
+        pose.source_ref,
+        provenance.get("docking"),
+        provenance.get("receptor"),
+        pose.receptor_handle,
+    ):
+        text = str(item or "").strip()
+        if text and "#" in text and text not in handles:
+            handles.append(text)
+    return handles
+
+
+def _render_new_comparison(
+    result: Mapping[str, Any],
+    *,
+    handle: str,
+    target: Path,
+    reused: bool,
+    top: int,
+) -> str:
+    comparability = dict(result.get("comparability") or {})
+    reference = dict(result.get("reference") or {})
+    candidate = dict(result.get("candidate") or {})
+    detail_hint = f"完整明细见 {handle} 的 {pose_compare.COMPARISON_FILE}"
+    header = (
+        f"位姿比较 · {reference.get('ligand_id') or reference.get('source_ref')} "
+        f"vs {candidate.get('ligand_id') or candidate.get('source_ref')}"
+    )
+    if reused:
+        header += " · 复用已有产物"
+    lines = [header]
+    lines.append(
+        f"参考：{reference.get('source_ref')}（{reference.get('ligand_id')}，"
+        f"证据 {reference.get('evidence_class')}）"
+    )
+    lines.append(
+        f"候选：{candidate.get('source_ref')}（{candidate.get('ligand_id')}，"
+        f"证据 {candidate.get('evidence_class')}）"
+    )
+    comparable = bool(comparability.get("comparable"))
+    mode = str(comparability.get("mode") or "")
+    identity = comparability.get("identity")
+    coverage = comparability.get("coverage")
+    identity_text = "—" if identity is None else f"{float(identity):.3f}"
+    coverage_text = "—" if coverage is None else f"{float(coverage):.3f}"
+    comparable_text = f"可比性：{'可比' if comparable else '不可比'}（{mode}），同一性 {identity_text}，覆盖度 {coverage_text}"
+    if comparability.get("limited"):
+        comparable_text += "，limited（同源蛋白口袋对应不足）"
+    lines.append(comparable_text)
+    reasons = list(comparability.get("reasons") or [])
+    if reasons:
+        lines.extend(
+            pose_compare.bounded_lines(
+                [f"  原因：{item}" for item in reasons],
+                limit=5,
+                hint=detail_hint,
+            )
+        )
+    transform = comparability.get("transform")
+    if transform:
+        lines.append(
+            f"叠合：{transform.get('mode')}，配对 {transform.get('paired')}，"
+            f"RMSD {float(transform.get('rmsd') or 0.0):.3f} Å"
+        )
+    elif comparable:
+        lines.append("叠合：同一坐标直接比较，不做变换")
+    else:
+        lines.append("叠合：不可比，未计算变换与依赖坐标的指标")
+    if not comparable:
+        lines.append(
+            f"完整明细：{handle}（{target / pose_compare.COMPARISON_FILE}）"
+        )
+        return "\n".join(lines)
+
+    metrics = dict(result.get("metrics") or {})
+    shape = metrics.get("shape")
+    if shape is not None:
+        if shape.get("available", True):
+            spacing = (shape.get("parameters") or {}).get("spacing")
+            lines.append(
+                f"空间重叠：Jaccard {float(shape.get('jaccard') or 0):.3f}，"
+                f"Dice {float(shape.get('dice') or 0):.3f}，"
+                f"参考覆盖 {float(shape.get('coverage_ref') or 0):.3f}，"
+                f"候选覆盖 {float(shape.get('coverage_cand') or 0):.3f}"
+                + (f"，网格间距 {spacing} Å" if spacing is not None else "")
+            )
+        else:
+            lines.append(f"空间重叠：不可用（{shape.get('reason')}）")
+
+    mapping = metrics.get("mapping")
+    if mapping is not None:
+        if mapping.get("available"):
+            rmsd = mapping.get("rmsd")
+            rmsd_text = "无可靠整体 RMSD" if rmsd is None else f"{float(rmsd):.3f} Å"
+            lines.append(
+                f"原子映射：{mapping.get('method')}，RMSD {rmsd_text}，"
+                f"匹配 {mapping.get('matched_atoms')} 个原子，"
+                f"参考覆盖 {float(mapping.get('coverage_ref') or 0):.3f}，"
+                f"候选覆盖 {float(mapping.get('coverage_cand') or 0):.3f}"
+            )
+        else:
+            lines.append(
+                f"原子映射：不可用（{mapping.get('method') or '无'}；{mapping.get('reason')}）"
+            )
+
+    interaction = metrics.get("interaction")
+    if interaction is not None:
+        if interaction.get("available", True):
+            counts = interaction.get("counts") or {}
+            partial = "（PLIP 未算成，partial）" if interaction.get("partial") else ""
+            lines.append(
+                f"相互作用：IFP Jaccard {float(interaction.get('jaccard_ifp') or 0):.3f}，"
+                f"参考覆盖 {float(interaction.get('ref_coverage') or 0):.3f}，"
+                f"候选覆盖 {float(interaction.get('cand_coverage') or 0):.3f}；"
+                f"保留 {counts.get('retained', 0)}、缺失 {counts.get('missing', 0)}、"
+                f"变化 {counts.get('changed', 0)}、新增 {counts.get('new', 0)}{partial}"
+            )
+
+            def _feature_line(item: Mapping[str, Any]) -> str:
+                residue = item.get("residue") or item.get("residue_key") or ""
+                kind = item.get("kind") or ""
+                role = item.get("role") or ""
+                return f"  {residue} · {kind}" + (f" · {role}" if role else "")
+
+            for key, label in (
+                ("retained_interactions", "保留"),
+                ("missing_interactions", "缺失"),
+                ("changed_interactions", "变化"),
+                ("new_interactions", "新增"),
+            ):
+                items = list(interaction.get(key) or [])
+                if not items:
+                    continue
+                lines.extend(
+                    pose_compare.bounded_lines(
+                        [f"{label}："] + [_feature_line(item) for item in items],
+                        limit=top,
+                        hint=detail_hint,
+                    )
+                )
+        else:
+            lines.append(f"相互作用：不可用（{interaction.get('reason')}）")
+
+    pharmacophore = metrics.get("pharmacophore")
+    if pharmacophore is not None:
+        if pharmacophore.get("available", True):
+            lines.append(
+                f"药效特征：匹配 {pharmacophore.get('matched_count')}/"
+                f"{pharmacophore.get('ref_feature_count')}（候选 "
+                f"{pharmacophore.get('cand_feature_count')} 个），"
+                f"容差 {pharmacophore.get('tolerance')} Å，"
+                f"未匹配 参考 {len(pharmacophore.get('unmatched_ref') or [])} / "
+                f"候选 {len(pharmacophore.get('unmatched_cand') or [])}"
+            )
+        else:
+            lines.append(f"药效特征：不可用（{pharmacophore.get('reason')}）")
+
+    quality = metrics.get("quality")
+    if quality is not None:
+        reference_quality = dict(quality.get("reference") or {})
+        candidate_quality = dict(quality.get("candidate") or {})
+        lines.append(
+            f"质量：参考冲突 {reference_quality.get('clashes')} 处（最近 "
+            f"{reference_quality.get('nearest_receptor_distance')} Å），"
+            f"候选冲突 {candidate_quality.get('clashes')} 处（最近 "
+            f"{candidate_quality.get('nearest_receptor_distance')} Å），"
+            f"构象应变 {((quality.get('strain') or {}).get('status'))}"
+        )
+        limitations = list(quality.get("limitations") or [])
+        if limitations:
+            lines.extend(
+                pose_compare.bounded_lines(
+                    [f"  限制：{item}" for item in limitations],
+                    limit=6,
+                    hint=detail_hint,
+                )
+            )
+
+    occupancy = result.get("occupancy_changes") or {}
+    if occupancy.get("available", True):
+        lines.append(
+            f"占据变化：参考独有 {float(occupancy.get('reference_only_fraction') or 0) * 100:.1f}%，"
+            f"候选独有 {float(occupancy.get('candidate_only_fraction') or 0) * 100:.1f}%；"
+            f"新增接触 {len(occupancy.get('added_contacts') or [])} 个，"
+            f"丢失接触 {len(occupancy.get('lost_contacts') or [])} 个，"
+            f"新进入区域残基 {len(occupancy.get('new_region_residues') or [])} 个"
+        )
+    lines.append(f"完整明细：{handle}（{target / pose_compare.COMPARISON_FILE}）")
+    return "\n".join(lines)
+
+
+async def _run_legacy_compare(
+    ledger: SessionLedger,
+    arguments: dict[str, Any],
+    *,
+    cutoff: float,
+    top: int,
+) -> ToolResult:
+    pose_a, failure = _resolve_pose(
+        ledger,
+        {
+            "docking": arguments.get("docking_a"),
+            "molecule": arguments.get("molecule_a"),
+        },
+        tool_name="compare_poses",
+    )
+    if failure is not None:
+        return failure
+    pose_b, failure = _resolve_pose(
+        ledger,
+        {
+            "docking": arguments.get("docking_b"),
+            "molecule": arguments.get("molecule_b"),
+        },
+        tool_name="compare_poses",
+    )
+    if failure is not None:
+        return failure
+
+    receptor_a = str(getattr(pose_a.receptor, "handle", ""))
+    receptor_b = str(getattr(pose_b.receptor, "handle", ""))
+    if receptor_a != receptor_b:
+        return ToolResult(
+            output=(
+                f"两份对接用的受体不同（{receptor_a or '未知'} 与 {receptor_b or '未知'}），"
+                "坐标系不同，RMSD 与接触差异都没有意义。"
+                "换用同一受体的两份对接再比。"
+            ),
+            failed=True,
+        )
+
+    lines = [
+        f"两个位姿（受体 {receptor_a}）："
+        f"a={pose_a.entry.handle}/{pose_a.molecule}，"
+        f"b={pose_b.entry.handle}/{pose_b.molecule}"
+    ]
+    rmsd = _paired_rmsd(pose_a.ligand_atoms, pose_b.ligand_atoms)
+    if rmsd is None:
+        lines.append(
+            f"配体原子数不同（a {len(pose_a.ligand_atoms)}、b {len(pose_b.ligand_atoms)}），"
+            "不给整体 RMSD；下面只比接触与氢键。"
+        )
+    else:
+        lines.append(
+            f"配体 RMSD：{rmsd:.3f} 埃（同一坐标系直接量，按原子顺序配对，"
+            "未做对称等价原子校正）"
+        )
+
+    contacts_a = {item.label: item for item in _contacts(
+        pose_a.receptor_atoms, pose_a.ligand_atoms, cutoff
+    )}
+    contacts_b = {item.label: item for item in _contacts(
+        pose_b.receptor_atoms, pose_b.ligand_atoms, cutoff
+    )}
+    shared = sorted(set(contacts_a) & set(contacts_b))
+    only_a = sorted(set(contacts_a) - set(contacts_b))
+    only_b = sorted(set(contacts_b) - set(contacts_a))
+    lines.append(
+        f"接触残基：共有 {len(shared)} 个，只在 a 有 {len(only_a)} 个，"
+        f"只在 b 有 {len(only_b)} 个"
+    )
+    if shared:
+        lines.append("  共有：" + "、".join(shared[:top]) + ("……" if len(shared) > top else ""))
+    if only_a:
+        lines.append("  只在 a：" + "、".join(only_a[:top]) + ("……" if len(only_a) > top else ""))
+    if only_b:
+        lines.append("  只在 b：" + "、".join(only_b[:top]) + ("……" if len(only_b) > top else ""))
+
+    bonds_a = _hbonds(pose_a.receptor_atoms, pose_a.ligand_atoms)
+    bonds_b = _hbonds(pose_b.receptor_atoms, pose_b.ligand_atoms)
+    keys_a = {(bond.donor_label, bond.acceptor_label) for bond in bonds_a}
+    keys_b = {(bond.donor_label, bond.acceptor_label) for bond in bonds_b}
+    shared_bonds = sorted(keys_a & keys_b)
+    only_bonds_a = sorted(keys_a - keys_b)
+    only_bonds_b = sorted(keys_b - keys_a)
+    lines.append(
+        f"氢键：a {len(bonds_a)} 条、b {len(bonds_b)} 条，共有 {len(shared_bonds)} 条"
+    )
+    for label, items in (
+        ("共有", shared_bonds),
+        ("只在 a", only_bonds_a),
+        ("只在 b", only_bonds_b),
+    ):
+        if not items:
+            continue
+        shown = "、".join(f"{donor}–{acceptor}" for donor, acceptor in items[:top])
+        lines.append(f"  {label}：{shown}" + ("……" if len(items) > top else ""))
+    lines.append(
+        "只看两个具体的位姿；同一分子的多个摆法用 pose(action=alternatives)，"
+        "整批的接触频次用 pose(action=coverage)。"
+    )
+    return ToolResult(
+        output="\n".join(lines),
+        meta={
+            "receptor": receptor_a,
+            "a": f"{pose_a.entry.handle}/{pose_a.molecule}",
+            "b": f"{pose_b.entry.handle}/{pose_b.molecule}",
+            "rmsd": None if rmsd is None else round(rmsd, 3),
+            "shared_contacts": shared,
+            "only_a": only_a,
+            "only_b": only_b,
+            "shared_hbonds": [f"{d}–{a}" for d, a in shared_bonds],
+        },
+    )
+
+
+MAX_BATCH_REFERENCES = 12
+MAX_BATCH_CANDIDATES = 24
+MAX_BATCH_PAIRS = 24
+
+
+def _pose_ref_schema(description: str, *, with_molecules: bool = False) -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        "source": {
+            "type": "string",
+            "description": "受体、对接产物或 pose:对象",
+        },
+        "ligand_id": {
+            "type": "string",
+            "description": "共晶配体选择器，如 LIG 或 LIG:A:101",
+        },
+        "molecule": {"type": "string", "description": "对接位姿分子 id"},
+        "pose_index": {
+            "type": "integer",
+            "description": "对接位姿模式号，从 1 开始",
+        },
+    }
+    if with_molecules:
+        properties["molecules"] = {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "对接产物里的分子 id 数组，可展开为多个候选",
+        }
+    return {
+        "type": "object",
+        "description": description,
+        "properties": properties,
+        "required": ["source"],
+        "additionalProperties": False,
+    }
+
+
+def _compare_options(
+    ledger: SessionLedger, arguments: dict[str, Any]
+) -> tuple[dict[str, Any] | None, ToolResult | None]:
+    alignment = str(arguments.get("alignment") or "auto").strip().lower()
+    if alignment not in ("auto", "chain", "pocket"):
+        return None, ToolResult(
+            output=f"alignment 只认 auto / chain / pocket，收到 {alignment!r}",
+            failed=True,
+        )
+    metrics_arg = arguments.get("metrics")
+    if metrics_arg is not None:
+        if not isinstance(metrics_arg, list):
+            return None, ToolResult(output="metrics 要写成数组", failed=True)
+        metrics_list: list[str] | None = [str(item) for item in metrics_arg]
+    else:
+        metrics_list = None
+    pocket_handle = str(arguments.get("pocket") or "").strip()
+    pocket_residues: list[dict[str, Any]] | None = None
+    if pocket_handle:
+        try:
+            pocket_entry = ledger.get(pocket_handle)
+        except Exception as error:
+            return None, ToolResult(output=str(error), failed=True)
+        pocket_info = align.pocket_residues_of(pocket_entry, ledger)
+        if not pocket_info.get("residues"):
+            return None, ToolResult(
+                output=(
+                    f"{pocket_handle} 里没有可用的口袋残基："
+                    f"{pocket_info.get('note') or '没有残基列表'}"
+                ),
+                failed=True,
+            )
+        pocket_residues = list(pocket_info["residues"])
+    return {
+        "alignment": alignment,
+        "metrics": metrics_list,
+        "pocket_handle": pocket_handle,
+        "pocket_residues": pocket_residues,
+    }, None
+
+
+def _pose_ref_dict(ref: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {"source": ref.source}
+    if ref.ligand_id is not None:
+        item["ligand_id"] = ref.ligand_id
+    if ref.molecule is not None:
+        item["molecule"] = ref.molecule
+    if ref.pose_index is not None:
+        item["pose_index"] = ref.pose_index
+    return item
+
+
+def _pose_ref_label(ref: Any) -> str:
+    return str(ref.molecule or ref.ligand_id or ref.source)
+
+
+def _batch_pair_summary(result: Mapping[str, Any]) -> dict[str, Any]:
+    comparability = dict(result.get("comparability") or {})
+    metrics = dict(result.get("metrics") or {})
+    shape = dict(metrics.get("shape") or {})
+    mapping = dict(metrics.get("mapping") or {})
+    interaction = dict(metrics.get("interaction") or {})
+    quality_block = dict(metrics.get("quality") or {})
+    issues: list[str] = []
+    if quality_block:
+        for side, item in (
+            ("参考", dict(quality_block.get("reference") or {})),
+            ("候选", dict(quality_block.get("candidate") or {})),
+        ):
+            if item.get("clashes"):
+                issues.append(f"{side}碰撞 {item.get('clashes')} 处")
+        for item in quality_block.get("limitations") or []:
+            text = str(item)
+            if text not in issues:
+                issues.append(text)
+    return {
+        "comparable": bool(comparability.get("comparable")),
+        "mode": str(comparability.get("mode") or ""),
+        "shape_jaccard": shape.get("jaccard") if shape.get("available", True) else None,
+        "shape_available": bool(shape.get("available", True)) if shape else False,
+        "mapping_rmsd": mapping.get("rmsd"),
+        "mapping_available": bool(mapping.get("available")),
+        "mapping_coverage_ref": mapping.get("coverage_ref"),
+        "mapping_coverage_cand": mapping.get("coverage_cand"),
+        "ifp_jaccard": interaction.get("jaccard_ifp"),
+        "ifp_available": bool(interaction.get("available")),
+        "ifp_partial": bool(interaction.get("partial")),
+        "quality_issues": issues[:5],
+    }
+
+
+def _render_batch_comparison(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    handle: str,
+    reused: bool,
+    top: int,
+    reference_count: int,
+    candidate_count: int,
+) -> str:
+    header = (
+        f"批量位姿比较 · {reference_count} 个参考 × {candidate_count} 个候选 · "
+        f"{len(records)} 对"
+    )
+    if reused:
+        header += " · 复用已有产物"
+    lines = [header]
+    lines.append(
+        "候选              参考              可比性  shape  RMSD(覆盖)          IFP    质量"
+    )
+    for record in records[:top]:
+        candidate_label = str(record.get("candidate_label") or "")[:16]
+        reference_label = str(record.get("reference_label") or "")[:16]
+        if record.get("status") != "ok":
+            lines.append(
+                f"  {candidate_label:<16}{reference_label:<16}失败："
+                f"{record.get('error') or '未知错误'}"
+            )
+            continue
+        summary = dict(record.get("summary") or {})
+        comparable = "可比" if summary.get("comparable") else "不可比"
+        shape = summary.get("shape_jaccard")
+        shape_text = f"{float(shape):.3f}" if isinstance(shape, (int, float)) else "—"
+        rmsd = summary.get("mapping_rmsd")
+        if isinstance(rmsd, (int, float)):
+            coverage_ref = summary.get("mapping_coverage_ref")
+            coverage_cand = summary.get("mapping_coverage_cand")
+            coverage = (
+                f"{float(coverage_ref):.2f}/{float(coverage_cand):.2f}"
+                if isinstance(coverage_ref, (int, float))
+                and isinstance(coverage_cand, (int, float))
+                else "—"
+            )
+            rmsd_text = f"{float(rmsd):.3f}({coverage})"
+        else:
+            rmsd_text = "—"
+        ifp = summary.get("ifp_jaccard")
+        ifp_text = f"{float(ifp):.3f}" if isinstance(ifp, (int, float)) else "—"
+        if summary.get("ifp_partial"):
+            ifp_text += "?"
+        issues = summary.get("quality_issues") or []
+        quality_text = "；".join(str(item) for item in issues[:2]) or "正常"
+        lines.append(
+            f"  {candidate_label:<16}{reference_label:<16}{comparable:<8}"
+            f"{shape_text:<7}{rmsd_text:<20}{ifp_text:<7}{quality_text}"
+        )
+    if len(records) > top:
+        lines.append(
+            f"……另有 {len(records) - top} 对未显示（调大 top 或看产物 {handle} 的 pairs）。"
+        )
+    lines.append(f"完整矩阵与逐对明细见 {handle}（{pose_compare.BATCH_KIND}）。")
+    return "\n".join(lines)
+
+
+async def _run_batch_compare(
+    ledger: SessionLedger,
+    workspace: Any,
+    arguments: dict[str, Any],
+    *,
+    cutoff: float,
+    top: int,
+    options: Mapping[str, Any],
+) -> ToolResult:
+    raw_references = arguments.get("references")
+    raw_candidates = arguments.get("candidates")
+    if not isinstance(raw_references, list) or not raw_references:
+        return ToolResult(
+            output="references 要写成非空来源对象数组。", failed=True
+        )
+    if not isinstance(raw_candidates, list) or not raw_candidates:
+        return ToolResult(
+            output="candidates 要写成非空对象数组。", failed=True
+        )
+    if len(raw_references) > MAX_BATCH_REFERENCES:
+        return ToolResult(
+            output=(
+                f"references 最多 {MAX_BATCH_REFERENCES} 个，收到 "
+                f"{len(raw_references)} 个；按参考分批调用。"
+            ),
+            failed=True,
+        )
+    reference_entries: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_references):
+        try:
+            ref = pose_resolver.parse_pose_ref(raw, label=f"references[{index}]")
+            pose = pose_resolver.resolve_pose(ledger, workspace, ref)
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        reference_entries.append({"index": index, "ref": ref, "pose": pose})
+
+    candidate_refs: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_candidates):
+        if not isinstance(raw, Mapping):
+            return ToolResult(
+                output=(
+                    f"candidates[{index}] 要写成对象，字段 source 与 molecules "
+                    "或来源字段。"
+                ),
+                failed=True,
+            )
+        if "molecules" in raw:
+            if "molecule" in raw or "ligand_id" in raw:
+                return ToolResult(
+                    output=(
+                        f"candidates[{index}] 里 molecules 与 molecule / ligand_id "
+                        "只能二选一。"
+                    ),
+                    failed=True,
+                )
+            source = str(raw.get("source") or "").strip()
+            if not source:
+                return ToolResult(
+                    output=f"candidates[{index}].source 不能为空。", failed=True
+                )
+            raw_molecules = raw.get("molecules")
+            if not isinstance(raw_molecules, list) or not raw_molecules:
+                return ToolResult(
+                    output=(
+                        f"candidates[{index}].molecules 要写成非空分子 id 数组。"
+                    ),
+                    failed=True,
+                )
+            pose_index = raw.get("pose_index")
+            for molecule_raw in raw_molecules:
+                molecule = str(molecule_raw or "").strip()
+                if not molecule:
+                    return ToolResult(
+                        output=(
+                            f"candidates[{index}].molecules 里每一项都要是非空 id。"
+                        ),
+                        failed=True,
+                    )
+                item_payload: dict[str, Any] = {
+                    "source": source,
+                    "molecule": molecule,
+                }
+                if pose_index is not None:
+                    item_payload["pose_index"] = pose_index
+                try:
+                    ref = pose_resolver.parse_pose_ref(
+                        item_payload, label=f"candidates[{index}]"
+                    )
+                except ToolError as error:
+                    return ToolResult(output=str(error), failed=True)
+                candidate_refs.append({"ref": ref, "raw": item_payload})
+        else:
+            try:
+                ref = pose_resolver.parse_pose_ref(raw, label=f"candidates[{index}]")
+            except ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+            candidate_refs.append({"ref": ref, "raw": dict(raw)})
+
+    if len(candidate_refs) > MAX_BATCH_CANDIDATES:
+        return ToolResult(
+            output=(
+                f"candidates 展开后最多 {MAX_BATCH_CANDIDATES} 个，收到 "
+                f"{len(candidate_refs)} 个；按候选分批调用。"
+            ),
+            failed=True,
+        )
+    pair_count = len(reference_entries) * len(candidate_refs)
+    if pair_count > MAX_BATCH_PAIRS:
+        return ToolResult(
+            output=(
+                f"参考 × 候选最多 {MAX_BATCH_PAIRS} 对组合，收到 {pair_count} 对；"
+                "减少参考或候选，分批调用。"
+            ),
+            failed=True,
+        )
+
+    candidate_entries: list[dict[str, Any]] = []
+    for index, item in enumerate(candidate_refs):
+        try:
+            pose = pose_resolver.resolve_pose(ledger, workspace, item["ref"])
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        candidate_entries.append(
+            {"index": index, "ref": item["ref"], "raw": item["raw"], "pose": pose}
+        )
+
+    cache: dict[str, Any] = {}
+    records: list[dict[str, Any]] = []
+    parent_handles: list[str] = []
+
+    def remember_parents(pose: Any) -> None:
+        for handle in _pose_source_handles(pose):
+            if handle and handle not in parent_handles:
+                parent_handles.append(handle)
+
+    for reference_entry in reference_entries:
+        reference_ref = reference_entry["ref"]
+        reference_pose = reference_entry["pose"]
+        remember_parents(reference_pose)
+        reference_handles = _pose_source_handles(reference_pose)
+        reference_handle = (
+            reference_handles[0] if reference_handles else reference_pose.receptor_handle
+        )
+        for candidate_entry in candidate_entries:
+            candidate_ref = candidate_entry["ref"]
+            candidate_pose = candidate_entry["pose"]
+            remember_parents(candidate_pose)
+            candidate_handles = _pose_source_handles(candidate_pose)
+            candidate_handle = (
+                candidate_handles[0] if candidate_handles else candidate_pose.receptor_handle
+            )
+            record: dict[str, Any] = {
+                "reference_index": reference_entry["index"],
+                "candidate_index": candidate_entry["index"],
+                "reference": _pose_ref_dict(reference_ref),
+                "candidate": _pose_ref_dict(candidate_ref),
+                "reference_label": _pose_ref_label(reference_ref),
+                "candidate_label": _pose_ref_label(candidate_ref),
+                "reference_handle": reference_handle,
+                "candidate_handle": candidate_handle,
+            }
+            try:
+                result = pose_compare.compare(
+                    reference_pose,
+                    candidate_pose,
+                    alignment=str(options["alignment"]),
+                    pocket_residues=options["pocket_residues"],
+                    metrics=options["metrics"],
+                    cutoff=cutoff,
+                    cache=cache,
+                )
+            except Exception as error:
+                record.update({"status": "failed", "error": str(error)})
+            else:
+                record.update(
+                    {
+                        "status": "ok",
+                        "summary": _batch_pair_summary(result),
+                        "result": result,
+                    }
+                )
+            records.append(record)
+
+    requested_metrics = (
+        list(options["metrics"])
+        if options["metrics"] is not None
+        else list(pose_compare.METRICS)
+    )
+    reference_dicts = [_pose_ref_dict(item["ref"]) for item in reference_entries]
+    candidate_dicts = [item["raw"] for item in candidate_entries]
+    params = {
+        "references": reference_dicts,
+        "candidates": candidate_dicts,
+        "alignment": str(options["alignment"]),
+        "pocket": str(options["pocket_handle"] or ""),
+        "metrics": requested_metrics,
+        "cutoff": cutoff,
+        "schema_version": pose_compare.SCHEMA_VERSION,
+        "algorithm_version": pose_compare.ALGORITHM_VERSION,
+    }
+    failed_count = sum(1 for item in records if item["status"] != "ok")
+    payload = {
+        "schema_version": pose_compare.SCHEMA_VERSION,
+        "algorithm_version": pose_compare.ALGORITHM_VERSION,
+        "references": [
+            {
+                "index": item["index"],
+                "source": _pose_ref_dict(item["ref"]),
+                "handle": (
+                    _pose_source_handles(item["pose"]) or [item["pose"].receptor_handle]
+                )[0],
+            }
+            for item in reference_entries
+        ],
+        "candidates": [
+            {
+                "index": item["index"],
+                "source": item["raw"],
+                "handle": (
+                    _pose_source_handles(item["pose"]) or [item["pose"].receptor_handle]
+                )[0],
+            }
+            for item in candidate_entries
+        ],
+        "alignment": str(options["alignment"]),
+        "pocket": str(options["pocket_handle"] or "") or None,
+        "metrics": requested_metrics,
+        "cutoff": cutoff,
+        "pairs": records,
+        "failed_count": failed_count,
+        "limitations": [
+            "批量比较只给逐对确定性指标，不排名、不给综合分数；不同骨架不给整体 RMSD。",
+        ],
+    }
+    try:
+        handle, target, reused = products.write_artifact(
+            ledger,
+            pose_compare.pose_comparisons_dir(),
+            "pose-comparison-batch",
+            params,
+            pose_compare.BATCH_FILE,
+            payload,
+            kind=pose_compare.BATCH_KIND,
+            summary=(
+                f"批量位姿比较 · {len(reference_entries)} 参考 × "
+                f"{len(candidate_entries)} 候选"
+            ),
+            parents=tuple(parent_handles),
+            meta={
+                "kind": pose_compare.BATCH_KIND,
+                "stage": "comparison",
+                "tool": "compare_poses",
+                "schema_version": pose_compare.SCHEMA_VERSION,
+                "algorithm_version": pose_compare.ALGORITHM_VERSION,
+                "reference_count": len(reference_entries),
+                "candidate_count": len(candidate_entries),
+                "pair_count": len(records),
+                "failed_count": failed_count,
+                "alignment": str(options["alignment"]),
+                "pocket": str(options["pocket_handle"] or "") or None,
+                "metrics": requested_metrics,
+            },
+        )
+    except OSError as error:
+        return ToolResult(output=f"写批量位姿比较产物失败：{error}", failed=True)
+    return ToolResult(
+        output=_render_batch_comparison(
+            records,
+            handle=handle,
+            reused=reused,
+            top=top,
+            reference_count=len(reference_entries),
+            candidate_count=len(candidate_entries),
+        ),
+        meta={
+            "handle": handle,
+            "kind": pose_compare.BATCH_KIND,
+            "reused": reused,
+            "references": len(reference_entries),
+            "candidates": len(candidate_entries),
+            "pairs": len(records),
+            "failed": failed_count,
+            "schema_version": pose_compare.SCHEMA_VERSION,
+            "algorithm_version": pose_compare.ALGORITHM_VERSION,
+        },
+    )
+
+
 class ComparePosesTool(Tool):
     """两个位姿在同一受体坐标系里差在哪：配体 RMSD、接触残基、氢键。只读。"""
 
@@ -6467,20 +8523,89 @@ class ComparePosesTool(Tool):
         name="compare_poses",
         description=(
             "同一个受体里，两个位姿差在哪？\n"
-            "输入：docking_a / molecule_a 与 docking_b / molecule_b 各一组，"
-            "两组对接必须用同一份受体。\n"
-            "输出：配体 RMSD（不叠合，直接在同一坐标系里量）、共有与各自独有的接触残基、"
-            "氢键的共有与差异。\n"
-            "边界：RMSD 按原子顺序配对，不做对称等价原子校正；原子数不同时不给整体 RMSD；"
-            "接触只算重原子，距离判据可调。"
+            "输入：旧写法 docking_a / molecule_a 与 docking_b / molecule_b 各一组；"
+            "新写法 reference 与 candidate 各给来源对象（source / ligand_id / molecule / "
+            "pose_index，受体、对接产物或 pose:对象）；批量写法 references 与 candidates"
+            "（candidates 可给 molecules 展开）。可加 alignment（auto/chain/pocket）、"
+            "pocket 口袋 handle、metrics 选 shape/mapping/interaction/pharmacophore/quality，"
+            "省略时全部计算；三种写法互斥。\n"
+            "输出：旧写法给配体 RMSD、接触残基与氢键差异；单对给可比性、叠合方式、空间重叠、"
+            "原子映射、相互作用差异、药效特征匹配、质量限制与 pose_comparison 产物 handle；"
+            "批量给逐对汇总表与 pose_comparison_batch 产物 handle；不同骨架不给整体 RMSD。\n"
+            "边界：比较的是蛋白坐标系里的空间关系，不做配体自由叠合；只给比较证据，不给综合分数。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "docking_a": {"type": "string", "description": "第一份对接产物的 handle"},
-                "molecule_a": {"type": "string", "description": "第一份里的分子 id"},
-                "docking_b": {"type": "string", "description": "第二份对接产物的 handle"},
-                "molecule_b": {"type": "string", "description": "第二份里的分子 id"},
+                "docking_a": {"type": "string", "description": "旧写法：第一份对接产物的 handle"},
+                "molecule_a": {"type": "string", "description": "旧写法：第一份里的分子 id"},
+                "docking_b": {"type": "string", "description": "旧写法：第二份对接产物的 handle"},
+                "molecule_b": {"type": "string", "description": "旧写法：第二份里的分子 id"},
+                "reference": {
+                    "type": "object",
+                    "description": "新写法：参考位姿来源对象，字段 source / ligand_id / molecule / pose_index",
+                    "properties": {
+                        "source": {
+                            "type": "string",
+                            "description": "受体 handle、对接产物 handle 或 pose:对象 ID",
+                        },
+                        "ligand_id": {
+                            "type": "string",
+                            "description": "共晶配体选择器，如 LIG 或 LIG:A:101",
+                        },
+                        "molecule": {
+                            "type": "string",
+                            "description": "对接位姿的分子 id",
+                        },
+                        "pose_index": {
+                            "type": "integer",
+                            "description": "对接位姿模式号，从 1 开始，默认 1",
+                        },
+                    },
+                    "required": ["source"],
+                    "additionalProperties": False,
+                },
+                "candidate": {
+                    "type": "object",
+                    "description": "新写法：候选位姿来源对象，字段同 reference",
+                    "properties": {
+                        "source": {
+                            "type": "string",
+                            "description": "受体 handle、对接产物 handle 或 pose:对象 ID",
+                        },
+                        "ligand_id": {
+                            "type": "string",
+                            "description": "共晶配体选择器，如 LIG 或 LIG:A:101",
+                        },
+                        "molecule": {
+                            "type": "string",
+                            "description": "对接位姿的分子 id",
+                        },
+                        "pose_index": {
+                            "type": "integer",
+                            "description": "对接位姿模式号，从 1 开始，默认 1",
+                        },
+                    },
+                    "required": ["source"],
+                    "additionalProperties": False,
+                },
+                "alignment": {
+                    "type": "string",
+                    "enum": ["auto", "chain", "pocket"],
+                    "description": "叠合方式：auto 自动选择，chain 整链 CA，pocket 局部口袋；默认 auto",
+                },
+                "pocket": {
+                    "type": "string",
+                    "description": "口袋产物 handle，用于局部口袋叠合与占据变化；可省略",
+                },
+                "metrics": {
+                    "type": "array",
+                    "items": {
+                        "type": "string",
+                        "enum": ["shape", "mapping", "interaction", "pharmacophore", "quality"],
+                    },
+                    "description": "要算的模块，省略时全部计算",
+                },
                 "cutoff": {
                     "type": "number",
                     "description": (
@@ -6493,11 +8618,13 @@ class ComparePosesTool(Tool):
                     "description": f"每类差异最多列几条，默认 {MAX_IDS_SHOWN}",
                 },
             },
-            "required": ["docking_a", "molecule_a", "docking_b", "molecule_b"],
+            "required": [],
             "additionalProperties": False,
         },
     )
     context_argument = "ledger"
+    workspace_argument = "workspace"
+    workspace_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -6514,110 +8641,145 @@ class ComparePosesTool(Tool):
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
 
-        pose_a, failure = _resolve_pose(
-            ledger,
-            {
-                "docking": arguments.get("docking_a"),
-                "molecule": arguments.get("molecule_a"),
-            },
-            tool_name="compare_poses",
+        workspace = arguments.get("workspace")
+        old_present = any(
+            str(arguments.get(name) or "").strip()
+            for name in ("docking_a", "molecule_a", "docking_b", "molecule_b")
         )
-        if failure is not None:
-            return failure
-        pose_b, failure = _resolve_pose(
-            ledger,
-            {
-                "docking": arguments.get("docking_b"),
-                "molecule": arguments.get("molecule_b"),
-            },
-            tool_name="compare_poses",
+        batch_present = any(
+            arguments.get(name) is not None for name in ("references", "candidates")
         )
-        if failure is not None:
-            return failure
-
-        receptor_a = str(getattr(pose_a.receptor, "handle", ""))
-        receptor_b = str(getattr(pose_b.receptor, "handle", ""))
-        if receptor_a != receptor_b:
+        single_present = any(
+            arguments.get(name) is not None
+            for name in ("reference", "candidate", "alignment", "pocket", "metrics")
+        )
+        if old_present and (single_present or batch_present):
             return ToolResult(
                 output=(
-                    f"两份对接用的受体不同（{receptor_a or '未知'} 与 {receptor_b or '未知'}），"
-                    "坐标系不同，RMSD 与接触差异都没有意义。"
-                    "换用同一受体的两份对接再比。"
+                    "旧写法（docking_a/molecule_a/docking_b/molecule_b）与"
+                    "新写法（reference/candidate 或 references/candidates，"
+                    "含 alignment/pocket/metrics）只能二选一。"
                 ),
                 failed=True,
             )
-
-        lines = [
-            f"两个位姿（受体 {receptor_a}）："
-            f"a={pose_a.entry.handle}/{pose_a.molecule}，"
-            f"b={pose_b.entry.handle}/{pose_b.molecule}"
-        ]
-        rmsd = _paired_rmsd(pose_a.ligand_atoms, pose_b.ligand_atoms)
-        if rmsd is None:
-            lines.append(
-                f"配体原子数不同（a {len(pose_a.ligand_atoms)}、b {len(pose_b.ligand_atoms)}），"
-                "不给整体 RMSD；下面只比接触与氢键。"
-            )
-        else:
-            lines.append(
-                f"配体 RMSD：{rmsd:.3f} 埃（同一坐标系直接量，按原子顺序配对，"
-                "未做对称等价原子校正）"
-            )
-
-        contacts_a = {item.label: item for item in _contacts(
-            pose_a.receptor_atoms, pose_a.ligand_atoms, cutoff
-        )}
-        contacts_b = {item.label: item for item in _contacts(
-            pose_b.receptor_atoms, pose_b.ligand_atoms, cutoff
-        )}
-        shared = sorted(set(contacts_a) & set(contacts_b))
-        only_a = sorted(set(contacts_a) - set(contacts_b))
-        only_b = sorted(set(contacts_b) - set(contacts_a))
-        lines.append(
-            f"接触残基：共有 {len(shared)} 个，只在 a 有 {len(only_a)} 个，"
-            f"只在 b 有 {len(only_b)} 个"
-        )
-        if shared:
-            lines.append("  共有：" + "、".join(shared[:top]) + ("……" if len(shared) > top else ""))
-        if only_a:
-            lines.append("  只在 a：" + "、".join(only_a[:top]) + ("……" if len(only_a) > top else ""))
-        if only_b:
-            lines.append("  只在 b：" + "、".join(only_b[:top]) + ("……" if len(only_b) > top else ""))
-
-        bonds_a = _hbonds(pose_a.receptor_atoms, pose_a.ligand_atoms)
-        bonds_b = _hbonds(pose_b.receptor_atoms, pose_b.ligand_atoms)
-        keys_a = {(bond.donor_label, bond.acceptor_label) for bond in bonds_a}
-        keys_b = {(bond.donor_label, bond.acceptor_label) for bond in bonds_b}
-        shared_bonds = sorted(keys_a & keys_b)
-        only_bonds_a = sorted(keys_a - keys_b)
-        only_bonds_b = sorted(keys_b - keys_a)
-        lines.append(
-            f"氢键：a {len(bonds_a)} 条、b {len(bonds_b)} 条，共有 {len(shared_bonds)} 条"
-        )
-        for label, items in (
-            ("共有", shared_bonds),
-            ("只在 a", only_bonds_a),
-            ("只在 b", only_bonds_b),
+        if old_present:
+            return await _run_legacy_compare(ledger, arguments, cutoff=cutoff, top=top)
+        if batch_present and (
+            arguments.get("reference") is not None
+            or arguments.get("candidate") is not None
         ):
-            if not items:
-                continue
-            shown = "、".join(f"{donor}–{acceptor}" for donor, acceptor in items[:top])
-            lines.append(f"  {label}：{shown}" + ("……" if len(items) > top else ""))
-        lines.append(
-            "只看两个具体的位姿；同一分子的多个摆法用 pose(action=alternatives)，"
-            "整批的接触频次用 pose(action=coverage)。"
+            return ToolResult(
+                output="批量写法 references/candidates 与单对 reference/candidate 只能二选一。",
+                failed=True,
+            )
+        if not single_present and not batch_present:
+            return ToolResult(
+                output=(
+                    "缺少参数：用 reference 与 candidate 两个来源对象，"
+                    "或 references 与 candidates 批量比较，"
+                    "或旧写法 docking_a/molecule_a 与 docking_b/molecule_b。"
+                ),
+                failed=True,
+            )
+        options, failure = _compare_options(ledger, arguments)
+        if failure is not None:
+            return failure
+        if batch_present:
+            return await _run_batch_compare(
+                ledger, workspace, arguments, cutoff=cutoff, top=top, options=options
+            )
+        alignment = str(options["alignment"])
+        metrics_list = options["metrics"]
+        pocket_handle = str(options["pocket_handle"])
+        pocket_residues = options["pocket_residues"]
+
+        try:
+            reference_ref = pose_resolver.parse_pose_ref(
+                arguments.get("reference"), label="reference"
+            )
+            candidate_ref = pose_resolver.parse_pose_ref(
+                arguments.get("candidate"), label="candidate"
+            )
+            reference_pose = pose_resolver.resolve_pose(
+                ledger, workspace, reference_ref
+            )
+            candidate_pose = pose_resolver.resolve_pose(
+                ledger, workspace, candidate_ref
+            )
+            result = pose_compare.compare(
+                reference_pose,
+                candidate_pose,
+                alignment=alignment,
+                pocket_residues=pocket_residues,
+                metrics=metrics_list,
+                cutoff=cutoff,
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+
+        reference_handles = _pose_source_handles(reference_pose)
+        candidate_handles = _pose_source_handles(candidate_pose)
+        reference_handle = (
+            reference_handles[0] if reference_handles else reference_pose.receptor_handle
         )
+        candidate_handle = (
+            candidate_handles[0] if candidate_handles else candidate_pose.receptor_handle
+        )
+        parents: list[str] = []
+        for handle in [*reference_handles, *candidate_handles]:
+            if handle and handle not in parents:
+                parents.append(handle)
+        params = {
+            "reference_handle": reference_handle,
+            "candidate_handle": candidate_handle,
+            "reference_source": reference_pose.source_ref,
+            "candidate_source": candidate_pose.source_ref,
+            "reference_coordinate_frame": reference_pose.coordinate_frame,
+            "candidate_coordinate_frame": candidate_pose.coordinate_frame,
+            "reference_ligand_fingerprint": fingerprint_text(reference_pose.ligand_text),
+            "candidate_ligand_fingerprint": fingerprint_text(candidate_pose.ligand_text),
+            "alignment": alignment,
+            "pocket": pocket_handle,
+            "metrics": list((result.get("parameters") or {}).get("metrics") or []),
+            "cutoff": cutoff,
+            "schema_version": pose_compare.SCHEMA_VERSION,
+            "algorithm_version": pose_compare.ALGORITHM_VERSION,
+        }
+        try:
+            handle, target, reused = pose_compare.write_comparison(
+                ledger,
+                result,
+                reference_handle=reference_handle,
+                candidate_handle=candidate_handle,
+                parents=parents,
+                stem="pose-comparison",
+                meta={
+                    "alignment": alignment,
+                    "pocket": pocket_handle or None,
+                    "metrics": list((result.get("parameters") or {}).get("metrics") or []),
+                },
+                params=params,
+                summary=(
+                    f"位姿比较 · {reference_pose.ligand_id} vs {candidate_pose.ligand_id}"
+                ),
+            )
+        except OSError as error:
+            return ToolResult(output=f"写位姿比较产物失败：{error}", failed=True)
+        comparability = dict(result.get("comparability") or {})
         return ToolResult(
-            output="\n".join(lines),
+            output=_render_new_comparison(
+                result, handle=handle, target=target, reused=reused, top=top
+            ),
             meta={
-                "receptor": receptor_a,
-                "a": f"{pose_a.entry.handle}/{pose_a.molecule}",
-                "b": f"{pose_b.entry.handle}/{pose_b.molecule}",
-                "rmsd": None if rmsd is None else round(rmsd, 3),
-                "shared_contacts": shared,
-                "only_a": only_a,
-                "only_b": only_b,
-                "shared_hbonds": [f"{d}–{a}" for d, a in shared_bonds],
+                "handle": handle,
+                "kind": pose_compare.COMPARISON_KIND,
+                "reused": reused,
+                "reference_handle": reference_handle,
+                "candidate_handle": candidate_handle,
+                "comparable": bool(comparability.get("comparable")),
+                "mode": str(comparability.get("mode") or ""),
+                "schema_version": pose_compare.SCHEMA_VERSION,
+                "algorithm_version": pose_compare.ALGORITHM_VERSION,
             },
         )
 

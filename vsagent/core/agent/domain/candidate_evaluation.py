@@ -23,6 +23,7 @@ SCHEMA_VERSION = 1
 DIMENSIONS = (
     "structure_match",
     "interaction",
+    "binding_mode",
     "docking_affinity",
     "properties",
     "multi_objective",
@@ -61,7 +62,7 @@ TOP_FIELDS = {
     "limitations",
     "name",
 }
-SOURCE_KEYS = ("admet", "interaction", "comparison", "pareto", "mechanism")
+SOURCE_KEYS = ("admet", "interaction", "binding_mode", "comparison", "pareto", "mechanism")
 
 
 def candidate_evaluations_dir() -> Path:
@@ -136,6 +137,8 @@ def _manifest_name(kind: str) -> str:
         "pareto_front": analysis.PARETO_FILE,
         "mechanism_report": "mechanism_report.json",
         "computation_comparison": analysis.COMPARISON_FILE,
+        "pose_comparison": analysis.pose_compare.COMPARISON_FILE,
+        "pose_comparison_batch": analysis.pose_compare.BATCH_FILE,
     }.get(kind, "")
 
 
@@ -249,6 +252,9 @@ def _auto_dimensions(
         candidate_id, str(row.get("smiles") or ""), ledger, sources.get("admet")
     )
     interaction = _interaction_dimension(candidate_id, ledger, sources.get("interaction"))
+    binding_mode = _binding_mode_dimension(
+        candidate_id, ledger, sources.get("binding_mode")
+    )
     multi = _pareto_dimension(candidate_id, ledger, sources.get("pareto"))
     research = _research_dimension(
         candidate_id,
@@ -259,6 +265,7 @@ def _auto_dimensions(
     return {
         "structure_match": match,
         "interaction": interaction,
+        "binding_mode": binding_mode,
         "docking_affinity": docking,
         "properties": properties,
         "multi_objective": multi,
@@ -408,6 +415,124 @@ def _interaction_candidates(
     return ids
 
 
+def _binding_mode_dimension(
+    candidate_id: str, ledger: SessionLedger, handle: str | None
+) -> dict[str, Any]:
+    if not handle:
+        return _dimension(False, False, "ok", "未提供构象比较产物。")
+    entry = ledger.get(handle)
+    status, note = _quality_of(entry)
+    status = status or "warn"
+    kind = str((entry.meta or {}).get("kind") or "")
+    payload = _read_json(entry, _manifest_name(kind))
+    if kind == "pose_comparison_batch":
+        matches: list[Mapping[str, Any]] = []
+        for pair in payload.get("pairs") or []:
+            if not isinstance(pair, Mapping):
+                continue
+            candidate = pair.get("candidate") or {}
+            if (
+                str(candidate.get("molecule") or "") == candidate_id
+                or str(candidate.get("ligand_id") or "") == candidate_id
+                or str(pair.get("candidate_label") or "") == candidate_id
+            ):
+                matches.append(pair)
+        if not matches:
+            return _dimension(
+                False,
+                False,
+                status,
+                (
+                    "构象比较产物没有覆盖这个分子"
+                    f"（{len(payload.get('pairs') or [])} 对记录）。{note}"
+                ),
+                [handle],
+            )
+        summaries = [
+            dict(pair.get("summary") or {})
+            for pair in matches
+            if pair.get("status") == "ok"
+        ]
+        failed = [pair for pair in matches if pair.get("status") != "ok"]
+        comparable_count = sum(1 for item in summaries if item.get("comparable"))
+        first = summaries[0] if summaries else {}
+        relations = [
+            str(
+                pair.get("relation")
+                or (pair.get("result") or {}).get("relation")
+                or ""
+            )
+            for pair in matches
+            if pair.get("relation") or (pair.get("result") or {}).get("relation")
+        ]
+        data = {
+            "artifact": handle,
+            "kind": kind,
+            "comparable": bool(first.get("comparable")),
+            "mode": str(first.get("mode") or ""),
+            "relation": relations[0] if relations else None,
+            "feature_diffs": {
+                "retained": first.get("retained_features"),
+                "changed": first.get("changed_features"),
+                "missing": first.get("missing_features"),
+                "new": first.get("new_features"),
+            },
+            "pairs": [
+                {
+                    "reference_label": str(pair.get("reference_label") or ""),
+                    "comparable": bool(
+                        (pair.get("summary") or {}).get("comparable")
+                    ),
+                    "mode": str((pair.get("summary") or {}).get("mode") or ""),
+                }
+                for pair in matches
+            ],
+        }
+        summary = (
+            f"批量构象比较覆盖该分子（{len(matches)} 对，可比 {comparable_count} 对"
+            + (f"，失败 {len(failed)} 对" if failed else "")
+            + f"）；{note}"
+        )
+        return _dimension(True, True, status, summary, [handle], data)
+    candidate = payload.get("candidate") or {}
+    candidate_label = str(
+        candidate.get("ligand_id") or candidate.get("source_ref") or ""
+    )
+    if candidate_id not in {candidate_label, str(candidate.get("source_ref") or "")}:
+        return _dimension(
+            False,
+            False,
+            status,
+            (
+                "构象比较产物没有覆盖这个分子"
+                f"（记录的是 {candidate_label or '未知分子'}）。{note}"
+            ),
+            [handle],
+        )
+    comparability = dict(payload.get("comparability") or {})
+    comparable = bool(comparability.get("comparable"))
+    mode = str(comparability.get("mode") or "")
+    relation = payload.get("relation")
+    data = {
+        "artifact": handle,
+        "kind": kind,
+        "comparable": comparable,
+        "mode": mode,
+        "relation": relation if relation else None,
+        "feature_diffs": {
+            "retained": payload.get("retained_features"),
+            "changed": payload.get("changed_features"),
+            "missing": payload.get("missing_features"),
+            "new": payload.get("new_features"),
+        },
+    }
+    summary = (
+        f"构象比较：{'可比' if comparable else '不可比'}（{mode}），"
+        f"关系：{relation or '未记录'}；{note}"
+    )
+    return _dimension(True, True, status, summary, [handle], data)
+
+
 def _pareto_dimension(
     candidate_id: str, ledger: SessionLedger, handle: str | None
 ) -> dict[str, Any]:
@@ -521,17 +646,18 @@ def _validate_sources(
             continue
         kind = str((entry.meta or {}).get("kind") or "")
         expected = {
-            "admet": "ligandset",
-            "interaction": "interaction_knowledge",
-            "comparison": "computation_comparison",
-            "pareto": "pareto_front",
-            "mechanism": "mechanism_report",
+            "admet": ("ligandset",),
+            "interaction": ("interaction_knowledge",),
+            "binding_mode": ("pose_comparison", "pose_comparison_batch"),
+            "comparison": ("computation_comparison",),
+            "pareto": ("pareto_front",),
+            "mechanism": ("mechanism_report",),
         }[key]
-        if kind != expected or (
+        if kind not in expected or (
             key == "admet" and str((entry.meta or {}).get("stage") or "") != "admet"
         ):
             problems.append(
-                f"sources.{key} 指向 {kind or '未知类型'}，需要 {expected}。"
+                f"sources.{key} 指向 {kind or '未知类型'}，需要 {' 或 '.join(expected)}。"
             )
             continue
         handles[key] = str(entry.handle)
@@ -885,7 +1011,7 @@ class SubmitCandidateEvaluationTool(Tool):
             "已有候选结果怎么整理成一份能支持研究决策的报告？\n"
             "输入：candidates_source 填候选表 handle；criteria 写评价维度与方向；"
             "evaluations 逐候选写用途、档位、各维度评价与建议动作。"
-            "sources 可选，分别填 ADMET、相互作用、比较、Pareto 与机制报告产物。\n"
+            "sources 可选，分别填 ADMET、相互作用、构象比较、计算比较、Pareto 与机制报告产物。\n"
             "输出：candidate_evaluation 产物，完整记录写入 artifact，返回摘要。\n"
             "边界：只读取并校验已有产物，不重新计算评分，不生成综合分。"
             "某一维度质量 fail 只让该维度不可用，不自动排除候选；缺少维度写信息缺口，"
@@ -987,6 +1113,7 @@ class SubmitCandidateEvaluationTool(Tool):
                     "properties": {
                         "admet": {"type": "string"},
                         "interaction": {"type": "string"},
+                        "binding_mode": {"type": "string"},
                         "comparison": {"type": "string"},
                         "pareto": {"type": "string"},
                         "mechanism": {"type": "string"},
@@ -1281,6 +1408,9 @@ def _render(
             + f" → {actions}"
             + (f"；维度 fail：{'、'.join(failed)}" if failed else "")
         )
+        binding = item["dimensions"].get("binding_mode") or {}
+        if binding.get("available"):
+            lines.append(f"      结合模式：{binding.get('summary')}")
     if len(evaluations) > TOP_RENDERED:
         lines.append(
             f"  还有 {len(evaluations) - TOP_RENDERED} 个候选没列出来，"

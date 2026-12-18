@@ -23,7 +23,7 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from vsagent.core.agent.state.ledger import (
     _FILE_STATE_NOTES,
@@ -564,9 +564,8 @@ class RegistryTool(Tool):
         name="registry",
         description=(
             "登记表里有哪些产物，某个编号指的是哪一份？\n"
-            "输入：handles 填编号清单，留空则列清单；kind 与 include_archived 过滤。"
-            "detail=summary/members/rows 读清单明细，status 过滤。\n"
-            "输出：每行开头是可用 handle；members/rows 分页给 total、next_cursor。\n"
+            "输入：handles 编号清单，留空列清单；kind、meta 过滤。\n"
+            "输出：每行开头是可用 handle；detail 读明细，分页给 total、next_cursor。\n"
             "边界：传参用 handle；明细一次一个。"
         ),
         parameters={
@@ -581,14 +580,13 @@ class RegistryTool(Tool):
                     "type": "string",
                     "enum": list(DETAIL_MODES),
                     "description": (
-                        "detail 逐个（默认）、summary 计数、"
-                        "members 配体逐条、rows 对接逐条"
+                        "逐个（默认）、summary 计数、members 配体、rows 对接"
                     ),
                 },
                 "status": {
                     "type": "string",
                     "description": (
-                        "过滤 ok/degraded/failed/skipped/unverified/no_pdb，留空不过滤"
+                        "过滤 ok/degraded/failed/skipped/unverified/no_pdb"
                     ),
                 },
                 "limit": {
@@ -597,12 +595,17 @@ class RegistryTool(Tool):
                 },
                 "cursor": {
                     "type": "string",
-                    "description": "上一页的 next_cursor，留空从头",
+                    "description": "上一页的 next_cursor",
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["receptor", "ligandset", "artifact"],
                     "description": "只看某一类；留空全看",
+                },
+                "meta": {
+                    "type": "object",
+                    "additionalProperties": True,
+                    "description": "按 meta 键值筛选，如 {\"report_type\": \"reference_binding_mode\"}",
                 },
                 "include_archived": {
                     "type": "boolean",
@@ -610,7 +613,7 @@ class RegistryTool(Tool):
                 },
                 "include_inactive": {
                     "type": "boolean",
-                    "description": "连失效、被替代、待重新验证的条目一起列出",
+                    "description": "连失效、被替代、待重验的条目一起列出",
                 },
                 "include_lineage": {
                     "type": "boolean",
@@ -812,7 +815,12 @@ class RegistryTool(Tool):
             )
         if detail == "rows" and kind != "docking":
             return ToolResult(
-                output=prefix + note + f"{handle} 是 {kind or '未知类型'}，rows 只用于对接产物。",
+                output=(
+                    prefix
+                    + note
+                    + f"{handle} 是 {kind or '未知类型'}，rows 只用于对接产物；"
+                    "查看这条请改用 detail=summary 或 detail=detail。"
+                ),
                 failed=True,
             )
 
@@ -930,6 +938,12 @@ class RegistryTool(Tool):
             )
         include_archived = bool(arguments.get("include_archived"))
         include_inactive = bool(arguments.get("include_inactive"))
+        meta_filter = arguments.get("meta")
+        if meta_filter is not None and not isinstance(meta_filter, Mapping):
+            return ToolResult(
+                output="参数 meta 要写成对象，如 {\"report_type\": \"reference_binding_mode\"}。",
+                failed=True,
+            )
 
         current = ledger.current_receptor()
         # 先对账再列：条目里的 path 是**登记当时**的事实，磁盘上早就可能变了，
@@ -939,6 +953,7 @@ class RegistryTool(Tool):
             kind=kind,
             include_archived=include_archived,
             include_inactive=include_inactive,
+            meta_match=dict(meta_filter) if meta_filter else None,
         )
 
         lines = [f"当前受体：{current if current else '（尚未设定）'}"]

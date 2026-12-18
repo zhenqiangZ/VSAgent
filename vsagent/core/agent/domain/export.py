@@ -770,6 +770,25 @@ INTERACTION_MODES = ("none", "top", "all")
 INTERACTION_TOP = 8
 
 
+def _overlay_meta_of(entry: Any) -> dict[str, Any]:
+    try:
+        payload = products.read_json(Path(str(entry.path)) / "comparison.json")
+    except (OSError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    reference = dict(payload.get("reference") or {})
+    candidate = dict(payload.get("candidate") or {})
+    comparability = dict(payload.get("comparability") or {})
+    return {
+        "comparison": str(entry.handle),
+        "reference": str(reference.get("ligand_id") or ""),
+        "candidate": str(candidate.get("ligand_id") or ""),
+        "comparable": bool(comparability.get("comparable")),
+        "mode": str(comparability.get("mode") or ""),
+    }
+
+
 class WriteRunTool(Tool):
     """把「受体 + 口袋」写成一个运行目录，交给网页看。"""
 
@@ -835,6 +854,10 @@ class WriteRunTool(Tool):
                         "亲和力产物 handle（kind=affinity，score_affinity 的产物）。"
                         "与 docking 一起给；按分子 id 把 pK 写进 molecules[].affinity_pk"
                     ),
+                },
+                "comparison": {
+                    "type": "string",
+                    "description": "可选：pose_comparison 产物 handle，把叠合信息写入 provenance.overlay",
                 },
                 "interactions": {
                     "type": "string",
@@ -913,6 +936,22 @@ class WriteRunTool(Tool):
                 output="docking 已经带着配体集，不要再传 ligands；二选一。",
                 failed=True,
             )
+        comparison_entry = None
+        raw_comparison = str(arguments.get("comparison") or "").strip()
+        if raw_comparison:
+            try:
+                comparison_entry = ledger.get(raw_comparison)
+                expect_handle(comparison_entry, ArtifactHandle, "comparison")
+            except Exception as error:
+                return ToolResult(output=str(error), failed=True)
+            if (
+                str((comparison_entry.meta or {}).get("kind") or "")
+                != "pose_comparison"
+            ):
+                return ToolResult(
+                    output=f"{comparison_entry.handle} 不是 pose_comparison 产物。",
+                    failed=True,
+                )
 
         # ---- 目标与主键 ----
         meta = dict(entry.meta or {})
@@ -1156,6 +1195,11 @@ class WriteRunTool(Tool):
                 affinity=affinity_provenance,
                 interaction_report=interaction_report,
                 session_id=ledger.session_id,
+                overlay=(
+                    _overlay_meta_of(comparison_entry)
+                    if comparison_entry is not None
+                    else None
+                ),
             )
             _write_json(target / RUN_META, payload)
         except OSError as error:
@@ -1178,7 +1222,8 @@ class WriteRunTool(Tool):
             summary=_run_summary(name, pdb_id, chains, reference),
             fingerprint=fingerprint_path(target),
             parents=[entry.handle]
-            + ([pocket_set.handle] if pocket_set is not None else []),
+            + ([pocket_set.handle] if pocket_set is not None else [])
+            + ([comparison_entry.handle] if comparison_entry is not None else []),
             meta={"kind": "run", "run_id": run_id, "origin": bundle.origin, "view": view},
         )
 
@@ -1706,10 +1751,17 @@ def _poses_provenance(
     # （官方文档明写 AutoDock 与 Vina 的分数不能互相比）。写死成 vina 的话，
     # 一份 AD4 的产物在网页上会自称 Vina，而两者差着好几个 kcal/mol 的量级。
     scoring = str(engine.get("scoring") or "vina")
+    name = str(engine.get("name") or "vina")
+    cnn_mode = str((manifest.get("scoring") or {}).get("cnn_scoring_mode") or "none")
+    source = f"{name}:{scoring}"
+    if name.lower() == "gnina":
+        source = f"{source}:{cnn_mode}"
     return {
-        "source": f"{engine.get('name') or 'vina'}:{scoring}",
-        "engine": str(engine.get("version") or engine.get("name") or "vina"),
+        "source": source,
+        "engine": str(engine.get("version") or name or "vina"),
         "scoring": scoring,
+        "cnn_scoring": cnn_mode,
+        "execution": dict(manifest.get("execution") or {}),
         "score_direction": "lower_is_better",
         "score_unit": "kcal/mol",
         "ranked_by": "score",
@@ -1760,6 +1812,7 @@ def _build_meta(
     affinity: dict[str, Any] | None = None,
     interaction_report: dict[str, Any] | None = None,
     session_id: str = "",
+    overlay: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """装配 `meta.json`。
 
@@ -1830,6 +1883,8 @@ def _build_meta(
         payload["provenance"]["poses"] = poses
     if affinity is not None:
         payload["provenance"]["affinity"] = affinity
+    if overlay is not None:
+        payload["provenance"]["overlay"] = overlay
     return payload
 
 
@@ -2034,6 +2089,263 @@ def _origin_label(origin: str) -> str:
 PAGE_FILE = "page.json"
 
 
+def _overlay_pose_ref(summary: dict[str, Any]) -> Any:
+    from . import pose_resolver
+
+    source = str(summary.get("source_ref") or "").strip()
+    ligand_id = str(summary.get("ligand_id") or "").strip() or None
+    pose_index = summary.get("pose_index")
+    if isinstance(pose_index, int) and not isinstance(pose_index, bool):
+        return pose_resolver.PoseRef(
+            source=source, molecule=ligand_id, pose_index=pose_index
+        )
+    return pose_resolver.PoseRef(source=source, ligand_id=ligand_id)
+
+
+def _feature_pdb_line(
+    serial: int, chain: str, seq: int, point: Sequence[Any]
+) -> str:
+    x, y, z = (float(point[index]) for index in range(3))
+    return (
+        f"HETATM{serial:>5} {'C1':<4} {'FEA':>3} {chain}{seq:>4}    "
+        f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          C \n"
+    )
+
+
+def _overlay_from_comparison(
+    ledger: SessionLedger, entry: Any, workspace: Any
+) -> tuple[dict[str, Any], dict[str, str]]:
+    from . import align, interactions, pose_compare, pose_resolver
+
+    comparison = products.read_json(Path(str(entry.path)) / "comparison.json")
+    if not isinstance(comparison, dict):
+        raise ValueError("comparison.json 不是对象")
+    reference_summary = dict(comparison.get("reference") or {})
+    candidate_summary = dict(comparison.get("candidate") or {})
+    reference_pose = pose_resolver.resolve_pose(
+        ledger, workspace, _overlay_pose_ref(reference_summary)
+    )
+    candidate_pose = pose_resolver.resolve_pose(
+        ledger, workspace, _overlay_pose_ref(candidate_summary)
+    )
+    comparability = pose_compare.assess_comparability(reference_pose, candidate_pose)
+    transform = comparability.get("transform")
+    candidate_atoms = candidate_pose.ligand_atoms
+    if transform is not None:
+        candidate_atoms = align.transform_atoms(
+            candidate_pose.ligand_atoms,
+            transform["matrix"],
+            transform["offset"],
+        )
+    reference_text = reference_pose.ligand_text or "".join(
+        str(atom.line) for atom in reference_pose.ligand_atoms
+    )
+    candidate_text = "".join(str(atom.line) for atom in candidate_atoms)
+    receptor_text = reference_pose.receptor_text
+    reference_result = interactions.compute(
+        receptor_text, reference_text, want_hbond=True, want_plip=True
+    )
+    candidate_result = interactions.compute(
+        receptor_text, candidate_text, want_hbond=True, want_plip=True
+    )
+
+    def interaction_items(result: Any, side: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        for item in result.interactions:
+            items.append(
+                {
+                    "side": side,
+                    "kind": str(item.get("kind") or ""),
+                    "label": str(item.get("label") or ""),
+                    "residue": str(item.get("residue") or ""),
+                    "distance": item.get("distance"),
+                    "ligand_atom": str(item.get("ligand_atom") or ""),
+                    "detail": str(item.get("detail") or ""),
+                    "a": dict(item.get("a") or {}),
+                    "b": dict(item.get("b") or {}),
+                }
+            )
+        return items
+
+    metrics = dict(comparison.get("metrics") or {})
+    pharmacophore = dict(metrics.get("pharmacophore") or {})
+    matched_pairs = list(pharmacophore.get("matched_pairs") or [])
+    feature_rows: list[str] = []
+    feature_pairs: list[dict[str, Any]] = []
+    for index, pair in enumerate(matched_pairs, start=1):
+        ref_point = pair.get("ref_point") or [0.0, 0.0, 0.0]
+        cand_point = pair.get("cand_point") or [0.0, 0.0, 0.0]
+        feature_rows.append(_feature_pdb_line(index * 2 - 1, "R", index, ref_point))
+        feature_rows.append(_feature_pdb_line(index * 2, "C", index, cand_point))
+        feature_pairs.append(
+            {
+                "type": str(pair.get("type") or ""),
+                "distance": pair.get("distance"),
+                "a": {
+                    "auth_asym_id": "R",
+                    "auth_seq_id": index,
+                    "auth_comp_id": "FEA",
+                    "auth_atom_id": "C1",
+                },
+                "b": {
+                    "auth_asym_id": "C",
+                    "auth_seq_id": index,
+                    "auth_comp_id": "FEA",
+                    "auth_atom_id": "C1",
+                },
+            }
+        )
+    interaction_metrics = dict(metrics.get("interaction") or {})
+    shape_metrics = dict(metrics.get("shape") or {})
+    mapping_metrics = dict(metrics.get("mapping") or {})
+    overlay = {
+        "schema_version": 1,
+        "kind": "overlay",
+        "comparison": str(entry.handle),
+        "receptor": {"file": "receptor.pdb"},
+        "reference": {
+            "label": str(reference_summary.get("ligand_id") or "参考"),
+            "source_ref": str(reference_summary.get("source_ref") or ""),
+            "evidence_class": str(reference_summary.get("evidence_class") or ""),
+            "file": "reference.pdb",
+        },
+        "candidate": {
+            "label": str(candidate_summary.get("ligand_id") or "候选"),
+            "source_ref": str(candidate_summary.get("source_ref") or ""),
+            "evidence_class": str(candidate_summary.get("evidence_class") or ""),
+            "file": "candidate.pdb",
+        },
+        "features": {
+            "file": "features.pdb" if feature_pairs else "",
+            "pairs": feature_pairs,
+        },
+        "interactions": interaction_items(reference_result, "reference")
+        + interaction_items(candidate_result, "candidate"),
+        "comparability": comparability,
+        "metrics": {
+            "shape": {
+                "available": shape_metrics.get("available"),
+                "jaccard": shape_metrics.get("jaccard"),
+                "dice": shape_metrics.get("dice"),
+            },
+            "mapping": {
+                "available": mapping_metrics.get("available"),
+                "rmsd": mapping_metrics.get("rmsd"),
+                "reason": mapping_metrics.get("reason"),
+            },
+            "interaction": {
+                "available": interaction_metrics.get("available"),
+                "jaccard_ifp": interaction_metrics.get("jaccard_ifp"),
+                "partial": interaction_metrics.get("partial"),
+            },
+            "pharmacophore": {
+                "available": pharmacophore.get("available"),
+                "matched_count": pharmacophore.get("matched_count"),
+                "ref_feature_count": pharmacophore.get("ref_feature_count"),
+                "cand_feature_count": pharmacophore.get("cand_feature_count"),
+                "tolerance": pharmacophore.get("tolerance"),
+            },
+        },
+        "limitations": list(comparison.get("limitations") or []),
+    }
+    files = {
+        "receptor.pdb": receptor_text,
+        "reference.pdb": reference_text,
+        "candidate.pdb": candidate_text,
+        "features.pdb": "".join(feature_rows),
+    }
+    return overlay, files
+
+
+def _record_overlay_page(
+    ledger: SessionLedger, entry: Any, viewer: Any, workspace: Any
+) -> ToolResult:
+    try:
+        overlay, files = _overlay_from_comparison(ledger, entry, workspace)
+    except Exception as error:
+        return ToolResult(output=f"读取构象比较产物失败：{error}", failed=True)
+    params = {
+        "schema_version": 1,
+        "comparison": str(entry.handle),
+        "comparison_fingerprint": str(entry.fingerprint or ""),
+        "view_kind": "overlay",
+    }
+    required = (
+        "overlay.json",
+        products.PARAMS_FILE,
+        "receptor.pdb",
+        "reference.pdb",
+        "candidate.pdb",
+    )
+    try:
+        target, reused = products.content_dir(
+            runs_dir() / "views", "pose-overlay", params, required
+        )
+        if not reused:
+            products.write_json_atomic(target / "overlay.json", overlay)
+            for name, text in files.items():
+                if text:
+                    products.write_text_atomic(target / name, text)
+            products.write_json_atomic(target / products.PARAMS_FILE, params)
+    except OSError as error:
+        return ToolResult(
+            output=f"登记叠合视图页失败（{type(error).__name__}：{error}）",
+            failed=True,
+        )
+    view_id = target.name
+    route = f"#/overlay/{quote(view_id, safe='')}"
+    port = _resolve_port(viewer)
+    url = f"http://127.0.0.1:{port}/{route}" if port else ""
+    fingerprint = fingerprint_path(target)
+    existing = ledger.find(
+        kind="artifact", fingerprint=fingerprint, include_archived=True
+    )
+    page_entry = next(
+        (
+            item
+            for item in existing
+            if str(item.meta.get("kind") or "") == "view"
+        ),
+        None,
+    )
+    if page_entry is None:
+        page_entry = ledger.add(
+            "artifact",
+            path=target,
+            summary=f"叠合视图页 · {entry.handle}",
+            fingerprint=fingerprint,
+            parents=[entry.handle],
+            meta={
+                "kind": "view",
+                "stage": "view",
+                "tool": "record_view_page",
+                "view_kind": "overlay",
+                "comparison": str(entry.handle),
+                "route": route,
+                "url": url,
+                "file": "overlay.json",
+            },
+        )
+    where = url or "服务未启动，地址暂时留空"
+    return ToolResult(
+        output=(
+            f"叠合视图页已登记：{page_entry.handle}。\n"
+            f"参考：{overlay['reference']['label']}；候选：{overlay['candidate']['label']}。\n"
+            f"相互作用 {len(overlay['interactions'])} 条，药效匹配 {len(overlay['features']['pairs'])} 对。\n"
+            f"地址：{where}\n"
+            f"路由：{route}"
+        ),
+        meta={
+            "handle": str(page_entry.handle),
+            "reused": reused,
+            "comparison": str(entry.handle),
+            "view_kind": "overlay",
+            "route": route,
+            "url": url,
+        },
+    )
+
+
 class RecordViewPageTool(Tool):
     """把一次查看登记成可引用的产物，报告里用句柄引用。"""
 
@@ -2041,8 +2353,10 @@ class RecordViewPageTool(Tool):
         name="record_view_page",
         description=(
             "这个结构页面要作为交付物留下句柄吗？\n"
-            "输入：run 填运行或结构全景 artifact，pocket 与 molecule 最多给一个，view 取 local 或 whole。\n"
-            "输出：kind=view 的 artifact，里面记页面路由、地址与查看条件，报告引用它的句柄。\n"
+            "输入：run 填运行、结构全景或 pose_comparison 产物；后两者之外可给 pocket 与 molecule"
+            "（最多一个），view 取 local 或 whole。\n"
+            "输出：kind=view 的 artifact，里面记页面路由、地址与查看条件；pose_comparison 生成"
+            "参考与候选叠合页（含关键相互作用与药效匹配线），报告引用它的句柄。\n"
             "边界：只登记页面，不改运行目录与结构数据；服务没启动时地址留空，路由仍可查。"
         ),
         parameters={
@@ -2073,6 +2387,8 @@ class RecordViewPageTool(Tool):
     primary_argument = "run"
     context_argument = "ledger"
     viewer_argument = "viewer"
+    workspace_argument = "workspace"
+    workspace_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -2106,6 +2422,15 @@ class RecordViewPageTool(Tool):
             )
 
         meta = entry.meta or {}
+        if str(meta.get("kind") or "") == "pose_comparison":
+            if pocket or molecule:
+                return ToolResult(
+                    output="叠合视图页不接受 pocket 或 molecule：它同时显示参考与候选。",
+                    failed=True,
+                )
+            return _record_overlay_page(
+                ledger, entry, viewer, arguments.get("workspace")
+            )
         run_id = str(meta.get("run_id") or (entry.path.name if entry.path else ""))
         survey_id = str(meta.get("survey_id") or "")
         if survey_id:

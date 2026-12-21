@@ -84,9 +84,6 @@ class TurnRecord:
     user_text: str
     task_id: str = ""
     task_revision: int = 0
-    route_relation: str = ""
-    route_action: str = ""
-    route_error: str = ""
     clarifications: tuple[str, ...] = ()
     tools: list[ToolOutcome] = field(default_factory=list)
     dispatches: list[DispatchOutcome] = field(default_factory=list)
@@ -107,13 +104,6 @@ class TurnRecord:
             lines.append(f"任务：{self.task_id} rev {self.task_revision}")
         else:
             lines.append("任务：未建立")
-        route = " / ".join(
-            part for part in (self.route_relation, self.route_action) if part
-        )
-        if route:
-            lines.append(f"路由：{route}")
-        if self.route_error:
-            lines.append(f"路由错误：{_clip(self.route_error, FACTS_PROBLEM_LIMIT)}")
         if self.clarifications:
             lines.append(
                 "本轮提出的问题："

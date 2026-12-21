@@ -3,20 +3,17 @@
 与 `host.spawn` 的分工：
 
 - `host.spawn` 只负责「起一条子会话」：复制历史、建循环、挂到会话树上；
-- 这里是**结构化**入口：任务来自能力计划，带着角色、任务号、输入引用与交付物。
+- 这里是**结构化**入口：任务来自当次委派，带着角色、运行号、输入引用与交付物。
   模型调用 `dispatch_campaign` 时走的就是这一条。
 
 派发前多一道判断——这份任务有没有超出这个角色的授权（`AgentProfile.check_task`），
 以及这个任务号下还有没有一场没跑完。
 
-**为什么按任务号幂等，而不是按标题或目标文本**：标题可以重名，目标可以改一个字，
-只有任务号是计划里生成、重规划时不变的那一个。用文本判重会让"同一条任务改动
-措辞后重派"变成两个子会话，两边都往同一份登记表里写。
+**为什么按任务号幂等**：标题可以重名，目标可以改一个字；任务号绑定调用身份，
+恢复时靠它找回同一份执行，独立请求则有新的调用标识。
 
 **幂等只管没跑完的会话**：已经结束的子会话（done / failed / cancelled）再派一次
-不会捡回来沿用，而是带一代代号（`…:ligand#2`）开新的。延续任务里用户补一句
-"再多取一些"，计划号与角色都没变；沿用旧会话会让父 agent 把上一轮的结论
-原样当成这一轮的结果，实际什么都没做。
+不会捡回来沿用，而是带一代代号（`…:ligand#2`）开新的。
 
 **为什么默认不复制父会话历史**：结构化任务的输入已经写在 `input_refs` 里
 （上游的 `artifact_refs` / `evidence_refs` 与用户给定的事实）。再把父会话的
@@ -31,8 +28,13 @@ from typing import Any, Iterable
 from vsagent.core.models import INTERRUPTED_STATUS_NOTE, Session
 from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.host import MAX_DEPTH
+from vsagent.core.agent.execution.projection import (
+    task_fingerprint_for,
+    split_task_attempt,
+)
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
 from vsagent.core.agent.execution.reports import Built, build, failed_calls
+from vsagent.core.agent.validators import inputs as input_checks
 
 
 class DispatcherError(RuntimeError):
@@ -46,6 +48,7 @@ class Dispatch:
     task: AgentTask
     session: Session
     created: bool
+    reused: bool = False
 
 
 PRIOR_FAILURE_SESSIONS = 3
@@ -161,20 +164,51 @@ class AgentDispatcher:
         """
         if not task_id:
             return None
+        requested_base, requested_attempt = split_task_attempt(task_id)
         prefix = f"{task_id}#"
         newest: Session | None = None
         newest_generation = 0
-        for child in self.host.children_of(parent.id):
+        newest_index = -1
+        children = list(self.host.children_of(parent.id))
+        for index, child in enumerate(children):
+            child_base, child_attempt = split_task_attempt(child.task_id)
+            generation = 0
             if child.task_id == task_id:
-                generation = 1
+                generation = child_attempt or child.task_attempt or 1
             elif child.task_id.startswith(prefix) and child.task_id[len(prefix):].isdigit():
                 generation = int(child.task_id[len(prefix):])
-            else:
+            elif requested_attempt == 0:
+                if child.logical_task_id and child.logical_task_id == requested_base:
+                    generation = child.task_attempt or child_attempt or 1
+                elif child_base == requested_base:
+                    generation = child_attempt or child.task_attempt or 1
+            if generation <= 0:
                 continue
-            if generation > newest_generation:
+            if generation > newest_generation or (
+                generation == newest_generation and index > newest_index
+            ):
                 newest = child
                 newest_generation = generation
+                newest_index = index
         return newest
+
+    def _ledger_for(self, session: Session) -> Any:
+        lookup = getattr(self.host, "ledger_for", None)
+        if callable(lookup):
+            return lookup(session)
+        return None
+
+    def _can_reuse_completed(
+        self, existing: Session, task: AgentTask, fingerprint: str
+    ) -> bool:
+        """已完成旧运行只有内容与输入版本一致且报告合格时才复用。"""
+        if existing.status != "done":
+            return False
+        # 旧会话没有指纹，无法证明输入、交付与约束未变，一律不复用。
+        if not existing.input_fingerprint or existing.input_fingerprint != fingerprint:
+            return False
+        built = self.collect(existing)
+        return built is not None and built.acceptable
 
     def dispatch(
         self,
@@ -183,13 +217,29 @@ class AgentDispatcher:
         *,
         title: str = "",
         run: bool = True,
+        reuse_completed: bool = False,
     ) -> Dispatch:
         """派发一份结构化任务。被拒绝时抛 `DispatcherError`，不建空会话。"""
+        if (
+            str(getattr(parent, "status", "")) == "cancelled"
+            or str(getattr(parent, "campaign_state", "")) == "cancelled"
+        ):
+            raise DispatcherError("父会话已取消，不能再派发新任务")
         if parent.depth >= MAX_DEPTH:
             raise DispatcherError("子 agent 内不能再派发：把建议写进结论交回父会话")
         if task.role == "principal":
             raise DispatcherError("主 Agent 不向自己派发：它负责拆解与汇总")
 
+        ledger = self._ledger_for(parent)
+        if reuse_completed and ledger is not None:
+            bad = input_checks.unusable(task.input_refs.values(), ledger)
+            if bad:
+                raise DispatcherError("输入引用不可用：" + input_checks.message(bad))
+        fingerprint = task_fingerprint_for(
+            task,
+            input_versions=input_checks.versions(task.input_refs.values(), ledger),
+        )
+        base_task_id, _ = split_task_attempt(task.task_id)
         existing = self.find(parent, task.task_id)
         run_task_id = task.task_id
         if existing is not None:
@@ -206,7 +256,11 @@ class AgentDispatcher:
                 and existing.status_note != INTERRUPTED_STATUS_NOTE
             ):
                 return Dispatch(task=task, session=existing, created=False)
-            run_task_id = _next_task_id(task.task_id, self.host.children_of(parent.id))
+            if reuse_completed and self._can_reuse_completed(existing, task, fingerprint):
+                return Dispatch(task=task, session=existing, created=False, reused=True)
+            run_task_id = _next_task_id(
+                base_task_id or task.task_id, self.host.children_of(parent.id)
+            )
 
         try:
             spec = profile(task.role)
@@ -218,6 +272,14 @@ class AgentDispatcher:
 
         # 不复制历史：终点与起点都在末尾，`fork_messages` 拿到的区间是空的。
         end = len(parent.messages)
+        logical_id = task.logical_task_id or base_task_id or task.task_id
+        attempt = split_task_attempt(run_task_id)[1] or 1
+        # 父任务号只从已登记的运行记录取：根会话没有运行号就留空，
+        # 不拿父会话号冒充一次派发的编号。
+        parent_task_id = (
+            task.parent_task_id
+            or str(getattr(parent, "task_id", "") or "")
+        )
         child = self.host.spawn(
             parent,
             title=title.strip() or _title_for(spec),
@@ -232,6 +294,11 @@ class AgentDispatcher:
             task_id=run_task_id,
             campaign_id=task.campaign_id,
             task_dependencies=task.dependencies,
+            parent_task_id=parent_task_id,
+            logical_task_id=logical_id,
+            invocation_id=task.invocation_id,
+            task_attempt=attempt,
+            input_fingerprint=fingerprint,
             # 子会话的任务状态只写它自己那几条约束与自己的目标，不再整份复制
             # 父会话的任务状态。任务书与状态两层看到的是同一份东西。
             constraints=task.constraints,

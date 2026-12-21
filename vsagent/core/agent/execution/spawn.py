@@ -3,7 +3,7 @@
 这个模块放两样东西：
 
 - `fork_messages`：纯数据复制，不碰事件、不碰界面；
-- `DispatchCampaignTool`：唯一的派发工具，按任务规格派给专业角色，并等它们全部结束。
+- `DispatchCampaignTool`：唯一的派发工具，把角色与非空工作说明交给执行，并等它结束。
 
 真正「起一条后台任务」的是 `AgentHost`（`host.py`）。分开的理由和 `task.py`
 一样：工具层不该知道怎么调度，调度层也不该知道模型的参数长什么样。
@@ -11,36 +11,17 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import time
-import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from vsagent.core.models import Message, Part, PartType, Session, TaskState
-from vsagent.core.agent.execution import campaign_state
-from vsagent.core.agent.execution.projection import RolePlan
-from vsagent.core.agent.planning.decision import active_roles, completed_roles
-from vsagent.core.agent.planning.input_binding import bind as bind_inputs
-from vsagent.core.agent.planning.input_binding import prune_task_inputs
+from vsagent.core.models import Message, Part, PartType, Session
 from vsagent.core.agent.roles import catalog
-from vsagent.core.agent.roles.contracts.task import (
-    ACCEPTANCE_KINDS,
-    CANDIDATE_OBJECTIVES,
-    LIGAND_SOURCE_KINDS,
-    SCREENING_STRATEGIES,
-    screening_plan_line,
-)
 from vsagent.core.agent.roles.prompt import MODEL_OUTPUT_LIMIT, estimate_tokens, translate_message
-from vsagent.core.agent.roles.templates import outputs_for
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
-
-# 预览有效期：过了这段时间，计划按当时规格编的假设可能已经不成立，
-# 确认时要求重新预览，不静默套用一份旧计划。
-PREVIEW_TTL = 30 * 60
+from vsagent.core.agent.validators import inputs as input_checks
 
 # 复制时跳过的 Part：它们是「上一轮怎么跑的」过程标记，不是对话内容。
 # 留着会让子 agent 的历史里出现一堆别人的 step 编号，既占额度又误导。
@@ -52,9 +33,6 @@ SKIPPED_PARTS = frozenset(    {
         PartType.RETRY,
         PartType.COMPACTION,
         PartType.AGENT,
-        # 父会话的意图解析：子 agent 的任务书由父会话重写，带上这一段只会
-        # 让它看见一份不是自己的任务规格。
-        PartType.ROUTE,
     }
 )
 
@@ -186,348 +164,44 @@ def task_preamble(
     return "\n".join(lines)
 
 
-def _reusable_records(
-    records: Iterable[dict[str, Any]], ledger: SessionLedger
-) -> list[dict[str, Any]]:
-    """完成记录里的输入与产物都还能用时才拿来复用。"""
-    from vsagent.core.agent.validators import inputs as input_check
-
-    out: list[dict[str, Any]] = []
-    for record in records:
-        if str(record.get("status") or "done") != "done":
-            continue
-        if str(record.get("stale_reason") or "").strip():
-            continue
-        if str(record.get("report_status") or "") in (
-            "partial",
-            "failed",
-            "cancelled",
-        ):
-            continue
-        values = list((record.get("inputs") or {}).values())
-        if input_check.unusable(
-            values, ledger, fingerprints=record.get("fingerprints") or {}
-        ):
-            continue
-        out.append(record)
-    return out
-
-
-def _existing_inputs(ledger: SessionLedger, spec: Any = None) -> dict[str, str]:
-    """登记表里已经齐了的输入，交给路由，别再补一遍上游。
-
-    只报**唯一可用**的候选。同一受体有多个可用口袋、或同一位点有多份准备受体时，
-    这里不替任务挑一个：让路由补 pocket 角色，或者让 Principal 在任务里写出
-    具体句柄。上一版取 `pockets[-1]`，等于用登记顺序替科研判断做决定。
-
-    任务写了 `site` 时按位点收窄；收窄后仍不唯一就不报。
-    """
-    current = ledger.current_receptor()
-    if current is None:
-        return {}
-    ledger.reconcile()
-    entries = [
-        entry
-        for entry in ledger.find()
-        if entry.file_state == "ok"
-    ]
-    available = getattr(spec, "available_inputs", None) or {}
-    wanted_site = str(available.get("site") or "").strip()
-    pockets = [
-        entry
-        for entry in entries
-        if entry.handle.kind == "artifact"
-        and str(entry.meta.get("kind") or "") == "pocket"
-        and str(entry.meta.get("receptor") or "") == str(current)
-        and (not wanted_site or entry.site == wanted_site)
-    ]
-    provided: dict[str, str] = {}
-    if len(pockets) == 1:
-        provided["pocket"] = str(pockets[0].handle)
-
-    receptors = [
-        entry
-        for entry in entries
-        if entry.handle.kind == "receptor"
-        and str(entry.meta.get("stage") or "") == "prepared"
-        and str(entry.meta.get("prepared_from") or "") == str(current)
-        and (not wanted_site or entry.site == wanted_site)
-    ]
-    ligands = [
-        entry
-        for entry in entries
-        if entry.handle.kind == "ligandset"
-        and str(entry.meta.get("stage") or "") == "prepared"
-    ]
-    if len(receptors) == 1 and len(ligands) == 1:
-        provided["prepared_receptor"] = str(receptors[0].handle)
-        provided["prepared_ligand_set"] = str(ligands[0].handle)
-    return provided
-
-
 class DispatchCampaignTool(Tool):
-    """按当前任务规格发起一次多角色执行。
+    """把一段工作委派给一个专业角色，并等到它结束。
 
-    这是**唯一**的派发入口：角色与依赖都由任务规格与角色前置算出来，工具由每个角色的配置决定；
-    `roles` 只能从计划里减，加角色要先改任务规格。子 agent 之间不递归派发，深度守卫在下面。
+    轻量入口只接收角色、工作说明、显式输入与交付要求。角色是否存在、当前主体
+    能否派发、输入句柄是否可用，都由下面在执行前核验；不构造任务规格或计划。
     """
 
     spec = ToolSpec(
         name="dispatch_campaign",
         description=(
-            "当任务规格已经明确、需要专业角色分工时，用这个工具排一次计划并派发。"
-            "它按任务规格里的子目标决定派谁、谁等谁，能并行的并行。`roles` 只能从计划里选子集"
-            "（上游会自动补上），不能加计划外的角色；只选一个角色时 `task` 可以改写任务书。\n"
-            "用户追加的工作不在任务规格里时，用 `task_patch` 补进去；"
-            "预览不写盘，confirm=true 才写进规格。\n"
-            "`constraints` 由你按每个角色这一段的任务写：键是角色名或 global，值是要求原文。"
-            "它不从父会话自动抄；没写的角色只带角色说明书里的固定限制。"
-            "confirm=true 时必填，没有额外限制就传 {}。\n"
-            "任务规格里没有子目标的角色（包括路由自动补出来的上游）要写 `plans`"
-            "（每个角色一段 goals），否则 confirm=true 会拒绝派发。"
-            "已有子目标的角色也可补写，只增不减。\n"
-            "任务书只写目标、背景、输入引用与限制。需要特定产物或格式，写进 goals 或 "
-            "constraints。\n"
-            "一次调用能做完、或下一步要用你此刻的推理时不要派（子 agent 看不到你的推理）；"
-            "缺任务规格时先让用户说清目标、对象与限制。\n"
-            "登记表里当前受体名下已有的口袋、准备好的受体与配体集算已给出，不再补上游；"
-            "要重做某一步，把它写进任务规格的 roles 里。\n"
-            "confirm=false 只返回计划预览（角色、谁等谁），不建会话、不跑计算；"
-            "用户同意后再用 confirm=true。同一会话同时只能有一场；计划里已经跑完的"
-            "角色再派一次会开新的子会话，不会把上一轮的结论原样带回来。\n"
-            "confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结论与报告判定；"
-            "用户中断时这场执行连子 agent 一起停。\n"
-            "副作用：每个角色新建一个子会话，产物写进共享的运行目录与登记表。"
+            "将一个明确的问题委派给获准的专业助手。选定助手并说明任务、用户限制和需要解决的问题，"
+            "按需附上可用输入与期望产物。根据实际返回的状态、证据和局限判断下一步。"
+            "恢复工作前先查看已有进展，避免重复执行。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "confirm": {
-                    "type": "boolean",
-                    "description": (
-                        "false=只预览计划（推荐）；true=真正启动并等全部结束。"
-                        "必填，无默认值。示例：{\"confirm\": false}"
-                    ),
-                },
-                "roles": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。"
-                        "计划外的角色会被拒绝，加角色用 task_patch 补子目标。"
-                        "不给则整份计划都派"
-                    ),
-                },
-                "task_patch": {
-                    "type": "object",
-                    "description": (
-                        "补进任务规格的增量。子目标、约束、排除项与输入只增不减；"
-                        "set_screening_plan 替换当前筛选策略。换目标走 modify。"
-                    ),
-                    "properties": {
-                        "add_subgoals": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "agent": {
-                                        "type": "string",
-                                        "enum": list(catalog.AGENTS),
-                                    },
-                                    "goal": {
-                                        "type": "string",
-                                        "description": "一句话子目标",
-                                    },
-                                    "stage": {
-                                        "type": "string",
-                                        "description": "可省略",
-                                    },
-                                    "inputs": {
-                                        "type": "array",
-                                        "items": {
-                                            "type": "string",
-                                            "enum": list(catalog.SUBGOAL_INPUT_KEYS),
-                                        },
-                                        "description": "需要的输入键，决定补哪些上游",
-                                    },
-                                },
-                                "required": ["agent", "goal"],
-                                "additionalProperties": False,
-                            },
-                        },
-                        "add_constraints": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "新要求",
-                        },
-                        "add_exclusions": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "新禁止项",
-                        },
-                        "add_inputs": {
-                            "type": "object",
-                            "description": "键与 route_intent 的 inputs 一致",
-                        },
-                        "set_screening_plan": {
-                            "type": "object",
-                            "description": (
-                                "替换当前筛选策略。空对象表示清空。策略变化必须在 "
-                                "revision_note 写清原因；主策略与配体来源至少写一项"
-                            ),
-                            "properties": {
-                                "primary_strategy": {
-                                    "type": "string",
-                                    "enum": list(SCREENING_STRATEGIES),
-                                },
-                                "supporting_strategies": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string",
-                                        "enum": list(SCREENING_STRATEGIES),
-                                    },
-                                },
-                                "ligand_sources": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "object",
-                                        "properties": {
-                                            "source": {
-                                                "type": "string",
-                                                "enum": list(LIGAND_SOURCE_KINDS),
-                                            },
-                                            "label": {
-                                                "type": "string",
-                                                "description": "具体库名或来源名称，可省略",
-                                            },
-                                            "rationale": {
-                                                "type": "string",
-                                                "description": "为什么用这个来源",
-                                            },
-                                            "evidence_refs": {
-                                                "type": "array",
-                                                "items": {"type": "string"},
-                                            },
-                                        },
-                                        "required": ["source", "rationale"],
-                                        "additionalProperties": False,
-                                    },
-                                },
-                                "candidate_objectives": {
-                                    "type": "array",
-                                    "items": {
-                                        "type": "string",
-                                        "enum": list(CANDIDATE_OBJECTIVES),
-                                    },
-                                },
-                                "strategy_rationale": {
-                                    "type": "string",
-                                    "description": "写主策略或配体来源时必填",
-                                },
-                                "revision_note": {
-                                    "type": "string",
-                                    "description": "策略变化的原因；首次写入可省略",
-                                },
-                            },
-                            "additionalProperties": False,
-                        },
-                    },
-                    "additionalProperties": False,
-                },
-                "preview_id": {
+                "agent": {
                     "type": "string",
-                    "description": (
-                        "confirm=false 返回的预览编号（pv_ 开头）。确认时带上它；"
-                        "不带编号时 confirm=true 直接按当前计划启动"
-                    ),
-                },
-                "constraints": {
-                    "type": "object",
-                    "description": (
-                        "每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），"
-                        "值是字符串数组。confirm=true 时必填，没有就传 {}"
-                    ),
-                    "additionalProperties": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
+                    "enum": list(catalog.AGENTS),
+                    "description": "专业角色名",
                 },
                 "task": {
                     "type": "string",
-                    "description": (
-                        "自定义任务书，只给 roles 指定的那一个角色用；"
-                        "不给则按子目标自动拼。同一个角色不要再写 plans.goals"
-                    ),
+                    "description": "非空自然语言工作说明",
                 },
-                "plans": {
+                "inputs": {
                     "type": "object",
-                    "description": (
-                        "按角色补写的计划。键是这次要派的角色名；每格写 goals。"
-                        "acceptance_criteria 可留作主控核对，不下发子 agent。"
-                        "只影响这次投影，不写回规格"
-                    ),
-                    "additionalProperties": {
-                        "type": "object",
-                        "properties": {
-                            "goals": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                            },
-                            "acceptance_criteria": {
-                                "type": "array",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "kind": {
-                                            "type": "string",
-                                            "enum": list(ACCEPTANCE_KINDS),
-                                        },
-                                        "target": {
-                                            "type": "string",
-                                            "description": (
-                                                "固定写法：artifact:pockets、handle:receptor、"
-                                                "path:runs、approval:受体准备确认；"
-                                                "evidence_ref 写证据来源，"
-                                                "review_required 写要评审的问题"
-                                            ),
-                                        },
-                                        "output": {
-                                            "type": "string",
-                                            "description": "这条检查对应的交付物，必须是该角色的交付物",
-                                        },
-                                        "metric": {
-                                            "type": "string",
-                                            "description": "batch_coverage/batch_quality 比的指标",
-                                        },
-                                        "expected": {
-                                            "type": "integer",
-                                            "minimum": 1,
-                                            "description": "batch_coverage 要求的数量",
-                                        },
-                                        "min_rate": {
-                                            "type": "number",
-                                            "minimum": 0,
-                                            "maximum": 1,
-                                            "description": "batch_quality 要求的最低比率",
-                                        },
-                                    },
-                                    "required": ["kind", "target"],
-                                    "additionalProperties": False,
-                                },
-                            },
-                        },
-                        "additionalProperties": False,
-                    },
+                    "description": "输入引用：用途→已登记句柄或事实",
+                    "additionalProperties": {"type": "string"},
                 },
-                "timeout": {
-                    "type": "number",
-                    "description": (
-                        "整场最多等多少分钟（1–720）。留空按每个角色说明书里的时限；"
-                        "到点未完成记失败，不再等"
-                    ),
+                "requested_outputs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "交付要求；已登记句柄按必须返回的产物核对，其他文字作为期望说明；留空为纯文字咨询",
                 },
             },
-            "required": ["confirm"],
+            "required": ["agent", "task"],
             "additionalProperties": False,
         },
     )
@@ -535,23 +209,9 @@ class DispatchCampaignTool(Tool):
     session_argument = "session"
     spawn_argument = "spawner"
     context_argument = "ledger"
+    invocation_argument = "invocation"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        from vsagent.core.agent.planning.agent_router import (
-            AgentRouter,
-            missing_prerequisites,
-        )
-        from vsagent.core.agent.planning.task_compiler import (
-            CompileError,
-            TaskCompiler,
-            TaskPatch,
-        )
-        from vsagent.core.agent.roles.contracts import TaskSpec
-        from vsagent.core.agent.roles.contracts.base import ContractError
-        from vsagent.core.agent.execution.coordinator import Coordinator, build_tasks
-        from vsagent.core.agent.execution.dispatcher import AgentDispatcher
-        from vsagent.core.agent.execution.scheduler import AgentScheduler
-
         session: Session = arguments["session"]
         host = arguments["spawner"]
         ledger = arguments.get("ledger")
@@ -567,466 +227,426 @@ class DispatchCampaignTool(Tool):
             raise ToolError(
                 "子 agent 不能发起多角色执行：把这一段做完，把结论交回父会话。"
             )
-        blocked = str(getattr(session, "route_blocked_reason", "") or "").strip()
-        if blocked:
-            raise ToolError(f"这一轮不能派发：{blocked}")
-        if not session.task_spec:
-            raise ToolError(
-                "还没有任务规格，不能发起多角色执行。先调用 route_intent，"
-                "把 task_relation 写成 new（上一轮若只是方案，不会留下任务规格），"
-                "写清目标、对象、限制与 operations，再派发。"
-            )
-        try:
-            spec = TaskSpec.from_dict(session.task_spec)
-        except Exception as error:  # noqa: BLE001 - 坏状态当成"读不出来"，不往外抛协议错误
-            raise ToolError(f"当前任务规格读不出来：{error}") from error
+        return await _light_delegation(arguments, session, host, ledger)
 
-        base_spec = spec
-        preview_id_arg = str(arguments.get("preview_id") or "").strip()
-        raw_patch = arguments.get("task_patch")
-        used_preview = ""
-        if raw_patch is None and arguments.get("confirm"):
-            used_preview, entry = _resolve_preview(session, base_spec, preview_id_arg)
-            if entry is not None:
-                raw_patch = entry.get("patch")
-                if preview_id_arg:
-                    arguments = dict(arguments)
-                    for key, value in (entry.get("options") or {}).items():
-                        arguments.setdefault(key, value)
-        affected: tuple[str, ...] = ()
-        if raw_patch is not None:
-            # 修订只算在这一次调用里；预览与确认都按修订后的规格排，写盘留到确认之后。
-            try:
-                patch = TaskPatch.from_dict(raw_patch)
-                compiled = TaskCompiler().apply_patch(spec, patch)
-            except (ContractError, CompileError) as error:
-                raise ToolError(f"task_patch 用不了：{error}") from error
-            spec = compiled.task
-            affected = compiled.affected_roles
 
-        state = getattr(session, "task_state", None)
-        # 预检要看用户请求里的原始输入；裁剪会把失效或缺失的句柄提前丢掉，
-        # 后面就查不出这类问题。计划与绑定仍使用裁剪后的规格。
-        precheck_spec = spec
-        spec = prune_task_inputs(spec, ledger)
-        records = list(getattr(state, "completed", ()) or ())
-        relation = str(getattr(session, "route_relation", "") or "")
-        if relation == "new":
-            # 新任务不再复用任何旧工作项。
-            records = []
-        elif relation == "modify":
-            # 修改任务只保留仍匹配当前子目标的记录。
-            from vsagent.core.agent.planning.decision import record_covers_subgoal
+def _light_inputs(raw: Any) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        refs: dict[str, str] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ToolError("inputs 的键必须是非空用途说明。")
+            if not isinstance(value, str) or not value.strip():
+                raise ToolError(f"inputs[{key}] 必须是句柄或引用文本。")
+            refs[key.strip()] = value.strip()
+        return refs
+    if isinstance(raw, list):
+        refs = {}
+        for index, item in enumerate(raw, start=1):
+            if not isinstance(item, str) or not item.strip():
+                raise ToolError("inputs 数组里每项必须是非空引用。")
+            refs[f"输入 {index}"] = item.strip()
+        return refs
+    raise ToolError("inputs 应当是对象或字符串数组。")
 
-            records = [
-                row
-                for row in records
-                if any(record_covers_subgoal(row, goal) for goal in spec.subgoals)
-            ]
-        elif affected:
-            from vsagent.core.agent.planning.decision import record_covers_subgoal
 
-            affected_goals = tuple(getattr(compiled, "affected_goals", ()) or ())
-            if affected_goals:
-                records = [
-                    row
-                    for row in records
-                    if str(row.get("goal_id") or "") not in affected_goals
-                ]
-            else:
-                records = [
-                    row
-                    for row in records
-                    if not (
-                        row.get("role") in affected
-                        and not any(
-                            record_covers_subgoal(row, goal)
-                            for goal in spec.subgoals
-                        )
-                    )
-                ]
-        records = _reusable_records(records, ledger)
-        satisfied = completed_roles(records, spec)
-        active = active_roles(spec.roles, records, relation, task=spec)
-        reused = [role for role in spec.roles if role not in active and role in satisfied]
-        provided = _existing_inputs(ledger, spec)
-        bindings = bind_inputs(spec, ledger, provided)
-        routing = AgentRouter().route(
-            spec,
-            provided=provided,
-            active_roles=active,
-            satisfied_roles=satisfied,
-            bindings=bindings,
+def _light_outputs(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ToolError("requested_outputs 应当是字符串数组。")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ToolError("requested_outputs 里每项必须是非空字符串。")
+        text = item.strip()
+        if text not in out:
+            out.append(text)
+    return tuple(out)
+
+
+def _light_parent_task_id(session: Session) -> str:
+    """父任务号只从已登记的运行记录取；根会话没有运行号时留空。"""
+    return str(getattr(session, "task_id", "") or "")
+
+
+async def _light_delegation(
+    arguments: dict[str, Any],
+    session: Session,
+    host: Any,
+    ledger: SessionLedger,
+) -> ToolResult:
+    from vsagent.core.agent.execution.coordinator import Coordinator
+    from vsagent.core.agent.execution.dispatcher import AgentDispatcher
+    from vsagent.core.agent.execution.projection import (
+        Delegation,
+        logical_task_id,
+        task_fingerprint,
+        task_fingerprint_for,
+    )
+    from vsagent.core.agent.execution.reports import digest, prepare_report_dir
+    from vsagent.core.agent.execution.scheduler import AgentScheduler
+    from vsagent.core.agent.roles.profiles import profile, role_label
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    raw_role = arguments.get("agent")
+    if not isinstance(raw_role, str) or not raw_role.strip():
+        raise ToolError("委派缺少角色：agent 必须是专业角色名。")
+    role = raw_role.strip()
+    if role == "principal":
+        raise ToolError("主控不向自己派发：它负责拆解与汇总。")
+    if role not in catalog.AGENTS:
+        raise ToolError(f"没有这个角色：{role}。可用：{'、'.join(catalog.AGENTS)}")
+    raw_task = arguments.get("task")
+    if not isinstance(raw_task, str) or not raw_task.strip():
+        raise ToolError("委派缺少任务：task 必须是非空自然语言说明。")
+    objective = raw_task.strip()
+    invocation = str(arguments.get("invocation") or "").strip()
+    if not invocation:
+        return ToolResult(
+            output="内核装配问题：这次派发没有拿到调用标识，不能安全地判断是否已经执行。",
+            failed=True,
         )
-        roles = _requested_roles(arguments)
-        if roles:
-            # 计划是这一轮的边界：roles 只能从里面减，不能加。
-            # 计划外的角色没有子目标与限制，派出去只能重复父任务。
-            from vsagent.core.agent.roles import catalog
 
-            unknown = [role for role in roles if role not in catalog.AGENTS]
-            if unknown:
-                raise ToolError(
-                    f"没有这个角色：{'、'.join(unknown)}。"
-                    f"可用：{'、'.join(catalog.AGENTS)}"
-                )
-            outside = [
-                role for role in roles if role not in routing.plan.selected_agents
-            ]
-            if outside:
-                plan_roles = "、".join(routing.plan.selected_agents)
-                reused_text = "、".join(reused)
-                suffix = (
-                    f"（已完成并复用：{reused_text}；先补新子目标再派）"
-                    if reused_text
-                    else ""
-                )
-                plan_line = (
-                    f"这次计划只有 {plan_roles}"
-                    if plan_roles
-                    else "这份计划里没有待派的角色"
-                )
-                raise ToolError(
-                    f"这个角色不在这份计划里：{'、'.join(outside)}。"
-                    f"{plan_line}{suffix}。"
-                    "要加角色，用 task_patch 把对应的子目标写进任务规格，"
-                    "不要用 roles 硬加。"
-                )
-        custom = str(arguments.get("task") or "").strip()
-        # 限制由父 agent 在派发这一刻按角色写；不再从父会话的任务状态里按前缀挑。
-        from vsagent.core.agent.execution.projection import select_roles
+    input_refs = _light_inputs(arguments.get("inputs"))
+    bad = input_checks.unusable(input_refs.values(), ledger)
+    if bad:
+        raise ToolError("输入引用不可用：" + input_checks.message(bad))
+    outputs = _light_outputs(arguments.get("requested_outputs"))
+    # 用户写在父会话任务状态里的要求随这次委派生效。
+    constraints = tuple(
+        str(item).strip()
+        for item in (getattr(session.task_state, "constraints", ()) or ())
+        if str(item).strip()
+    )
+    fingerprint = task_fingerprint(
+        role,
+        objective,
+        input_refs=input_refs,
+        required_outputs=outputs,
+        constraints=constraints,
+        goals=(objective,),
+    )
+    logical = logical_task_id(role, fingerprint)
+    task = Delegation(
+        role=role,
+        objective=objective,
+        input_refs=input_refs,
+        required_outputs=outputs,
+        constraints=constraints,
+        parent_task_id=_light_parent_task_id(session),
+        fingerprint=fingerprint,
+    ).build(invocation_id=invocation, session_id=session.id)
+    current_fingerprint = task_fingerprint_for(
+        task,
+        input_versions=input_checks.versions(task.input_refs.values(), ledger),
+    )
 
-        chosen = (
-            select_roles(routing.plan, roles)
-            if roles
-            else list(routing.plan.selected_agents)
-        )
-        written = _written_constraints(arguments.get("constraints"), chosen)
-        if written is None and arguments.get("confirm"):
-            raise ToolError(
-                "派发前要写清楚每个子 agent 的限制。"
-                "按角色写成一张表，键是角色名或 global，值是字符串数组；"
-                "这一场没有额外限制就传 {}。"
-            )
-        plans = _role_plans(arguments.get("plans"), chosen, spec)
-        single = list(roles) if roles is not None else list(routing.plan.selected_agents)
-        if custom and len(single) == 1:
-            target = single[0]
-            planned = plans.get(target) if plans else None
-            if planned is not None and planned.goals:
-                raise ToolError(
-                    f"task 与 plans[\"{target}\"].goals 只能留一个："
-                    "自定义任务书已经替代了这个角色的子目标"
-                )
-        tasks, warnings = build_tasks(
-            routing.plan,
-            spec,
-            roles=roles,
-            task=custom,
-            constraints=written,
-            role_plans=plans,
-        )
-        # 路由那边的告警也要带上：补派了哪些计划外角色、补了哪些前置，都在那里。
-        warnings = list(routing.warnings) + list(warnings)
-        if not tasks:
-            if reused:
-                raise ToolError(
-                    "这份任务里有角色已经完成，这一轮没有剩下可派的："
-                    + "、".join(reused)
-                    + "。它们留在任务范围里，产物按已有上游复用；"
-                    "要重新执行，先改任务目标或补新的子目标。"
-                )
-            raise ToolError(
-                "这份任务规格里没有可派的角色：先确认要查什么、要交什么，再发起。"
-            )
-        if custom:
-            # 按**请求的**角色判，不按补完上游后的任务数：请求一个下游角色时，
-            # 上游是按依赖补进来的，不该因此把这条路堵死（P-83）。
-            if len(single) != 1:
-                names = "、".join(single)
-                raise ToolError(
-                    f"自定义任务书一次只给一个角色；现在指定了 {len(single)} 个"
-                    f"（{names}）。用 roles 指定是哪一个，或去掉 task。"
-                )
-        covered = {str(row.get("agent") or "") for row in spec.subgoals}
-        covered.update(role for role, plan in (plans or {}).items() if plan.goals)
-        if custom and len(single) == 1:
-            covered.add(single[0])
-        missing_plan = [task.role for task in tasks if task.role not in covered]
-        if missing_plan and arguments.get("confirm"):
-            raise ToolError(
-                "这些角色没有子目标，不能直接派发："
-                + "、".join(missing_plan)
-                + "。任务规格没写子目标的角色（包括路由补出来的上游）都要在 `plans` 里写 goals，"
-                "再调用一次。"
-            )
-        requested_agents = (
-            set(roles)
-            if roles
-            else {str(row.get("agent") or "") for row in spec.subgoals}
-        )
-        auto_roles = [
-            role
-            for role in routing.plan.selected_agents
-            if role not in requested_agents
-        ]
-        preview = _campaign_preview(
-            routing.plan,
-            tasks,
-            warnings,
-            reused=reused,
-            spec=spec,
-            patch=raw_patch if isinstance(raw_patch, dict) else None,
-            auto_roles=auto_roles,
-        )
-        if raw_patch is not None:
-            preview += (
-                f"\n这次带了任务修订：确认后写进任务规格（第 {spec.revision} 版），"
-                "新增子目标涉及的角色的旧完成记录会失效。"
-            )
-        if written is None and spec.constraints:
-            # 预览时还没写限制：把任务规格里的原话摆出来，提醒它按角色重写。
-            # 这些原话不会自己流进任务书——那正是这次改动要去掉的「拼接」。
-            preview += (
-                "\n任务规格里还有这些要求："
-                + "；".join(spec.constraints[:6])
-                + "\n确认时按角色写进 constraints；不写不会下发给子 agent。"
-            )
-        minutes = _campaign_timeout(arguments.get("timeout"))
-        if minutes:
-            preview += f"\n整场上限：{minutes:g} 分钟，到点未完成记失败。"
-        # 前置不齐的节点不能派：调度器没有任何东西可以喂给它，跑起来也只是空转。
-        # 只判**这次要派的角色**——只派上游时，另一个分支缺前置不该拦这一场。
-        missing = missing_prerequisites(
-            routing.plan,
-            [task.role for task in tasks],
-            task=spec,
-            bindings=bindings,
-        )
-        if missing:
-            blocked = (
-                "**不可派发：缺前置产物**\n- "
-                + "\n- ".join(missing)
-                + "\n先把缺的那一步加进计划（重新解析意图或补子目标），"
-                "或者只派已经齐了的上游角色。"
-            )
-            if not arguments.get("confirm"):
-                # 预演不建会话，留着让用户看见「本来要派谁、卡在哪」。
-                return ToolResult(
-                    output=preview + "\n\n" + blocked,
-                    meta={"confirm": False, "agents": len(tasks), "blocked": True},
-                )
-            raise ToolError(blocked)
-        from vsagent.core.agent.validators.precheck import precheck
-
-        checked = precheck(
-            precheck_spec,
-            ledger,
-            bindings=bindings,
-            roles=[task.role for task in tasks],
-            planned_roles=routing.plan.selected_agents,
-            provided=provided,
-        )
-        if checked.issues:
-            lines = checked.blockers()
-            if isinstance(state, TaskState):
-                kept = [
-                    item
-                    for item in state.blockers
-                    if not str(item).startswith("预检：")
-                ]
-                state.apply(blockers=[*lines, *kept])
-                session.touch()
-            blocked_text = (
-                "**不可派发：输入预检未通过**\n- "
-                + "\n- ".join(lines)
-                + "\n按每条的处理建议修正输入后再预览或确认。"
-            )
-            preview = preview + "\n\n" + blocked_text
-            if not arguments.get("confirm"):
-                return ToolResult(
-                    output=preview,
-                    meta={
-                        "confirm": False,
-                        "agents": len(tasks),
-                        "blocked": True,
-                        "issues": checked.as_dict()["issues"],
-                    },
-                )
-            raise ToolError(blocked_text)
-        unbound = [
-            str(item)
-            for item in warnings
-            if getattr(item, "code", "") == "input_unbound"
-        ]
-        if unbound:
-            blocked_text = (
-                "**不可派发：输入绑定没有通过**\n- "
-                + "\n- ".join(unbound)
-                + "\n按每条保留一个有效句柄，或改对输入键后再预览或确认。"
-            )
-            preview = preview + "\n\n" + blocked_text
-            if not arguments.get("confirm"):
-                return ToolResult(
-                    output=preview,
-                    meta={
-                        "confirm": False,
-                        "agents": len(tasks),
-                        "blocked": True,
-                    },
-                )
-            raise ToolError(blocked_text)
-        # 计划编出来了：这一步就是「排计划」。预演也算——它确实排了一遍。
-        _advance_state(session, campaign_state.PLANNING)
-        if not arguments.get("confirm"):
-            # 没有补丁的预览也要留编号：模型确认时需要一个能回传的凭据，
-            # 只给「计划 task_xxx」会让它把任务编号当成预览编号。
-            preview_id = _store_preview(
-                session,
-                base_spec,
-                raw_patch,
-                affected=affected,
-                tasks=tasks,
-                arguments=arguments,
-            )
-            preview += (
-                f"\n预览编号：{preview_id}。确认时带上它；"
-                "不带编号直接 confirm=true 也会按当前计划启动。"
-            )
-            return ToolResult(
-                output=preview + "\n\n这只是预览。确认之后用 confirm=true 启动。",
-                meta={
-                    "confirm": False,
-                    "agents": len(tasks),
-                    "preview_id": preview_id,
-                },
-            )
-        if host.campaign_running(session.id):
-            stale = campaign_state.PlanStamp(
-                session.campaign_task_id, session.campaign_revision
-            ).stale_reason(spec.task_id, spec.revision)
-            if stale:
-                raise ToolError(
-                    f"{stale}。现在这一场还在跑，先让用户决定要不要停："
-                    "停下之后按新规格重新发起。"
-                )
-            raise ToolError(
-                "这个会话已经有一场多角色执行在跑：等它结束，不要重复发起。"
-            )
-
-        if raw_patch is not None or spec.to_dict() != base_spec.to_dict():
-            # 预览不写盘；过了「已经有一场在跑」这道检查才写规格，免得预演一次版本就涨。
-            # 失效标注放在启动之前：子会话跑完后会追加新的完成记录，之后再标就误伤了。
-            session.task_spec = spec.to_dict()
-            if affected and isinstance(state, TaskState):
-                state.invalidate_completed(affected, "任务修订追加了子目标")
-            session.touch()
-
-        _advance_state(session, campaign_state.DELEGATING)
-        from vsagent.core.agent.execution.reports import prepare_report_dir
-
-        # 目录在开跑前就建：写不进去属于启动条件不成立，不该等整场跑完才报错，
-        # 那时子 agent 的结论已经花掉了，父会话却只拿到一个工具失败。
-        prepare_report_dir(session)
-        coordinator = Coordinator(AgentScheduler(AgentDispatcher(host)))
-        # 这一场真正派出的子会话号。收报告时按它取，不能按任务号或计划号取：
-        # 延续任务再次派发会开新的子会话，旧的那几个也带着同一个计划号。
-        dispatched: list[str] = []
-        started = host.start_campaign(
-            session,
-            coordinator.run(
-                session,
-                routing.plan,
-                spec,
-                timeout=(minutes * 60 if minutes else None),
-                roles=roles,
-                task=custom,
-                constraints=written,
-                role_plans=plans,
-                on_dispatch=lambda task, child: dispatched.append(child.id),
-                bindings=bindings,
-            ),
-            on_done=lambda campaign: _record_campaign(
-                session, campaign, ledger, spec=spec, bindings=bindings
-            ),
-        )
-        if not started:
-            raise ToolError("启动失败：这个会话已经有一场多角色执行在跑。")
-        if used_preview:
-            session.preview_cache.pop(used_preview, None)
-        # 记下这份计划是按哪一版规格编的。之后用户改口，拿它比一次就知道该不该作废。
-        session.campaign_task_id = routing.plan.task_id
-        session.campaign_revision = spec.revision
-        campaign, error, cancelled = await host.wait_campaign(session.id)
-        children = _campaign_children(session, host, dispatched)
-        repair_notes: list[str] = []
-        if not cancelled and not error and campaign is not None:
-            campaign, children, repair_notes = await _auto_repair(
+    dispatcher = AgentDispatcher(host)
+    existing = dispatcher.find(session, task.task_id)
+    if existing is not None:
+        if existing.status == "running":
+            return await _existing_delegation(
                 session,
                 host,
-                coordinator,
-                routing.plan,
-                campaign,
-                children,
-                dispatched,
-                spec=spec,
-                custom=custom,
-                written=written,
-                plans=plans,
-                ledger=ledger,
-                bindings=bindings,
+                ledger,
+                task,
+                existing,
+                role=role,
+                logical=logical,
+                verbose=digest,
+                role_label=role_label,
+                profile=profile,
             )
-        if cancelled:
-            saved, _, index = _write_reports(session, children, routing.plan.task_id)
-            return ToolResult(
-                output=(
-                    preview
-                    + "\n\n已中断：这场执行和它派出的子 agent 都停了。"
-                    "需要继续时，让用户重新确认后再派一次。"
-                    + _saved_lines(children, saved, index)
-                ),
-                meta={
-                    "confirm": True,
-                    "agents": len(tasks),
-                    "task_id": routing.plan.task_id,
-                    "cancelled": True,
-                    "outcomes": _dispatch_outcomes(None, children),
-                    "pending": _pending_roles(tasks, children),
-                },
-            )
-        if error or campaign is None:
-            saved, _, index = _write_reports(session, children, routing.plan.task_id)
-            return ToolResult(
-                output=(
-                    preview
-                    + f"\n\n战役没有正常结束：{error or '没有拿到结果'}"
-                    "。子任务的状态在任务状态与右侧子 agent 列表里，不要直接重派。"
-                    + _saved_lines(children, saved, index)
-                ),
-                meta={
-                    "confirm": True,
-                    "agents": len(tasks),
-                    "task_id": routing.plan.task_id,
-                    "error": error,
-                    "outcomes": _dispatch_outcomes(None, children),
-                    "pending": _pending_roles(tasks, children),
-                },
-            )
-        body, evidence = _campaign_result(session, children, campaign)
-        if repair_notes:
-            body += "\n\n自动修复：\n- " + "\n- ".join(repair_notes)
+        if existing.input_fingerprint != current_fingerprint:
+            return _input_changed_result(role, logical, task, existing, role_label)
+        return await _existing_delegation(
+            session,
+            host,
+            ledger,
+            task,
+            existing,
+            role=role,
+            logical=logical,
+            verbose=digest,
+            role_label=role_label,
+            profile=profile,
+        )
+
+    if host.campaign_running(session.id):
+        raise ToolError("这个会话已经有一场执行在跑：等它结束，不要重复发起。")
+    prepare_report_dir(session)
+    before = {child.id for child in host.children_of(session.id)}
+    dispatched: list[str] = []
+    coordinator = Coordinator(AgentScheduler(dispatcher))
+    started = host.start_campaign(
+        session,
+        coordinator.run(
+            session,
+            [task],
+            on_dispatch=lambda _task, child: dispatched.append(child.id),
+            reuse_completed=True,
+            ledger=ledger,
+        ),
+        on_done=None,
+    )
+    if not started:
+        raise ToolError("启动失败：这个会话已经有一场执行在跑。")
+    campaign, error, cancelled = await host.wait_campaign(session.id)
+    children = _campaign_children(session, host, dispatched)
+    reused = bool(children) and all(child.id in before for child in children)
+    return _delegation_result(
+        session,
+        ledger,
+        task,
+        children,
+        campaign=campaign,
+        error=error,
+        cancelled=cancelled,
+        reused=reused,
+        role=role,
+        logical=logical,
+        role_label=role_label,
+        digest=digest,
+    )
+
+
+def _input_changed_result(
+    role: str,
+    logical: str,
+    task: Any,
+    existing: Session,
+    role_label: Any,
+) -> ToolResult:
+    """同一调用遇到输入版本变化时拒绝复用旧结果。"""
+    return ToolResult(
+        output=(
+            f"{role_label(role)}（{role}）的这次运行 {existing.task_id or existing.id} "
+            "依赖的输入版本或任务要求已经变化，旧结果不能复用；没有重新执行。"
+            "请按当前输入和新的调用标识发起委派。"
+        ),
+        failed=True,
+        meta={
+            "delegation": "light",
+            "agent": role,
+            "logical_task_id": logical,
+            "task_id": existing.task_id,
+            "invocation_id": task.invocation_id,
+            "status": "input_changed",
+            "reused": False,
+            "cancelled": False,
+            "returned_refs": [],
+            "failed": True,
+        },
+    )
+
+
+async def _existing_delegation(
+    session: Session,
+    host: Any,
+    ledger: SessionLedger,
+    task: Any,
+    existing: Session,
+    *,
+    role: str,
+    logical: str,
+    verbose: Any,
+    role_label: Any,
+    profile: Any,
+) -> ToolResult:
+    """同一调用恢复：复用已登记的那一次执行，绝不自动补发。"""
+    if host.is_running(existing.id):
+        minutes = profile(role).timeout_minutes or 30
+        await host.wait([existing.id], timeout=max(1.0, float(minutes)) * 60)
+    if existing.status == "running" or host.is_running(existing.id):
         return ToolResult(
-            output=preview + "\n\n" + body,
+            output=(
+                f"{role_label(role)}（{role}）的这次执行仍在进行，运行 "
+                f"{existing.task_id or existing.id}；没有重复启动。"
+                "稍后用同一个调用恢复即可取回结果。"
+            ),
+            failed=True,
             meta={
-                "confirm": True,
-                "agents": len(tasks),
-                "task_id": routing.plan.task_id,
-                "evidence": evidence,
-                "outcomes": _dispatch_outcomes(campaign, children),
-                "pending": list(campaign.pending),
-                "repair": repair_notes,
+                "delegation": "light",
+                "agent": role,
+                "logical_task_id": logical,
+                "task_id": existing.task_id,
+                "invocation_id": task.invocation_id,
+                "status": "running",
+                "reused": True,
+                "uncertain": False,
             },
         )
+    if existing.status not in ("done", "failed", "cancelled"):
+        return ToolResult(
+            output=(
+                f"{role_label(role)}（{role}）的这次执行停在 {existing.status or '未知'}，"
+                f"运行 {existing.task_id or existing.id}。无法确认它是否已经执行过，"
+                "没有自动补发；请让用户确认后再发一次新的委派。"
+            ),
+            failed=True,
+            meta={
+                "delegation": "light",
+                "agent": role,
+                "logical_task_id": logical,
+                "task_id": existing.task_id,
+                "invocation_id": task.invocation_id,
+                "status": "uncertain",
+                "reused": True,
+                "uncertain": True,
+            },
+        )
+    return _delegation_result(
+        session,
+        ledger,
+        task,
+        [existing],
+        campaign=None,
+        error="",
+        cancelled=existing.status == "cancelled",
+        reused=True,
+        role=role,
+        logical=logical,
+        role_label=role_label,
+        digest=verbose,
+    )
+
+
+def _delegation_result(
+    session: Session,
+    ledger: SessionLedger,
+    task: Any,
+    children: Iterable[Session],
+    *,
+    campaign: Any,
+    error: str,
+    cancelled: bool,
+    reused: bool,
+    role: str,
+    logical: str,
+    role_label: Any,
+    digest: Any,
+) -> ToolResult:
+    """把一次调用的执行记录收成工具结果；不新建子会话、不改任务编号。"""
+    items = list(children)
+    paths, built, index = _write_reports(
+        session, items, task.campaign_id or task.task_id, ledger=ledger
+    )
+    outcomes = _dispatch_outcomes(campaign, items)
+    first = items[0] if items else None
+    run_id = first.task_id if first is not None else task.task_id
+    status = (
+        str(outcomes[0].get("status") or "")
+        if outcomes
+        else ("cancelled" if cancelled else ("failed" if error else "done"))
+    )
+    if first is not None and status == "done" and campaign is None:
+        report = built.get(first.id)
+        if report is not None and not getattr(report, "acceptable", False):
+            status = "partial"
+    if first is not None and first.status == "cancelled":
+        cancelled = True
+        status = "cancelled"
+    report_ref = first.report_ref if first is not None else ""
+    returned_refs: list[str] = []
+    child_by_session = {child.id: child for child in items}
+    for row in outcomes:
+        child = child_by_session.get(str(row.get("session_id") or ""))
+        if child is None:
+            continue
+        row["logical_task_id"] = child.logical_task_id or child.task_id
+        row["parent_task_id"] = child.parent_task_id
+        row["task_attempt"] = child.task_attempt
+        row["report_ref"] = child.report_ref
+        row["returned_refs"] = list(child.returned_refs)
+        for ref in child.returned_refs:
+            if ref not in returned_refs:
+                returned_refs.append(ref)
+    requested_handles: list[str] = []
+    for value in getattr(task, "required_outputs", ()) or ():
+        for token in input_checks.handle_tokens(value):
+            if token not in requested_handles:
+                requested_handles.append(token)
+    missing_requested: list[str] = []
+    missing_reasons: list[str] = []
+    if requested_handles:
+        unusable = dict(input_checks.unusable(requested_handles, ledger))
+        for handle in requested_handles:
+            reason = unusable.get(handle)
+            if reason is None and handle not in returned_refs:
+                reason = "子任务没有返回这个产物"
+            if reason is not None:
+                missing_requested.append(handle)
+                missing_reasons.append(f"{handle}（{reason}）")
+        if missing_requested and status == "done":
+            status = "partial"
+
+    lines: list[str] = []
+    suffix = "（复用已有运行，未重复启动）" if reused else ""
+    if not items:
+        reasons = [
+            str(item)
+            for row in outcomes
+            for item in (row.get("problems") or ())
+            if str(item)
+        ]
+        if error:
+            reasons.insert(0, error)
+        lines.append(
+            f"委派没有产生子会话：{role_label(role)}（{role}），"
+            f"逻辑任务 {logical}{suffix}。"
+            + (f"原因：{'；'.join(reasons)}" if reasons else "")
+        )
+    elif cancelled:
+        lines.append(
+            f"已中断：{role_label(role)}（{role}），逻辑任务 {logical}，"
+            f"运行 {run_id}；没有把它当作完成{suffix}。"
+        )
+    elif error:
+        lines.append(
+            f"委派没有正常结束：{role_label(role)}（{role}），逻辑任务 {logical}，"
+            f"运行 {run_id}；{error}{suffix}"
+        )
+    else:
+        lines.append(
+            f"已结束：{role_label(role)}（{role}），逻辑任务 {logical}，"
+            f"运行 {run_id}，状态 {status}{suffix}"
+        )
+    if report_ref:
+        lines.append(f"报告：{report_ref}")
+    if index:
+        lines.append(f"全文索引：{index}")
+    if returned_refs:
+        lines.append("返回引用：" + "、".join(returned_refs))
+    if missing_requested:
+        lines.append("未交付要求的产物：" + "；".join(missing_reasons))
+    if not missing_requested:
+        for child in items:
+            item = built.get(child.id)
+            if item is not None:
+                lines.append(digest(item.report))
+    body = _cap_report("\n".join(lines), index=index)
+    failed = bool(cancelled or error or status not in ("done",))
+    meta = {
+        "delegation": "light",
+        "agent": role,
+        "logical_task_id": logical,
+        "task_id": run_id,
+        "invocation_id": task.invocation_id,
+        "parent_task_id": task.parent_task_id,
+        "status": status,
+        "reused": reused,
+        "cancelled": bool(cancelled),
+        "returned_refs": returned_refs,
+        "requested_outputs": list(getattr(task, "required_outputs", ()) or ()),
+        "missing_requested_outputs": missing_requested,
+        "report_ref": report_ref,
+        "outcomes": outcomes,
+        "failed": failed,
+    }
+    return ToolResult(output=body, failed=failed, meta=meta)
 
 
 def _campaign_children(
@@ -1034,8 +654,8 @@ def _campaign_children(
 ) -> list[Session]:
     """这一场真正派出的子会话，按创建时间排序。
 
-    按派发时记下的会话号取。同一份计划下的旧子会话也带着相同的任务号与
-    计划号，按它们筛选会把上一轮的会话一起收进这一场的报告里。
+    按派发时记下的会话号取。同一调用重放时旧子会话也带着相同运行号，
+    按它们筛选会把上一轮的会话一起收进这一场的报告里。
     """
     wanted = set(dispatched)
     children = [
@@ -1122,20 +742,39 @@ def _built_report(child: Session) -> Any:
 
 
 def _write_reports(
-    session: Session, children: Iterable[Session], key: str
+    session: Session,
+    children: Iterable[Session],
+    key: str,
+    *,
+    ledger: Any = None,
 ) -> tuple[dict[str, str], dict[str, Any], str]:
     """每个子会话写一份完整报告，再写这一场的索引。
 
     返回（子会话 id 到路径, 子会话 id 到报告, 索引路径）。报告只建一次：
     列表、证据与磁盘那一份用的是同一个判定结果。
     """
-    from vsagent.core.agent.execution.reports import save_index, save_report
+    from vsagent.core.agent.execution.reports import (
+        returned_refs_for,
+        save_index,
+        save_report,
+    )
 
     paths: dict[str, str] = {}
     built: dict[str, Any] = {}
     for child in children:
         report = _built_report(child)
         built[child.id] = report
+        if ledger is not None:
+            child.returned_refs = returned_refs_for(child, report, ledger)
+            if report is not None:
+                report.report.artifact_refs = tuple(
+                    ref for ref in report.report.artifact_refs if ref in child.returned_refs
+                )
+        saved = str(getattr(child, "report_ref", "") or "")
+        if saved and Path(saved).is_file():
+            # 同一调用恢复时复用同一份报告，不再另写一份。
+            paths[child.id] = saved
+            continue
         paths[child.id] = save_report(
             session, child, _report_markdown(session, child, report)
         )
@@ -1157,887 +796,10 @@ def _saved_lines(
     return "\n".join(lines)
 
 
-def _campaign_result(
-    session: Session, children: list[Session], campaign: Any
-) -> tuple[str, list[dict]]:
-    """一场战役结束后给父会话看的那一段：每个角色交了什么都写清楚。"""
-    # 先给每一份报告写文件：下面的条目会被 1500 token 的预算整段切掉，
-    # 磁盘上的那份不会。超过 MAX_REPORTS 的子 agent 也因此有全文可读。
-    paths, built, index = _write_reports(session, children, campaign.plan.task_id)
-    schedule = getattr(campaign, "schedule", None)
-    outcomes_by_session = {
-        str(outcome.session_id): outcome
-        for outcome in (getattr(schedule, "outcomes", {}) or {}).values()
-        if str(getattr(outcome, "session_id", "") or "")
-    }
-    lines: list[str] = [
-        f"已全部结束：{campaign.dispatched()} 个角色（计划 {campaign.plan.task_id}）",
-        (
-            f"全文索引：{index}（摘要已列出结论、限制与章节目录；"
-            "只有核对具体数值、原文或引文时，才按行号用 read 读取对应区间）"
-        ),
-    ]
-    evidence: list[dict] = []
-    for child in children[:MAX_REPORTS]:
-        status = "待开始" if child.has_pending_prompt else _status_text(child.status)
-        report = built.get(child.id)
-        outcome = outcomes_by_session.get(child.id)
-        if (
-            child.status == "failed"
-            and report is not None
-            and bool(getattr(report, "acceptable", False))
-        ):
-            # 报告已经过验收，失败只在收尾请求上。这里写「完成」，
-            # 明细里的「说明」仍然保留原始错误。
-            status = "完成（收尾失败）"
-        lines.append(
-            f"■「{child.title}」（{child.id}）"
-            f"　{status} · {len(child.messages)} 条 · "
-            f"{child.total_tokens()} tok"
-        )
-        if child.status_note:
-            lines.append(f"  说明：{child.status_note}")
-        if outcome is not None:
-            if outcome.problems:
-                lines.append("  问题：" + "；".join(outcome.problems[:3]))
-            if outcome.advisories:
-                lines.append("  提示：" + "；".join(outcome.advisories[:2]))
-        result = _last_result(child)
-        lines.append(
-            "  结论：" + (result.replace("\n", "\n  ") if result else "（还没有回复）")
-        )
-        if child.agent_role and child.status in ("done", "failed", "cancelled"):
-            lines.extend(_report_lines(child, built[child.id]))
-            evidence.extend(_report_evidence(child, built[child.id]))
-        path = paths.get(child.id, "")
-        if path:
-            lines.append(f"  报告文件：{path}")
-            directory = _report_directory_line(path)
-            if directory:
-                lines.append("  " + directory)
-        files = _output_files(child)
-        if files:
-            shown = "、".join(files[:5])
-            if len(files) > 5:
-                shown += f" 等 {len(files)} 个"
-            lines.append(f"  产出文件：{shown}")
-    if len(children) > MAX_REPORTS:
-        lines.append(
-            f"（还有 {len(children) - MAX_REPORTS} 个子 agent 没列，"
-            f"全文都在索引里）"
-        )
-    pending = list(getattr(campaign, "pending", ()) or ())
-    if pending:
-        lines.append(f"计划里还有没派的角色：{'、'.join(pending)}")
-    return _cap_report("\n".join(lines), index=index), evidence
-
-
-def _campaign_timeout(raw: Any) -> float:
-    """整场上限（分钟）。0 表示没给；超过一天按一天算。
-
-    不合法的值当没给：宁可跑完，也不要因为一个字符串把整次派发拒掉。
-    """
-    if raw is None:
-        return 0.0
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return 0.0
-    if value <= 0:
-        return 0.0
-    return min(720.0, value)
-
-
-def _requested_roles(arguments: dict[str, Any]) -> list[str] | None:
-    """解析 `roles`。不给返回 None；给了只校验形状，角色名在 `run` 里对计划判。
-
-    `roles` 只做减法：可以少派计划里的角色，不能加计划外的角色。
-    """
-    raw = arguments.get("roles")
-    if raw is None:
-        return None
-    if not isinstance(raw, list) or not raw:
-        raise ToolError('roles 要写成数组，例如 ["pocket"]')
-    roles = [str(item).strip() for item in raw if str(item).strip()]
-    if not roles:
-        raise ToolError("roles 里没有有效的角色名")
-    return roles
-
-
-def _role_plans(
-    raw: Any, chosen: Iterable[str], spec: Any
-) -> dict[str, RolePlan] | None:
-    """把派发时补写的计划理成 {角色: RolePlan}。没写返回 None。
-
-    键只认这一场实际派发的角色。验收条件指向的交付物必须是这个角色这一场
-    实际要交的；只有一个交付物时可以省 `output`，多个就必须写明，不替它猜。
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ToolError(
-            'plans 要写成一张表，例如 {"prepare": {"goals": ["准备受体与配体"]}}'
-        )
-
-    names = list(chosen)
-    out: dict[str, RolePlan] = {}
-    for key, value in raw.items():
-        role = str(key).strip()
-        if not role:
-            raise ToolError("plans 的键要是角色名，不能是空串")
-        if role not in names:
-            if role in catalog.AGENTS:
-                raise ToolError(
-                    f"这次不派 {role}，写计划也没有人去执行。"
-                    f"这次派的是：{'、'.join(names)}"
-                )
-            raise ToolError(f"没有这个角色：{role}。可用：{'、'.join(catalog.AGENTS)}")
-        if not isinstance(value, dict):
-            raise ToolError(f"plans 里 {role} 的值要写成对象")
-        extra = set(value) - {"goals", "acceptance_criteria"}
-        if extra:
-            raise ToolError(
-                f"plans 里 {role} 有不认识的字段：{'、'.join(sorted(extra))}；"
-                "可用 goals、acceptance_criteria"
-            )
-        goals_raw = value.get("goals") or []
-        if isinstance(goals_raw, str):
-            goals_raw = [goals_raw]
-        if not isinstance(goals_raw, (list, tuple)) or any(
-            not isinstance(item, str) for item in goals_raw
-        ):
-            raise ToolError(f"plans 里 {role}.goals 要写成字符串数组")
-        goals = tuple(item.strip() for item in goals_raw if item.strip())
-
-        rows = value.get("acceptance_criteria") or []
-        if not isinstance(rows, (list, tuple)):
-            raise ToolError(f"plans 里 {role}.acceptance_criteria 要写成数组")
-        outputs = outputs_for(role, spec.subgoals, spec.required_outputs)
-        criteria: list[dict[str, str]] = []
-        for index, row in enumerate(rows):
-            if not isinstance(row, dict):
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}] 要写成对象"
-                )
-            extra = set(row) - {"kind", "target", "output", "metric", "expected", "min_rate"}
-            if extra:
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}] 有不认识的字段："
-                    f"{'、'.join(sorted(extra))}"
-                )
-            kind = str(row.get("kind") or "").strip()
-            if kind not in ACCEPTANCE_KINDS:
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}].kind 不认识：{kind!r}。"
-                    f"可用：{'、'.join(ACCEPTANCE_KINDS)}"
-                )
-            target = str(row.get("target") or "").strip()
-            if not target:
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}].target 不能为空"
-                )
-            output = str(row.get("output") or "").strip()
-            if output:
-                if not outputs:
-                    raise ToolError(
-                        f"plans 里 {role}.acceptance_criteria[{index}] 不能挂验收条件："
-                        f"{role} 这一场没有固定交付物。把验收写到下游角色，或省略 "
-                        "acceptance_criteria。"
-                    )
-                if output not in outputs:
-                    raise ToolError(
-                        f"plans 里 {role}.acceptance_criteria[{index}].output 不在"
-                        f"这个角色的交付物里：{output!r}。"
-                        f"可用：{'、'.join(outputs)}"
-                    )
-            elif not outputs:
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}] 不能挂验收条件："
-                    f"{role} 这一场没有固定交付物。把验收写到下游角色，或省略 "
-                    "acceptance_criteria。"
-                )
-            elif len(outputs) == 1:
-                output = outputs[0]
-            else:
-                raise ToolError(
-                    f"plans 里 {role}.acceptance_criteria[{index}] 要写明 output，"
-                    f"这个角色有多个交付物：{'、'.join(outputs)}"
-                )
-            criteria.append(
-                {
-                    key: row[key]
-                    for key in ("kind", "target", "output", "metric", "expected", "min_rate")
-                    if key in row
-                }
-            )
-        if not goals and not criteria:
-            raise ToolError(
-                f"plans 里 {role} 是空的：goals 与 acceptance_criteria 至少写一项"
-            )
-        out[role] = RolePlan(
-            goals=goals,
-            acceptance_criteria=tuple(criteria),
-        )
-    return out
-
-
-def _written_constraints(
-    raw: Any, chosen: Iterable[str]
-) -> dict[str, list[str]] | None:
-    """把父 agent 写的 `constraints` 理成 {角色: [正文]}。没写返回 None。
-
-    键只认这一场实际派发的角色或 global。写错当场报出来：这些限制会进每个子
-    agent 的任务书，收下一个没人执行或拼错的键，等于让模型以为它已经交代过了。
-    """
-    if raw is None:
-        return None
-    if not isinstance(raw, dict):
-        raise ToolError(
-            'constraints 要写成一张表，例如 {"pocket": ["只用实验结构"], '
-            '"global": ["只用已上市药物"]}'
-        )
-    from vsagent.core.agent.execution.projection import GLOBAL_CONSTRAINT
-    from vsagent.core.agent.roles import catalog
-
-    names = list(chosen)
-    out: dict[str, list[str]] = {}
-    for key, value in raw.items():
-        name = str(key).strip()
-        if not name:
-            raise ToolError("constraints 的键要是角色名或 global，不能是空串")
-        if isinstance(value, str):
-            value = [value]
-        if not isinstance(value, (list, tuple)) or any(
-            not isinstance(item, str) for item in value
-        ):
-            raise ToolError(f"constraints 里 {name} 的值要写成字符串数组")
-        items = [item.strip() for item in value if item.strip()]
-        if not items:
-            continue
-        if name.casefold() in (GLOBAL_CONSTRAINT, "全局"):
-            kind = GLOBAL_CONSTRAINT
-        elif name in names:
-            kind = name
-        elif name in catalog.AGENTS:
-            raise ToolError(
-                f"这次不派 {name}，写给它也没有人去执行。"
-                f"这次派的是：{'、'.join(names)}"
-            )
-        else:
-            raise ToolError(f"没有这个角色：{name}。可用：{'、'.join(catalog.AGENTS)}")
-        out[kind] = out.get(kind, []) + items
-    return out
-
-
-def _advance_state(session: Session, target: str) -> str:
-    """推进战役状态，返回跳不过去的理由（能跳时为空串）。
-
-    跳不过去不改状态：这是记账，不是闸门。真正需要拦住的情形（重复派发、
-    计划作废）由调用方单独判，不靠状态机兜。
-    """
-    state, reason = campaign_state.soft_advance(session.campaign_state, target)
-    session.campaign_state = state
-    return reason
-
-
-def _prune_previews(session: Session) -> None:
-    now = time.time()
-    for key in list(session.preview_cache):
-        if float(session.preview_cache[key].get("expires_at") or 0) <= now:
-            session.preview_cache.pop(key, None)
-
-
-def _store_preview(
-    session: Session,
-    base: Any,
-    patch: Any,
-    *,
-    affected: Iterable[str],
-    tasks: list[Any],
-    arguments: dict[str, Any] | None = None,
-) -> str:
-    """把这次预览暂存下来，返回预览编号。
-
-    有补丁时存补丁，没有补丁时也留一条基准记录：确认要能核对规格版本，
-    不能让模型拿任务编号当预览编号猜。确认时按当前规格重算，规格变了就拒绝旧预览。
-    显式传入的确认参数一并保留，带预览编号确认时不必整段重传。
-    """
-    _prune_previews(session)
-    preview_id = f"pv_{uuid.uuid4().hex[:8]}"
-    now = time.time()
-    options = {
-        key: arguments[key]
-        for key in ("constraints", "plans", "roles", "task", "timeout")
-        if arguments is not None and key in arguments
-    }
-    session.preview_cache[preview_id] = {
-        "task_id": str(getattr(base, "task_id", "") or ""),
-        "revision": int(getattr(base, "revision", 0) or 0),
-        "patch": dict(patch) if isinstance(patch, dict) else None,
-        "options": options,
-        "affected": list(affected),
-        "agents": len(tasks),
-        "created_at": now,
-        "expires_at": now + PREVIEW_TTL,
-    }
-    return preview_id
-
-
-def _resolve_preview(
-    session: Session,
-    spec: Any,
-    preview_id: str,
-) -> tuple[str, dict[str, Any] | None]:
-    """确认时取回预览补丁。没有可用预览时返回空串与 None。
-
-    显式给了编号却找不到、或规格已经变了，直接报错；没给编号而同时有多份
-    不同的待确认补丁时，也报错要求指定，不替用户猜。
-    """
-    _prune_previews(session)
-    cache = session.preview_cache
-    wanted = str(preview_id or "").strip()
-    if wanted:
-        entry = cache.get(wanted)
-        if entry is None:
-            if not wanted.startswith("pv_"):
-                raise ToolError(
-                    f"{wanted} 不是预览编号：预览编号以 pv_ 开头，由 confirm=false 返回。"
-                )
-            raise ToolError(
-                f"预览 {wanted} 找不到或已经过期：重新用 confirm=false 预览一次。"
-            )
-        if (
-            str(entry.get("task_id") or "") != spec.task_id
-            or int(entry.get("revision") or 0) != spec.revision
-        ):
-            cache.pop(wanted, None)
-            raise ToolError(
-                "这份预览是按另一版任务规格排的：重新预览，再确认。"
-            )
-        return wanted, entry
-    matching = [
-        key
-        for key, entry in cache.items()
-        if str(entry.get("task_id") or "") == spec.task_id
-        and int(entry.get("revision") or 0) == spec.revision
-    ]
-    if not matching:
-        return "", None
-    signatures = {
-        json.dumps(
-            cache[key].get("patch"),
-            ensure_ascii=False,
-            sort_keys=True,
-        )
-        for key in matching
-    }
-    if len(signatures) > 1:
-        raise ToolError(
-            "有多个待确认的预览，补丁不一样：确认时带上 preview_id 指定用哪一份。"
-        )
-    key = max(matching, key=lambda item: float(cache[item].get("created_at") or 0))
-    return key, cache[key]
-
-
-def _campaign_preview(
-    plan: Any,
-    tasks: list[Any],
-    warnings: Iterable[Any],
-    *,
-    reused: Iterable[str] = (),
-    spec: Any = None,
-    patch: Any = None,
-    auto_roles: Iterable[str] = (),
-) -> str:
-    """派发前的预演：派谁、谁等谁。不查状态，只说计划本身。
-
-    导入放在函数里：`coordinator` → `scheduler` → `dispatcher` → `host` 这条链
-    会绕回本模块，放在文件顶部就成了循环导入。
-    """
-    from vsagent.core.agent.roles.profiles import role_label
-
-    roles = {task.task_id: task.role for task in tasks}
-    lines = [f"这次会派 {len(tasks)} 个角色（计划 {plan.task_id}）："]
-    reused = [str(role) for role in reused]
-    if reused:
-        lines.insert(
-            0,
-            "已完成并复用："
-            + "、".join(f"{role_label(role)}（{role}）" for role in reused),
-        )
-    for task in tasks:
-        goal = task.objective
-        if len(goal) > 40:
-            goal = goal[:40] + "…"
-        waits = "、".join(
-            role_label(roles.get(dep, dep)) for dep in task.dependencies
-        )
-        tail = f"；等 {waits}" if waits else ""
-        lines.append(f"- {role_label(task.role)}（{task.role}）：{goal}{tail}")
-    stage_lines = []
-    for task in tasks:
-        stages = catalog.ROLE_STAGES.get(task.role, ())
-        if stages:
-            stage_lines.append(
-                f"- {role_label(task.role)}（{task.role}）：{'、'.join(stages)}"
-            )
-    if stage_lines:
-        lines.append("可选阶段：")
-        lines.extend(stage_lines)
-    if spec is not None and spec.subgoals:
-        lines.append(
-            "已有子目标："
-            + "；".join(
-                f"{row.get('agent')}：{row.get('goal')}" for row in spec.subgoals
-            )
-        )
-    if spec is not None and spec.screening_plan:
-        line = screening_plan_line(spec.screening_plan)
-        if line:
-            lines.append("筛选策略：" + line)
-    elif spec is not None and any(
-        task.role in ("docking", "affinity", "analysis") for task in tasks
-    ):
-        lines.append(
-            "这次计划包含筛选用途的角色，但任务规格里还没有 screening_plan；"
-            "确认前建议先用 task_patch.set_screening_plan 写清策略与来源。"
-        )
-    fresh = list((patch or {}).get("add_subgoals") or ())
-    if fresh:
-        lines.append(
-            "本次修订追加："
-            + "；".join(f"{row.get('agent')}：{row.get('goal')}" for row in fresh)
-        )
-    auto = [role_label(role) + f"（{role}）" for role in auto_roles]
-    if auto:
-        lines.append("自动补的上游：" + "、".join(auto))
-    if warnings:
-        lines.extend(f"注意：{item}" for item in warnings)
-    dispatched = {task.role for task in tasks}
-    reused_set = set(reused)
-    pending = [
-        role
-        for role in plan.selected_agents
-        if role not in dispatched and role not in reused_set
-    ]
-    if pending:
-        # 按子集派发时，计划里剩下的角色不会自己跑；不说的话，主 agent 会以为
-        # 整场已经跑完（2026-11-13 的 HA2 会话就是这样漏掉准备与对接的）。
-        lines.append(
-            "计划里还有没派的角色："
-            + "、".join(f"{role_label(role)}（{role}）" for role in pending)
-            + "；要跑它们就单独派一次。"
-        )
-    return "\n".join(lines)
-
-
-async def _auto_repair(
-    session: Session,
-    host: Any,
-    coordinator: Any,
-    plan: Any,
-    campaign: Any,
-    children: list[Session],
-    dispatched: list[str],
-    *,
-    spec: Any,
-    custom: str,
-    written: Any,
-    plans: Any,
-    ledger: Any,
-    bindings: Any,
-) -> tuple[Any, list[Session], list[str]]:
-    """没通过验收时按修复计划重派，最多两轮；走不通的部分交回主控。
-
-    同一失败指纹第二次出现立即停：能力不足的任务重派只会再失败一次。
-    """
-    from vsagent.core.agent.execution import repair
-
-    notes: list[str] = []
-    state = session.task_state
-    for _ in range(repair.MAX_ROUNDS):
-        current = repair.plan_from_campaign(
-            campaign, spec=spec, ledger=ledger, task_state=state
-        )
-        if current is None:
-            break
-        fresh = state.record_repair(current.to_dict())
-        if fresh and not current.user_decisions:
-            if ledger is not None:
-                from vsagent.core.agent.state.ledger import LedgerError
-
-                for handle in current.invalid_artifacts:
-                    try:
-                        ledger.invalidate(handle, current.reason, cascade=False)
-                    except LedgerError as error:
-                        notes.append(f"{handle} 没能标失效：{error}")
-            state.invalidate_for_artifacts(
-                [*current.invalid_artifacts, *current.stale_artifacts],
-                current.reason or "上游产物失效",
-            )
-            session.touch()
-        if current.user_decisions:
-            current_blockers = list(state.blockers)
-            fresh_notes = [
-                f"待用户决定：{item}"
-                for item in current.user_decisions
-                if f"待用户决定：{item}" not in current_blockers
-            ]
-            if fresh_notes:
-                state.apply(blockers=current_blockers + fresh_notes)
-                session.touch()
-        notes.append(f"第 {current.round} 轮：{current.summary()}")
-        if not current.executable():
-            break
-
-        rerun_dispatched: list[str] = []
-        started = host.start_campaign(
-            session,
-            coordinator.run(
-                session,
-                plan,
-                spec,
-                task=custom,
-                constraints=written,
-                roles=current.rerun_roles,
-                role_plans=plans,
-                on_dispatch=lambda task, child: rerun_dispatched.append(child.id),
-                bindings=bindings,
-            ),
-            on_done=lambda done: _record_campaign(
-                session, done, ledger, spec=spec, bindings=bindings
-            ),
-        )
-        if not started:
-            notes.append("修复重派没有启动：这个会话已经有一场在执行")
-            break
-        retry, error, cancelled = await host.wait_campaign(session.id)
-        fresh = _campaign_children(session, host, rerun_dispatched)
-        children.extend(fresh)
-        if cancelled or error or retry is None:
-            notes.append(f"修复重派没有正常结束：{error or '已中断'}")
-            break
-        dispatched.extend(rerun_dispatched)
-        campaign = _merge_campaigns(campaign, retry)
-    return campaign, children, notes
-
-
-def _merge_campaigns(first: Any, second: Any) -> Any:
-    """把一次修复重派并回原来的战役结果，按任务号覆盖旧结局。"""
-    from vsagent.core.agent.execution.scheduler import Schedule
-    from vsagent.core.agent.execution.coordinator import Campaign
-
-    outcomes = dict(first.schedule.outcomes)
-    outcomes.update(second.schedule.outcomes)
-    reports = dict(first.schedule.reports)
-    reports.update(second.schedule.reports)
-    tasks = {task.task_id: task for task in first.tasks}
-    tasks.update({task.task_id: task for task in second.tasks})
-    pending = list(first.pending)
-    pending.extend(role for role in second.pending if role not in pending)
-    return Campaign(
-        plan=first.plan,
-        tasks=tuple(tasks.values()),
-        schedule=Schedule(outcomes=outcomes, reports=reports),
-        warnings=first.warnings,
-        pending=tuple(pending),
-    )
-
-
-def _role_tokens(role: str) -> tuple[str, ...]:
-    from vsagent.core.agent.roles.profiles import role_label
-
-    return tuple(dict.fromkeys((role, role_label(role))))
-
-
-def _kernel_done_line(text: str) -> bool:
-    from vsagent.core.agent.roles import catalog
-
-    return any(text == f"{token}：完成" for role in catalog.AGENTS for token in _role_tokens(role))
-
-
-def _kernel_todo_line(text: str) -> bool:
-    from vsagent.core.agent.roles import catalog
-
-    if text.startswith("计划里还没派："):
-        return True
-    return any(
-        text == f"{token}：没来得及跑"
-        for role in catalog.AGENTS
-        for token in _role_tokens(role)
-    )
-
-
-def _kernel_blocker_line(text: str) -> bool:
-    from vsagent.core.agent.execution.coordinator import STATUS_WORDS
-    from vsagent.core.agent.roles import catalog
-
-    if text.startswith(("预检：", "验收：", "修复计划：", "待用户决定：")):
-        return True
-    words = (*STATUS_WORDS.values(), "完成")
-    for role in catalog.AGENTS:
-        for token in _role_tokens(role):
-            if text in {f"{token}：{word}" for word in words}:
-                return True
-            if text.startswith(f"{token}：报告"):
-                return True
-    return False
-
-
-def _merge_unique(*groups: Iterable[str]) -> list[str]:
-    out: list[str] = []
-    for group in groups:
-        for item in group:
-            text = str(item).strip()
-            if text and text not in out:
-                out.append(text)
-    return out
-
-
-def _record_campaign(
-    session: Session,
-    campaign: Any,
-    ledger: SessionLedger | None = None,
-    *,
-    spec: Any = None,
-    bindings: Any = None,
-) -> None:
-    """把这次执行的结果写进任务状态，并收掉上一场留下的内核进度。
-
-    模型自己写的进度条目保留；内核按角色生成的完成、失败、预检、验收与修复
-    条目按当前这一场重算，避免上一轮的阻塞在问题消失后继续挂在状态里。
-    完成记录只收 `done`：`partial` 没通过验收，下一轮仍应留在活动角色里。
-    """
-    done, todo, blocked = campaign.progress()
-    pending = [str(role) for role in getattr(campaign, "pending", ()) or ()]
-    if pending:
-        # 没派的角色要进待办：不然下一轮看任务状态，会以为整份计划都跑过了。
-        todo = [*todo, f"计划里还没派：{'、'.join(pending)}（要跑就单独派一次）"]
-    schedule = getattr(campaign, "schedule", None)
-    tasks: dict[str, Any] = {}
-    if schedule is not None:
-        tasks = {task.task_id: task for task in campaign.tasks}
-        for task_id, outcome in schedule.outcomes.items():
-            task = tasks.get(task_id)
-            report = getattr(schedule.reports.get(task_id), "report", None)
-            if task is None or report is None or outcome.status == "done":
-                continue
-            detail = "；".join(
-                str(item).strip()
-                for item in (
-                    *outcome.problems,
-                    *report.limitations[:2],
-                    *report.unresolved_questions[:2],
-                )
-                if str(item).strip()
-            )
-            line = f"{task.role}：报告{report.status}"
-            if detail:
-                line += f"；{detail}"
-            if line not in blocked:
-                blocked.append(line)
-    state = session.task_state
-    kept_done = [item for item in state.done if not _kernel_done_line(item)]
-    kept_todo = [item for item in state.todo if not _kernel_todo_line(item)]
-    kept_blocked = [
-        item for item in state.blockers if not _kernel_blocker_line(item)
-    ]
-    state.apply(
-        done=_merge_unique(kept_done, done),
-        todo=_merge_unique(kept_todo, todo),
-        blockers=_merge_unique(kept_blocked, blocked),
-    )
-    if schedule is not None and not campaign.unfinished() and not pending:
-        state.reset_repair()
-
-    if schedule is not None:
-        fingerprints: dict[str, str] = {}
-        if ledger is not None:
-            ledger.reconcile()
-            fingerprints = {
-                str(entry.handle): entry.fingerprint
-                for entry in ledger.entries()
-                if entry.fingerprint
-            }
-        from vsagent.core.agent.execution.reports import report_root
-
-        for task_id, outcome in schedule.outcomes.items():
-            if outcome.status != "done":
-                continue
-            task = tasks.get(task_id)
-            report = getattr(schedule.reports.get(task_id), "report", None)
-            if task is None or report is None:
-                continue
-            path = (
-                str(report_root() / session.id / f"{outcome.session_id}.md")
-                if outcome.session_id
-                else ""
-            )
-            record = _completion_record(
-                task,
-                report,
-                fingerprints,
-                schedule.reports,
-                spec=spec,
-                ledger=ledger,
-                bindings=bindings,
-                report_path=path,
-            )
-            if record is not None:
-                state.record_completion(record)
-    session.touch()
-
-
-def _completion_record(
-    task: Any,
-    report: Any,
-    fingerprints: dict[str, str],
-    reports: dict[str, Any],
-    *,
-    spec: Any = None,
-    ledger: Any = None,
-    bindings: Any = None,
-    report_path: str = "",
-) -> dict[str, Any] | None:
-    """把一份跑完的任务收成可复用的完成记录。
-
-    `inputs` 同时带本角色自己的输入与直接上游的产物，`fingerprints` 只收登记表
-    里认得的 handle。以后判断这条完成是否还能复用，先看这些编号还在不在。
-    只转发当前可用的产物：跑的过程中被失效或替代的引用进 `stale_refs`。
-    """
-    role = str(getattr(task, "role", "") or "").strip()
-    objective = str(getattr(task, "objective", "") or "").strip()
-    if not role or not objective:
-        return None
-    raw_outputs = [
-        str(item).strip()
-        for item in getattr(report, "artifact_refs", ())
-        if str(item).strip()
-    ]
-    outputs: list[str] = []
-    stale_refs: list[str] = []
-    table: dict[str, Any] = {}
-    if ledger is not None:
-        table = {str(entry.handle): entry for entry in ledger.entries(include_inactive=True)}
-    for raw in raw_outputs:
-        for token in str(raw).replace("，", "、").split("、"):
-            key = token.strip()
-            if not key:
-                continue
-            entry = table.get(key)
-            if ledger is None or entry is None or (
-                str(getattr(entry, "status", "active")) in ("active", "provisional")
-                and str(getattr(entry, "file_state", "ok")) == "ok"
-            ):
-                if key not in outputs:
-                    outputs.append(key)
-            elif key not in stale_refs:
-                stale_refs.append(key)
-    inputs: dict[str, str] = {
-        str(key): str(value)
-        for key, value in dict(getattr(task, "input_refs", {}) or {}).items()
-    }
-    for dep in getattr(task, "dependencies", ()) or ():
-        upstream = str(dep)
-        built = reports.get(upstream)
-        upstream_report = getattr(built, "report", None)
-        if upstream_report is None:
-            continue
-        if upstream_report.artifact_refs:
-            inputs[f"上游产物 {upstream}"] = "、".join(upstream_report.artifact_refs)
-        if upstream_report.evidence_refs:
-            inputs[f"上游证据 {upstream}"] = "、".join(upstream_report.evidence_refs[:5])
-
-    known: dict[str, str] = {}
-    for raw in [*outputs, *inputs.values()]:
-        for token in str(raw).replace("，", "、").split("、"):
-            key = token.strip()
-            if key in fingerprints:
-                known[key] = fingerprints[key]
-    goals = [
-        str(item).strip()
-        for item in getattr(task, "goals", ()) or ()
-        if str(item).strip()
-    ] or [part.strip() for part in objective.split("；") if part.strip()]
-    goal_id = ""
-    for row in getattr(spec, "subgoals", ()) or ():
-        if str(row.get("agent") or "").strip() != role:
-            continue
-        row_goal = str(row.get("goal") or "").strip()
-        if row_goal and (row_goal in goals or row_goal == objective):
-            goal_id = str(row.get("goal_id") or "").strip()
-            if goal_id:
-                break
-    if not goal_id:
-        from vsagent.core.agent.roles.contracts.task import stable_goal_id
-
-        goal_id = stable_goal_id(role, goals[0] if goals else objective)
-    from vsagent.core.agent.execution.reports import digest as report_digest
-
-    summary = _cap_report(
-        report_digest(report), limit=COMPLETION_SUMMARY_TOKENS
-    )
-    followups = [
-        str(row.get("action") or "").strip()
-        for row in getattr(report, "suggested_followups", ()) or ()
-        if isinstance(row, dict) and str(row.get("action") or "").strip()
-    ]
-    return {
-        "role": role,
-        "goal_id": goal_id,
-        "goals": goals or [objective],
-        "objective": objective,
-        "task_id": str(getattr(spec, "task_id", "") or ""),
-        "revision": int(getattr(spec, "revision", 0) or 0),
-        "outcome": "done",
-        "required_outputs": [
-            str(item).strip()
-            for item in getattr(task, "required_outputs", ())
-            if str(item).strip()
-        ],
-        "artifact_refs": list(outputs),
-        "inputs": inputs,
-        "input_bindings": bindings.as_dict() if hasattr(bindings, "as_dict") else {},
-        "outputs": outputs,
-        "stale_refs": stale_refs,
-        "fingerprints": known,
-        "report_path": report_path,
-        "summary": summary,
-        "limitations": [
-            str(item).strip()
-            for item in getattr(report, "limitations", ())[:COMPLETION_LIST_LIMIT]
-            if str(item).strip()
-        ],
-        "unresolved_questions": [
-            str(item).strip()
-            for item in getattr(report, "unresolved_questions", ())[
-                :COMPLETION_LIST_LIMIT
-            ]
-            if str(item).strip()
-        ],
-        "suggested_followups": followups[:COMPLETION_LIST_LIMIT],
-        "report_status": str(getattr(report, "status", "") or "").strip(),
-        "report_revision": int(getattr(spec, "revision", 0) or 0),
-        "status": "done",
-        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
-
-
-# 一条完成记录里报告摘要的预算：四条合计一千二百 token，单条按 _cap_report 截断。
-COMPLETION_SUMMARY_TOKENS = 300
-COMPLETION_LIST_LIMIT = 5
-
-
 # 一次报告里最多写几个子 agent、每个写多长。取小值：这份报告进的是父会话
-# 的上下文；每个子 agent 的全文另写到 `runs/reports/` 下，索引里的路径
-# 可以直接用 `read` 取。没列出的那些也有文件，不缺入口。
+# 的上下文；每个子 agent 的全文另写到报告目录下，索引里的路径可以直接读取。
 MAX_REPORTS = 8
 REPORT_LIMIT = 800
-# 一份报告整段进父会话上下文的上限（token）与字符上限。
-#
-# 单条的 800 字是「别把结论全文抄过来」；这个总数管的是「八个子 agent 一起报」：
-# 摘要、报告路径与章节目录进去后，常见的一场仍要能留在同一条结果里而不被压缩。
-# 字符上限与模型输出预算相同，超过时先丢后列条目，并保留去哪看全文的尾注。
 REPORT_TOKENS = 2400
 
 
@@ -2167,6 +929,14 @@ def _report_markdown(
         f"角色：{child.agent_role or '自由文本'}",
         f"状态：{_status_text(child.status)}",
     ]
+    if child.parent_task_id:
+        header.append(f"父任务：{child.parent_task_id}")
+    if child.logical_task_id:
+        header.append(f"逻辑任务：{child.logical_task_id}")
+    if child.task_id:
+        header.append(
+            f"运行编号：{child.task_id}（第 {child.task_attempt or 1} 次尝试）"
+        )
     if child.status_note:
         header.append(f"说明：{child.status_note}")
     sections: list[tuple[str, list[str]]] = []
@@ -2176,6 +946,8 @@ def _report_markdown(
         report_lines = [line.strip() for line in _report_lines(child, built)]
         if report_lines:
             sections.append(("报告摘要", report_lines))
+    if child.returned_refs:
+        sections.append(("返回引用", [f"- {ref}" for ref in child.returned_refs]))
     failures = failed_calls(child)
     if failures:
         sections.append(

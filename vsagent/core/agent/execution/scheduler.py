@@ -20,10 +20,16 @@
 
 from __future__ import annotations
 
+import secrets
 import time
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
+from vsagent.core.agent.budget import (
+    BudgetExceeded,
+    FamilyBudget,
+    task_run_reservation_id,
+)
 from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.dependency import Graph, blocked, build, ready
 from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherError
@@ -131,6 +137,31 @@ class AgentScheduler:
         self.max_parallel = max(1, int(max_parallel))
         self.poll = max(0.0, float(poll))
 
+    def _family_budget(self, parent: Any) -> FamilyBudget:
+        """调度预占记在父任务家族的同一份账本上，子会话不会各拿一份完整额度。"""
+        host = self.dispatcher.host
+        root = parent
+        if getattr(parent, "parent_id", "") or int(getattr(parent, "depth", 0) or 0) > 0:
+            manager = getattr(host, "manager", None)
+            getter = getattr(manager, "get_session", None)
+            if callable(getter):
+                found = getter(parent.family_id)
+                if found is not None:
+                    root = found
+        return FamilyBudget(root)
+
+    @staticmethod
+    def _release_task_reservation(
+        budget: FamilyBudget,
+        reservations: dict[str, str],
+        task_id: str,
+        outcome: str,
+        reason: str = "",
+    ) -> None:
+        reservation_id = reservations.pop(task_id, None)
+        if reservation_id:
+            budget.settle(reservation_id, outcome, reason=reason)
+
     async def run(
         self,
         parent: Any,
@@ -141,6 +172,8 @@ class AgentScheduler:
         on_report: Callable[[AgentTask, Built], None] | None = None,
         on_dispatch: Callable[[AgentTask, Any], None] | None = None,
         bindings: Any = None,
+        reuse_completed: bool = False,
+        ledger: Any = None,
     ) -> Schedule:
         """跑到没有可派的为止。图不成立时抛 `SchedulerError`，一个都不派。
 
@@ -162,8 +195,45 @@ class AgentScheduler:
         reports: dict[str, Built] = {}
         deadline = None if timeout is None else time.monotonic() + timeout
         task_deadline: dict[str, float] = {}
+        budget = self._family_budget(parent)
+        task_reservations: dict[str, str] = {}
+        run_token = secrets.token_hex(6)
 
         while True:
+            if (
+                str(getattr(parent, "status", "")) == "cancelled"
+                or str(getattr(parent, "campaign_state", "")) == "cancelled"
+            ):
+                for session_id, (task, session) in list(live.items()):
+                    live.pop(session_id, None)
+                    cancel = getattr(host, "cancel", None)
+                    if callable(cancel):
+                        cancel(session.id)
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        "父会话已取消，归还子任务预占",
+                    )
+                    failed.add(task.task_id)
+                    outcomes[task.task_id] = Outcome(
+                        task_id=task.task_id,
+                        status="cancelled",
+                        session_id=session.id,
+                        problems=("父会话已取消，子任务被中断",),
+                    )
+                for task in graph.tasks:
+                    if task.task_id in started:
+                        continue
+                    started.add(task.task_id)
+                    failed.add(task.task_id)
+                    outcomes[task.task_id] = Outcome(
+                        task_id=task.task_id,
+                        status="cancelled",
+                        problems=("父会话已取消，排队任务没有再启动",),
+                    )
+                break
             for task_id in blocked(graph, done, failed):
                 if task_id in started:
                     continue
@@ -180,11 +250,44 @@ class AgentScheduler:
                 if not candidates:
                     break
                 task = candidates[0]
+                reservation_id = task_run_reservation_id(parent, task.task_id, run_token)
+                reserved = budget.limit("task_runs") is not None
+                if reserved:
+                    try:
+                        budget.reserve(
+                            "task_runs",
+                            1,
+                            reservation_id,
+                            reason=f"调度任务 {task.task_id}（{task.role}）",
+                            metadata={"task_id": task.task_id, "role": task.role},
+                        )
+                    except BudgetExceeded as error:
+                        started.add(task.task_id)
+                        failed.add(task.task_id)
+                        outcomes[task.task_id] = Outcome(
+                            task_id=task.task_id,
+                            status="failed",
+                            problems=(
+                                f"{error}\n剩余工作：任务 {task.task_id} 没有派发；"
+                                "可以减少任务数量或向用户说明缺口，不能自行扩大额度。",
+                            ),
+                        )
+                        continue
+                    task_reservations[task.task_id] = reservation_id
                 try:
                     result = self.dispatcher.dispatch(
-                        parent, _feed(task, reports)
+                        parent,
+                        _feed(task, reports),
+                        reuse_completed=reuse_completed,
                     )
                 except DispatcherError as error:
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        str(error),
+                    )
                     started.add(task.task_id)
                     failed.add(task.task_id)
                     outcomes[task.task_id] = Outcome(
@@ -193,6 +296,15 @@ class AgentScheduler:
                     continue
                 started.add(task.task_id)
                 session = result.session
+                if not result.created:
+                    # 复用已有子会话没有发生新的派发，预占当场归还。
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        "复用已有子会话，没有新派发",
+                    )
                 # 记下这一场真正派出的会话。同一任务号再次派发会开新的子会话，
                 # 收报告时按任务号找会把上一轮的旧会话一起收进来。
                 if on_dispatch is not None:
@@ -205,7 +317,8 @@ class AgentScheduler:
                 else:
                     # 之前派过的还停在待发：直接收它现在的报告，不再等。
                     self._settle(
-                        task, session, outcomes, reports, done, failed, on_report, bindings
+                        task, session, outcomes, reports, done, failed, on_report, bindings, ledger,
+                        budget, task_reservations,
                     )
 
             if not live:
@@ -216,6 +329,13 @@ class AgentScheduler:
                     # 不再等它，就把它停掉：留着它在后台继续烧，父会话以为
                     # 这一轮已经结束，产物却还在往同一份登记表里写。
                     host.cancel(session.id)
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        "调度超时，归还子任务预占",
+                    )
                     failed.add(task.task_id)
                     outcomes[task.task_id] = Outcome(
                         task_id=task.task_id,
@@ -225,7 +345,22 @@ class AgentScheduler:
                     )
                 break
 
-            finished = await host.wait(list(live), self.poll)
+            try:
+                finished = await host.wait(list(live), self.poll)
+            except asyncio.CancelledError:
+                for session_id, (task, session) in list(live.items()):
+                    live.pop(session_id, None)
+                    cancel = getattr(host, "cancel", None)
+                    if callable(cancel):
+                        cancel(session.id)
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        "调度被取消，归还子任务预占",
+                    )
+                raise
             # 任务可能在 wait 之前就结束了，或者被删除时移出了任务表：这两种
             # 都不会出现在返回值里。只按返回值结算的话，live 永不减少，这一轮
             # 就再也走不出去。按会话自己的状态补一次，仍在跑的不受影响。
@@ -240,7 +375,8 @@ class AgentScheduler:
                     continue
                 task, session = entry
                 self._settle(
-                    task, session, outcomes, reports, done, failed, on_report, bindings
+                    task, session, outcomes, reports, done, failed, on_report, bindings, ledger,
+                    budget, task_reservations,
                 )
 
             # 角色自己的时限：到点中断，记失败。与整场超时分开：整场超时是
@@ -252,6 +388,13 @@ class AgentScheduler:
                     continue
                 live.pop(session_id, None)
                 host.cancel(session.id)
+                self._release_task_reservation(
+                    budget,
+                    task_reservations,
+                    task.task_id,
+                    "release",
+                    "角色超时，归还子任务预占",
+                )
                 failed.add(task.task_id)
                 seconds = budgets.get(task.role, 0)
                 span = f"{seconds:g} 秒" if seconds < 60 else f"{seconds / 60:g} 分钟"
@@ -277,6 +420,9 @@ class AgentScheduler:
         failed: set[str],
         on_report: Callable[[AgentTask, Built], None] | None,
         bindings: Any = None,
+        ledger: Any = None,
+        budget: FamilyBudget | None = None,
+        task_reservations: dict[str, str] | None = None,
     ) -> None:
         """一个子会话跑完了：收报告、定状态。"""
         task_id = task.task_id
@@ -297,7 +443,8 @@ class AgentScheduler:
         if task.acceptance_criteria:
             host = self.dispatcher.host
             ledger_for = getattr(host, "ledger_for", None)
-            ledger = ledger_for(session) if callable(ledger_for) else None
+            if ledger is None:
+                ledger = ledger_for(session) if callable(ledger_for) else None
             checked = acceptance.check(
                 task,
                 report=built.report if built is not None else None,
@@ -338,6 +485,15 @@ class AgentScheduler:
             advisories=tuple(advisories),
             codes=tuple(dict.fromkeys(codes)),
         )
+        if budget is not None and task_reservations is not None:
+            reservation_id = task_reservations.pop(task_id, None)
+            if reservation_id:
+                committed = outcome in ("done", "partial", "failed")
+                budget.settle(
+                    reservation_id,
+                    "commit" if committed else "release",
+                    reason=f"任务 {task_id} 结束于 {outcome}",
+                )
         if outcome == "done":
             done.add(task_id)
         else:

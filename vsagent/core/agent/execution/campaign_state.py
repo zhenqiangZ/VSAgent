@@ -1,8 +1,7 @@
 """战役状态机：一件事走到哪一步，以及哪一步能跳到哪一步。
 
-与 `stages.py` 分工：那里说的是**计算流程**走到哪一步（结构发现、口袋分析…），
-这里说的是**这件事**走到哪一步（理解、规格、规划、派发、研究、汇总…）。
-两者不是一一对应——一场战役在「研究」这一格里会依次经过好几个计算阶段。
+这里记录**这件事**走到哪一步（理解、规格、规划、派发、研究、汇总…），
+具体计算流程由当前任务与显式领域入口决定。
 
 三条取舍：
 
@@ -14,9 +13,8 @@
 - **卡住可以回到任何非终态。** 阻塞说的是这一步做不下去，不是这件事结束；
   解除之后回到哪一步由调用方决定，状态机不记历史。
 
-前四格（理解、澄清、规格、规划）由路由层在编译任务规格时推进；派发、研究、
-汇总、取消、失败由 host 与派发工具推进；复核、交付、重规划留给主 Agent 显式
-推进——它们是人的判断，不该由代码替它宣布。
+派发、研究、汇总、取消、失败由 host 与派发工具推进；理解、澄清、规格、规划、
+复核、交付、重规划由主 Agent 按当前入口显式推进——它们是人的判断，不该由代码替它宣布。
 """
 
 from __future__ import annotations
@@ -160,33 +158,63 @@ def soft_advance(current: str, target: str) -> tuple[str, str]:
 
 
 @dataclass(frozen=True)
-class PlanStamp:
-    """一份计划是给哪一版任务规格编的。
+class Outcome:
+    """一次执行的分层结果。
 
-    记两样：任务号与规格版本。用户改了目标之后任务号可能不变、`revision` 变，
-    所以两者都要比；只比任务号会漏掉「同一件事改了要求」。
+    执行是否完成只看过程是否正常结束，用户要求是否满足看最终答复有没有交出，
+    科研判断原文单独保存。否定结论是有效的科研判断，不影响前两项。
     """
 
-    task_id: str = ""
-    revision: int = 0
+    execution_completed: bool = False
+    requirements_met: bool = False
+    scientific_judgment: str = ""
+    reasons: tuple[str, ...] = ()
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "task_id", str(self.task_id or ""))
-        object.__setattr__(self, "revision", int(self.revision or 0))
+    def to_dict(self) -> dict:
+        return {
+            "execution_completed": bool(self.execution_completed),
+            "requirements_met": bool(self.requirements_met),
+            "scientific_judgment": self.scientific_judgment,
+            "reasons": list(self.reasons),
+        }
 
-    def stale_reason(self, task_id: str, revision: int) -> str:
-        """这份计划是否已经作废；仍有效时返回空串。"""
-        if not self.task_id:
-            return ""
-        current_id = str(task_id or "")
-        if current_id and current_id != self.task_id:
-            return (
-                f"计划是给任务 {self.task_id} 编的，当前任务已经是 {current_id}："
-                "这份计划作废，按新规格重新编译"
-            )
-        if int(revision or 0) > self.revision:
-            return (
-                f"计划按第 {self.revision} 版任务规格编的，当前是第 {int(revision or 0)} 版："
-                "这份计划作废，按新规格重新编译"
-            )
-        return ""
+    @classmethod
+    def from_dict(cls, data: dict) -> "Outcome":
+        if not isinstance(data, dict):
+            return cls()
+        reasons = data.get("reasons")
+        return cls(
+            execution_completed=bool(data.get("execution_completed", False)),
+            requirements_met=bool(data.get("requirements_met", False)),
+            scientific_judgment=str(data.get("scientific_judgment") or ""),
+            reasons=tuple(str(item) for item in reasons) if isinstance(reasons, list) else (),
+        )
+
+
+def classify_outcome(
+    *,
+    status: str,
+    exit_reason: str = "",
+    failed_tools: tuple[str, ...] | list[str] = (),
+    has_answer: bool = False,
+) -> Outcome:
+    """把运行状态与答复分成完成、满足和科研判断三件事。"""
+    reasons: list[str] = []
+    reason = str(exit_reason or "")
+    if reason == "cancelled":
+        reasons.append("本轮被取消")
+    elif reason == "error":
+        reasons.append("本轮以错误结束")
+    elif reason in ("exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle"):
+        reasons.append(f"本轮以 {reason} 结束")
+    if failed_tools:
+        reasons.append(f"存在失败的工具调用：{'、'.join(str(item) for item in failed_tools)}")
+    if status != "completed":
+        reasons.append(f"报告状态为 {status}")
+    execution_completed = not reasons
+    requirements_met = execution_completed and bool(has_answer)
+    return Outcome(
+        execution_completed=execution_completed,
+        requirements_met=requirements_met,
+        reasons=tuple(reasons),
+    )

@@ -10,11 +10,6 @@ from vsagent.core.agent.planning.context import LAYER_ORDER
 LAYERS = tuple(layer.value for layer in LAYER_ORDER)
 """上下文分层的名字，顺序与装配顺序一致。直接取枚举，避免这里另抄一份名单。"""
 
-COMPAT_LAYERS = ("memory",)
-"""旧 trace 把三类记忆合成一层 `memory`。不拆、不映射到新层——旧数据里
-没有那次拆分，凭空造出来等于编造。只在确实有值时作为兼容层留下，由页面
-标注「旧口径」。"""
-
 STEP_LIMIT = 20
 """一个主题最多走多少步。超过这个数就是走到了主题步数上限。"""
 
@@ -182,11 +177,6 @@ def metric_row(payload: dict) -> dict:
     layers = {
         name: max(int(usage.get(name, 0) or 0), 0) for name in LAYERS
     }
-    # 旧聚合层只在确实有值时保留；新 8 层数据里它是 0，不该凭空多出第 9 层。
-    for name in COMPAT_LAYERS:
-        value = max(int(usage.get(name, 0) or 0), 0)
-        if value:
-            layers[name] = value
     return {
         "at": payload.get("_at", 0.0),
         "step": payload.get("step", 0),

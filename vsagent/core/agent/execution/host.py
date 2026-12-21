@@ -154,6 +154,10 @@ class AgentHost:
         if loop is not None:
             return loop
         loop = self.factory(session, self.ledger_for(session))
+        if getattr(loop, "root_lookup", None) is None:
+            loop.root_lookup = (
+                lambda target: self.manager.get_session(target.family_id) or target
+            )
         self._loops[session.id] = loop
         return loop
 
@@ -216,6 +220,11 @@ class AgentHost:
         constraints: Iterable[str] | None = None,
         goal: str = "",
         task_dependencies: Iterable[str] | None = None,
+        parent_task_id: str = "",
+        logical_task_id: str = "",
+        invocation_id: str = "",
+        task_attempt: int = 0,
+        input_fingerprint: str = "",
     ) -> Session:
         """从父会话 fork 一个子 agent，可选立刻开跑。
 
@@ -259,6 +268,11 @@ class AgentHost:
         child.agent_role = agent_role
         child.task_id = task_id
         child.task_dependencies = list(task_dependencies or ())
+        child.parent_task_id = parent_task_id
+        child.logical_task_id = logical_task_id
+        child.invocation_id = invocation_id
+        child.task_attempt = int(task_attempt or 0)
+        child.input_fingerprint = input_fingerprint
         child.campaign_id = campaign_id
 
         loop = self.loop_for(parent.id)
@@ -588,6 +602,10 @@ class AgentHost:
         """
         if self.campaign_running(session_id):
             self.cancel_campaign(session_id)
+        # 父会话被取消时它在途的子任务一起停下，避免父级已经收尾而子级继续占用资源。
+        for child in self.children_of(session_id):
+            if child.task_id and self.is_running(child.id):
+                self.cancel(child.id)
         loop = self._loops.get(session_id)
         if loop is not None:
             loop.cancel()
@@ -744,7 +762,7 @@ class AgentHost:
                 "campaign.done",
                 {
                     "session_id": session.id,
-                    "task_id": getattr(getattr(campaign, "plan", None), "task_id", ""),
+                    "task_id": getattr(campaign, "campaign_id", ""),
                     "done": list(campaign.done()) if hasattr(campaign, "done") else [],
                     "partial": (
                         list(campaign.partial()) if hasattr(campaign, "partial") else []

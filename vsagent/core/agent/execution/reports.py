@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from vsagent.core.agent.execution.campaign_state import classify_outcome
 from vsagent.core.agent.roles.contracts import AgentReport
 from vsagent.core.agent.tools import FailureKind
 from vsagent.core.models import PartType, Session, ToolStatus
@@ -74,11 +75,74 @@ def prepare_report_dir(parent: Session) -> Path:
     return directory
 
 
-def save_report(parent: Session, child: Session, text: str) -> str:
-    """覆盖写入一份完整报告，返回给模型看的绝对路径。"""
+def _saved_author(path: Path) -> str:
+    if not path.exists():
+        return ""
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines()[:24]:
+            if line.startswith("会话："):
+                return line[len("会话：") :].strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def _free_report_path(parent: Session, child: Session) -> Path:
     path = report_path(parent, child)
+    if not path.exists():
+        return path
+    author = _saved_author(path)
+    if author == child.id:
+        return path
+    for index in range(2, 1000):
+        candidate = path.parent / f"{child.id}-{index}.md"
+        if not candidate.exists() or _saved_author(candidate) == child.id:
+            return candidate
+    raise RuntimeError(f"报告路径后缀用尽：{path}")
+
+
+def returned_refs_for(child: Session, built: object = None, ledger: object = None) -> list[str]:
+    """只把真实登记且可用的句柄当作明确返回引用；纯文字答复允许为空。"""
+    if ledger is None:
+        return []
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    candidates: list[str] = []
+    report = getattr(built, "report", None)
+    for value in getattr(report, "artifact_refs", ()) or ():
+        if str(value) not in candidates:
+            candidates.append(str(value))
+    if not candidates:
+        for value in _handles(child)[0]:
+            if value not in candidates:
+                candidates.append(value)
+    tokens: list[str] = []
+    for value in candidates:
+        for token in input_checks.handle_tokens(value):
+            if token not in tokens:
+                tokens.append(token)
+    if not tokens:
+        return []
+    bad = {handle for handle, _ in input_checks.unusable(tokens, ledger)}
+    return [token for token in tokens if token not in bad]
+
+
+def save_report(
+    parent: Session,
+    child: Session,
+    text: str,
+    *,
+    ledger: object = None,
+    built: object = None,
+) -> str:
+    """写一份完整报告，作者冲突时另起文件，返回给模型看的绝对路径。"""
+    path = _free_report_path(parent, child)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    child.report_ref = str(path)
+    if ledger is not None:
+        child.returned_refs = returned_refs_for(child, built, ledger)
+    child.touch()
     return str(path)
 
 
@@ -105,8 +169,7 @@ def answer_text(session: Session) -> str:
     """子 agent 交回来的那一段话：最后一段正文。
 
     非正常结束（步数用满、工具连续失败、被中断）时，收尾答复按普通
-    `TEXT` 发布，最后一段正文就是最终答复。旧记录里的收尾答复在读取
-    状态时也已经还原成 `TEXT`，这里不再单独查找。
+    `TEXT` 发布，最后一段正文就是最终答复。
     """
     for message in reversed(session.messages):
         if message.role != "assistant":
@@ -318,11 +381,20 @@ def build(
         if item not in limitations:
             limitations.append(item)
 
+    outcome = classify_outcome(
+        status=status,
+        exit_reason=reason,
+        failed_tools=tuple(failures),
+        has_answer=bool(answer.strip()),
+    )
     report = AgentReport(
         task_id=task_id or session.id,
         campaign_id=campaign_id,
         agent_role=profile.role,
         status=status,
+        execution_completed=outcome.execution_completed,
+        requirements_met=outcome.requirements_met,
+        scientific_judgment=answer,
         findings=[{"text": item} for item in findings],
         evidence_refs=tuple(urls),
         evidence=evidence,

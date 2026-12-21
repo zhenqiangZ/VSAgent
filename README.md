@@ -51,7 +51,7 @@ VSAgent orchestrates computational work. Wet-lab experiments are performed exter
 ## Current capabilities
 
 - **Multi-agent task orchestration:** A principal agent coordinates the documented specialist roles, task hand-offs and review of returned results. See [the ten-role design](docs/ten-agent-design.md).
-- **Stage-oriented research workflow:** The project organizes work around structure discovery, pocket analysis, ligand analysis, screening, evaluation, affinity training and affinity scoring.
+- **Research workflow:** The project organizes work around structure discovery, pocket analysis, ligand analysis, screening, evaluation, affinity training and affinity scoring.
 - **Structure and molecular workflows:** Supported tasks include structure and pocket investigation, molecular preparation, docking and pose/candidate analysis, subject to the installed toolchain.
 - **Affinity modelling:** Affinity training and scoring run in the main environment against the VCrossFormer files in `models/DTA`. Their applicability is target- and pocket-dependent.
 - **Interaction and cross-computation analysis:** Molecular interaction patterns and outputs from different computations can be inspected in context rather than treated as interchangeable scores.
@@ -167,19 +167,25 @@ The default port is `8860`; set `VSA_WEB_PORT` to use another port.
 Tests are script-based; the project does not use pytest as its primary test runner.
 
 ```bash
-python tests/test_agent.py
-python tests/test_agent.py --list
-python tests/test_agent.py --only loop
-python tests/test_smoke.py
+.venv/bin/python tests/test_agent.py
+.venv/bin/python tests/test_agent.py --list
+.venv/bin/python tests/test_agent.py --only loop
+.venv/bin/python tests/test_principal_entry.py
+.venv/bin/python tests/test_principal_recovery.py
+.venv/bin/python tests/test_eval_autonomy.py
+.venv/bin/python tools/eval_autonomy.py --help
+.venv/bin/python tools/eval_autonomy.py --output .probe/autonomy_eval/current.json
+.venv/bin/python tools/check_all.py --list
+.venv/bin/python tests/test_smoke.py  # known status-bar branch assertion failure; does not count as passed
 ```
 
 Additional checks:
 
 ```bash
-python tools/check_prefix.py
-python tools/check_web_api.py
-python tools/check_retrieval.py
-python tools/check_demo_data.py
+.venv/bin/python tools/check_prefix.py
+.venv/bin/python tools/check_web_api.py
+.venv/bin/python tools/check_retrieval.py
+.venv/bin/python tools/check_demo_data.py
 ```
 
 Linux packaging (PyInstaller is included in `requirements.txt`; Windows is not configured):

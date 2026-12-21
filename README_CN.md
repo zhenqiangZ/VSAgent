@@ -51,7 +51,7 @@ VSAgent 负责协调计算工作。湿实验由外部实验流程完成；实验
 ## 当前能力
 
 - **多 Agent 任务协作：** 主控 Agent 协调项目文档定义的专业角色、任务交接和结果审核。参见[十个角色的设计](docs/ten-agent-design.md)。
-- **阶段化科研工作流：** 项目围绕结构发现、口袋分析、配体分析、筛选、评价、亲和力训练和亲和力打分组织任务。
+- **科研工作流：** 项目围绕结构发现、口袋分析、配体分析、筛选、评价、亲和力训练和亲和力打分组织任务。
 - **结构与分子计算：** 支持的任务包括结构和口袋研究、分子准备、分子对接、位姿及候选分析；具体能力取决于安装的工具链。
 - **亲和力建模：** 亲和力训练与打分在主环境里运行，读取 `models/DTA` 中的 VCrossFormer 文件，其适用性依赖靶点和口袋。
 - **相互作用与跨计算分析：** 可以结合上下文分析分子相互作用模式和不同计算结果，而不是将不同量纲的分数直接视为可互换指标。
@@ -167,19 +167,25 @@ python -m vsagent.core.web
 测试以脚本形式运行，项目没有将 pytest 作为主要测试入口。
 
 ```bash
-python tests/test_agent.py
-python tests/test_agent.py --list
-python tests/test_agent.py --only loop
-python tests/test_smoke.py
+.venv/bin/python tests/test_agent.py
+.venv/bin/python tests/test_agent.py --list
+.venv/bin/python tests/test_agent.py --only loop
+.venv/bin/python tests/test_principal_entry.py
+.venv/bin/python tests/test_principal_recovery.py
+.venv/bin/python tests/test_eval_autonomy.py
+.venv/bin/python tools/eval_autonomy.py --help
+.venv/bin/python tools/eval_autonomy.py --output .probe/autonomy_eval/current.json
+.venv/bin/python tools/check_all.py --list
+.venv/bin/python tests/test_smoke.py  # 已知状态栏分支断言失败，不代表通过
 ```
 
 其他独立检查：
 
 ```bash
-python tools/check_prefix.py
-python tools/check_web_api.py
-python tools/check_retrieval.py
-python tools/check_demo_data.py
+.venv/bin/python tools/check_prefix.py
+.venv/bin/python tools/check_web_api.py
+.venv/bin/python tools/check_retrieval.py
+.venv/bin/python tools/check_demo_data.py
 ```
 
 Linux 打包（PyInstaller 已包含在 `requirements.txt`；不配置 Windows）：

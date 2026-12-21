@@ -31,6 +31,7 @@ Python 3.12，依赖在仓库根 `.venv/`。不要引入 pyproject / setup.py / 
 - 全量判据：`python tools/check_all.py`，按固定顺序跑完默认的 11 条判据，遇错即停。`--list` 列判据，`--only <子串>` 过滤。`check_retrieval.py`、`check_demo_data.py`、`tests/test_bench_ui.py` 与网页界面那条（`check_web_ui.js`，要 playwright）不在默认列表里，改了对应区域要单独跑；其中 `test_bench_ui.py` 在 CI 内核 job 里会跑。
 - 内核判据：`python tests/test_agent.py`；`--list` 看组名，`--only permission`、`--only hooks-in-loop` 只跑匹配组。`python tests/test_smoke.py` 是界面加内核的超集，改内核后跑它一个就够。
 - 计算判据：`python tests/test_compute.py` 验事件循环不被阻塞、单条超时、失败隔离与取消后续跑；改 `core/agent/compute/` 后单独跑它，`test_smoke.py` 不含这一组。
+- 导入顺序：同一进程先加载 PLIP（openbabel）再导入 RDKit 会段错误；`--only pose` 里先跑真实 PLIP 再跑 pose-resolver 会触发，相关组要分开运行。
 - 新增判据：函数写进 `tests/test_agent.py` 后，还要到文件末尾的 `GROUPS` 元组登记一行；漏登记时全量与 `--only` 都跑不到它，看起来照样通过。
 - 依赖都在 `requirements.txt` 一份里（含化学、语义、亲和力与 Linux 打包）；部分断言需要 gemmi，缺依赖会当场抛错；用「缺依赖就跳过」掩盖过去等于让出覆盖。
 - 测试全程离线：`test_agent.py` 默认设 `VSA_ROUTE=off`、`VSA_VALIDATE=off`、`VSA_SAR=off`，模型走 `FakeModelServer`；只有 `python debug_tools.py` 打真实网络。
@@ -50,6 +51,7 @@ Python 3.12，依赖在仓库根 `.venv/`。不要引入 pyproject / setup.py / 
 - `core/` 不 import textual；`core/agent/` 不认识界面，只通过 `EventBus` 发事件，界面翻译在 `ChatScreen`。
 - 领域层重依赖（rdkit / meeko / gemmi / fastembed / torch）不在顶层 import；`domain/chemistry.py` 是守门人，`tests/test_agent.py` 用 AST 断言这一条。DTA 用主环境解释器通过子进程调用，主仓不 import torch。
 - CPU 密集的配体准备与构象生成走 `core/agent/compute/`：具体计算在 worker 进程里，父进程只读进度与登记产物；`jobs>1` 时按重原子数分片、各分片跑独立 worker，父进程汇总记录并把分片产物复制回根目录。预览性质统计（最多 32 条）在主进程，直接文件清洗、筛库与叠合走 `asyncio.to_thread`。同步循环里不要直接 `await`；单条超时靠看门狗终止进程组，`asyncio.wait_for` 拦不住。打包后 worker 走隐藏入口 `--compute-worker`。
+- 所有会话共享同一个事件循环：领域工具里的同步网络、文件读写、解析、计算与子进程调用都要经 `asyncio.to_thread` 或 compute worker，不能在协程里直接执行。
 - GPU 只给亲和力训练与打分、GNINA 对接：先 `compute/lease.py` 拿原子租约，再通过 `CUDA_VISIBLE_DEVICES` 限定卡号，结束在 `finally` 释放；没有租约不要直接起 GPU 进程，也不要自行改 `nvidia-smi` 探测。
 - `domain/http.py` 是领域工具的唯一网络出口，测试整体替换它；新增领域请求走这里。
 - `core/paths.py:project_root()`：源码运行是仓库根，打包后是启动目录，不能按 `__file__` 算；`corpus/`、`runs/`、`logs/` 都以它为根。

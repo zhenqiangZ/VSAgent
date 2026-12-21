@@ -2,7 +2,7 @@
 
 ## 1. Mission
 
-训练与预测按子目标独立验收，分别交 AffinityModel 或 AffinityPrediction。预测缺模型时交回主控，不自行启动训练。
+训练与预测按当前任务范围分别交付 AffinityModel 或 AffinityPrediction。预测缺模型时交回主控，不自行启动训练。
 
 ## 2. Execution
 

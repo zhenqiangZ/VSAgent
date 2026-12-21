@@ -19,6 +19,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from .budget import FamilyBudget
 from .permission import DEFAULT_ASK
 
 DEFAULT_HOURS = 24
@@ -99,9 +100,9 @@ def family_tools(
     from vsagent.core.agent.roles.agents import role_tools
 
     names = {current}
-    spec = getattr(session, "task_spec", None) or {}
-    for role in spec.get("roles") or ():
-        for name in role_tools(str(role), root):
+    role = str(getattr(session, "agent_role", "") or "").strip()
+    if role:
+        for name in role_tools(role, root):
             if name in DEFAULT_ASK:
                 names.add(name)
     return tuple(sorted(name for name in names if name))
@@ -115,17 +116,8 @@ def default_scope(
     hours: float = DEFAULT_HOURS,
 ) -> dict[str, Any]:
     """按当前任务与这次调用给出一份可执行的预算。"""
-    spec = getattr(session, "task_spec", None) or {}
-    scope_row = spec.get("acceptance_scope") if isinstance(spec, dict) else None
-    expected = 0
-    if isinstance(scope_row, dict):
-        for key in ("expected_docked", "source_total"):
-            raw = scope_row.get(key)
-            if isinstance(raw, int) and raw > 0:
-                expected = raw
-                break
     requested = requested_molecules(arguments)
-    limit = requested or expected
+    limit = requested
     scope = {
         "max_runtime_hours": float(hours),
         "overwrite_existing": False,
@@ -150,14 +142,22 @@ def create(
     root: Path | None = None,
 ) -> dict[str, Any]:
     """为一轮任务造一条家族授权。任务号与版本取自当前根会话的规格。"""
-    spec = getattr(session, "task_spec", None) or {}
     now = _now()
     allowed = tools or family_tools(session, tool, root=root)
+    task_id = str(
+        getattr(session, "task_id", "")
+        or getattr(session, "campaign_id", "")
+        or ""
+    )
+    try:
+        revision = int(getattr(session, "campaign_revision", 0) or 0)
+    except (TypeError, ValueError):
+        revision = 0
     return {
         "authorization_id": next_id(session),
         "root_id": str(getattr(session, "family_id", "") or getattr(session, "id", "")),
-        "task_id": str(spec.get("task_id") or "") if isinstance(spec, dict) else "",
-        "revision": int(spec.get("revision") or 0) if isinstance(spec, dict) else 0,
+        "task_id": task_id,
+        "revision": revision,
         "allowed_tools": list(allowed),
         "scope": default_scope(session, tool, arguments, hours=hours),
         "status": STATUS_ACTIVE,
@@ -174,6 +174,11 @@ def grant(session: Any, record: dict[str, Any]) -> dict[str, Any]:
     kept = [row for row in rows if str(row.get("authorization_id") or "") != wanted]
     kept.append(dict(record))
     session.authorizations = kept
+    scope = record.get("scope")
+    if isinstance(scope, dict):
+        limit = scope.get("max_molecules")
+        if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+            FamilyBudget(session).configure("molecules", limit)
     return record
 
 
@@ -231,7 +236,7 @@ def allows(
     if record_task and task_id and record_task != task_id:
         return False, "授权是给另一项任务的"
     if int(record.get("revision") or 0) < int(revision or 0):
-        return False, "任务规格已经更新，超出原授权的版本"
+        return False, "授权绑定任务版本已经更新，超出原授权的版本"
     tools = {str(item) for item in record.get("allowed_tools") or ()}
     if tool not in tools:
         return False, f"{tool} 不在授权范围内"

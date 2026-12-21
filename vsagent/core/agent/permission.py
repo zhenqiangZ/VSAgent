@@ -9,7 +9,7 @@ import tomllib
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from .. import atomic
 from ..file_log import record as log_read
@@ -363,6 +363,7 @@ class PermissionPolicy:
         explicit: bool = False,
         cancelled: bool = False,
         worker: bool = False,
+        budget: Any = None,
     ) -> PermissionDecision:
         """判定一次调用。
 
@@ -397,15 +398,21 @@ class PermissionPolicy:
             )
         # 计费配额排在本会话「按工具记住」之前：「记住这个工具」放行的是调用，
         # 不是让搜索无限花钱；按过 a 之后整条判定不再走到这里。
-        if name in BILLED_TOOLS and self._billed_runs >= BILLED_ASK_AFTER:
-            return PermissionDecision(
-                Verdict.ASK,
-                reason=(
-                    f"本会话已经联网调用 {self._billed_runs} 次"
-                    f"（每次约 0.005 元；同一 query 命中本地档案时不额外计费），"
-                    "再调会继续计费"
-                ),
+        if name in BILLED_TOOLS:
+            billed_count = (
+                budget.used("billed_calls") + budget.reserved("billed_calls")
+                if budget is not None
+                else self._billed_runs
             )
+            if billed_count >= BILLED_ASK_AFTER:
+                return PermissionDecision(
+                    Verdict.ASK,
+                    reason=(
+                        f"本会话已经联网调用 {billed_count} 次"
+                        f"（每次约 0.005 元；同一 query 命中本地档案时不额外计费），"
+                        "再调会继续计费"
+                    ),
+                )
         if name in self._session_tools:
             return PermissionDecision(Verdict.ALLOW, rule=f"本会话不再问：{name}")
         for verdict in (Verdict.DENY, Verdict.ASK):

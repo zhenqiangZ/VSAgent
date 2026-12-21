@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from ..budget import PROCESS_BUDGET, BudgetExceeded
 from ..state.ledger import fingerprint_parts
 from ..tools import decode_output, release_pipes, terminate_tree
 from ...paths import project_root
@@ -186,30 +187,57 @@ async def run(
 ) -> JobOutcome:
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ComputeError(f"jobs 应当是正整数，收到 {jobs!r}")
+    try:
+        limit = cpu_budget()
+    except ValueError as error:
+        raise ComputeError(str(error)) from error
+    if jobs > limit:
+        raise ComputeError(
+            f"jobs={jobs} 超过 CPU 预算 {limit}；调小 jobs 或提高 VSA_COMPUTE_CPU_BUDGET"
+        )
     work = Path(work_dir)
     async with _lock_for(work):
-        if jobs == 1:
-            return await _run_locked(
-                kind,
-                work,
-                params,
-                items,
-                policy=policy,
-                seed=seed,
-                job_id=job_id,
-                on_event=on_event,
+        reservation_id = f"compute_cpu:{kind}:{work.resolve()}:{secrets.token_hex(6)}"
+        try:
+            PROCESS_BUDGET.reserve(
+                "compute_cpu",
+                jobs,
+                reservation_id,
+                limit=limit,
+                reason=f"{kind} 计算任务",
             )
-        return await _run_parallel_locked(
-            kind,
-            work,
-            params,
-            items,
-            policy=policy,
-            seed=seed,
-            job_id=job_id,
-            jobs=jobs,
-            on_event=on_event,
-        )
+        except BudgetExceeded as error:
+            raise ComputeError(str(error)) from error
+        PROCESS_BUDGET.activate(reservation_id)
+        outcome = "release"
+        try:
+            if jobs == 1:
+                result = await _run_locked(
+                    kind,
+                    work,
+                    params,
+                    items,
+                    policy=policy,
+                    seed=seed,
+                    job_id=job_id,
+                    on_event=on_event,
+                )
+            else:
+                result = await _run_parallel_locked(
+                    kind,
+                    work,
+                    params,
+                    items,
+                    policy=policy,
+                    seed=seed,
+                    job_id=job_id,
+                    jobs=jobs,
+                    on_event=on_event,
+                )
+            outcome = "commit"
+            return result
+        finally:
+            PROCESS_BUDGET.settle(reservation_id, outcome)
 
 
 async def _run_parallel_locked(

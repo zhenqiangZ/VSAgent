@@ -469,6 +469,13 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("revalidate_artifact", {"handle": "{artifact}", "basis": "调试复核"}),
     ("archive_artifact", {"handle": "{artifact}", "reason": "调试归档"}),
     ("invalidate_artifact", {"handle": "{artifact}", "reason": "调试失效", "cascade": False}),
+    # 自由报告：保存中文 Markdown 原文，再按关键词搜索并按 handle 读取正文。
+    ("save_report", {
+        "title": "调试研究报告",
+        "content": "# 调试研究报告\n\n结论：候选 A 更优。\n",
+    }),
+    ("search_reports", {"query": "调试研究报告"}),
+    ("read_report", {"handle": "{artifact}", "offset": 1, "limit": 50}),
 )
 
 # 按工具名查样例参数：单个工具模式（`debug_tools.py <模块> <工具名>`）用它兜底，

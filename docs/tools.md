@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **76 个**：常驻 22 个，领域 54 个（29 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **78 个**：常驻 21 个，领域 57 个（30 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -12,19 +12,19 @@
 
 **清单由角色决定。** 每个角色能看见哪些工具，写在 `vsagent/core/agent/roles/agents.toml` 里：每个角色一条名单，会话开始时就定下来，中途不能自己装卸。常驻工具按三档装配（`orchestrator` / `worker` / `full`），领域工具逐条列出。改名单只改这个文件，不用动代码。
 
-**根会话只编排。** 有可执行计划时，根会话拿到的只有 `orchestrator` 档的常驻工具，领域结果随 `dispatch_campaign` 的返回带回。要算东西就派给对应角色，不要指望根会话自己调领域工具。
+**按问题选择角色。** 根会话拿到 `orchestrator` 档的常驻工具，可以直接回答、查阅或整理资料；需要领域计算时，用 `dispatch_campaign` 委派给获准的专业角色，避免让根会话直接调用未授权的领域工具。
 
 **参数表的读法。** 「必填」指请求里必须带这个键，缺了工具直接报错；「选填」指可以不带，不带时按说明里的默认值处理。类型取自工具声明的 JSON Schema，`array` 表示字符串数组。
 
 **引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里只有 `load_structure`（source=file）、`import_ligandset`、`corpus`（action=import）、`record_assay` 收本机路径，因为这几样的来源在磁盘上，模型编不出来。其余领域工具收路径一律视为错误用法。
 
-**写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 的 `confirm` 是必填项，传 `false` 只返回计划预览。第一次调用不带 `confirm`，看过影响范围再决定。
+**写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 不接受 `confirm` 或 `preview`，按 `agent`、`task` 与可选的 `inputs`、`requested_outputs` 提交。第一次调用不带 `confirm`，看过影响范围再决定。
 
 **需要本机依赖的工具。** 化学相关的工具（准备受体、准备配体、相似度、形状、对接、类药性、构效关系、药效团）需要 RDKit、Meeko、Vina 等依赖；亲和力那两件需要独立的 DTA 环境；`pose(action=contacts)` 的相互作用指纹需要 PLIP。缺依赖时工具返回安装指引，不抛异常。
 
 ---
 
-## 1. 常驻工具（22 个）
+## 1. 常驻工具（21 个）
 
 常驻工具的顺序就是请求体里的顺序。子会话看不到 `dispatch_campaign`。
 
@@ -44,9 +44,9 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | 文件路径，相对路径按工作目录解释 |
-| `offset` | integer | 否 | 从第几行开始读，从 1 数起；默认 1 |
-| `limit` | integer | 否 | 最多读多少行，默认 2000 |
+| `path` | string | 是 | 文件路径，相对路径按工作目录 |
+| `offset` | integer | 否 | 起始行号，从 1 数起；默认 1 |
+| `limit` | integer | 否 | 最多行数，默认 2000 |
 
 #### write
 
@@ -54,8 +54,8 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | 文件路径，相对路径按工作目录解释 |
-| `content` | string | 是 | 写进去的完整内容 |
+| `path` | string | 是 | 文件路径，相对路径按工作目录 |
+| `content` | string | 是 | 写入的完整内容 |
 
 #### patch
 
@@ -63,9 +63,9 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | 文件路径，相对路径按工作目录解释 |
-| `old` | string | 是 | 要被替换掉的那段文字，要在文件里唯一出现 |
-| `new` | string | 是 | 换上去的那段文字，写空字符串表示删掉这一段 |
+| `path` | string | 是 | 文件路径，相对路径按工作目录 |
+| `old` | string | 是 | 被替换的文字，须在文件里唯一出现 |
+| `new` | string | 是 | 替换文字；空串表示删除 |
 
 #### grep
 
@@ -73,10 +73,10 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `pattern` | string | 是 | 要搜的正则表达式 |
-| `path` | string | 否 | 搜哪棵目录或哪个文件，默认当前工作目录 |
-| `glob` | string | 否 | 文件名通配，例如 *.py |
-| `ignore_case` | boolean | 否 | 是否不分大小写，默认分 |
+| `pattern` | string | 是 | 正则表达式 |
+| `path` | string | 否 | 搜索目录或文件，默认工作目录 |
+| `glob` | string | 否 | 文件名通配，如 *.py |
+| `ignore_case` | boolean | 否 | 不分大小写，默认否 |
 
 ### 1.2 记忆、任务与假设
 
@@ -86,12 +86,13 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `text` | string | 是 | 一行事实，写清楚是什么、在哪个文件里 |
-| `kind` | string | 否 | 可选值：`fact` / `preference` / `experience`。记忆类型，默认 fact。习惯不写引用文件 |
-| `refs` | array[string] | 否 | 这条事实引用的文件路径，可以给多个；不给也行 |
-| `ttl_days` | number | 否 | 多少天后自动过期；不给就是长期有效。适合会变的临时结论 |
-| `conflicts` | array[string] | 否 | 与哪几条已有记忆矛盾（写它们的编号）。两条都会保留，显示时带一行「冲突，未解决」；只有确实对不上时才标，数值更新用 supersedes 那种说法写新的一条即可 |
-| `source_type` | string | 否 | 可选值：`user` / `experiment` / `literature` / `database` / `corpus`。这条内容的来源类别，默认 user（用户确认）。文献、数据库、语料与实验结果要带 refs；原始查询结果不要写进长期记忆。 |
+| `text` | string | 是 | 一行事实：是什么、在哪个文件 |
+| `kind` | string | 否 | 可选值：`fact` / `preference` / `experience`。默认 fact；preference 需用户明确表态 |
+| `nature` | string | 否 | 可选值：`fact` / `observation` / `inference` / `prediction`。性质：事实、观察、推断、预测；默认事实 |
+| `refs` | array[string] | 否 | 引用的文件路径，可多个 |
+| `ttl_days` | number | 否 | 多少天后过期；省略长期有效 |
+| `conflicts` | array[string] | 否 | 矛盾的记忆编号；只标确实不符，数值更新写新条用 supersedes |
+| `source_type` | string | 否 | 可选值：`user` / `experiment` / `literature` / `database` / `corpus`。来源类别，默认 user；文献、数据库、语料与实验须带 refs；不记原始查询结果 |
 
 #### recall
 
@@ -99,21 +100,20 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `query` | string | 否 | 关键词，例如受体编号或文件名；留空则返回全部 |
-| `kind` | string | 否 | 可选值：`fact` / `preference` / `experience`。只看某一类：fact 项目事实 / preference 用户长期做法 / experience 带条件的负结果；不给则三类都返回 |
+| `query` | string | 否 | 关键词；留空返回全部 |
+| `kind` | string | 否 | 可选值：`fact` / `preference` / `experience`。只看 fact / preference / experience；省略返回三类 |
 
 #### task
 
-当用户提出新要求、完成一步、或遇到阻塞时，更新本会话的任务状态。记四类：目标、用户提出的约束、已完成、待办、阻塞。这段状态每一步都会完整发给模型，不会因为对话变长被丢掉，所以**用户提的要求一律记进 `constraints` 参数**，别指望聊天记录还记得住。只填这次真正要改的字段，没填的字段不动。`constraints` 是累加的：这次没写出来的旧约束不会被删掉。这里记的是本会话自己的要求。派发子 agent 时不要把整份清单抄过去；按每个角色这一段的任务，在 dispatch_campaign 的 constraints 里写它该遵守的那几条。done / todo / blockers 是整段替换：要改就把这一类完整重写一遍，传空数组表示这一类清空。
+当用户提出新要求、完成一步、或遇到阻塞时，更新本会话的任务状态。记四类：目标、用户提出的约束、已完成、待办、阻塞。这段状态每一步都会完整发给模型，不会因为对话变长被丢掉，所以**用户提的要求一律记进 `constraints` 参数**，别指望聊天记录还记得住。只填这次真正要改的字段，没填的字段不动。`constraints` 是累加的：这次没写出来的旧约束不会被删掉。这里记的是本会话自己的要求。委派时在 `dispatch_campaign` 的 `task` 中说明当前问题与用户限制，不要把整份清单原样抄过去；需要传引用时使用 `inputs`。done / todo / blockers 是整段替换：要改就把这一类完整重写一遍，传空数组表示这一类清空。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `goal` | string | 否 | 本会话要做成什么，一句话；传了就覆盖原来的目标 |
-| `constraints` | array[string] | 否 | 用户新提出的要求，逐条追加；已有的约束不会被覆盖。 |
-| `add_constraints` | array[string] | 否 | 与 constraints 相同，保留的旧写法 |
-| `done` | array[string] | 否 | 已完成的步骤，整段替换 |
+| `goal` | string | 否 | 本会话目标，一句话；覆盖旧目标 |
+| `constraints` | array[string] | 否 | 用户新要求，逐条追加；旧约束保留 |
+| `done` | array[string] | 否 | 已完成步骤，整段替换 |
 | `todo` | array[string] | 否 | 待办步骤，整段替换 |
-| `blockers` | array[string] | 否 | 当前卡住的地方，整段替换 |
+| `blockers` | array[string] | 否 | 当前阻塞，整段替换 |
 
 #### hypothesis
 
@@ -133,22 +133,22 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `action` | string | 是 | 可选值：`propose` / `group` / `update` / `close` / `list`。propose 新建 / group 一次新建 2–4 条互指假设 / update 改 claim、mechanism、evidence / close 结案 / list 查看 |
-| `id` | string | 否 | 假设编号，如 hyp#1；update / close 必填 |
-| `kind` | string | 否 | 可选值：`strategy` / `mechanism`。strategy（这一轮怎么筛）/ mechanism（为什么活） |
-| `mode` | string | 否 | 可选值：`expand` / `narrow`。策略假设必填：expand 组外找新骨架 / narrow 组内优化 |
-| `claim` | string | 否 | 主张，一句话，可判真假 |
-| `mechanism` | string | 否 | 机制：为什么成立 |
-| `evidence` | string | 否 | 引用为何支持判断；引用写进 evidence_refs |
-| `evidence_refs` | array[string] | 否 | 创建时的已登记证据：artifact#N、receptor#N、ligandset#N 或 target:/pocket:/ligand:/evidence: 对象；机制假设至少一项，创建后不能改 |
-| `revision_of` | string | 否 | propose 修订已有假设时填 hyp#N；主张、机制、检验或预期有实质变化才新建，只改措辞用 update |
-| `test` | string | 否 | 怎么检验：做什么、看哪个量 |
-| `expected` | string | 否 | 预期结果，含数值、阈值或对照；没有实验阈值时写相对对照 |
-| `rivals` | array[string] | 否 | 竞争的假设编号；只在预期不同时填，并写 discriminator |
-| `discriminator` | string | 否 | 与对手靠什么结果区分；写了 rivals 就必填 |
-| `items` | array[object] | 否 | action=group 时的一组假设，2–4 条，一次写入；组内用 key 互指 |
-| `status` | string | 否 | 可选值：`supported` / `refuted` / `inconclusive`。close 的结论：supported / refuted / inconclusive |
-| `result` | string | 否 | close 的依据：实验证据对象 ID 或 assay 产物 handle；supported / refuted 必须引用，纯文本不能结案 |
+| `action` | string | 是 | 可选值：`propose` / `group` / `update` / `close` / `list`。propose 新建；group 批量 2–4 条；update 改内容；close 结案；list 查看 |
+| `id` | string | 否 | 假设编号 hyp#N；update/close 必填 |
+| `kind` | string | 否 | 可选值：`strategy` / `mechanism`。strategy 筛库 / mechanism 机理 |
+| `mode` | string | 否 | 可选值：`expand` / `narrow`。strategy 必填：expand 新骨架 / narrow 组内优化 |
+| `claim` | string | 否 | 一句话主张，可判真假 |
+| `mechanism` | string | 否 | 成立机制 |
+| `evidence` | string | 否 | 支持依据；引用放 evidence_refs |
+| `evidence_refs` | array[string] | 否 | 已登记证据 handle 或 target:/pocket:/ligand:/evidence: 对象；mechanism 至少 1 项，创建后不可改 |
+| `revision_of` | string | 否 | 修订已有假设时填 hyp#N；有实质变化才新建，仅改措辞用 update |
+| `test` | string | 否 | 检验动作与观测量 |
+| `expected` | string | 否 | 含数值、阈值或对照；无实验阈值写相对对照 |
+| `rivals` | array[string] | 否 | 预期不同的竞争假设编号；填了须写 discriminator |
+| `discriminator` | string | 否 | 与对手的区分结果；有 rivals 时必填 |
+| `items` | array[object] | 否 | group 的 2–4 条假设；组内用 key 互指 |
+| `status` | string | 否 | 可选值：`supported` / `refuted` / `inconclusive`。close 结论 |
+| `result` | string | 否 | close 依据：证据对象 ID 或 assay 产物 handle；supported/refuted 必须引用，不能纯文本 |
 
 ### 1.3 会话历史
 
@@ -158,10 +158,10 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `step` | integer | 是 | 步号（省略清单里 step N 的 N） |
-| `offset` | integer | 否 | 从第几行开始，默认 0 |
-| `limit` | integer | 否 | 最多返回多少行，默认 200，上限 400 |
-| `reasoning` | boolean | 否 | 是否带上当时的思考过程，默认 false |
+| `step` | integer | 是 | 步号，省略清单 step N 的 N |
+| `offset` | integer | 否 | 起始行，默认 0 |
+| `limit` | integer | 否 | 最多行数，默认 200，上限 400 |
+| `reasoning` | boolean | 否 | 带思考过程，默认 false |
 
 #### search_history
 
@@ -169,9 +169,9 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `query` | string | 是 | 要查的词，例如「结合位点」「对接分数」「4HJO」 |
-| `scope` | string | 否 | 可选值：`current` / `all`。current 只查本会话（默认）；all 查全部会话 |
-| `limit` | integer | 否 | 最多返回几个主题，默认 8，上限 20 |
+| `query` | string | 是 | 关键词，如结合位点、4HJO |
+| `scope` | string | 否 | 可选值：`current` / `all`。current 仅本会话（默认）；all 全部会话 |
+| `limit` | integer | 否 | 主题数，默认 8，上限 20 |
 
 #### close_topic
 
@@ -181,13 +181,12 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `title` | string | 是 | 不超过 40 字，写做成了什么（「定口袋」），不写调用了什么工具 |
-| `conclusion` | string | 否 | 这个主题的结论：做出了什么、关键数字、放弃过什么；写不准就写未产出，不要编 |
-| `summary` | string | 否 | 旧字段，等价于 conclusion；新调用优先用 conclusion |
-| `limits` | string | 否 | 适用边界、限制与放弃过的方法；没有就留空 |
-| `open_issues` | array[string] | 否 | 还没解决的事项或失败工具；没有就留空 |
-| `handoff` | string | 否 | 不超过 200 字，后续依赖这个主题的哪个产物、数字或限制；没有就写「无」 |
-| `session_title` | string | 否 | 不超过 20 字，整个会话的名字；只在第一次封存时传 |
+| `title` | string | 是 | ≤40 字，写做成什么，不写调用工具 |
+| `conclusion` | string | 否 | 结论：产出、关键数字、放弃项；无产出如实写 |
+| `limits` | string | 否 | 边界、限制与放弃方法；可空 |
+| `open_issues` | array[string] | 否 | 未解决事项或失败工具；可空 |
+| `handoff` | string | 否 | ≤200 字；后续依赖的产物、数字或限制，无则「无」 |
+| `session_title` | string | 否 | ≤20 字；会话名，仅首次传 |
 
 #### recall_event
 
@@ -195,13 +194,13 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `event` | string | 否 | 主题编号，例如 evt_0003 |
-| `query` | string | 否 | 按 handle、路径或关键词检索主题，返回命中的主题与证据 |
-| `session_id` | string | 否 | 另一个会话的编号，例如 ses_0019；不带时读当前会话 |
-| `step` | integer | 否 | 只看这一步的原文；步号在流水里每行开头 |
-| `offset` | integer | 否 | 原文从第几行开始，默认 0 |
-| `limit` | integer | 否 | 最多返回多少行，默认 120 |
-| `reasoning` | boolean | 否 | 是否带上当时的思考过程，默认 false |
+| `event` | string | 否 | 主题编号，如 evt_0003 |
+| `query` | string | 否 | 按 handle、路径或关键词搜主题 |
+| `session_id` | string | 否 | 其他会话编号，如 ses_0019；省略读本会话 |
+| `step` | integer | 否 | 只看该步原文；步号见流水行首 |
+| `offset` | integer | 否 | 起始行，默认 0 |
+| `limit` | integer | 否 | 最多行数，默认 120 |
+| `reasoning` | boolean | 否 | 带当时思考过程，默认 false |
 
 ### 1.4 开工盘点
 
@@ -258,11 +257,11 @@
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `run` | string | 否 | 产物条目引用，例如 artifact#3（运行目录或结构全景）。留空则指向首页 |
-| `open_browser` | boolean | 否 | 是否顺手用系统默认浏览器打开。默认不开 |
-| `pocket` | string | 否 | 口袋编号，例如 P2；给了就打开该口袋的视图 |
-| `molecule` | string | 否 | 分子 id，例如 mol-7；给了就打开该分子的详情与作用线 |
-| `view` | string | 否 | 可选值：`local` / `whole`。pocket 的取景，默认 local（局部）；whole 是整份结构 |
+| `run` | string | 否 | 产物条目引用，如 artifact#3；留空指向首页 |
+| `open_browser` | boolean | 否 | 用系统浏览器打开，默认否 |
+| `pocket` | string | 否 | 口袋编号，如 P2 |
+| `molecule` | string | 否 | 分子 id，如 mol-7 |
+| `view` | string | 否 | 可选值：`local` / `whole`。pocket 取景：local（默认）或 whole |
 
 #### record_view_page
 
@@ -285,63 +284,45 @@
 
 #### dispatch_campaign
 
-当任务规格已经明确、需要专业角色分工时，用这个工具排一次计划并派发。它按任务规格里的子目标决定派谁、谁等谁，能并行的并行。`roles` 只能从计划里选子集（上游会自动补上），不能加计划外的角色；只选一个角色时 `task` 可以改写任务书。
-
-用户追加的工作不在任务规格里时，用 `task_patch` 补进去；预览不写盘，confirm=true 才写进规格。
-
-`constraints` 由你按每个角色这一段的任务写：键是角色名或 global，值是要求原文。它不从父会话自动抄；没写的角色只带角色说明书里的固定限制。confirm=true 时必填，没有额外限制就传 {}。
-
-任务规格里没有子目标的角色（包括路由自动补出来的上游）要写 `plans`（每个角色一段 goals），否则 confirm=true 会拒绝派发。已有子目标的角色也可补写，只增不减。
-
-任务书只写目标、背景、输入引用与限制。需要特定产物或格式，写进 goals 或 constraints。
-
-一次调用能做完、或下一步要用你此刻的推理时不要派（子 agent 看不到你的推理）；缺任务规格时先让用户说清目标、对象与限制。
-
-登记表里当前受体名下已有的口袋、准备好的受体与配体集算已给出，不再补上游；要重做某一步，把它写进任务规格的 roles 里。
-
-confirm=false 只返回计划预览（角色、谁等谁），不建会话、不跑计算；用户同意后再用 confirm=true。同一会话同时只能有一场；计划里已经跑完的角色再派一次会开新的子会话，不会把上一轮的结论原样带回来。
-
-confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结论与报告判定；用户中断时这场执行连子 agent 一起停。
-
-副作用：每个角色新建一个子会话，产物写进共享的运行目录与登记表。
+将一个明确的问题委派给获准的专业助手。选定助手并说明任务、用户限制和需要解决的问题，按需附上可用输入与期望产物。根据实际返回的状态、证据和局限判断下一步。恢复工作前先查看已有进展，避免重复执行。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `confirm` | boolean | 是 | false=只预览计划（推荐）；true=真正启动并等全部结束。必填，无默认值。示例：{"confirm": false} |
-| `roles` | array[string] | 否 | 只派这几种角色（括号内的名字，如 pocket）；上游会自动补上。计划外的角色会被拒绝，加角色用 task_patch 补子目标。不给则整份计划都派 |
-| `task_patch` | object | 否 | 补进任务规格的增量。子目标、约束、排除项与输入只增不减；set_screening_plan 替换当前筛选策略。换目标走 modify。 |
-| `preview_id` | string | 否 | confirm=false 返回的预览编号（pv_ 开头）。确认时带上它；不带编号时 confirm=true 直接按当前计划启动 |
-| `constraints` | object | 否 | 每个子 agent 的限制。键是角色名（如 pocket）或 global（写给所有角色），值是字符串数组。confirm=true 时必填，没有就传 {} |
-| `task` | string | 否 | 自定义任务书，只给 roles 指定的那一个角色用；不给则按子目标自动拼。同一个角色不要再写 plans.goals |
-| `plans` | object | 否 | 按角色补写的计划。键是这次要派的角色名；每格写 goals。acceptance_criteria 可留作主控核对，不下发子 agent。只影响这次投影，不写回规格 |
-| `timeout` | number | 否 | 整场最多等多少分钟（1–720）。留空按每个角色说明书里的时限；到点未完成记失败，不再等 |
+| `agent` | string | 是 | 可选值：`research` / `pocket` / `prepare` / `docking` / `affinity` / `analysis` / `mechanism` / `visualization`。专业角色名 |
+| `task` | string | 是 | 非空自然语言工作说明 |
+| `inputs` | object | 否 | 输入引用：用途→已登记句柄或事实 |
+| `requested_outputs` | array[string] | 否 | 交付要求；已登记句柄按必须返回的产物核对，其他文字作为期望说明；留空为纯文字咨询 |
 
 #### record_screening_plan
 
-这一轮定了什么筛选策略？把任务规格里的 screening_plan 登记成产物，让后续候选与报告能追溯到当时的策略版本。
+这一轮定了什么筛选策略？把 plan 登记成产物，让后续候选与报告能追溯到当时的策略版本。
 
-**输入：** 无；读取当前任务规格，要求 screening_plan 非空。
+**输入：** plan（策略、配体来源与候选目的），可选 task_id/revision。
 
-**输出：** 一版 screening_plan artifact，带任务号、版本号、策略、配体来源与候选目的。
+**输出：** 一版 screening_plan artifact。
 
-**边界：** 只记录，不修改任务规格；策略为空时失败，先去 task_patch 写清策略。
-
-无参数。
-
-#### adopt_hypothesis
-
-机制报告里的提案，要导入哪几条成为正式假设？
-
-**输入：** report 是机制报告 handle，proposals 是提案 ID 数组。
-
-**输出：** 新建的 hyp#N 与来源。
-
-**边界：** 只导入选中的提案；重复主张、未知提案或证据失效时整批不写。
+**边界：** 只记录，不修改任务状态；plan 为空时失败。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `report` | string | 是 | 机制报告 handle |
-| `proposals` | array[string] | 是 | 要导入的提案 ID |
+| `plan` | object | 是 |  |
+| `task_id` | string | 否 |  |
+| `revision` | integer | 否 |  |
+
+#### adopt_hypothesis
+
+报告里的提案，要正式采纳哪几条？
+
+**输入：** report 是报告 handle，proposals 是提案 ID 数组。
+
+**输出：** 新建 hyp#N 与来源。
+
+**边界：** 只导入选中提案；研究报告须核对原文、版本与授权，重复、未知或失效证据整批不写。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `report` | string | 是 | 报告 handle |
+| `proposals` | array[string] | 是 | 提案 ID |
 
 #### record_research_decision
 
@@ -366,7 +347,7 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 ---
 
-## 2. 领域工具（29 个模块，54 个）
+## 2. 领域工具（30 个模块，57 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -384,16 +365,16 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `handles` | array[string] | 否 | 要展开的编号，如 ["receptor#1"]；留空列清单 |
-| `detail` | string | 否 | 可选值：`summary` / `members` / `rows` / `detail`。逐个（默认）、summary 计数、members 配体、rows 对接 |
-| `status` | string | 否 | 过滤 ok/degraded/failed/skipped/unverified/no_pdb |
+| `handles` | array[string] | 否 | 要展开的编号，如 receptor#1；留空列清单 |
+| `detail` | string | 否 | 可选值：`summary` / `members` / `rows` / `detail`。detail 逐个（默认）/ summary 计数 / members 配体 / rows 对接 |
+| `status` | string | 否 | 按状态过滤：ok/degraded/failed/skipped/unverified/no_pdb |
 | `limit` | integer | 否 | members/rows 每页条数，默认 20，上限 200 |
 | `cursor` | string | 否 | 上一页的 next_cursor |
-| `kind` | string | 否 | 可选值：`receptor` / `ligandset` / `artifact`。只看某一类；留空全看 |
-| `meta` | object | 否 | 按 meta 键值筛选，如 {"report_type": "reference_binding_mode"} |
-| `include_archived` | boolean | 否 | 连搁置的旧条目一起列出 |
-| `include_inactive` | boolean | 否 | 连失效、被替代、待重验的条目一起列出 |
-| `include_lineage` | boolean | 否 | 展开是否回溯完整血缘，默认 true |
+| `kind` | string | 否 | 可选值：`receptor` / `ligandset` / `artifact`。只列一类；留空全部 |
+| `meta` | object | 否 | 按 meta 键值过滤 |
+| `include_archived` | boolean | 否 | 含搁置的旧条目 |
+| `include_inactive` | boolean | 否 | 含失效、被替代、待重验条目 |
+| `include_lineage` | boolean | 否 | 展开时回溯完整血缘，默认 true |
 
 #### switch_receptor
 
@@ -407,8 +388,8 @@ confirm=true 会一直等到所有子 agent 结束，再带回每个角色的结
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `receptor` | string | 是 | 目标受体，例如 receptor#2。**不要传文件路径** |
-| `confirm` | boolean | 否 | true 才真正执行；false（默认）只预演影响范围 |
+| `receptor` | string | 是 | 目标受体 handle，如受体 receptor#2；勿传路径 |
+| `confirm` | boolean | 否 | true 才执行；默认仅预演 |
 
 ### 2.2 `artifacts` 产物生命周期（4 个）
 
@@ -1025,7 +1006,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 这个靶点的实测活性够不够微调一个亲和力模型？
 
-**输入：** receptor 填已准备的受体，ligands 填带 pchembl 的活性配体集，pocket 填定义好的口袋；confirm=true 才真训。
+**输入：** receptor 填已准备的受体，ligands 填带实测结合 Ki 的活性配体集，pocket 填定义好的口袋；confirm=true 才真训。
 
 **输出：** kind=model 的 artifact，之后交给 score_affinity 推理。
 
@@ -1035,7 +1016,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|---|
 | `receptor` | string | 是 | 已准备的受体 handle（receptor#2）；没给 pocket 时要留了共晶配体 |
 | `pocket` | string | 否 | 定义好的口袋 handle（pocket#4）；给了就按它的中心与盒子边长截受体，受体可以没有共晶配体 |
-| `ligands` | string | 是 | 带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；必须有 pchembl 列 |
+| `ligands` | string | 是 | 带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；需要 pchembl_value、standard_type=Ki、standard_units=nM、assay_type=B |
 | `mode` | string | 否 | 可选值：`full` / `head`。full=训全部参数（默认，能恢复排序）；head=只训最后一层（只修绝对尺度，排序不变好） |
 | `epochs` | integer | 否 | 训练轮数，默认 20；600 个化合物约 20 轮收敛 |
 | `lr` | number | 否 | 学习率，默认 1e-05；再大一点就会把预训练权重冲掉 |
@@ -1065,6 +1046,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `ligands` | string | 是 | 已准备的配体集 handle（ligandset#3），或 dock 的产物 handle（artifact#4，此时按对接姿势打分） |
 | `aff_unit` | string | 否 | 可选值：`Kd` / `Ki` / `IC50`。条件单位，默认 Ki；它会影响预测值 |
 | `pocket_radius` | number | 否 | 口袋半径（埃），默认 10，范围 3–20；以受体盒子的中心为球心截残基 |
+| `offset` | integer | 否 | 可评分记录的起点，从 0 开始，同一输入续用 next_offset |
 | `limit` | integer | 否 | 本次最多打多少个配体，默认 50，上限 500 |
 | `timeout` | number | 否 | 整批超时秒数，默认 900，范围 60–7200 |
 | `device` | string | 否 | 可选值：`auto` / `cpu` / `cuda`。推理设备，默认 auto（有 GPU 用 GPU，否则 CPU） |
@@ -1507,6 +1489,57 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `limitations` | array[string] | 否 | 方法与数据局限 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
+### 2.30 `reporting` 自由研究报告（3 个）
+
+#### save_report
+
+写完一份自由格式的研究报告后，怎样把它保存为可追溯的版本？
+
+**输入：** title 是标题，content 是完整 Markdown 原文，references 是可选来源引用 handle 数组。
+
+**输出：** 生成新的 research_report 产物与 handle；实际撰写会话、家族、角色、任务与时间由运行上下文登记，同名保存会产生新版本。
+
+**边界：** 只收当前会话登记表里有效且可用的引用；正文为空或引用无效时整份不保存，不接受模型指定会话、角色或存储位置。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `title` | string | 是 | 报告标题，简短说明主题 |
+| `content` | string | 是 | 完整 Markdown 原文；按原样保存，不在服务端套模板 |
+| `references` | array[string] | 否 | 可选来源引用数组，每项写当前登记表里的 handle，例如 ["artifact#3"] |
+
+#### read_report
+
+一份已保存的报告，怎样按 handle 查看元数据并分页读取正文？
+
+**输入：** handle 是报告产物编号；offset 为起始行号，从 1 数起；column 为起始行内字符位置，从 1 数起且默认 1；limit 为本页最多行数。
+
+**输出：** 标题、编号、实际撰写会话、家族、角色、任务、时间与来源引用，随后是带行号的正文分页、下一段的行列位置与是否到末尾。
+
+**边界：** 只能读取当前登记表里可用且完整的报告；失效、被替代或不在本会话的报告不能读取，不返回磁盘位置；单行超过本页输出上限时按行内位置续读并标明未展示全文。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `handle` | string | 是 | 报告产物的 handle，例如 artifact#4 |
+| `offset` | integer | 否 | 从第几行开始读，从 1 数起；默认 1 |
+| `column` | integer | 否 | 从该行第几个字符开始读，从 1 数起；默认 1；单行过长时填上一页下一页参数的 column |
+| `limit` | integer | 否 | 本页最多读多少行，默认 200，上限 2000 |
+
+#### search_reports
+
+要在已保存的报告里按关键词找内容时，用哪一个入口？
+
+**输入：** query 是必填的非空关键词；offset 为结果序号，从 1 数起；limit 是本页最多条数。
+
+**输出：** 匹配报告的 handle、标题、作者角色、撰写会话、时间与内容片段，并给总数和下一段序号。
+
+**边界：** 只搜当前会话登记表里可用且完整的报告，标题与正文都参与匹配且忽略大小写；空查询直接拒绝；结果按保存时间倒序、同时间按编号倒序；条数默认 5、上限 50，单页受输出预算限制可能少于 limit；片段不代替全文，完整正文用 read_report。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `query` | string | 是 | 关键词，在报告标题与正文里匹配，忽略大小写 |
+| `offset` | integer | 否 | 结果从第几条开始看，从 1 数起；默认 1 |
+| `limit` | integer | 否 | 本页最多几条，默认 5，上限 50 |
+
 ---
 
 ## 3. 速查
@@ -1544,8 +1577,9 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `dossier` | 1 | `submit_dossier` |
 | `mechanism_report` | 2 | `submit_mechanism_report`、`validate_mechanism_report` |
 | `candidate_evaluation` | 1 | `submit_candidate_evaluation` |
+| `reporting` | 3 | `save_report`、`read_report`、`search_reports` |
 
-常驻 22 个，领域 54 个，合计 76 个。
+常驻 21 个，领域 57 个，合计 78 个。
 
 ### 3.2 按任务找工具
 
@@ -1565,12 +1599,13 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
 | 机制报告与提案 | `submit_mechanism_report`、`adopt_hypothesis` |
+| 保存、读取与搜索自由报告 | `save_report`、`read_report`、`search_reports` |
 | 画图与交付 | `write_run`、`open_viewer`、`record_view_page` |
 
 ### 3.3 参数里的常见约定
 
 - **handle 的前缀**：`receptor#` 受体、`ligandset#` 配体集、`artifact#` 其余产物（口袋、位姿、分数表、报告）。编号只在本次会话有效，跨会话要重新登记。
-- **`confirm`**：写盘动作的预演开关。不带只报影响范围，带 `true` 才执行；`dispatch_campaign` 例外，`confirm` 必填。
+- **`confirm`**：写盘动作的预演开关。不带只报影响范围，带 `true` 才执行；`dispatch_campaign` 不使用 `confirm` 或 `preview`，当前接口只有 `agent`、`task`、`inputs`、`requested_outputs`。
 - **分数方向**：`dock` 的分数越低越好（负得越多越好）；`score_affinity` 给的是 pK，越高越好。两者不可比较，也不能混在一张表里排序。
 - **`top` 与 `limit`**：都是截断条数，默认值与上限写在各自的参数说明里；返回值末尾会写「还有多少条没显示」。
 - **`name`**：只影响产物目录名与显示，不参与计算，也不要拿它当编号。

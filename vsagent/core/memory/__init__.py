@@ -15,12 +15,15 @@ from .models import (
     SNAPSHOT_VERSION,
     SUPERSEDE_MARKERS,
     SUPERSEDE_OVERLAP,
+    MEMORY_NATURES,
+    NATURE_NAMES,
     MemoryEntry,
     MemoryError,
     MemoryKind,
     memory_root,
     new_memory_id,
     parse_kind,
+    parse_nature,
 )
 from .store import MemoryStore
 
@@ -33,6 +36,8 @@ __all__ = [
     "MAX_PREFERENCES",
     "MEMORY_DIR_NAME",
     "MEMORY_TEXT_LIMIT",
+    "MEMORY_NATURES",
+    "NATURE_NAMES",
     "PREFERENCE_LIMIT",
     "RESIDENT_LIMIT",
     "SNAPSHOT_VERSION",
@@ -46,4 +51,5 @@ __all__ = [
     "new_memory_id",
     "overlap",
     "parse_kind",
+    "parse_nature",
 ]

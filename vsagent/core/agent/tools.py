@@ -355,6 +355,11 @@ class Tool(ABC):
     # 子 agent 派发要读 `depth`（判断还能不能派）与 `id`（父会话），
     # 读任务状态拿不到这两样。
     session_argument: ClassVar[str] = ""
+    # 收本次调用标识的参数名。只有需要把副作用绑定到「这一次调用」的工具声明。
+    #
+    # 调用标识来自已经写进状态的 Part 编号，恢复同一条扣住的调用时不变；
+    # 用户再发一次相同要求会得到新的 Part 编号，因此两次独立请求不会被合并。
+    invocation_argument: ClassVar[str] = ""
     # 收证据收集器的参数名。没有这类参数时留空。
     #
     # 与上两个同样分开：收集器是循环层每轮新建的一个小盒子，工具往里放
@@ -387,12 +392,8 @@ class Tool(ABC):
     workspace_argument: ClassVar[str] = ""
     # 工作区对有些工具只是「用 pose: 对象时需要」的可选项，不是每次调用都必须有。
     workspace_optional: ClassVar[bool] = False
-    # 收本轮意图运行时的参数名。只有 route_intent 声明。
-    #
-    # 它与会话、登记表都不同：是循环层在每轮开头现建的一份小对象，持有这一句
-    # 用户输入、当前任务与「把决策写回会话」的回调。工具只调它的 `wire`，
-    # 不认循环层类型，这一层因此不必导入 execution 包。
-    route_argument: ClassVar[str] = ""
+    # 有些工具允许调用方不提供当前会话；是否允许由具体工具说明。
+    session_optional: ClassVar[bool] = False
     # 收工具登记表本身的参数名。
     #
     # 别的工具拿登记表是为了写条目；它拿的是**注册表**，只为读一件事：哪些工具
@@ -410,13 +411,13 @@ class Tool(ABC):
         context: Any = None,
         task_state: Any = None,
         session: Any = None,
+        invocation: str = "",
         evidence: Any = None,
         viewer: Any = None,
         spawner: Any = None,
         event_runtime: Any = None,
         registry: Any = None,
         workspace: Any = None,
-        route: Any = None,
         on_arguments: Callable[[dict[str, Any]], None] | None = None,
     ) -> ToolResult:
         """内核唯一的调用入口：注入 context、任务状态、证据收集器与结构服务之后再走 `run`。
@@ -440,18 +441,21 @@ class Tool(ABC):
             (self.context_argument, context, "会话登记表"),
             (self.task_argument, task_state, "任务状态"),
             (self.session_argument, session, "当前会话"),
+            (self.invocation_argument, invocation, "调用标识"),
             (self.evidence_argument, evidence, "证据收集器"),
             (self.viewer_argument, viewer, "本地结构服务"),
             (self.spawn_argument, spawner, "子 agent 派发器"),
             (self.event_argument, event_runtime, "事件运行时"),
             (self.registry_argument, registry, "工具注册表"),
             (self.workspace_argument, workspace, "科研工作区"),
-            (self.route_argument, route, "本轮意图运行时"),
         ):
             if not name:
                 continue
             if value is None:
-                if name == self.workspace_argument and self.workspace_optional:
+                if (
+                    (name == self.workspace_argument and self.workspace_optional)
+                    or (name == self.session_argument and self.session_optional)
+                ):
                     continue
                 return ToolResult(
                     output=(
@@ -928,14 +932,14 @@ class ReadTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "文件路径，相对路径按工作目录解释"},
+                "path": {"type": "string", "description": "文件路径，相对路径按工作目录"},
                 "offset": {
                     "type": "integer",
-                    "description": "从第几行开始读，从 1 数起；默认 1",
+                    "description": "起始行号，从 1 数起；默认 1",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "最多读多少行，默认 2000",
+                    "description": "最多行数，默认 2000",
                 },
             },
             "required": ["path"],
@@ -1023,7 +1027,7 @@ class ReadTool(Tool):
             if seen is not None and seen.get("fingerprint") == fingerprint:
                 return self._duplicate_result(path, offset, seen)
         try:
-            blob = path.read_bytes()
+            blob = await asyncio.to_thread(path.read_bytes)
         except OSError as error:
             log_read(path, purpose="tool.read", ok=False, detail=f"{type(error).__name__}：{error}")
             return ToolResult(output=f"读 {path} 出错：{error}", failed=True)
@@ -1077,8 +1081,8 @@ class WriteTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "文件路径，相对路径按工作目录解释"},
-                "content": {"type": "string", "description": "写进去的完整内容"},
+                "path": {"type": "string", "description": "文件路径，相对路径按工作目录"},
+                "content": {"type": "string", "description": "写入的完整内容"},
             },
             "required": ["path", "content"],
             "additionalProperties": False,
@@ -1104,12 +1108,12 @@ class WriteTool(Tool):
         existed = path.exists()
         if existed:
             try:
-                before = path.read_text(encoding="utf-8")
+                before = await asyncio.to_thread(path.read_text, encoding="utf-8")
             except (UnicodeDecodeError, OSError):
                 before = ""
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
+            await asyncio.to_thread(path.write_text, content, encoding="utf-8")
         except OSError as error:
             return ToolResult(output=f"写 {path} 出错：{error}", failed=True)
         added, removed = change_counts(before, content)
@@ -1138,9 +1142,9 @@ class PatchTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "文件路径，相对路径按工作目录解释"},
-                "old": {"type": "string", "description": "要被替换掉的那段文字，要在文件里唯一出现"},
-                "new": {"type": "string", "description": "换上去的那段文字，写空字符串表示删掉这一段"},
+                "path": {"type": "string", "description": "文件路径，相对路径按工作目录"},
+                "old": {"type": "string", "description": "被替换的文字，须在文件里唯一出现"},
+                "new": {"type": "string", "description": "替换文字；空串表示删除"},
             },
             "required": ["path", "old", "new"],
             "additionalProperties": False,
@@ -1168,7 +1172,7 @@ class PatchTool(Tool):
         if path.is_dir():
             return ToolResult(output=f"{path} 是目录，改不了", failed=True)
         try:
-            blob = path.read_bytes()
+            blob = await asyncio.to_thread(path.read_bytes)
         except OSError as error:
             return ToolResult(output=f"读 {path} 出错：{error}", failed=True)
         before = decode_text(blob)
@@ -1187,7 +1191,7 @@ class PatchTool(Tool):
             )
         after = before.replace(old, new, 1)
         try:
-            path.write_text(after, encoding="utf-8")
+            await asyncio.to_thread(path.write_text, after, encoding="utf-8")
         except OSError as error:
             return ToolResult(output=f"写 {path} 出错：{error}", failed=True)
         added, removed = change_counts(old, new)
@@ -1218,10 +1222,10 @@ class GrepTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "pattern": {"type": "string", "description": "要搜的正则表达式"},
-                "path": {"type": "string", "description": "搜哪棵目录或哪个文件，默认当前工作目录"},
-                "glob": {"type": "string", "description": "文件名通配，例如 *.py"},
-                "ignore_case": {"type": "boolean", "description": "是否不分大小写，默认分"},
+                "pattern": {"type": "string", "description": "正则表达式"},
+                "path": {"type": "string", "description": "搜索目录或文件，默认工作目录"},
+                "glob": {"type": "string", "description": "文件名通配，如 *.py"},
+                "ignore_case": {"type": "boolean", "description": "不分大小写，默认否"},
             },
             "required": ["pattern"],
             "additionalProperties": False,
@@ -1261,7 +1265,11 @@ class GrepTool(Tool):
         glob = arguments.get("glob")
         if glob is not None and (not isinstance(glob, str) or not glob.strip()):
             raise ToolError("参数 glob 应当是非空的字符串")
-        files = [root] if root.is_file() else self._walk(root, glob)
+        files = (
+            [root]
+            if root.is_file()
+            else await asyncio.to_thread(self._walk, root, glob)
+        )
         matches, hit_files, scanned, truncated = await asyncio.to_thread(
             self._collect, files, matcher
         )
@@ -1392,15 +1400,15 @@ class ReadTurnTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "step": {"type": "integer", "description": "步号（省略清单里 step N 的 N）"},
-                "offset": {"type": "integer", "description": "从第几行开始，默认 0"},
+                "step": {"type": "integer", "description": "步号，省略清单 step N 的 N"},
+                "offset": {"type": "integer", "description": "起始行，默认 0"},
                 "limit": {
                     "type": "integer",
-                    "description": f"最多返回多少行，默认 {READ_TURN_LIMIT}，上限 {READ_TURN_MAX}",
+                    "description": f"最多行数，默认 {READ_TURN_LIMIT}，上限 {READ_TURN_MAX}",
                 },
                 "reasoning": {
                     "type": "boolean",
-                    "description": "是否带上当时的思考过程，默认 false",
+                    "description": "带思考过程，默认 false",
                 },
             },
             "required": ["step"],

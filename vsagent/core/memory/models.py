@@ -68,6 +68,25 @@ KIND_NAMES: dict[MemoryKind, str] = {
     MemoryKind.EXPERIENCE: "经验",
 }
 
+# 信息性质与记忆类型分开：类型决定用途，性质说明这句话是观察到的事实、
+# 还是从流水或模型推出来的判断。缺省或无法识别时按事实记录。
+MEMORY_NATURES: tuple[str, ...] = ("fact", "observation", "inference", "prediction")
+NATURE_NAMES: dict[str, str] = {
+    "fact": "事实",
+    "observation": "观察",
+    "inference": "推断",
+    "prediction": "预测",
+}
+
+
+def parse_nature(value: object) -> str:
+    """把外部传来的信息性质解析成规范名称。认不出来时抛出。"""
+    text = str(value or "fact").strip()
+    if text not in NATURE_NAMES:
+        known = "、".join(MEMORY_NATURES)
+        raise MemoryError(f"不认识的信息性质：{value!r}；可用 {known}")
+    return text
+
 
 class MemoryError(Exception):
     """记忆自身的错误，调用方只需要处理这一种。"""
@@ -116,6 +135,7 @@ class MemoryEntry:
     refs: list[str] = field(default_factory=list)
     fingerprint: str = ""
     source: str = ""
+    nature: str = "fact"
     created_at: float = 0.0
     updated_at: float = 0.0
     expires_at: float = 0.0
@@ -167,6 +187,7 @@ class MemoryEntry:
             "refs": list(self.refs),
             "fingerprint": self.fingerprint,
             "source": self.source,
+            "nature": self.nature,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "expires_at": self.expires_at,
@@ -208,13 +229,21 @@ class MemoryEntry:
             if isinstance(raw_conflicts, list)
             else []
         )
+        source = str(data.get("source", ""))
+        raw_nature = data.get("nature")
+        nature = (
+            str(raw_nature)
+            if isinstance(raw_nature, str) and raw_nature in NATURE_NAMES
+            else "fact"
+        )
         return cls(
             id=str(data.get("id") or new_memory_id()),
             kind=kind,
             text=str(data.get("text", "")),
             refs=refs,
             fingerprint=str(data.get("fingerprint", "")),
-            source=str(data.get("source", "")),
+            source=source,
+            nature=nature,
             created_at=float(data.get("created_at") or 0.0),
             updated_at=float(data.get("updated_at") or 0.0),
             expires_at=float(data.get("expires_at") or 0.0),

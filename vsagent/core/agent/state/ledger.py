@@ -7,7 +7,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Iterable, Literal
 
 from vsagent.core import atomic
 from vsagent.core.paths import config_home
@@ -337,20 +337,18 @@ def _handle_from_raw(raw: Any) -> Handle:
         raise LedgerError(f"handle 读不出来：{raw!r}") from error
 
 
-def entry_from_dict(raw: dict[str, Any], *, default_status: str = STATUS_ACTIVE) -> Entry:
+def entry_from_dict(raw: dict[str, Any]) -> Entry:
     """从存档里还原一条登记项。
 
     读不懂的条目抛 `LedgerError`，由调用方决定跳过还是整体失败——
     **一条坏记录不该废掉整份索引**。
-
-    `default_status` 只给旧快照用：旧存档没有逻辑状态，调用方按迁移清单决定
-    默认值。新快照里 `status` 一定写了，缺字段时按 `active` 读。
     """
     raw_path = raw.get("path")
     raw_parents = raw.get("parents")
-    status = str(raw.get("status") or default_status)
+    raw_status = raw.get("status")
+    status = str(raw_status) if raw_status is not None else ""
     if status not in STATUSES:
-        status = default_status
+        raise LedgerError(f"未知的登记状态：{raw_status!r}")
     return Entry(
         handle=_handle_from_raw(raw.get("handle")),
         path=Path(str(raw_path)) if raw_path else None,
@@ -412,6 +410,24 @@ def fingerprint_file(
         while chunk := handle.read(chunk_size):
             hasher.update(chunk)
     return hasher.hexdigest()[:length]
+
+
+def _path_signature(path: Path) -> tuple[Any, ...]:
+    """目录或文件的元数据签名，用于避免对未变化的产物重复读内容。"""
+    if not path.is_dir():
+        info = path.stat()
+        return ("file", info.st_size, info.st_mtime_ns)
+    items: list[tuple[str, str, int, int]] = []
+    for item in sorted(path.rglob("*"), key=lambda item: item.as_posix()):
+        relative = item.relative_to(path).as_posix()
+        if item.is_dir():
+            items.append((relative, "dir", 0, 0))
+        elif item.is_file():
+            info = item.stat()
+            items.append((relative, "file", info.st_size, info.st_mtime_ns))
+        else:
+            items.append((relative, "other", 0, 0))
+    return ("dir", tuple(items))
 
 
 def fingerprint_path(
@@ -504,6 +520,7 @@ class SessionLedger:
         self._archived: set[str] = set()
         self._current_receptor: ReceptorHandle | None = None
         self._link_current_receptor = link_current_receptor
+        self._fingerprint_cache: dict[str, tuple[tuple[Any, ...], str]] = {}
 
     # ------------------------------------------------------------------
     # 写入
@@ -789,13 +806,11 @@ class SessionLedger:
                 raise LedgerError(
                     f"{key} 当前状态为 {entry.status}，只有临时或待重新验证的条目可以恢复"
                 )
+            # 不只查直接父项：多父节点或中间层仍可用时，祖先失效同样不能恢复。
             invalid_parents = [
-                str(parent)
-                for parent in entry.parents
-                if (
-                    (known := self._entries.get(str(parent))) is not None
-                    and known.status == STATUS_INVALIDATED
-                )
+                str(known.handle)
+                for known in self.lineage(key)
+                if known.status == STATUS_INVALIDATED
             ]
             if invalid_parents:
                 raise LedgerError(
@@ -998,8 +1013,8 @@ class SessionLedger:
     # ------------------------------------------------------------------
     # 对账
     # ------------------------------------------------------------------
-    def reconcile(self) -> list[Entry]:
-        """核对每个条目的产物文件，返回**状态发生变化**的条目。
+    def reconcile(self, handles: Iterable[Handle | str] | None = None) -> list[Entry]:
+        """核对指定 handle（或全部）的产物文件，返回**状态发生变化**的条目。
 
         四路规则，**没有一路允许静默**：
 
@@ -1015,23 +1030,49 @@ class SessionLedger:
         只读不写：这是「看」而不是「改」，所以**不写盘**。把它做成一次写盘的话，
         「打开会话」就等于「改动存档」，而且每列一次工作区就重写一遍快照。
 
-        代价要心里有数：**这一步会把登记过的路径逐个读一遍算指纹**。
-        几千个小 CSV 是毫秒级，但登记了上百 MB 的对接姿态文件之后会明显变慢。
-        真到那时再按大小分层（存在性 vs 内容一致性），而不是现在先猜一个阈值。
+        指纹计算在锁外进行，同一路径的元数据签名不变时复用上次内容指纹；
+        这样列工作区时不会因为某个大产物文件卡住整个登记表。
         """
+        keys: set[str] | None = None
+        if handles is not None:
+            keys = set()
+            for item in handles:
+                try:
+                    keys.add(str(coerce_handle(item)))
+                except LedgerError:
+                    # 调用方常直接传模型给的编号；非法编号由后续 get 逐条报错，不在这里中断整批核对。
+                    continue
+        with self._lock:
+            snapshot = [
+                (key, entry)
+                for key, entry in self._entries.items()
+                if keys is None or key in keys
+            ]
+        states = [(key, self._file_state(entry)) for key, entry in snapshot]
         changed: list[Entry] = []
         with self._lock:
-            for key, entry in list(self._entries.items()):
-                state = self._file_state(entry)
-                if state == entry.file_state:
+            for key, state in states:
+                entry = self._entries.get(key)
+                if entry is None or entry.file_state == state:
                     continue
                 updated = replace(entry, file_state=state)
                 self._entries[key] = updated
                 changed.append(updated)
         return changed
 
-    @staticmethod
-    def _file_state(entry: Entry) -> str:
+    def _fingerprint_path_cached(self, path: Path) -> str:
+        signature = _path_signature(path)
+        key = str(path)
+        with self._lock:
+            cached = self._fingerprint_cache.get(key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        actual = fingerprint_path(path)
+        with self._lock:
+            self._fingerprint_cache[key] = (signature, actual)
+        return actual
+
+    def _file_state(self, entry: Entry) -> str:
         """单个条目的状态判定，规则见 `reconcile`。
 
         一律走 `fingerprint_path` 而不是 `fingerprint_file`：后者对目录会抛
@@ -1051,7 +1092,7 @@ class SessionLedger:
         if not expected:
             return "ok"
         try:
-            actual = fingerprint_path(entry.path)
+            actual = self._fingerprint_path_cached(entry.path)
         except OSError:
             return "missing"
         return "ok" if actual == expected else "stale"
@@ -1075,48 +1116,23 @@ class SessionLedger:
                 "entries": [self._entries[key].as_dict() for key in sorted(self._entries)],
             }
 
-    def load_snapshot(
-        self,
-        snapshot: dict[str, Any],
-        *,
-        hints: dict[str, str] | None = None,
-    ) -> int:
+    def load_snapshot(self, snapshot: dict[str, Any]) -> int:
         """从快照恢复，返回读进来几条。
 
         读不懂的条目**跳过并计数**，不让一条坏记录废掉整份索引。
-
-        `hints` 是旧快照的迁移清单，调用方不传时读用户目录那一份；测试用它
-        固定一份清单，不碰真实配置。
+        快照版本不是当前格式时不读取，返回 0。
         """
         with self._lock:
-            version = int(snapshot.get("version") or 1)
-            resolved_hints: dict[str, str] = {}
-            if version < SNAPSHOT_VERSION:
-                if hints is None:
-                    from vsagent.core.agent.state import migration
-
-                    resolved_hints = migration.status_hints()
-                else:
-                    resolved_hints = dict(hints)
+            version = int(snapshot.get("version") or 0)
+            if version != SNAPSHOT_VERSION:
+                return 0
             self._entries = {}
             restored = 0
             for raw in snapshot.get("entries") or []:
                 try:
-                    entry = entry_from_dict(
-                        raw,
-                        default_status=(
-                            STATUS_ACTIVE if version >= SNAPSHOT_VERSION else STATUS_PROVISIONAL
-                        ),
-                    )
+                    entry = entry_from_dict(raw)
                 except (LedgerError, TypeError, ValueError):
                     continue
-                if version < SNAPSHOT_VERSION:
-                    # 旧版没有逻辑状态；即便文件里混进了 status 字段也不采信，
-                    # 只由迁移清单把明确作废的条目挑出来。
-                    entry = replace(entry, status=STATUS_PROVISIONAL)
-                    hint = resolved_hints.get(str(entry.handle))
-                    if hint is not None:
-                        entry = replace(entry, status=hint)
                 self._entries[str(entry.handle)] = entry
                 restored += 1
             self._counters = self._restore_counters(snapshot.get("counters"), self._entries)
@@ -1171,6 +1187,8 @@ class SessionLedger:
             return False
         if not isinstance(data, dict):
             atomic.quarantine(target)
+            return False
+        if int(data.get("version") or 0) != SNAPSHOT_VERSION:
             return False
         self.load_snapshot(data)
         return True

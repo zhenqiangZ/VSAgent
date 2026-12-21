@@ -22,7 +22,12 @@ from vsagent.core.agent.research.research_objects import (
     make_id,
     split_id,
 )
-from vsagent.core.agent.state.ledger import LedgerError, SessionLedger
+from vsagent.core.agent.state.ledger import (
+    STATUS_ACTIVE,
+    STATUS_PROVISIONAL,
+    LedgerError,
+    SessionLedger,
+)
 
 # 登记表只有三类 handle，格式固定；其他写法不猜。
 _HANDLE = re.compile(r"^(receptor|ligandset|artifact)\s*#\s*(\d+)$")
@@ -55,6 +60,8 @@ def resolve(value: Any, ledger: SessionLedger, workspace: Any) -> Resolved | str
             entry = ledger.get(text)
         except LedgerError:
             return f"evidence_refs 指向的条目不在登记表里：{text}"
+        if entry.status not in (STATUS_ACTIVE, STATUS_PROVISIONAL):
+            return f"evidence_refs 指向的条目 {entry.handle} 当前状态为 {entry.status}，不能作为证据"
         return Resolved(
             ref=str(entry.handle),
             kind=str(entry.handle.kind),
@@ -73,6 +80,8 @@ def resolve(value: Any, ledger: SessionLedger, workspace: Any) -> Resolved | str
         obj = workspace.get(make_id(kind, key))
         if obj is None:
             return f"evidence_refs 指向的对象不在工作区里：{text}"
+        if obj.status != "active":
+            return f"evidence_refs 指向的对象 {obj.id} 已停用，不能作为证据"
         return Resolved(
             ref=obj.id,
             kind=obj.kind,

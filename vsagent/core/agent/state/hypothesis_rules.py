@@ -56,23 +56,20 @@ def discriminator_problem(
 ) -> str:
     """有对手时必须写清「什么结果支持谁」。
 
-    优先读独立的 `discriminator`；为了兼容旧调用，`test` 里字面提到对手
-    仍然算数。要求提到每一个对手，否则两句话都对得上，等于没区分。
+    独立的 `discriminator` 必须存在并提到每一个对手，否则两句话都对得上，等于没区分。
     """
     if not rivals:
         return ""
-    if discriminator:
-        missing = [value for value in rivals if value not in discriminator]
-        if missing:
-            return (
-                f"{label} 要提到每个对手：缺少 "
-                + "、".join(missing)
-                + "。写清什么结果支持本条、什么结果支持对手。"
-            )
-        return ""
-    if not any(value in test for value in rivals):
+    if not discriminator:
         return (
-            f"写了 rivals 就要写 {label}（或至少在 test 里说清哪个结果能区分它们）："
-            f"现在两者都没有提到 {'、'.join(rivals)}。"
+            f"写了 rivals 就要写 {label} 并说明怎么区分："
+            f"写清什么结果支持本条、什么结果支持对手 {'、'.join(rivals)}。"
+        )
+    missing = [value for value in rivals if value not in discriminator]
+    if missing:
+        return (
+            f"{label} 要提到每个对手：缺少 "
+            + "、".join(missing)
+            + "。写清什么结果支持本条、什么结果支持对手。"
         )
     return ""

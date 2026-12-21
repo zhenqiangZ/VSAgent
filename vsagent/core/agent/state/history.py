@@ -105,16 +105,16 @@ class SearchHistoryTool(Tool):
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "要查的词，例如「结合位点」「对接分数」「4HJO」",
+                    "description": "关键词，如结合位点、4HJO",
                 },
                 "scope": {
                     "type": "string",
                     "enum": ["current", "all"],
-                    "description": "current 只查本会话（默认）；all 查全部会话",
+                    "description": "current 仅本会话（默认）；all 全部会话",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": f"最多返回几个主题，默认 {HISTORY_LIMIT}，上限 {HISTORY_LIMIT_MAX}",
+                    "description": f"主题数，默认 {HISTORY_LIMIT}，上限 {HISTORY_LIMIT_MAX}",
                 },
             },
             "required": ["query"],

@@ -18,6 +18,7 @@ from .models import (
     MemoryKind,
     memory_root,
     new_memory_id,
+    parse_nature,
 )
 from .retriever import MemoryRetriever
 
@@ -123,6 +124,7 @@ class MemoryStore(MemoryRetriever, MemoryLifecycle):
         *,
         kind: MemoryKind = MemoryKind.FACT,
         source: str = "agent",
+        nature: str = "fact",
         expires_at: float = 0.0,
         supersedes: list[str] | None = None,
         conflicts: list[str] | None = None,
@@ -158,6 +160,7 @@ class MemoryStore(MemoryRetriever, MemoryLifecycle):
                 "请分成几条各自成立的事实"
             )
         cleaned_refs = [str(item).strip() for item in (refs or []) if str(item).strip()]
+        nature = parse_nature(nature)
         for ref in cleaned_refs:
             _reject_handle(ref)
         now = time.time()
@@ -188,6 +191,9 @@ class MemoryStore(MemoryRetriever, MemoryLifecycle):
                 if ref not in existing.refs:
                     existing.refs.append(ref)
             existing.fingerprint = self._fingerprint_for(existing.refs)
+            if existing.nature != "fact" and nature == "fact":
+                existing.nature = "fact"
+                existing.source = source
             self._link_conflicts(existing, conflict_ids)
             self.save()
             return existing
@@ -240,6 +246,7 @@ class MemoryStore(MemoryRetriever, MemoryLifecycle):
             refs=cleaned_refs,
             fingerprint=self._fingerprint_for(cleaned_refs),
             source=source,
+            nature=nature,
             created_at=now,
             updated_at=now,
             expires_at=expires_at,

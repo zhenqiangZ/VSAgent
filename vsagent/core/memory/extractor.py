@@ -138,6 +138,7 @@ def apply(
                 refs,
                 kind=kind,
                 source="local-extractor",
+                nature="inference",
                 ttl_days=days,
                 session_id=session_id,
                 turn=int(getattr(event, "step_end", 0) or 0),

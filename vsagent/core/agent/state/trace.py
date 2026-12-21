@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Callable, TextIO
@@ -10,6 +11,114 @@ from vsagent.core.event_bus import EventBus
 
 # 日志子目录，与状态文件同在一个目录下
 LOG_DIRECTORY = "logs"
+
+# 私有思维字段不入日志：日志是用户与审计能读的项目记录，只留可见决定、
+# 工具结果与版本。字段名按规范化下划线形式匹配，大小写与连字符都归一。
+_PRIVATE_KEYS = frozenset({
+    "reasoning",
+    "reasoning_content",
+    "reasoning_delta",
+    "thinking",
+    "thought",
+    "thoughts",
+    "private_thought",
+    "private_thoughts",
+    "chain_of_thought",
+    "cot",
+    "internal_monologue",
+    "scratchpad",
+    "hidden_reasoning",
+    "analysis",
+})
+_SECRET_KEYS = frozenset({
+    "api_key",
+    "apikey",
+    "authorization",
+    "proxy_authorization",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "auth_token",
+    "secret",
+    "client_secret",
+    "password",
+    "passwd",
+    "pwd",
+    "credential",
+    "credentials",
+    "cookie",
+    "set_cookie",
+    "private_key",
+    "session_key",
+})
+_SECRET_SUFFIXES = ("_api_key", "_secret", "_password", "_credential", "_token")
+# 无关文件正文不抄进日志；需要追溯时记路径与版本即可。
+_FILE_CONTENT_KEYS = frozenset({
+    "file_content",
+    "file_contents",
+    "file_text",
+    "file_data",
+    "file_bytes",
+    "file_blob",
+    "raw_file",
+    "raw_content",
+    "raw_text",
+    "attachment",
+    "attachments",
+    "attachment_content",
+    "unrelated_content",
+    "unrelated_file_content",
+})
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    re.S,
+)
+_SECRET_ASSIGNMENT = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
+    r"password|passwd|secret|authorization)\b(\s*[:=]\s*)([^\s,;\"']+)"
+)
+_BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+")
+_KEY_LIKE = re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}")
+
+
+def _normalized_key(key: Any) -> str:
+    return str(key).strip().lower().replace("-", "_")
+
+
+def _drop_key(key: Any) -> bool:
+    name = _normalized_key(key)
+    if name in _PRIVATE_KEYS or name in _SECRET_KEYS or name in _FILE_CONTENT_KEYS:
+        return True
+    if name.endswith(_SECRET_SUFFIXES):
+        return True
+    if name.endswith(("_file_content", "_raw_content", "_attachment_content")):
+        return True
+    return False
+
+
+def _clean_text(value: str) -> str:
+    cleaned = _PRIVATE_KEY_BLOCK.sub("[已隐去]", value)
+    cleaned = _BEARER.sub("Bearer [已隐去]", cleaned)
+    cleaned = _SECRET_ASSIGNMENT.sub(lambda m: f"{m.group(1)}{m.group(2)}[已隐去]", cleaned)
+    return _KEY_LIKE.sub("[已隐去]", cleaned)
+
+
+def sanitize(value: Any) -> Any:
+    """递归清掉日志不该保留的字段与密钥，保留可见决定、工具结果与版本。"""
+    if isinstance(value, dict):
+        return {
+            key: sanitize(item)
+            for key, item in value.items()
+            if not _drop_key(key)
+        }
+    if isinstance(value, list):
+        return [sanitize(item) for item in value]
+    if isinstance(value, tuple):
+        return [sanitize(item) for item in value]
+    if isinstance(value, str):
+        return _clean_text(value)
+    return value
 
 
 def log_directory_for(state_path: Path) -> Path:
@@ -89,7 +198,9 @@ class TraceWriter:
             if key and now - last < self.update_interval:
                 return
             self._last_update[key] = now
-        body = {key: value for key, value in payload.items() if key != "type"}
+        body = sanitize(
+            {key: value for key, value in payload.items() if key != "type"}
+        )
         line = json.dumps(
             {"at": time.time(), "event": event, "payload": body},
             ensure_ascii=False,

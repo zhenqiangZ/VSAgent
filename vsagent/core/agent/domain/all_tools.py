@@ -41,6 +41,7 @@ from . import (
     pockets,
     pubchem,
     receptor,
+    reporting,
     research,
     rsearch,
     sar,
@@ -83,6 +84,7 @@ MODULES: tuple[ModuleType, ...] = (
     dossier,
     mechanism_report,
     candidate_evaluation,
+    reporting,
 )
 
 def domain_tools() -> list[Tool]:

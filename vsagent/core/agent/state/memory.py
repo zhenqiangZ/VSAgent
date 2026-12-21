@@ -9,6 +9,8 @@ from vsagent.core.memory import (
     EXPERIENCE_DECAY_DAYS,
     FILE_STATE_NOTES,
     KIND_NAMES,
+    MEMORY_NATURES,
+    NATURE_NAMES,
     MAX_ENTRIES,
     MAX_PREFERENCES,
     MEMORY_DIR_NAME,
@@ -26,6 +28,7 @@ from vsagent.core.memory import (
     new_memory_id,
     overlap,
     parse_kind,
+    parse_nature,
 )
 from vsagent.core.agent.tools import Tool, ToolError, ToolResult, ToolSpec
 
@@ -34,6 +37,8 @@ __all__ = [
     "EXPERIENCE_DECAY_DAYS",
     "FILE_STATE_NOTES",
     "KIND_NAMES",
+    "MEMORY_NATURES",
+    "NATURE_NAMES",
     "MAX_ENTRIES",
     "MAX_PREFERENCES",
     "MEMORY_DIR_NAME",
@@ -53,6 +58,7 @@ __all__ = [
     "new_memory_id",
     "overlap",
     "parse_kind",
+    "parse_nature",
 ]
 
 
@@ -78,38 +84,41 @@ class RememberTool(Tool):
             "properties": {
                 "text": {
                     "type": "string",
-                    "description": "一行事实，写清楚是什么、在哪个文件里",
+                    "description": "一行事实：是什么、在哪个文件",
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["fact", "preference", "experience"],
-                    "description": "记忆类型，默认 fact。习惯不写引用文件",
+                    "description": "默认 fact；preference 需用户明确表态",
+                },
+                "nature": {
+                    "type": "string",
+                    "enum": list(MEMORY_NATURES),
+                    "description": "性质：事实、观察、推断、预测；默认事实",
                 },
                 "refs": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "这条事实引用的文件路径，可以给多个；不给也行",
+                    "description": "引用的文件路径，可多个",
                 },
                 "ttl_days": {
                     "type": "number",
-                    "description": "多少天后自动过期；不给就是长期有效。适合会变的临时结论",
+                    "description": "多少天后过期；省略长期有效",
                 },
                 "conflicts": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "与哪几条已有记忆矛盾（写它们的编号）。两条都会保留，"
-                        "显示时带一行「冲突，未解决」；只有确实对不上时才标，"
-                        "数值更新用 supersedes 那种说法写新的一条即可"
+                        "矛盾的记忆编号；只标确实不符，"
+                        "数值更新写新条用 supersedes"
                     ),
                 },
                 "source_type": {
                     "type": "string",
                     "enum": ["user", "experiment", "literature", "database", "corpus"],
                     "description": (
-                        "这条内容的来源类别，默认 user（用户确认）。"
-                        "文献、数据库、语料与实验结果要带 refs；"
-                        "原始查询结果不要写进长期记忆。"
+                        "来源类别，默认 user；文献、数据库、语料与实验须带 refs；"
+                        "不记原始查询结果"
                     ),
                 },
             },
@@ -147,6 +156,10 @@ class RememberTool(Tool):
             kind = parse_kind(arguments.get("kind") or MemoryKind.FACT.value)
         except MemoryError as error:
             raise ToolError(str(error)) from error
+        try:
+            nature = parse_nature(arguments.get("nature") or "fact")
+        except MemoryError as error:
+            raise ToolError(str(error)) from error
         source_type = str(arguments.get("source_type") or "user").strip()
         from vsagent.core.memory import admission
 
@@ -161,6 +174,7 @@ class RememberTool(Tool):
                 # 来源类别接在来源后面：事后查账能看出这条是用户确认的，
                 # 还是文献、数据库或实验记录。
                 source=f"agent:{source_type}",
+                nature=nature,
                 ttl_days=float(raw_ttl),
                 conflicts=conflicts,
             )
@@ -185,12 +199,12 @@ class RecallTool(Tool):
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "关键词，例如受体编号或文件名；留空则返回全部",
+                    "description": "关键词；留空返回全部",
                 },
                 "kind": {
                     "type": "string",
                     "enum": ["fact", "preference", "experience"],
-                    "description": "只看某一类：fact 项目事实 / preference 用户长期做法 / experience 带条件的负结果；不给则三类都返回",
+                    "description": "只看 fact / preference / experience；省略返回三类",
                 },
             },
             "additionalProperties": False,
@@ -257,5 +271,8 @@ class RecallTool(Tool):
             collector.add(
                 ref=f"记忆 {entry.id}",
                 summary=entry.text,
-                detail="引用文件：" + "、".join(entry.refs) if entry.refs else "",
+                detail=(
+                    f"性质 {NATURE_NAMES.get(entry.nature, '事实')}；来源 {entry.source or '未知'}"
+                    + ("；引用文件：" + "、".join(entry.refs) if entry.refs else "")
+                ),
             )

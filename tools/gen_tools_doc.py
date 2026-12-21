@@ -67,19 +67,20 @@ MODULE_TITLES: dict[str, str] = {
     "dossier": "调研档案",
     "mechanism_report": "机制报告",
     "candidate_evaluation": "候选决策报告",
+    "reporting": "自由研究报告",
 }
 
 READING = """## 0. 怎么读这份清单
 
 **清单由角色决定。** 每个角色能看见哪些工具，写在 `vsagent/core/agent/roles/agents.toml` 里：每个角色一条名单，会话开始时就定下来，中途不能自己装卸。常驻工具按三档装配（`orchestrator` / `worker` / `full`），领域工具逐条列出。改名单只改这个文件，不用动代码。
 
-**根会话只编排。** 有可执行计划时，根会话拿到的只有 `orchestrator` 档的常驻工具，领域结果随 `dispatch_campaign` 的返回带回。要算东西就派给对应角色，不要指望根会话自己调领域工具。
+**按问题选择角色。** 根会话拿到 `orchestrator` 档的常驻工具，可以直接回答、查阅或整理资料；需要领域计算时，用 `dispatch_campaign` 委派给获准的专业角色，避免让根会话直接调用未授权的领域工具。
 
 **参数表的读法。** 「必填」指请求里必须带这个键，缺了工具直接报错；「选填」指可以不带，不带时按说明里的默认值处理。类型取自工具声明的 JSON Schema，`array` 表示字符串数组。
 
 **引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里只有 `load_structure`（source=file）、`import_ligandset`、`corpus`（action=import）、`record_assay` 收本机路径，因为这几样的来源在磁盘上，模型编不出来。其余领域工具收路径一律视为错误用法。
 
-**写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 的 `confirm` 是必填项，传 `false` 只返回计划预览。第一次调用不带 `confirm`，看过影响范围再决定。
+**写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 不接受 `confirm` 或 `preview`，按 `agent`、`task` 与可选的 `inputs`、`requested_outputs` 提交。第一次调用不带 `confirm`，看过影响范围再决定。
 
 **需要本机依赖的工具。** 化学相关的工具（准备受体、准备配体、相似度、形状、对接、类药性、构效关系、药效团）需要 RDKit、Meeko、Vina 等依赖；亲和力那两件需要独立的 DTA 环境；`pose(action=contacts)` 的相互作用指纹需要 PLIP。缺依赖时工具返回安装指引，不抛异常。
 """
@@ -102,12 +103,13 @@ BY_TASK = """### 3.2 按任务找工具
 | 构效关系 | `sar`、`record_assay` |
 | 假设与证据 | `workspace`、`add_evidence`、`review_hypothesis`、`hypothesis` |
 | 机制报告与提案 | `submit_mechanism_report`、`adopt_hypothesis` |
+| 保存、读取与搜索自由报告 | `save_report`、`read_report`、`search_reports` |
 | 画图与交付 | `write_run`、`open_viewer`、`record_view_page` |
 
 ### 3.3 参数里的常见约定
 
 - **handle 的前缀**：`receptor#` 受体、`ligandset#` 配体集、`artifact#` 其余产物（口袋、位姿、分数表、报告）。编号只在本次会话有效，跨会话要重新登记。
-- **`confirm`**：写盘动作的预演开关。不带只报影响范围，带 `true` 才执行；`dispatch_campaign` 例外，`confirm` 必填。
+- **`confirm`**：写盘动作的预演开关。不带只报影响范围，带 `true` 才执行；`dispatch_campaign` 不使用 `confirm` 或 `preview`，当前接口只有 `agent`、`task`、`inputs`、`requested_outputs`。
 - **分数方向**：`dock` 的分数越低越好（负得越多越好）；`score_affinity` 给的是 pK，越高越好。两者不可比较，也不能混在一张表里排序。
 - **`top` 与 `limit`**：都是截断条数，默认值与上限写在各自的参数说明里；返回值末尾会写「还有多少条没显示」。
 - **`name`**：只影响产物目录名与显示，不参与计算，也不要拿它当编号。

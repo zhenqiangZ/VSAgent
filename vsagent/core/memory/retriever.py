@@ -11,6 +11,7 @@ from .models import (
     EXPERIENCE_DECAY_DAYS,
     FILE_STATE_NOTES,
     KIND_NAMES,
+    NATURE_NAMES,
     MAX_PREFERENCES,
     PREFERENCE_LIMIT,
     RESIDENT_LIMIT,
@@ -378,12 +379,17 @@ class MemoryRetriever:
         记忆同时出现在 `/memory`、常驻注入与 `recall` 三处，
         标记只在渲染这一处加，三处看到的是同一份。
         """
-        marker = {
-            MemoryKind.FACT: "[事实] ",
-            MemoryKind.PREFERENCE: "[习惯] ",
-            MemoryKind.EXPERIENCE: "[经验] ",
-        }[entry.kind]
+        if entry.kind is MemoryKind.PREFERENCE or entry.nature == "fact":
+            marker = {
+                MemoryKind.FACT: "[事实] ",
+                MemoryKind.PREFERENCE: "[习惯] ",
+                MemoryKind.EXPERIENCE: "[经验] ",
+            }[entry.kind]
+        else:
+            marker = f"[{NATURE_NAMES.get(entry.nature, '事实')}] "
         line = f"- {marker}{entry.text}"
+        if entry.nature != "fact" and entry.source:
+            line += f"（来源 {entry.source}）"
         if entry.refs:
             line += f"（{entry.refs[0]}）"
         unresolved = [
@@ -410,6 +416,7 @@ class MemoryRetriever:
         )
         bits = [
             f"类型 {KIND_NAMES[entry.kind]}",
+            f"性质 {NATURE_NAMES.get(entry.nature, '事实')}",
             f"来源 {entry.source or '未知'}",
             f"更新 {stamp}",
         ]

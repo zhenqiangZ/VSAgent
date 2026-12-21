@@ -36,8 +36,8 @@ class TaskTool(Tool):
             "所以**用户提的要求一律记进 `constraints` 参数**，别指望聊天记录还记得住。"
             "只填这次真正要改的字段，没填的字段不动。"
             "`constraints` 是累加的：这次没写出来的旧约束不会被删掉。"
-            "这里记的是本会话自己的要求。派发子 agent 时不要把整份清单抄过去；"
-            "按每个角色这一段的任务，在 dispatch_campaign 的 constraints 里写它该遵守的那几条。"
+            "这里记的是本会话自己的要求。委派时在 `dispatch_campaign` 的 `task` 中说明当前问题与用户限制，"
+            "不要把整份清单原样抄过去；需要传引用时使用 `inputs`。"
             "done / todo / blockers 是整段替换：要改就把这一类完整重写一遍，"
             "传空数组表示这一类清空。"
         ),
@@ -46,30 +46,17 @@ class TaskTool(Tool):
             "properties": {
                 "goal": {
                     "type": "string",
-                    "description": "本会话要做成什么，一句话；传了就覆盖原来的目标",
+                    "description": "本会话目标，一句话；覆盖旧目标",
                 },
                 "constraints": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": (
-                        "用户新提出的要求，逐条追加；已有的约束不会被覆盖。"
-                    ),
-                },
-                # 这个参数原来叫 `add_constraints`。名字与状态里那个字段
-                # （`constraints`）、与说明文字、与渲染出来的标题都对不上，
-                # 模型照着说明去写 `constraints`，被 `additionalProperties`
-                # 挡下来白烧一步（现场：4 个会话里各撞过一次）。
-                # 现在以 `constraints` 为准，旧名字继续收，免得老会话的
-                # 历史里那些调用被模型学了去。
-                "add_constraints": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "与 constraints 相同，保留的旧写法",
+                    "description": "用户新要求，逐条追加；旧约束保留",
                 },
                 "done": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "已完成的步骤，整段替换",
+                    "description": "已完成步骤，整段替换",
                 },
                 "todo": {
                     "type": "array",
@@ -79,7 +66,7 @@ class TaskTool(Tool):
                 "blockers": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "当前卡住的地方，整段替换",
+                    "description": "当前阻塞，整段替换",
                 },
             },
             "additionalProperties": False,
@@ -92,23 +79,18 @@ class TaskTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """按字段更新任务状态。没写任何字段就直接说清楚，不白改一次版本号。"""
         state: TaskState = arguments["state"]
-        # 两个名字收的是同一件事：新名字 `constraints` 是给模型看的，
-        # 旧名字 `add_constraints` 继续认。都给就都追加。
-        added = [
-            *(arguments.get("constraints") or ()),
-            *(arguments.get("add_constraints") or ()),
-        ]
-        fields = ("goal", "constraints", "add_constraints", "done", "todo", "blockers")
+        fields = ("goal", "constraints", "done", "todo", "blockers")
         if not any(arguments.get(name) is not None for name in fields):
             raise ToolError(
                 "这次调用没有给出任何要改的字段。"
                 "至少要填 goal / constraints / done / todo / blockers 里的一个。"
             )
-        for name in ("constraints", "add_constraints", "done", "todo", "blockers"):
+        for name in ("constraints", "done", "todo", "blockers"):
             value = arguments.get(name)
             if value is not None and not isinstance(value, list):
                 raise ToolError(f"参数 {name} 应当是字符串数组")
 
+        added = arguments.get("constraints") or ()
         changed = state.apply(
             goal=arguments.get("goal"),
             add_constraints=added or None,

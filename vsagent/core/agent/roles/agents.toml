@@ -12,8 +12,8 @@
 tools = ["read", "write", "patch", "grep", "remember", "recall",
          "task", "hypothesis", "adopt_hypothesis", "read_turn",
          "search_history", "close_topic", "recall_event", "registry",
-         "dispatch_campaign", "record_screening_plan", "open_viewer",
-         "record_research_decision"]
+         "read_report", "dispatch_campaign", "record_screening_plan",
+         "open_viewer", "record_research_decision", "switch_receptor"]
 
 [core.worker]
 tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
@@ -32,7 +32,7 @@ tools = ["*"]
 core = "worker_ro"
 tools = ["target_lookup", "target_profile", "search_pocket_information",
          "chembl", "pubchem", "literature", "corpus", "web",
-         "submit_dossier"]
+         "submit_dossier", "save_report", "read_report", "search_reports"]
 inputs = []
 outputs = ["ligand_set", "pocket"]
 prerequisites = []
@@ -89,7 +89,8 @@ limits = ["no_redocking"]
 core = "worker_ro"
 tools = ["submit_mechanism_report", "validate_mechanism_report", "review_hypothesis",
          "pose", "compare_poses", "interaction_knowledge", "sar",
-         "build_pharmacophore", "align_ligands", "record_assay"]
+         "build_pharmacophore", "align_ligands", "record_assay",
+         "save_report", "read_report", "search_reports"]
 inputs = ["docking_result", "ligand_set"]
 outputs = []
 prerequisites = []

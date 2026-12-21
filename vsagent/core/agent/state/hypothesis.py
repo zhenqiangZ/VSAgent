@@ -172,63 +172,59 @@ class HypothesisTool(Tool):
                     "type": "string",
                     "enum": ["propose", "group", "update", "close", "list"],
                     "description": (
-                        "propose 新建 / group 一次新建 2–4 条互指假设 / "
-                        "update 改 claim、mechanism、evidence / close 结案 / list 查看"
+                        "propose 新建；group 批量 2–4 条；update 改内容；close 结案；list 查看"
                     ),
                 },
-                "id": {"type": "string", "description": "假设编号，如 hyp#1；update / close 必填"},
+                "id": {"type": "string", "description": "假设编号 hyp#N；update/close 必填"},
                 "kind": {
                     "type": "string",
                     "enum": list(HYPOTHESIS_KINDS),
-                    "description": "strategy（这一轮怎么筛）/ mechanism（为什么活）",
+                    "description": "strategy 筛库 / mechanism 机理",
                 },
                 "mode": {
                     "type": "string",
                     "enum": list(HYPOTHESIS_MODES),
-                    "description": "策略假设必填：expand 组外找新骨架 / narrow 组内优化",
+                    "description": "strategy 必填：expand 新骨架 / narrow 组内优化",
                 },
-                "claim": {"type": "string", "description": "主张，一句话，可判真假"},
-                "mechanism": {"type": "string", "description": "机制：为什么成立"},
+                "claim": {"type": "string", "description": "一句话主张，可判真假"},
+                "mechanism": {"type": "string", "description": "成立机制"},
                 "evidence": {
                     "type": "string",
-                    "description": "引用为何支持判断；引用写进 evidence_refs",
+                    "description": "支持依据；引用放 evidence_refs",
                 },
                 "evidence_refs": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "创建时的已登记证据：artifact#N、receptor#N、ligandset#N "
-                        "或 target:/pocket:/ligand:/evidence: 对象；机制假设至少一项，创建后不能改"
+                        "已登记证据 handle 或 target:/pocket:/ligand:/evidence: 对象；"
+                        "mechanism 至少 1 项，创建后不可改"
                     ),
                 },
                 "revision_of": {
                     "type": "string",
                     "description": (
-                        "propose 修订已有假设时填 hyp#N；主张、机制、检验或预期"
-                        "有实质变化才新建，只改措辞用 update"
+                        "修订已有假设时填 hyp#N；有实质变化才新建，仅改措辞用 update"
                     ),
                 },
-                "test": {"type": "string", "description": "怎么检验：做什么、看哪个量"},
+                "test": {"type": "string", "description": "检验动作与观测量"},
                 "expected": {
                     "type": "string",
-                    "description": "预期结果，含数值、阈值或对照；没有实验阈值时写相对对照",
+                    "description": "含数值、阈值或对照；无实验阈值写相对对照",
                 },
                 "rivals": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "竞争的假设编号；只在预期不同时填，并写 discriminator",
+                    "description": "预期不同的竞争假设编号；填了须写 discriminator",
                 },
                 "discriminator": {
                     "type": "string",
-                    "description": "与对手靠什么结果区分；写了 rivals 就必填",
+                    "description": "与对手的区分结果；有 rivals 时必填",
                 },
                 "items": {
                     "type": "array",
                     "minItems": 2,
                     "maxItems": 4,
-                    "description": (
-                        "action=group 时的一组假设，2–4 条，一次写入；组内用 key 互指"
-                    ),
+                    "description": "group 的 2–4 条假设；组内用 key 互指",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -249,10 +245,10 @@ class HypothesisTool(Tool):
                             "evidence_refs": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "已登记的引用；机制假设必填",
+                                "description": "已登记引用；mechanism 必填",
                             },
                             "test": {"type": "string", "description": "怎么检验"},
-                            "expected": {"type": "string", "description": "要含数值或对照"},
+                            "expected": {"type": "string", "description": "含数值或对照"},
                             "rivals": {
                                 "type": "array",
                                 "items": {"type": "string"},
@@ -260,7 +256,7 @@ class HypothesisTool(Tool):
                             },
                             "discriminator": {
                                 "type": "string",
-                                "description": "什么结果支持本条、什么支持对手",
+                                "description": "支持本条或对手的结果",
                             },
                         },
                         "required": ["key", "kind", "claim", "test", "expected"],
@@ -270,13 +266,13 @@ class HypothesisTool(Tool):
                 "status": {
                     "type": "string",
                     "enum": [item for item in HYPOTHESIS_STATUSES if item != "open"],
-                    "description": "close 的结论：supported / refuted / inconclusive",
+                    "description": "close 结论",
                 },
                 "result": {
                     "type": "string",
                     "description": (
-                        "close 的依据：实验证据对象 ID 或 assay 产物 handle；"
-                        "supported / refuted 必须引用，纯文本不能结案"
+                        "close 依据：证据对象 ID 或 assay 产物 handle；"
+                        "supported/refuted 必须引用，不能纯文本"
                     ),
                 },
             },

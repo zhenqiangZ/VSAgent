@@ -22,7 +22,6 @@ from vsagent.core.agent.state.history import SearchHistoryTool
 from vsagent.core.agent.state.hypothesis import HypothesisTool
 from vsagent.core.agent.state.memory import RecallTool, RememberTool
 from vsagent.core.agent.execution.spawn import DispatchCampaignTool
-from vsagent.core.agent.planning.route_tool import RouteIntentTool
 from vsagent.core.agent.state.task import TaskTool
 from .tools import BashTool, GrepTool, PatchTool, ReadTool, ReadTurnTool, Tool, WriteTool
 
@@ -52,7 +51,7 @@ def build_core_tools(
         # 任务状态与假设都挂在会话上，由内核每次调用现取，不需要传东西进来。
         TaskTool(),
         HypothesisTool(),
-        # 结构全景：常驻、不登记族。开工盘点由角色各自做，主控只读报告。
+        # 结构全景：常驻注册，按角色名单决定可见性；是否取数由当前任务与授权决定。
         SurveyStructuresTool(),
         ReadTurnTool(),
         SearchHistoryTool(sessions),
@@ -60,10 +59,8 @@ def build_core_tools(
     tools.extend(event_tools(sessions))
     tools.extend([WriteRunTool(), OpenViewerTool(), RecordViewPageTool()])
     if allow_agents:
-        # 每轮第一步的意图工具：只在根会话的注册表里，且只在路由开启时出现。
-        tools.append(RouteIntentTool())
         tools.append(DispatchCampaignTool())
-        # 筛选策略产物由主控在派发确认后登记；子会话没有任务规格，不该看见它。
+        # 筛选策略产物由主控按需登记；子会话没有这个权限，不该看见它。
         tools.append(RecordScreeningPlanTool())
         # 机制报告里的提案只有主控能导入正式假设；子会话不能自己把提案升级。
         tools.append(AdoptHypothesisTool())

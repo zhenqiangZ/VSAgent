@@ -71,8 +71,7 @@ EVENT_RECALL_MAX_TOKENS = 4000
 TOPIC_SOFT_LIMIT = 120_000
 # 记账工具的名字。它不进流水，也不该算成一步：写进去只会让「第 3 步」
 # 那一行变成「close_topic」，而它封的正是它前面那几步。
-# `close_phase` 是旧名字，读回来的旧会话里还有它。
-ACCOUNTING_TOOLS = ("close_topic", "close_phase")
+ACCOUNTING_TOOLS = ("close_topic",)
 
 
 @dataclass
@@ -209,21 +208,14 @@ def _arg_text(value: Any) -> str:
 
 
 def task_tags(session: Session) -> tuple[str, str]:
-    """这一步属于哪次任务：`(计划号, 这个 Agent 的任务号)`。
+    """这一步属于哪次任务：`(战役号, 这个 Agent 的运行号)`。
 
-    计划号取会话上的 `campaign_id`（战役发起时写）；根会话没有战役时退回它的
-    任务规格号——那是"用户这一轮要做的事"的编号，同样是可查的。子 Agent 的任务号
-    写在 `task_id` 上（`dispatcher` 派发时按 `计划号:角色` 生成），根会话为空。
-
-    读不到就返回空串，不猜：宁可在流水里少一列，也不要挂一个错的编号上去。
+    战役号取会话上的 `campaign_id`；没有战役时退回运行号。子 Agent 的运行号
+    写在 `task_id` 上，根会话为空。读不到就返回空串，不猜。
     """
     campaign = str(getattr(session, "campaign_id", "") or "")
     own = str(getattr(session, "task_id", "") or "")
-    spec = ""
-    raw = getattr(session, "task_spec", None)
-    if isinstance(raw, dict):
-        spec = str(raw.get("task_id") or "")
-    return (campaign or spec, own)
+    return (campaign or own, own)
 
 
 def step_from_parts(
@@ -316,7 +308,7 @@ def steps_from_messages(
 ) -> list[Step]:
     """从会话原文里回填流水：这一段里**每一次模型往返**折成一步。
 
-    什么时候用：这一段的 Step 没记下来（进程重启、或者这段是旧版本写的历史）。
+    什么时候用：这一段的 Step 没记下来（进程重启、或者这段没有逐步记账）。
     读的就是 Part，所以回填出来的流水与当场记的那份形状一致。
 
     **必须按 `STEP_START` 分段**：一条 assistant 消息装着一整轮的所有往返，
@@ -660,8 +652,7 @@ def _last_reply_text(
     """封存区间 `[start, end)` 里最后一条非空助手答复与它的位置。
 
     从后往前找：一段里可能有多条正文（叙述、结论、追加说明），
-    最后一条才是用户刚看到的那一句。旧记录里的收尾答复在读取时已经
-    还原成正文，同样是答复，承接块不能漏掉。找不到时返回空串与 `(0, 0)`。
+    最后一条才是用户刚看到的那一句。找不到时返回空串与 `(0, 0)`。
     """
     first = max(0, start[0])
     last = min(end[0], len(session.messages) - 1)
@@ -1026,32 +1017,28 @@ class CloseTopicTool(Tool):
             "properties": {
                 "title": {
                     "type": "string",
-                    "description": f"不超过 {EVENT_TITLE_MAX} 字，写做成了什么（「定口袋」），不写调用了什么工具",
+                    "description": f"≤{EVENT_TITLE_MAX} 字，写做成什么，不写调用工具",
                 },
                 "conclusion": {
                     "type": "string",
-                    "description": "这个主题的结论：做出了什么、关键数字、放弃过什么；写不准就写未产出，不要编",
-                },
-                "summary": {
-                    "type": "string",
-                    "description": "旧字段，等价于 conclusion；新调用优先用 conclusion",
+                    "description": "结论：产出、关键数字、放弃项；无产出如实写",
                 },
                 "limits": {
                     "type": "string",
-                    "description": "适用边界、限制与放弃过的方法；没有就留空",
+                    "description": "边界、限制与放弃方法；可空",
                 },
                 "open_issues": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "还没解决的事项或失败工具；没有就留空",
+                    "description": "未解决事项或失败工具；可空",
                 },
                 "handoff": {
                     "type": "string",
-                    "description": f"不超过 {EVENT_HANDOFF_MAX} 字，后续依赖这个主题的哪个产物、数字或限制；没有就写「无」",
+                    "description": f"≤{EVENT_HANDOFF_MAX} 字；后续依赖的产物、数字或限制，无则「无」",
                 },
                 "session_title": {
                     "type": "string",
-                    "description": f"不超过 {SESSION_TITLE_MAX} 字，整个会话的名字；只在第一次封存时传",
+                    "description": f"≤{SESSION_TITLE_MAX} 字；会话名，仅首次传",
                 },
             },
             "required": ["title"],
@@ -1114,8 +1101,6 @@ class CloseTopicTool(Tool):
                 failed=True,
             )
         conclusion = arguments.get("conclusion")
-        if conclusion is None:
-            conclusion = arguments.get("summary")
         session.topic_title = title
         session.topic_summary = str(conclusion or "").strip()[:EVENT_SUMMARY_MAX]
         session.topic_handoff = str(arguments.get("handoff") or "").strip()[:EVENT_HANDOFF_MAX]
@@ -1133,8 +1118,8 @@ class CloseTopicTool(Tool):
         if artifacts:
             produced = "已产出的对象：" + "、".join(artifacts[:5]) + "。"
         else:
-            # 工具的 meta 没带 handle 时，产物仍然可能在登记表里；旧回执写
-            # 「还没有产物」会让模型以为白做了一轮，接着重复查询。
+            # 工具的 meta 没带 handle 时，产物仍然可能在登记表里；写「还没有产物」
+            # 会让模型以为白做了一轮，接着重复查询。
             produced = "本主题没有新登记的产物；已有产物看 registry。"
         if has_text:
             seal_note = "这一步结束时封存，之后这一段原文不再随请求发出，摘要里能看到。"
@@ -1168,27 +1153,27 @@ class RecallEventTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "event": {"type": "string", "description": "主题编号，例如 evt_0003"},
+                "event": {"type": "string", "description": "主题编号，如 evt_0003"},
                 "query": {
                     "type": "string",
-                    "description": "按 handle、路径或关键词检索主题，返回命中的主题与证据",
+                    "description": "按 handle、路径或关键词搜主题",
                 },
                 "session_id": {
                     "type": "string",
-                    "description": "另一个会话的编号，例如 ses_0019；不带时读当前会话",
+                    "description": "其他会话编号，如 ses_0019；省略读本会话",
                 },
                 "step": {
                     "type": "integer",
-                    "description": "只看这一步的原文；步号在流水里每行开头",
+                    "description": "只看该步原文；步号见流水行首",
                 },
-                "offset": {"type": "integer", "description": "原文从第几行开始，默认 0"},
+                "offset": {"type": "integer", "description": "起始行，默认 0"},
                 "limit": {
                     "type": "integer",
-                    "description": f"最多返回多少行，默认 {EVENT_RECALL_LIMIT}",
+                    "description": f"最多行数，默认 {EVENT_RECALL_LIMIT}",
                 },
                 "reasoning": {
                     "type": "boolean",
-                    "description": "是否带上当时的思考过程，默认 false",
+                    "description": "带当时思考过程，默认 false",
                 },
             },
             "required": [],

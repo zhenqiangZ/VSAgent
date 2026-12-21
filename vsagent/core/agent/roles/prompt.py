@@ -446,18 +446,18 @@ def project_rules(root: Path) -> str:
 
 
 # ----------------------------------------------------------------------
-# 分级规则：全局不变式、角色规则、阶段规则、参考材料
+# 分级规则：全局不变式、角色规则、阶段资料、参考材料
 # ----------------------------------------------------------------------
 #
-# 规则分四级加载，各自回答一个问题：
+# 规则分四级存放，各自回答一个问题：
 #
 # - **全局**（`rules/global/`）：所有 Agent 都遵守的不变式，回答「什么绝对不能做」；
 # - **角色**（`rules/agents/`）：按 `agent_role` 加载，回答「这个角色交什么、不交什么」；
-# - **阶段**（`rules/stages/`）：按当前任务子目标加载，回答「这一步做到什么算完成」；
+# - **阶段资料**（`rules/stages/`）：按名称查阅的阶段说明；当前装配不自动选择阶段，
+#   也不把阶段资料注入稳定前缀或动态上下文；
 # - **参考**（`rules/references/`）：**不默认注入**，模型需要时自己读。
 #
-# 为什么角色规则进稳定前缀、阶段规则进动态上下文：角色在一次会话里不变，
-# 进前缀可以命中缓存；阶段会随子目标推进而变，进前缀每变一次就把整段缓存打掉。
+# 稳定前缀只拼全局规则与当前角色规则；阶段资料不再随子目标推进装入请求。
 #
 # 全局规则与 `AGENTS.md` 不重复：那一份留原则（科学可追溯、用户决策优先），
 # 这一份留做法（数值从哪来、七级证据、什么算「没有记录」）。两边重复的段落
@@ -510,11 +510,10 @@ def agent_rules(root: Path, role: str) -> str:
 
 
 def stage_rules(stage: str, root: Path | None = None) -> str:
-    """一个阶段的规则。阶段为空时返回空串：没有阶段就不加这一段。
+    """按名称读一份阶段资料。阶段为空时返回空串：没有名称就不读。
 
-    `root` 不给时按 `rules_directory()` 的默认规则找：源码运行是项目根，
-    打包之后是可执行文件所在目录。装配器在上下文层，手上没有工作目录，
-    靠这一条默认值取到同一份规则。
+    当前装配不会自动选择阶段，也不会把阶段资料注入稳定前缀；本函数保留给
+    判据与人工查阅。`root` 不给时按 `rules_directory()` 的默认规则找。
     """
     if not stage:
         return ""
@@ -540,25 +539,21 @@ def rule_inventory(root: Path) -> dict[str, list[str]]:
     }
 
 
-# 假设纪律：事实、证据、分析与假设要分开；只有机制解释、研究假设或方案比较
-# 这类任务才要求形成可检验假设，执行型任务不强制产出假设。
-HYPOTHESIS_CONTRACT = ()
-
-# 主控职责与派发纪律。只给根会话：子 agent 的任务书由父会话给，它不决定走哪条路。
-PRINCIPAL_CAMPAIGN = ()
-
-# 评分职责按角色分配：对接、亲和力、候选评价各有归属，不在全局预设模型与阈值。
-SCORING_DISCIPLINE = ()
-
-# 呈现纪律：视图由 visualization 角色负责，页面地址必须来自工具返回。
-PRESENT_DISCIPLINE = ()
-
 # 工具清单在会话建立时定稿，由角色配置决定，运行当中不变。
-WORK_DISCIPLINE = (
+WORK_DISCIPLINE_COMMON_START = (
     "工具清单由当前角色配置决定，会话建立后保持固定；不得假定自己拥有未提供的工具。\n"
-    "需要其他角色的工作时，将需求交回 Principal，不得通过命令行、脚本或其他旁路绕过角色权限。\n"
-    "优先使用专用工具完成其声明的工作；工具已返回并登记结果时，不要无目的重复执行。"
-    "核对结果应针对具体疑点，避免重复读取、重复计算或无意义的文件检查。"
+    "需要其他角色的工作时，使用当前获准的委派方式交给对应专业角色；没有委派权限时交回 Principal；不得通过命令行、脚本或其他旁路绕过角色权限。\n"
+)
+WORK_DISCIPLINE_COMMON_END = "核对结果应针对具体疑点，避免重复读取、重复计算或无意义的文件检查。"
+WORK_DISCIPLINE = (
+    WORK_DISCIPLINE_COMMON_START
+    + "优先使用专用工具完成其声明的工作；工具已返回并登记结果时，不要无目的重复执行。"
+    + WORK_DISCIPLINE_COMMON_END
+)
+POCKET_WORK_DISCIPLINE = (
+    WORK_DISCIPLINE_COMMON_START
+    + "依据问题、可靠性、已有资料和成本选择实现方式。可以直接使用已授权的脚本能力。现有证据充分时直接复用。必要的补充计算应能填补明确缺口。"
+    + WORK_DISCIPLINE_COMMON_END
 )
 
 # 共享工作区：引用已有对象，写入不越权。
@@ -585,8 +580,7 @@ EVENT_DISCIPLINE = (
 
 
 # 子 agent 的身份补充。排在身份段之后。
-SUBAGENT_DISCIPLINE = (
-"""
+SUBAGENT_DISCIPLINE_START = """
 ## Minimum Sufficient Execution
 
 你是由 Principal 派发的专业 Worker Agent。以最小充分执行完成当前 AgentTask；分析深度、工具调用次数与输出篇幅都以当前目标为准。
@@ -598,8 +592,8 @@ SUBAGENT_DISCIPLINE = (
 - 不重复完成父任务或其他 Agent 已完成的工作。
 
 ### 2. Minimal Execution
-- 优先使用能直接得到结果的专用工具。
-- 一次调用已经足够时，不追加机械验证。
+- """
+SUBAGENT_DISCIPLINE_END = """- 一次调用已经足够时，不追加机械验证。
 - 优先复用已有输入、结构、证据和计算产物。
 - 不执行与当前目标和限制无直接关系的检索、分析、计算、登记和可视化。
 - 不因为某项分析属于角色职责就主动执行。
@@ -637,41 +631,41 @@ SUBAGENT_DISCIPLINE = (
 
 不以工具调用次数、执行步骤或输出篇幅衡量任务质量。一次调用能解决的问题，不扩展成多步工作。
 """
+SUBAGENT_DISCIPLINE = (
+    SUBAGENT_DISCIPLINE_START
+    + "优先使用能直接得到结果的专用工具。\n"
+    + SUBAGENT_DISCIPLINE_END
+)
+POCKET_SUBAGENT_DISCIPLINE = (
+    SUBAGENT_DISCIPLINE_START
+    + "选择能准确覆盖本次请求的简洁方法。工具名称和参考目录不决定研究范围。开放问题可按中间证据调整方法，避免无关分析。\n"
+    + SUBAGENT_DISCIPLINE_END
 )
 
 
 def stable_prefix(workspace: Workspace, session: Session) -> str:
     """稳定前缀：身份、角色说明、通用纪律与分层规则。
 
-    稳定前缀只放会话期间不变的内容。任务规格、当前阶段、依赖状态和进度由
+    稳定前缀只放会话期间不变的内容。任务状态、依赖状态与进度由
     `ContextAssembler` 放入动态上下文，避免每一步改变前缀并破坏缓存。
 
     子 agent 与主控都不读 `AGENTS.md`：主控的边界由 `principal.md`、全局规则与
-    代码共同决定；子 agent 的边界由 `AgentTask`、本角色规则、全局规则与阶段规则决定。
-    `AGENTS.md` 仍保留在磁盘上，供 `/init` 与人工查阅。
+    代码共同决定；子 agent 的边界由当前 AgentTask、本角色规则与全局规则决定。
+    阶段资料不自动注入；`AGENTS.md` 仍保留在磁盘上，供 `/init` 与人工查阅。
     """
     role = _session_role(session)
     blocks = [_identity(session.agent_name, role)]
 
     if session.depth > 0:
-        blocks.append(SUBAGENT_DISCIPLINE)
-    else:
-        blocks.append(PRINCIPAL_CAMPAIGN)
+        blocks.append(POCKET_SUBAGENT_DISCIPLINE if role == "pocket" else SUBAGENT_DISCIPLINE)
 
-    blocks.extend([HYPOTHESIS_CONTRACT, WORK_DISCIPLINE])
+    blocks.append(POCKET_WORK_DISCIPLINE if role == "pocket" else WORK_DISCIPLINE)
     if _shell_visible(workspace, session, role):
         blocks.append(f"{SHELL_DISCIPLINE}\n{platform_note()}")
     blocks.extend([LEDGER_DISCIPLINE, MEMORY_DISCIPLINE])
     # 子会话没有事件工具，写一段封存纪律只会让它去调不存在的工具。
     if session.depth <= 0:
         blocks.append(EVENT_DISCIPLINE)
-
-    # 评分纪律属于专业角色，不向所有 Agent 注入。
-    if role in {"docking", "affinity", "analysis"}:
-        blocks.append(SCORING_DISCIPLINE)
-    # 视图生成由 visualization 负责；其他角色不承担页面交付义务。
-    if role == "visualization" or session.depth <= 0:
-        blocks.append(PRESENT_DISCIPLINE)
 
     base = rules_directory(workspace.root)
     invariants = global_rules(base)
@@ -747,7 +741,7 @@ def _identity(agent_name: str, role: str = "principal") -> str:
         return f"{mode_text}\n{role_text}"
 
     if role == "principal":
-        role_text = ()
+        role_text = ""
     else:
         from vsagent.core.agent.roles.profiles import profile
 

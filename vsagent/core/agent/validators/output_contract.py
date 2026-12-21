@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
+from vsagent.core.agent.domain.constants import CANDIDATE_OBJECTIVES
 
 from .base import Finding
 

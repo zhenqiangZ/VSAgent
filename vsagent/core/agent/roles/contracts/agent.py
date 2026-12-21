@@ -27,7 +27,15 @@ from vsagent.core.agent.roles.contracts.base import (
     text,
     texts,
 )
-from vsagent.core.agent.roles.contracts.task import ACCEPTANCE_KINDS
+ACCEPTANCE_KINDS: tuple[str, ...] = (
+    "artifact_exists",      # 某个产物/文件在磁盘上
+    "handle_registered",    # 登记表里有这个 handle
+    "evidence_ref",         # 结论带了证据引用
+    "approval_recorded",    # 某个确认点已被用户确认
+    "review_required",      # 需要评审 Agent 或人工判断，不做布尔判定
+    "batch_coverage",       # 某一阶段的完成量达到要求（读清单计数）
+    "batch_quality",        # 某一阶段的可用率达到要求（读清单计数）
+)
 
 AGENT_TASK_STATUSES: tuple[str, ...] = (
     "pending",
@@ -61,6 +69,10 @@ class AgentTask:
     background: str = ""
     campaign_id: str = ""
     parent_task_id: str = ""
+    # 逻辑委派编号与本次调用标识分开：前者按内容稳定，后者按持久化的
+    # 工具调用 Part 生成，同一调用恢复不变，两次独立请求一定不同。
+    logical_task_id: str = ""
+    invocation_id: str = ""
     input_refs: dict[str, Any] = field(default_factory=dict)
     constraints: tuple[str, ...] = ()
     required_outputs: tuple[str, ...] = ()
@@ -82,6 +94,12 @@ class AgentTask:
         self.parent_task_id = text(
             self.parent_task_id, "AgentTask.parent_task_id", allow_empty=True
         )
+        self.logical_task_id = text(
+            self.logical_task_id, "AgentTask.logical_task_id", allow_empty=True
+        )
+        self.invocation_id = text(
+            self.invocation_id, "AgentTask.invocation_id", allow_empty=True
+        )
         if self.parent_task_id and self.parent_task_id == self.task_id:
             raise ContractError("AgentTask.parent_task_id 不能指向自己")
         self.status = choice(self.status, AGENT_TASK_STATUSES, "AgentTask.status")
@@ -100,6 +118,8 @@ class AgentTask:
             "task_id": self.task_id,
             "campaign_id": self.campaign_id,
             "parent_task_id": self.parent_task_id,
+            "logical_task_id": self.logical_task_id,
+            "invocation_id": self.invocation_id,
             "role": self.role,
             "objective": self.objective,
             "background": self.background,
@@ -121,6 +141,8 @@ class AgentTask:
                 "task_id",
                 "campaign_id",
                 "parent_task_id",
+                "logical_task_id",
+                "invocation_id",
                 "role",
                 "objective",
                 "background",
@@ -141,6 +163,8 @@ class AgentTask:
             background=data.get("background", ""),
             campaign_id=data.get("campaign_id", ""),
             parent_task_id=data.get("parent_task_id", ""),
+            logical_task_id=data.get("logical_task_id", ""),
+            invocation_id=data.get("invocation_id", ""),
             input_refs=data.get("input_refs") or {},
             constraints=tuple(data.get("constraints") or ()),
             required_outputs=tuple(data.get("required_outputs") or ()),
@@ -163,13 +187,17 @@ class AgentReport:
     findings: list[dict[str, Any]] = field(default_factory=list)
     evidence_refs: tuple[str, ...] = ()
     # 子会话查回来的证据对象（编号、正文、来源、类别、时间）。父会话据此
-    # 建立一场的证据池；`evidence_refs` 留着给旧报告读取。
+    # 建立一场的证据池；`evidence_refs` 保留作为轻量引用。
     evidence: list[dict[str, Any]] = field(default_factory=list)
     artifact_refs: tuple[str, ...] = ()
     conclusions: list[dict[str, Any]] = field(default_factory=list)
     limitations: tuple[str, ...] = ()
     unresolved_questions: tuple[str, ...] = ()
     suggested_followups: list[dict[str, Any]] = field(default_factory=list)
+    # 三项分开：执行是否正常结束、最终答复是否满足用户要求、科研判断原文。
+    execution_completed: bool = False
+    requirements_met: bool = False
+    scientific_judgment: str = ""
     schema_version: int = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -189,6 +217,11 @@ class AgentReport:
         self.suggested_followups = self._claims(
             self.suggested_followups, "AgentReport.suggested_followups", key="action"
         )
+        self.execution_completed = bool(self.execution_completed)
+        self.requirements_met = bool(self.requirements_met)
+        self.scientific_judgment = text(
+            self.scientific_judgment, "AgentReport.scientific_judgment", allow_empty=True
+        )
         if self.status == "completed" and not (self.findings or self.conclusions):
             raise ContractError(
                 "AgentReport.status=completed 却没有 findings 与 conclusions："
@@ -207,7 +240,7 @@ class AgentReport:
         """校验证据对象：编号、正文、来源、类别四项必填。
 
         这里不按 `SearchEvidence` 的全套字段判：报告是跨进程交付的，
-        旧报告与手工写的报告可能只给这四项；缺的字段由读取方补默认值。
+        调用方可能只给这四项；缺的字段由读取方补默认值。
         """
         out = records(rows, field_name)
         for index, row in enumerate(out):
@@ -232,6 +265,9 @@ class AgentReport:
             "limitations": list(self.limitations),
             "unresolved_questions": list(self.unresolved_questions),
             "suggested_followups": [dict(row) for row in self.suggested_followups],
+            "execution_completed": bool(self.execution_completed),
+            "requirements_met": bool(self.requirements_met),
+            "scientific_judgment": self.scientific_judgment,
         }
 
     @classmethod
@@ -252,6 +288,9 @@ class AgentReport:
                 "limitations",
                 "unresolved_questions",
                 "suggested_followups",
+                "execution_completed",
+                "requirements_met",
+                "scientific_judgment",
             },
             name="AgentReport",
         )
@@ -268,5 +307,8 @@ class AgentReport:
             limitations=tuple(data.get("limitations") or ()),
             unresolved_questions=tuple(data.get("unresolved_questions") or ()),
             suggested_followups=data.get("suggested_followups") or [],
+            execution_completed=bool(data.get("execution_completed", False)),
+            requirements_met=bool(data.get("requirements_met", False)),
+            scientific_judgment=str(data.get("scientific_judgment") or ""),
             schema_version=check_version(data.get("schema_version"), name="AgentReport"),
         )

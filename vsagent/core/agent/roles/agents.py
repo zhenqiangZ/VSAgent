@@ -25,8 +25,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
-from vsagent.core.route_config import mode as route_mode
-
 PACKAGE_FILE = Path(__file__).with_name("agents.toml")
 PROJECT_FILE = Path(".vsagent") / "agents.toml"
 USER_FILE = Path("~/.vsagent/agents.toml")
@@ -214,7 +212,7 @@ def allowed_tools(session: object, root: Path | None = None) -> tuple[str, ...] 
     """这个会话这一步能看见哪些工具。`None` 表示不过滤（full 档）。
 
     根会话（没有角色）取 `orchestrator`；子会话取自己角色的名单；`VSA_TOOLSET=full`
-    或路由关掉（`.vsagent/route.toml` 的 `[route] mode = "off"`）时不过滤，用来调试与回滚。
+    时不过滤，用来调试。
     """
     if os.environ.get(ENV, "").strip().lower() == "full":
         return None
@@ -224,8 +222,6 @@ def allowed_tools(session: object, root: Path | None = None) -> tuple[str, ...] 
     # 没有角色的会话：根会话给 orchestrator，子会话给 worker。
     # 子会话可能还没写角色（刚建出来），按父子关系判，不按空串一律当根。
     nested = bool(getattr(session, "parent_id", "")) or int(getattr(session, "depth", 0) or 0) > 0
-    if not nested and route_mode(root) == "off":
-        return None
     base = core_tools("worker" if nested else "orchestrator", root)
     return tuple(name for name in base if name != "*")
 

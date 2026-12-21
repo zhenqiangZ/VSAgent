@@ -47,11 +47,9 @@ from vsagent.core.agent.roles.prompt import (
     compress_tool_output,
     estimate_tokens,
     item_tokens,
-    stage_rules,
     translate_message,
     translate_parts,
 )
-from vsagent.core.agent.planning.stages import stage_for, stage_label
 
 
 class Layer(Enum):
@@ -411,8 +409,7 @@ def split_turns(messages: list[Message]) -> list[Turn]:
         for begin, stop in step_segments(message):
             items = translate_parts(message.role, message.parts[begin:stop])
             if not items:
-                # 段里没有模型看得见的东西（例如消息开头的 `PartType.ROUTE`）：
-                # 不占步号。占了的话，后面每一步的号都会比界面上那个大一。
+                # 段里没有模型看得见的内容：不占步号，否则后面每一步的号都会比界面上那个大一。
                 continue
             step_no += 1
             fresh: list[Turn] = []
@@ -991,13 +988,8 @@ class ContextAssembler:
         # 事件块按可用额度的六分之一封顶：它比 RECENT 稳定，但也只是索引，
         # 不该把「最近发生了什么」挤掉。上限 6000 是量出来的——六七个主题的流水。
         event_limit = min(EVENT_LIMIT_MAX, max(EVENT_LIMIT_MIN, available // 6))
-        from vsagent.core.models import matched_completion_rows
-
         task_refs: set[str] = set()
-        for row in matched_completion_rows(
-            getattr(session.task_state, "completed", ()),
-            getattr(session, "task_spec", None),
-        ):
+        for row in getattr(session.task_state, "completed", ()) or ():
             if str(row.get("stale_reason") or "").strip():
                 continue
             for field in ("report_path",):
@@ -1020,17 +1012,11 @@ class ContextAssembler:
         events, event_block = self._cap_events(
             archived, event_limit, task_paths=task_refs
         )
-        # 阶段规则进动态上下文，不进稳定前缀：阶段会随子目标推进而变，
-        # 放进前缀每变一次就把整段 prompt cache 打掉。
-        stage_text = self._stage_block(session)
-        intent_text = str(getattr(session, "route_intent", "") or "")
         fixed = (
             estimate_tokens(stable_prefix)
             + estimate_tokens(profile)
             + estimate_tokens(memory)
             + estimate_tokens(task_text)
-            + estimate_tokens(intent_text)
-            + estimate_tokens(stage_text)
             + estimate_tokens(digest_text)
             + estimate_tokens(env_text)
             + estimate_tokens(focus_text)
@@ -1077,8 +1063,6 @@ class ContextAssembler:
                 memory,
                 hint_text,
                 task_text,
-                intent_text,
-                stage_text,
                 digest_text,
                 env_text,
                 focus_text,
@@ -1414,12 +1398,9 @@ class ContextAssembler:
         没有它自己的判断。
         """
         state = session.task_state
-        route_note = str(getattr(session, "route_note", "") or "").strip()
-        if state.is_empty() and not session.last_exit_reason and not session.events and not route_note:
+        if state.is_empty() and not session.last_exit_reason and not session.events:
             return ""
         lines = ["（当前任务复述：下面这些是前面已经定下的，不是新指令）"]
-        if route_note:
-            lines.append(f"本轮路由：{route_note}")
         if state.goal:
             lines.append(f"目标：{state.goal}")
         if state.constraints:
@@ -1445,21 +1426,6 @@ class ContextAssembler:
             lines.append(f"上一段交接：{session.events[-1].handoff.strip()}")
         return _cap_text("\n".join(lines), FOCUS_LIMIT)
 
-    def _stage_block(self, session: Session) -> str:
-        """当前阶段的规则，与任务状态一起进 TASK 层。
-
-        阶段取自任务规格里的子目标（`stages.stage_for`），不取自模型自述：
-        模型说「我现在在选口袋」不算数。认不出阶段时整段不出现——
-        没有阶段规则比给一份不相干的规则好。
-        """
-        stage = stage_for(session)
-        if not stage:
-            return ""
-        text = stage_rules(stage)
-        if not text:
-            return ""
-        return f"【当前阶段：{stage_label(stage)}】\n{text}"
-
     def _compose(
         self,
         stable_prefix: str,
@@ -1467,8 +1433,6 @@ class ContextAssembler:
         memory: str,
         hint_text: str,
         task_text: str,
-        intent_text: str,
-        stage_text: str,
         digest_text: str,
         env_text: str,
         focus_text: str,
@@ -1486,8 +1450,6 @@ class ContextAssembler:
             env_text,
             memory,
             task_text,
-            intent_text,
-            stage_text,
             digest_text,
             moved,
             summary,
@@ -1572,14 +1534,12 @@ class ContextAssembler:
         env_text: str,
         memory: str,
         task_text: str,
-        intent_text: str,
-        stage_text: str,
         digest_text: str,
         moved: list[Turn],
         summary: str,
         has_events: bool = False,
     ) -> tuple[str, dict[Layer, int]]:
-        """运行环境 + 常驻记忆 + 任务状态 + 意图摘要 + 工作区索引 + 摘要 + 引用清单。
+        """运行环境 + 常驻记忆 + 任务状态 + 工作区索引 + 摘要 + 引用清单。
 
         放在 `system` 之后单独一条，是因为 `system` 要字节稳定（缓存友好），
         而这一头的内容每一步都可能变。
@@ -1602,14 +1562,6 @@ class ContextAssembler:
             add(Layer.PROJECT_MEMORY, memory)
         if task_text.strip():
             add(Layer.TASK, task_text.strip())
-        # 意图摘要紧跟任务状态：两者回答的是同一件事——这一步在做什么。
-        # 任务状态是主控自己记的进度，意图摘要是系统对用户原话的解析。
-        if intent_text.strip():
-            add(Layer.TASK, intent_text.strip())
-        # 阶段规则紧跟任务状态：它回答的是「这一步做到什么算完成」，
-        # 与任务状态是同一件事的两个说法。
-        if stage_text.strip():
-            add(Layer.TASK, stage_text.strip())
         # 索引排在任务状态之后、摘要之前：它和任务状态一样是「这一步的工作前提」，
         # 而摘要与引用清单是「前面发生过什么」，两类的读法不同，不该夹在一起。
         if digest_text.strip():

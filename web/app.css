@@ -26,8 +26,6 @@
   --layer-recent: #2f6feb;
   --layer-evidence: #d0715e;
   --layer-history: #64748b;
-  /* 旧 trace 把三类记忆合成 `memory`，单独给一个兼容色并在图例里标注旧口径。 */
-  --layer-memory: #9aa4b2;
   /* 每步 token 堆叠条：缓存命中与新增输入。 */
   --cached: #2f8f6b;
   --uncached: #e0904c;
@@ -524,25 +522,6 @@ button { transition: border-color 0.15s ease, color 0.15s ease, background 0.15s
 
 .part-reasoning summary { cursor: pointer; color: var(--muted); font-size: var(--fs-small); }
 .part-reasoning .reason-body { margin-top: var(--space-3); line-height: 1.7; white-space: pre-wrap; }
-
-/* 意图与任务定义：与思考块同一套折叠，正文是预先排好的纯文本（编号与短句）。 */
-.part-route {
-  border: 1px solid var(--line);
-  border-left: 3px solid var(--line-strong);
-  border-radius: var(--radius-sm);
-  background: var(--reason-bg);
-  padding: var(--space-2) var(--space-4);
-}
-
-.part-route summary { cursor: pointer; color: var(--muted); font-size: var(--fs-small); }
-.part-route .route-body {
-  margin-top: var(--space-3);
-  font-family: var(--mono);
-  font-size: var(--fs-small);
-  line-height: 1.55;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 
 /* 先验答案：标题是检索增强的阶段行，正文展开后是完整答复与说法。 */
 .part-sar {
@@ -1366,7 +1345,6 @@ body.artifacts-w-380 #artifact-pane { width: 380px; }
 .analysis-chart-legend .is-recent { background: var(--layer-recent); }
 .analysis-chart-legend .is-evidence { background: var(--layer-evidence); }
 .analysis-chart-legend .is-history { background: var(--layer-history); }
-.analysis-chart-legend .is-memory { background: var(--layer-memory); }
 .analysis-chart-legend .is-cached { background: var(--cached); }
 .analysis-chart-legend .is-uncached { background: var(--uncached); }
 

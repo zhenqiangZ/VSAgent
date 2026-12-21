@@ -6,10 +6,17 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Mapping
 
-from vsagent.core.agent.planning.input_binding import handle_like
 from vsagent.core.agent.state.ledger import STATUS_ACTIVE, STATUS_PROVISIONAL
+
+_HANDLE_LIKE = re.compile(r"^(receptor|ligandset|artifact)\s*#\s*\d+$")
+
+
+def handle_like(value: Any) -> bool:
+    """只有登记表里的句柄写法参与可用性核对，描述性文字不猜。"""
+    return isinstance(value, str) and bool(_HANDLE_LIKE.match(value.strip()))
 
 USABLE = (STATUS_ACTIVE, STATUS_PROVISIONAL)
 
@@ -64,6 +71,31 @@ def unusable(
             if expected and fingerprint and expected != fingerprint:
                 found.append((token, "内容与登记时不同"))
     return tuple(found)
+
+
+def versions(
+    values: Iterable[Any],
+    ledger: Any,
+) -> dict[str, str]:
+    """输入句柄当前版本摘要；同名句柄状态或内容变化会改变复用指纹。"""
+    if ledger is None:
+        return {}
+    reconcile = getattr(ledger, "reconcile", None)
+    if callable(reconcile):
+        reconcile()
+    table = {str(entry.handle): entry for entry in ledger.entries()}
+    out: dict[str, str] = {}
+    for value in values:
+        for token in handle_tokens(value):
+            entry = table.get(token)
+            if entry is None:
+                out[token] = "missing"
+                continue
+            out[token] = "|".join(
+                str(getattr(entry, field, "") or "")
+                for field in ("status", "fingerprint", "content_fingerprint", "file_state")
+            )
+    return out
 
 
 def message(items: Iterable[tuple[str, str]]) -> str:

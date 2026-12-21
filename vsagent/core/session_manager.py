@@ -603,14 +603,9 @@ class SessionManager:
         return True
 
     def _session_from(self, raw: Any, base: Path) -> Session | None:
-        """把索引里的一条还原成会话；正文单独存时再读那一份。"""
+        """把索引里的一条还原成会话；按合法 id 读取单独保存的会话文件。"""
         if not isinstance(raw, dict):
             return None
-        if isinstance(raw.get("messages"), list):
-            # 旧格式：整份会话都在索引里。**不记指纹**：下一次保存必须把它
-            # 写进单独的文件，否则索引里只剩编号、正文又没写出去，会话就
-            # 整份丢了。
-            return Session.from_dict(raw)
         session_id = str(raw.get("id") or "")
         if not SESSION_FILE_ID.match(session_id):
             return None

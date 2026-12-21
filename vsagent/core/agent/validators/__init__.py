@@ -1,20 +1,21 @@
 """校验器：在执行前后拿已有事实判一次。
 
-五个入口，按发生顺序：
+四个入口，按发生顺序：
 
 - `tool_guard`：这一步的工具在不在这个角色的名单里；
-- `task_precondition`：任务本身是不是处在能执行的状态；
 - `output_contract`：每种交付物按什么方式验；
 - `acceptance`：子任务收口时按 `AgentTask.acceptance_criteria` 逐条判定；
-- `delivery`：根任务轮末检查 `TaskSpec.required_outputs` 有没有少交。
+- `inputs`：输入句柄还在不在、是否还能用。
+
+子任务验收仍按当次 `AgentTask` 的显式条件执行。
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from vsagent.core.agent.roles.contracts import AgentTask, TaskSpec
-from . import acceptance, delivery, output_contract, task_precondition, tool_guard
+from vsagent.core.agent.roles.contracts import AgentTask
+from . import acceptance, output_contract, tool_guard
 from .base import DEFAULT_MODE, ENV, MODES, Finding, Verdict, mode_from_env
 
 __all__ = [
@@ -25,16 +26,9 @@ __all__ = [
     "Verdict",
     "tool_guard",
     "check_tool",
-    "check_delivery",
     "check_acceptance",
     "mode_from_env",
-    "task_precondition",
 ]
-
-
-def check_delivery(task: TaskSpec | None, *, ledger: Any = None, workspace: Any = None) -> list[Finding]:
-    """轮末的交付验收。不阻断，只出发现。"""
-    return delivery.check(task, ledger=ledger, workspace=workspace)
 
 
 def check_acceptance(
@@ -61,15 +55,10 @@ def check_tool(
     tool_name: str,
     *,
     allowed: Any = None,
-    task: TaskSpec | None = None,
 ) -> Verdict:
-    """一次工具调用前的全部判定。顺序固定：先判名单，再判任务。
+    """一次工具调用前的名单判定。
 
-    `plan` 参数已经不用了：角色定了工具，计划不必再逐角色写一份族清单。
-    留着关键字只会让人以为它还在生效。
+    任务前置检查依赖任务规格的状态与输入；任务规格移除后，输入可用性由
+    `validators.inputs` 在实际引用处核对，不再在这里读一份规格。
     """
-    findings = [
-        *tool_guard.check(tool_name, allowed),
-        *task_precondition.check(tool_name, task),
-    ]
-    return Verdict(tuple(findings))
+    return Verdict(tuple(tool_guard.check(tool_name, allowed)))

@@ -649,15 +649,6 @@
         details.appendChild(el("div", "reason-body", part.text || ""));
         return details;
       }
-      case "route": {
-        // 第一行是标题（`route_adapter.describe` 的约定），余下是正文。
-        // 默认收起：一轮十几行，摊开会把答复挤下去；要看计划时点一下。
-        const lines = (part.text || "").split("\n");
-        const details = el("details", "part part-route");
-        details.appendChild(el("summary", "", lines[0] || "意图与任务"));
-        details.appendChild(el("div", "route-body", lines.slice(1).join("\n").trim()));
-        return details;
-      }
       case "tool":
         return toolNode(part, messageIndex, partIndex);
       case "patch": {
@@ -1873,10 +1864,6 @@
     ["history", "历史摘要"],
   ];
 
-  // 旧 trace 把三类记忆合成 `memory`。只在某一步确实有值时才追加到图例，
-  // 不与上面八层合并，避免把旧数据里不存在的拆分当成事实。
-  const COMPAT_LAYER = ["memory", "记忆（旧口径）"];
-
   function syncAnalysisToggle() {
     if (!root) return;
     const button = root.querySelector("#analysis-toggle");
@@ -2257,8 +2244,6 @@
     chartLine(holders.get("an-chart-cache"), rows, "hit", "命中", "--accent");
 
     const layers = [...ANALYSIS_LAYERS];
-    // 旧 trace 的聚合层只在确实有值时画，避免凭空多出一段。
-    if (rows.some((row) => (Number(row.memory) || 0) > 0)) layers.push(COMPAT_LAYER);
     chartStack(
       holders.get("an-chart-layers"),
       rows,
@@ -2409,7 +2394,7 @@
       "耗时取 trace 时间戳之差（用户消息写入到 turn.done），不含两次输入之间的空闲。",
       "逐步的输入、缓存、输出与费用是模型返回的真实 token；总 token 与上下文分层是装配时按字符估算的，两种口径不同，不要相加。",
       "缓存命中 = cached / input，逐步取该步的读数，整轮取各步算术平均；预算占用 = 该步输入 / 上下文窗口额度。",
-      "上下文分层取每一步装配的 usage，按八层顺序堆叠；旧会话若把三类记忆合成一层 memory，会单独标成「记忆（旧口径）」，缺失的层显示 0。",
+      "上下文分层取每一步装配的 usage，按八层顺序堆叠；缺失的层显示 0。",
       "没有 trace 时逐步读数留空，轮数、token 与主题统计仍来自状态文件。",
     ]
       .map(escapeHtml)

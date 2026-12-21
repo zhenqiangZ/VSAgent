@@ -135,9 +135,6 @@ class PartType(Enum):
     ERROR = "error"
     # 搜索增强推理的过程记录。只给界面看，不进入模型上下文。
     SAR = "sar"
-    # 这一轮的意图解析与任务定义（`route_adapter.describe` 写的那段文本）。
-    # 它是过程记录，不进模型上下文；两种界面都按可折叠的块画。
-    ROUTE = "route"
 
 
 class ToolStatus(Enum):
@@ -248,10 +245,6 @@ class Part:
         """从字典还原 Part。"""
         status = data.get("tool_status") or ""
         raw_type = str(data.get("type") or PartType.TEXT.value)
-        # `summary` 是 2026-11 之前非正常结束时收尾答复的单独类型。类型删除后
-        # 旧状态仍要能读，按普通正文还原，界面、导出与报告不必再分一条路径。
-        if raw_type == "summary":
-            raw_type = PartType.TEXT.value
         return cls(
             id=data.get("id") or new_part_id(),
             message_id=data.get("message_id", ""),
@@ -262,8 +255,7 @@ class Part:
             tool_input=dict(data.get("tool_input") or {}),
             tool_output=data.get("tool_output", ""),
             tool_failure=str(data.get("tool_failure") or ""),
-            # 旧状态文件里没有这个字段；类型不对时当没有，不让一条坏记录
-            # 把整份状态读成空。
+            # 类型不对时当没有，不让一条坏记录把整份状态读成空。
             tool_meta=(
                 dict(data.get("tool_meta"))
                 if isinstance(data.get("tool_meta"), dict)
@@ -381,7 +373,7 @@ HYPOTHESIS_RENDER_LIMITS: dict[str, int] = {
 HYPOTHESIS_KINDS: tuple[str, ...] = ("strategy", "mechanism")
 # 策略假设必须带方向：组外（去已知骨架之外找新的）还是组内（在已有骨架组里优化）。
 # 存的值仍是 `expand` / `narrow`——它们已经写进了 `state.toml` 与运行目录的
-# `provenance.hypotheses`，改名要连带迁移旧会话；显示层用组内/组外。
+# `provenance.hypotheses`；显示层用组内/组外。
 HYPOTHESIS_MODES: tuple[str, ...] = ("expand", "narrow")
 # 状态只由「实验数据回填」与「显式关闭」两条路改，不由 `update` 改——
 # 否则模型可以绕过证据把一条假设标成 supported。
@@ -420,7 +412,7 @@ class Hypothesis:
     # 这条假设修订自哪一条。实质性修订要新建假设，原假设保留原状态；
     # 这里只记来源编号，方便把新旧两条放在一起读。
     revision_of: str = ""
-    # 创建时间。用于主控核对「假设形成于对接之前」还是之后；旧会话没有这个键时为 0。
+    # 创建时间。用于主控核对「假设形成于对接之前」还是之后；缺省时为 0。
     created_at: float = 0.0
     # 与哪几条假设在竞争。**两条假设给出不同预期时才填**：没有竞争关系的假设
     # 各自检验，填进来只会让「谁被实验排除」这件事读不清。
@@ -496,13 +488,11 @@ class Hypothesis:
             expected=str(data.get("expected") or ""),
             status=status if status in HYPOTHESIS_STATUSES else "open",
             result_ref=str(data.get("result_ref") or ""),
-            # 旧会话没有这两个键：空表与 0 就是「没有登记证据引用与创建时间」。
             evidence_refs=[
                 str(item).strip()
                 for item in (data.get("evidence_refs") or [])
                 if str(item).strip()
             ],
-            # 旧会话没有这个键：导入来源只作追溯，不必迁移。
             origin_refs=[
                 str(item).strip()
                 for item in (data.get("origin_refs") or [])
@@ -510,13 +500,11 @@ class Hypothesis:
             ],
             revision_of=str(data.get("revision_of") or "").strip(),
             created_at=float(data.get("created_at") or 0.0),
-            # 旧会话没有这个键：空表就是「没有登记竞争关系」，不需要迁移。
             rivals=[
                 str(item).strip()
                 for item in (data.get("rivals") or [])
                 if str(item).strip()
             ],
-            # 旧会话没有这个键：空串就是「没有写区分判据」，不需要迁移。
             discriminator=str(data.get("discriminator") or ""),
         )
 
@@ -526,37 +514,7 @@ REPORT_SUMMARY_TOKENS = 1200
 TASK_CLOSED_STATUSES = ("done", "failed", "cancelled")
 
 
-def matched_completion_rows(
-    completed: Any, task_spec: Any = None
-) -> list[dict[str, Any]]:
-    """与当前任务子目标匹配的完成记录，失效标记由调用方按用途处理。"""
-    rows = [row for row in completed or () if isinstance(row, dict)]
-    subgoals = task_spec.get("subgoals") if isinstance(task_spec, dict) else None
-    if not subgoals:
-        return rows
-    kept = []
-    for row in rows:
-        role = str(row.get("role") or "").strip()
-        record_id = str(row.get("goal_id") or "").strip()
-        goals = [str(item).strip() for item in row.get("goals") or ()]
-        objective = str(row.get("objective") or "").strip()
-        matched = False
-        for subgoal in subgoals:
-            if not isinstance(subgoal, dict):
-                continue
-            if str(subgoal.get("agent") or "").strip() != role:
-                continue
-            goal_id = str(subgoal.get("goal_id") or "").strip()
-            if goal_id and record_id and goal_id == record_id:
-                matched = True
-                break
-            wanted = str(subgoal.get("goal") or "").strip()
-            if wanted and (wanted in goals or wanted == objective):
-                matched = True
-                break
-        if matched:
-            kept.append(row)
-    return kept
+
 
 
 def _report_details(
@@ -803,7 +761,7 @@ class TaskState:
             index += 1
         return f"hyp#{index}"
 
-    def render(self, task_spec: Any = None, *, closed: bool = False) -> str:
+    def render(self, *, closed: bool = False) -> str:
         """渲染成给模型看的一段文字。空字段整段不出现。
 
         每个列表字段有条数上限：这一段每一步都进上下文，模型一直往「已完成」
@@ -828,15 +786,14 @@ class TaskState:
                 block += f"\n- （另有 {len(items) - len(shown)} 条未列出）"
             blocks.append(block)
         if self.completed:
-            matched_rows = matched_completion_rows(self.completed, task_spec)
             valid_rows = [
                 row
-                for row in matched_rows
+                for row in self.completed
                 if not str(row.get("stale_reason") or "").strip()
             ]
             stale_rows = [
                 row
-                for row in matched_rows
+                for row in self.completed
                 if str(row.get("stale_reason") or "").strip()
             ]
             rich_rows = _report_details(valid_rows, refs_only=closed)
@@ -1157,7 +1114,7 @@ class TaskState:
 
     def to_dict(self) -> dict[str, Any]:
         """序列化为可写入 TOML 的字典。"""
-        return {
+        payload = {
             "goal": self.goal,
             "constraints": list(self.constraints),
             "done": list(self.done),
@@ -1169,10 +1126,11 @@ class TaskState:
             "repair_attempts": [dict(item) for item in self.repair_attempts],
             "version": self.version,
         }
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TaskState:
-        """从字典还原。老状态文件里没有这一段，缺字段时按空处理。"""
+        """从字典还原。缺字段时按空处理。"""
 
         def strings(key: str) -> list[str]:
             raw = data.get(key)
@@ -1445,15 +1403,7 @@ class Event:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Event:
-        """从字典还原事件。
-
-        **两种旧形状也要读得回来**：
-
-        - 旧版把 `actions` / `artifacts` / `issues` 平铺在事件上，没有 `steps`。
-          那种事件被折成「只有一步的流水」——内容一个字不丢，只是粒度和新记录不同。
-        - 更早的版本用 `start` / `end` 表示消息区间。折算成切点 `(end, 0)`：
-          那条消息之后的位置，与新口径一致。
-        """
+        """从字典还原事件。"""
 
         def strings(key: str) -> list[str]:
             raw = data.get(key)
@@ -1462,35 +1412,15 @@ class Event:
             return [str(item) for item in raw if str(item).strip()]
 
         raw_steps = data.get("steps")
-        if isinstance(raw_steps, list):
-            steps = [
-                Step.from_dict(item) for item in raw_steps if isinstance(item, dict)
-            ]
-        else:
-            actions = strings("actions")
-            artifacts = strings("artifacts")
-            issues = strings("issues")
-            steps = (
-                [
-                    Step(
-                        seq=1,
-                        intent="、".join(actions),
-                        tools=actions,
-                        artifacts=artifacts,
-                        issues=issues,
-                    )
-                ]
-                if (actions or artifacts or issues)
-                else []
-            )
+        steps = (
+            [Step.from_dict(item) for item in raw_steps if isinstance(item, dict)]
+            if isinstance(raw_steps, list)
+            else []
+        )
 
         kind = str(data.get("kind") or "manual")
-        if "cut_message" in data:
-            cut_message = int(data.get("cut_message") or 0)
-            cut_part = int(data.get("cut_part") or 0)
-        else:
-            cut_message = int(data.get("end") or 0)
-            cut_part = 0
+        cut_message = int(data.get("cut_message") or 0)
+        cut_part = int(data.get("cut_part") or 0)
         return cls(
             id=str(data.get("id") or ""),
             title=str(data.get("title") or ""),
@@ -1502,7 +1432,7 @@ class Event:
             paths=strings("paths"),
             metrics=strings("metrics"),
             failed_tools=strings("failed_tools"),
-            topic_index=int(data.get("topic_index") or data.get("phase_index") or 0),
+            topic_index=int(data.get("topic_index") or 0),
             steps=steps,
             cut_message=cut_message,
             cut_part=cut_part,
@@ -1570,29 +1500,6 @@ class Session:
     last_exit_reason: str = ""
     # 结构化的任务状态：目标、用户约束、进度、阻塞。整块进上下文的 TASK 层，不参与淘汰
     task_state: TaskState = field(default_factory=TaskState)
-    # 当前任务的规格（`contracts.TaskSpec` 的字典形式）。与 `task_state` 分工：
-    # 这里是**合同**（目标、交付物、验收条件），那里是**进度**。
-    # 存字典而不是对象：模型的持久化层不依赖协议包，读的时候再按需还原。
-    task_spec: dict[str, Any] | None = None
-    # 上一轮没有解析完的意图与要问用户的问题。下一轮解析时带回去，
-    # 验证通过或用户换话题后清空。跟着会话写进状态文件。
-    pending_intent: dict[str, Any] | None = None
-    # 本轮路由给模型的提示（任务关系、对话行为、要问的问题）。
-    # 只在内存里，每轮重写，不写盘；`ROUTE` Part 仍然只给界面看。
-    route_note: str = ""
-    # 本轮任务关系（new/continue/...）。只在本轮使用：派发时据此决定是否按
-    # 完成记录跳过角色；清空表示这一轮没有走路由。
-    route_relation: str = ""
-    # 本轮意图解析的摘要，进 TASK 层。与 `route_note` 分工：这一份是
-    # 解析出的目标、对象、角色、约束，那一份是要模型照做的短提示。
-    # 只在内存里，每轮重写，不写盘。
-    route_intent: str = ""
-    # 这一轮路由的状态：ready / clarify / answer_only。
-    # 与 `route_blocked_reason` 一起决定能不能派发；只在内存里。
-    route_state: str = "ready"
-    # 这一轮路由判定为不可执行时的原因。`dispatch_campaign` 用它拦一次，
-    # 避免模型在明确拒绝之后仍然派发。只在内存里。
-    route_blocked_reason: str = ""
     # ---- 子 agent ----
     # 父会话 id。根会话为空，这一条也是「是不是子 agent」的唯一判据。
     parent_id: str = ""
@@ -1605,17 +1512,12 @@ class Session:
     # user / agent：谁派发的。模型派发的会写进父会话的 AGENT Part。
     origin: str = "user"
     # 结构化派发时记下的角色与任务号（来自 `contracts.AgentTask`）。
-    # 旧会话里手动建的子会话这三项留空：它没有角色，也没有可复用的任务号，
-    # 硬填一个反而会让「同一个任务只派一次」判错。
     agent_role: str = ""
     task_id: str = ""
     campaign_id: str = ""
     # 这件事走到哪一步（`agent.campaign_state.STATES`）。空串表示还没开始。
     # 与 `status` 分工：那里是"这个会话在不在跑"，这里是"这件事走到哪一格"。
     campaign_state: str = ""
-    # 当前这份能力计划是给哪一版任务规格编的。用户改口之后拿它与当前规格比，
-    # 就知道手上这份计划该不该作废。两个字段都由派发时写入，不随每轮刷新。
-    campaign_task_id: str = ""
     campaign_revision: int = 0
     # fork 的父会话消息区间 [seed_start, seed_end)，闭开区间，便于直接切片。
     seed_start: int = 0
@@ -1624,18 +1526,25 @@ class Session:
     status: str = "idle"
     status_note: str = ""
     spawned_at: float = 0.0
-    # 派发预览的暂存：`preview_id` → 规范化后的 patch 与失效时间。
-    # 只在内存里：预览是同一进程里的来回，重启后重新预览比读回一份可能过时的
-    # 计划更安全。确认时只清除本次用掉的那一条。
-    preview_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     # 任务家族预授权。挂在根会话上，子会话按 `root_id` 读取；记录里带工具名单、
     # 预算、版本与有效期。与 `status` 一样跟随会话写盘。
     authorizations: list[dict[str, Any]] = field(default_factory=list)
     # 等待用户批准的调用。`hold` 之后这一轮以 awaiting_approval 收尾，
     # 调用参数与位置留在这里，重启后仍能恢复。
     pending_approval: dict[str, Any] = field(default_factory=dict)
-    # 结构化派发任务的直接前置任务 ID；放在末尾以保持旧版 Session 位置参数兼容。
+    # 结构化派发任务的直接前置任务 ID；子会话据此记录本次执行的依赖。
     task_dependencies: list[str] = field(default_factory=list)
+    # 委派运行元数据：父任务、逻辑编号、运行尝试号与输入指纹分开保存。
+    parent_task_id: str = ""
+    logical_task_id: str = ""
+    task_attempt: int = 0
+    input_fingerprint: str = ""
+    returned_refs: list[str] = field(default_factory=list)
+    report_ref: str = ""
+    # 家族共享额度账本：上限、已用、预留与逐条预占记录分开保存。
+    resource_budget: dict[str, Any] = field(default_factory=dict)
+    # 派生这次子任务的工具调用标识。同一调用恢复时不变，两次独立调用不同。
+    invocation_id: str = ""
 
     @property
     def family_id(self) -> str:
@@ -1772,9 +1681,6 @@ class Session:
             "event_seq": self.event_seq,
             "step_seq": self.step_seq,
             "task_state": self.task_state.to_dict(),
-            # 空字典而不是 None：状态文件是 TOML，没有 null。读回来时 {} 还原成 None。
-            "task_spec": dict(self.task_spec) if self.task_spec else {},
-            "pending_intent": dict(self.pending_intent) if self.pending_intent else {},
             "parent_id": self.parent_id,
             "root_id": self.root_id,
             "depth": self.depth,
@@ -1782,9 +1688,14 @@ class Session:
             "agent_role": self.agent_role,
             "task_id": self.task_id,
             "task_dependencies": list(self.task_dependencies),
+            "parent_task_id": self.parent_task_id,
+            "logical_task_id": self.logical_task_id,
+            "task_attempt": self.task_attempt,
+            "input_fingerprint": self.input_fingerprint,
+            "returned_refs": list(self.returned_refs),
+            "report_ref": self.report_ref,
             "campaign_id": self.campaign_id,
             "campaign_state": self.campaign_state,
-            "campaign_task_id": self.campaign_task_id,
             "campaign_revision": self.campaign_revision,
             "seed_start": self.seed_start,
             "seed_end": self.seed_end,
@@ -1796,16 +1707,17 @@ class Session:
             # 一条空值就能让整份会话从此写不进磁盘，所以在这里统一收干净。
             "authorizations": [_clean_meta(dict(item)) for item in self.authorizations],
             "pending_approval": _clean_meta(dict(self.pending_approval)) if self.pending_approval else {},
+            "resource_budget": (
+                _clean_meta(dict(self.resource_budget))
+                if isinstance(self.resource_budget, dict) and self.resource_budget
+                else {}
+            ),
+            "invocation_id": self.invocation_id,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Session:
         """从字典还原 Session。"""
-        # 第 6 版把交付物/确认点/证据要求从对象数组改成字符串数组。旧任务的形状
-        # 对不上，按约定直接作废，不当成「当前任务」继续解释（不写迁移分支）。
-        raw_spec = data.get("task_spec")
-        if isinstance(raw_spec, dict) and int(raw_spec.get("schema_version") or 1) < 6:
-            raw_spec = None
         session = cls(
             id=data.get("id") or new_session_id(),
             title=data.get("title", "New Session"),
@@ -1820,12 +1732,6 @@ class Session:
             task_state=TaskState.from_dict(
                 data.get("task_state") if isinstance(data.get("task_state"), dict) else {}
             ),
-            task_spec=raw_spec if isinstance(raw_spec, dict) and raw_spec else None,
-            pending_intent=(
-                dict(data.get("pending_intent"))
-                if isinstance(data.get("pending_intent"), dict) and data.get("pending_intent")
-                else None
-            ),
             parent_id=str(data.get("parent_id") or ""),
             root_id=str(data.get("root_id") or ""),
             depth=int(data.get("depth") or 0),
@@ -1835,9 +1741,16 @@ class Session:
             task_dependencies=[
                 str(item) for item in (data.get("task_dependencies") or []) if str(item)
             ],
+            parent_task_id=str(data.get("parent_task_id") or ""),
+            logical_task_id=str(data.get("logical_task_id") or ""),
+            task_attempt=int(data.get("task_attempt") or 0),
+            input_fingerprint=str(data.get("input_fingerprint") or ""),
+            returned_refs=[
+                str(item) for item in (data.get("returned_refs") or []) if str(item)
+            ],
+            report_ref=str(data.get("report_ref") or ""),
             campaign_id=str(data.get("campaign_id") or ""),
             campaign_state=str(data.get("campaign_state") or ""),
-            campaign_task_id=str(data.get("campaign_task_id") or ""),
             campaign_revision=int(data.get("campaign_revision") or 0),
             seed_start=int(data.get("seed_start") or 0),
             seed_end=int(data.get("seed_end") or 0),
@@ -1855,16 +1768,16 @@ class Session:
                 if isinstance(data.get("pending_approval"), dict) and data.get("pending_approval")
                 else {}
             ),
+            resource_budget=(
+                dict(data.get("resource_budget"))
+                if isinstance(data.get("resource_budget"), dict)
+                else {}
+            ),
+            invocation_id=str(data.get("invocation_id") or ""),
         )
-        # 标题来源只在新记录里写着。旧记录一律按「有没有被起过名」推断：
-        # 默认标题说明它从没被改过，可以自动起；别的标题当成人写的，不覆盖。
         raw_source = str(data.get("title_source") or "").strip()
         if raw_source in ("default", "placeholder", "auto", "user"):
             session.title_source = raw_source
-        elif session.title and session.title != "New Session":
-            # 旧记录分不清是手改的还是首句截的，按人写的处理：宁可少改一次，
-            # 也不能把用户 /rename 起的名字覆盖掉。
-            session.title_source = "user"
         for raw in data.get("messages") or []:
             session.messages.append(Message.from_dict(raw))
         raw_events = data.get("events")
@@ -1878,7 +1791,7 @@ class Session:
         session.step_seq = int(data.get("step_seq") or 0)
         for event in session.events:
             session.step_seq = max(session.step_seq, event.step_end - 1)
-        # 读回来就校验一次：手工改过状态文件、或者旧版本写了一半的事件，
-        # 都在进装配之前被裁掉，而不是等到发请求时才露馅。
+        # 读回来就校验一次：手工改过或残缺的事件，都在进装配之前被裁掉，
+        # 而不是等到发请求时才露馅。
         session.sanitize_events()
         return session

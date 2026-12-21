@@ -97,7 +97,7 @@ def _artifact(
     contract = contract_for(label)
     if contract.kind == "path":
         return verify_path(label, workspace=workspace, path=contract.target)
-    if contract.kind == "handle":
+    if contract.kind in ("handle", "table"):
         return verify(label, ledger=ledger, workspace=workspace)
     if contract.kind == "manual":
         return Finding(

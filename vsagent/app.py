@@ -30,7 +30,6 @@ from .core.agent.permission import (
     default_permission_paths,
     load_permissions,
     load_tool_switches,
-    project_config_directory,
     save_disabled,
     tools_config_path,
 )
@@ -39,8 +38,6 @@ from .core.agent.provider import (
     OpenAICompatProvider,
     ProviderConfig,
 )
-from vsagent.core.agent.planning.route_adapter import RouteAdapter
-from vsagent.core.route_config import mode as route_mode
 from vsagent.core.agent.execution.scheduler import AgentScheduler
 from .core.agent.validators import mode_from_env as validators_mode_from_env
 from .core.agent.tools import BASH_TIMEOUT, ToolRegistry
@@ -51,7 +48,6 @@ from .core.event_bus import EventBus
 from .core.file_log import (
     PROJECT_LOG_DIRECTORY,
     configure as configure_file_log,
-    record as log_read,
 )
 from .core.exporter import export_filename, render_session_markdown
 from .core.external_editor import (
@@ -63,7 +59,6 @@ from .core.external_editor import (
 )
 from .core.keybind_manager import KeybindManager
 from .core.models import EFFORTS, Message, Session, ToolStatus
-from .core.paths import Migration, migrate_legacy_config
 from .core.project_scan import merge_agents_md, scan_project
 from .core.session_manager import SessionManager
 from .env import load_env
@@ -139,25 +134,8 @@ class VSAgentApp(App[None]):
         self.root = root or Path.cwd()
         # 文件读取日志落在项目自己的 logs/ 下：它跟着仓库走，换项目就换一份，
         # 不像 trace 那样跟着 state.toml 跑去用户目录。
-        # **要排在迁移之前**：迁移那一行也要记进这份日志，否则「搬没搬」没有线索。
         configure_file_log(self.root / PROJECT_LOG_DIRECTORY)
 
-        # 改名前用户目录叫 `~/.opencode_tui`。走默认状态文件时先把它整体改名过来，
-        # 否则老会话、connection.toml 与登记表快照会在升级后一起「消失」。
-        # 显式传了 state_path（测试、脚本）就不去动用户目录。
-        if state_path is None:
-            self._log_migration(migrate_legacy_config())
-        # 项目侧那份配置目录也换了名字（`<项目>/.vsagent`）。它装的是工具开关、
-        # 判定规则与钩子——不搬的话模型会突然多出几个本该关掉的工具，而界面上
-        # 一切正常，看不出是「配置没读到」。显式传了 root（测试、脚本）就不碰。
-        #
-        # **搬的是 `project_config_directory()` 的上一级，不是 `self.root`**：
-        # 打包后配置目录跟着 exe 走（`sys.executable.parent`），而 `self.root` 是
-        # 启动目录——从别的目录启动时两者不是一个地方，搬 cwd 会搬到用户没在看的地方。
-        if root is None:
-            self._log_migration(
-                migrate_legacy_config(project_config_directory(self.root).parent)
-            )
         self.session_manager = SessionManager(state_path)
         # 接口参数与状态文件同目录。没有这份文件时应用照常起来，
         # 只是发消息之前要先用 `/model` 填一遍。
@@ -228,22 +206,6 @@ class VSAgentApp(App[None]):
         self._permission_queue: deque[dict[str, object]] = deque()
         self._permission_active = False
 
-    @staticmethod
-    def _log_migration(migration: Migration | None) -> None:
-        """迁移了就在文件读取日志里留一行。没迁移什么都不写。
-
-        迁移是**静默**的：搬错目录、只搬了一半，界面上完全看不出来——
-        模型只是「多出几个本该关掉的工具」。这条日志是唯一能事后对上的线索，
-        所以 `purpose` 单列成 `config.migrate`，grep 一下就只看迁移。
-        """
-        if migration is None:
-            return
-        log_read(
-            migration.target,
-            purpose="config.migrate",
-            detail=migration.describe(),
-        )
-
     @property
     def agent(self) -> AgentLoop:
         """当前会话的循环层。
@@ -296,8 +258,8 @@ class VSAgentApp(App[None]):
         """按会话装配一个循环层。
 
         每个会话一份，不共用：循环层里的 `cancelled` / `evidence` /
-        待答复判定都是会话级状态。注册表按「根 / 子 agent」复用两份，
-        子 agent 那份**不注册编排工具**——模型连它们存在都不知道。
+        待答复判定都是会话级状态。注册表只装一份，可见清单由角色名单
+        与执行守卫按会话过滤。
         """
         load_env()
         config = self._provider_config()
@@ -328,12 +290,6 @@ class VSAgentApp(App[None]):
             spawner=self.host if not session.is_subagent else None,
             # 科研工作区按根会话共享，父子会话拿到的是同一个实例。
             workspace=self.host.workspace_for(session),
-            # 根会话才有路由：子 agent 的任务书来自父会话，没有"用户意图"可解析。
-            route_adapter=(
-                None
-                if session.is_subagent
-                else RouteAdapter(mode=route_mode(self.root))
-            ),
             validator_mode=validators_mode_from_env(),
             max_steps=max_steps_from_env(),
             # 搜索增强推理在应用层默认 shadow：照常建立状态、评估与整合，
@@ -849,7 +805,7 @@ class VSAgentApp(App[None]):
         session = top.session
         anchor = session.parent_id or session.id
         if not self.host.children_of(anchor):
-            self.show_toast("本会话还没有子 agent；需要时让模型按任务规格派发", "info")
+            self.show_toast("本会话还没有子 agent；需要时让模型委派给获准的专业角色", "info")
             return
         if not top.side_panel.has_class("-visible"):
             top.side_panel.set_class(True, "-visible")

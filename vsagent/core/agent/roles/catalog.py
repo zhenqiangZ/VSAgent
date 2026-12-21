@@ -1,15 +1,15 @@
 """角色目录：八个专业 Agent 的工作、权限与操作取值。
 
-这个文件只放常量，不 import 任何模块。协议层、提示词、编译器、路由与判据都从这里
+这个文件只放常量，不 import 任何模块。协议层、提示词与判据都从这里
 取同一份数据，避免同一条规则写两遍、改一处忘一处。
 
 三组数据：
 
 - `ROLES`：主控加八个专业角色。`AGENTS` 只含八个专业角色，也是 `operations` 的取值。
-- `DUTIES`：每个角色能做什么，给意图提示词与角色身份段使用。它只描述工作，不参与路由。
+- `DUTIES`：每个角色能做什么，给角色身份段使用。它只描述工作，不参与路由。
 - `PERMISSIONS`：每个角色允许的动作类别，供派发前核对任务授权。
 
-排除项只保留原话，不映射成角色：哪些操作入选由 `IntentSpec.operations` 表达。
+排除项只保留原话，不映射成角色：哪些操作入选由调用方显式给出的工作说明决定。
 """
 
 from __future__ import annotations
@@ -53,18 +53,18 @@ ROLE_STAGES: dict[str, tuple[str, ...]] = {
     "pocket": ("structure_discovery", "pocket_analysis"),
     "prepare": ("screening",),
     "docking": ("screening",),
-    # `evaluation` 保留给旧规格：只写评价阶段的任务仍按两件交付物处理。
+    # `evaluation` 供评价类角色使用：该阶段仍按两件交付物处理。
     "affinity": ("evaluation", "affinity_training", "affinity_scoring"),
     "analysis": ("evaluation",),
     "mechanism": ("evaluation",),
     "visualization": (),
 }
-"""每个角色允许挂的阶段。模型写子目标时按这张表选，空元组表示不挂阶段。"""
+"""每个角色允许使用的阶段资料索引；当前装配不自动选择阶段。空元组表示没有阶段资料。"""
 
 TITLES: dict[str, str] = {
     "principal": "主控：拆解目标、派发与汇总",
     "research": "调研：靶点、受体与配体情报",
-    "pocket": "口袋：识别与画像",
+    "pocket": "结构与口袋自主分析",
     "prepare": "准备：受体与配体",
     "docking": "对接：位姿与构象搜索",
     "affinity": "亲和力：预测与模型微调",
@@ -74,12 +74,12 @@ TITLES: dict[str, str] = {
 }
 
 NOTES: dict[str, str] = {
-    "principal": "只做拆解、派发与汇总，不亲自执行领域动作。",
+    "principal": "根据当前问题决定是否委派；只使用获准的角色与工具。",
     "research": "只做检索、证据分级与档案撰写；可提配体空间建议，不决定策略与口袋受体，不生成分子，模型先验不当事实。",
-    "pocket": "结构、口袋与画像；只描述结构与口袋，不解释对接位姿或配体机制；改共享状态的动作由父会话确认后执行。",
-    "prepare": "把原始结构准备成可对接产物；按既定策略建库，不改研究范围；先预演再确认。",
+    "pocket": "围绕用户问题分析结构、口袋和局部环境。根据实际授权选择资料、方法和脚本。推荐与正式状态变更分别处理。",
+    "prepare": "把原始结构准备成可对接产物；按当前任务确认的范围与输入建库，不改研究范围；先预演再确认。",
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
-    "affinity": "训练模型与预测亲和力是两件事，按子目标只做要的那件；样本不足时直说做不了。",
+    "affinity": "训练模型与预测亲和力是两件事，按当前任务只做要的那件；样本不足时直说做不了。",
     "analysis": "把多路结果合成候选表并做效率体检；不重新对接；不把不同物理意义的分数合成单一排序。",
     "mechanism": "解释结合模式与构效关系，按需写假设；探针绑定假设与预期读出；区分证据与推断。",
     "visualization": "只出视图页；取数与计算交给前面的角色。",
@@ -97,11 +97,10 @@ DUTIES: dict[str, tuple[str, ...]] = {
         "文献、本机语料与网页证据",
     ),
     "pocket": (
-        "实验结构检索与结构目录",
-        "候选结合口袋识别与口袋目录",
-        "口袋几何与理化画像",
-        "结构叠合与构象差异比较",
-        "口袋选择性与相似口袋比较",
+        "按需检索、核对和比较已有结构资料",
+        "围绕用户指定的局部区域或口袋问题解释证据",
+        "按任务编写和修订分析程序，核对计算结果",
+        "按要求交付可复核的结论、数据或正式对象",
     ),
     "prepare": (
         "受体准备",
@@ -136,7 +135,11 @@ DUTIES: dict[str, tuple[str, ...]] = {
 WHEN: dict[str, str] = {
     "principal": "",
     "research": "用户问靶点身份、功能、疾病、可成药性、口袋情报、已知活性配体或文献证据，或者筛选前需要先查清这些信息。没有给出 uniprot、pdb id 或者具体的结构、任务时，只能调用这个角色。",
-    "pocket": "用户要结构、要口袋、要口袋特征，或者筛选前结构和口袋还没定。没有给出 uniprot、pdb id或者具体的结构、口袋时，不能调用这个角色。",
+    "pocket": (
+        "用户询问结构、结合口袋、局部环境、结构差异或定制统计时。"
+        "已有结构或口袋可以继续分析。对象明确时无需用户预先提供数据库编号。"
+        "只有身份歧义会实质影响判断且上下文无法消除时才补充询问。"
+    ),
     "prepare": "已有结构和配体，要整理成可以直接对接的输入。",
     "docking": "用户要对接、要位姿、要对接打分。",
     "affinity": "用户要预测亲和力或训练该靶点的模型。",
@@ -144,7 +147,7 @@ WHEN: dict[str, str] = {
     "mechanism": "用户要解释机制、找关键残基或验证假设。",
     "visualization": "用户要看图、要页面或要可视化。",
 }
-"""每个角色的典型选择时机，给意图提示词使用。"""
+"""每个角色的典型适合场景，供说明使用；不参与意图分类或路由。"""
 
 PERMISSIONS: dict[str, tuple[str, ...]] = {
     "principal": (),
@@ -186,7 +189,7 @@ TIMEOUT_MINUTES: dict[str, float | None] = {
 """单个角色的安全网（分钟）。"""
 
 PREPARE_SCOPES: tuple[str, ...] = ("receptor", "ligands", "both")
-"""Prepare 子目标的范围。不写按 `both` 处理。"""
+"""Prepare 的范围。不写按 `both` 处理。"""
 
 PREPARE_SCOPE_INPUTS: dict[str, tuple[str, ...]] = {
     "receptor": ("pocket",),
@@ -196,7 +199,7 @@ PREPARE_SCOPE_INPUTS: dict[str, tuple[str, ...]] = {
 """每种 Prepare 范围开工前需要的输入键。"""
 
 PREPARE_DEFAULT_SCOPE = "both"
-"""子目标没写范围时的默认值：受体与配体都准备。"""
+"""任务没写范围时的默认值：受体与配体都准备。"""
 
 PREPARE_SCOPE_PRODUCES: dict[str, tuple[str, ...]] = {
     "receptor": ("prepared_receptor",),
@@ -217,7 +220,7 @@ ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
 """角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。
 
 `prepare` 这一行是默认范围 `both` 的写法；具体任务按子目标的 `scope` 取
-`PREPARE_SCOPE_INPUTS`，见 `TaskSpec.required_inputs_for()`。
+`PREPARE_SCOPE_INPUTS`，按准备范围取输入。
 
 `affinity` 的训练与预测要的键不同（训练用 `ligand_set`，预测用
 `prepared_ligand_set`），子目标应显式写 `inputs`；这里的两项是没有声明时的
@@ -231,7 +234,7 @@ ROLE_PROVIDED_INPUTS: dict[str, tuple[str, ...]] = {
 }
 """用户自带哪些输入时，对应角色不再被自动补进计划。
 
-键名与 `intent_prompt.INTENT_PROMPT` 里的 `inputs` 说明一致。
+键名与角色输入契约一致。
 一个角色列了多个键时，全部给出才算自带；例如只给准备好的受体、没给配体集，
 `prepare` 仍要跑。显式写进 `roles` 或子目标的角色不受这张表影响。
 """

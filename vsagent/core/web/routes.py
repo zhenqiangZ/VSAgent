@@ -1451,8 +1451,7 @@ def _session_events(request: "WebHandler", session) -> dict:
         "events": events,
         "totals": {
             "events": len(events),
-            # 按条目数算而不是按 `step_end`：旧会话的事件没有连号步区间
-            # （两个字段都是 0），按号码算会把走过的步报成 0。
+            # 按条目数算，不依赖事件步号是否连号。
             "steps": sum(len(event["steps"]) for event in events),
             "artifacts": len(artifacts),
             "issues": len(issues),

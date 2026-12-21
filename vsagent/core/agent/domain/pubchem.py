@@ -33,6 +33,7 @@ Tanimoto 值。所以这里也不编一个分数出来，只如实说「按接�
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -497,7 +498,7 @@ class FetchCompoundTool(Tool):
         if code:
             # 给的是编号：ChEMBL 这半就是主答案，它出错就整次失败。
             try:
-                profile = chembl.describe_molecule(code)
+                profile = await asyncio.to_thread(chembl.describe_molecule, code)
             except http.ToolError as error:
                 return ToolResult(output=str(error), failed=True)
             key = str(profile[1].get("inchikey") or "")
@@ -508,19 +509,21 @@ class FetchCompoundTool(Tool):
                 )
             else:
                 try:
-                    items = fetch_compound(key)
+                    items = await asyncio.to_thread(fetch_compound, key)
                 except PubChemError as error:
                     # `fetch_compound` 查不到会抛，不会回空表——所以「空」这一档
                     # 只有上面那种「没有键可比」的情况，不必另设一个分支。
                     missing = f"PubChem 那半没取到：{error}"
         else:
             try:
-                items = fetch_compound(compound, synonyms=bool(arguments.get("synonyms")))
+                items = await asyncio.to_thread(
+                    fetch_compound, compound, synonyms=bool(arguments.get("synonyms"))
+                )
             except PubChemError as error:
                 return ToolResult(output=str(error), failed=True)
             # 唯一命中才补 ChEMBL：同名多义时不知道该补哪一个。
             if len(items) == 1:
-                profile, note = _chembl_half(items[0].inchikey)
+                profile, note = await asyncio.to_thread(_chembl_half, items[0].inchikey)
 
         lines: list[str] = []
         if items:
@@ -623,7 +626,9 @@ class SearchSimilarCompoundsTool(Tool):
         size = max(1, min(requested, MAX_LIMIT))
 
         try:
-            items, total = find_similar(smiles, threshold=threshold, limit=size)
+            items, total = await asyncio.to_thread(
+                find_similar, smiles, threshold=threshold, limit=size
+            )
         except PubChemError as error:
             return ToolResult(output=str(error), failed=True)
 

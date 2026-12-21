@@ -35,6 +35,7 @@ _CURRENT = contextvars.ContextVar("vsagent_job_id", default="")
 _TASKS: dict[str, asyncio.Task[Any]] = {}
 _CANCEL: dict[str, threading.Event] = {}
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_JOB_LOCK = threading.RLock()
 
 
 def jobs_dir() -> Path:
@@ -57,16 +58,18 @@ def read_job(job_id: str) -> dict[str, Any]:
 
 
 def write_job(record: dict[str, Any]) -> None:
-    jobs_dir().mkdir(parents=True, exist_ok=True)
-    products.write_json_atomic(job_path(str(record["job_id"])), record)
+    with _JOB_LOCK:
+        jobs_dir().mkdir(parents=True, exist_ok=True)
+        products.write_json_atomic(job_path(str(record["job_id"])), record)
 
 
 def update_job(job_id: str, **fields: Any) -> dict[str, Any]:
-    record = read_job(job_id)
-    record.update(fields)
-    record["updated_at"] = time.time()
-    write_job(record)
-    return record
+    with _JOB_LOCK:
+        record = read_job(job_id)
+        record.update(fields)
+        record["updated_at"] = time.time()
+        write_job(record)
+        return record
 
 
 def list_jobs() -> list[dict[str, Any]]:
@@ -190,21 +193,24 @@ def finish_from_result(job_id: str, result: ToolResult) -> None:
 async def _run_job(job_id: str, tool: Tool, arguments: dict[str, Any], context: Any) -> None:
     token = _CURRENT.set(job_id)
     try:
-        update_job(job_id, status="running", started_at=time.time())
+        await asyncio.to_thread(update_job, job_id, status="running", started_at=time.time())
         try:
             result = await tool.execute(arguments, context=context)
         except asyncio.CancelledError:
-            update_job(job_id, status="cancelled", finished_at=time.time())
+            await asyncio.to_thread(
+                update_job, job_id, status="cancelled", finished_at=time.time()
+            )
             raise
         except Exception as error:  # noqa: BLE001 - 后台任务失败要落在记录里
-            update_job(
+            await asyncio.to_thread(
+                update_job,
                 job_id,
                 status="failed",
                 errors=[f"{type(error).__name__}：{error}"],
                 finished_at=time.time(),
             )
             return
-        finish_from_result(job_id, result)
+        await asyncio.to_thread(finish_from_result, job_id, result)
     finally:
         _CURRENT.reset(token)
 
@@ -232,7 +238,7 @@ async def submit(
     }
     fingerprint = execution_fingerprint(fingerprint, params)
     if not params.get("force"):
-        duplicate = active_duplicate(kind, fingerprint)
+        duplicate = await asyncio.to_thread(active_duplicate, kind, fingerprint)
         if duplicate is not None:
             job_id = str(duplicate["job_id"])
             hint = "；确实要再跑一遍时带 force=true" if kind == "dock" else ""
@@ -249,7 +255,7 @@ async def submit(
                     "duplicate": True,
                 },
             )
-    record = create_job(kind, fingerprint, inputs, params)
+    record = await asyncio.to_thread(create_job, kind, fingerprint, inputs, params)
     job_id = str(record["job_id"])
     launch(job_id, tool, params, arguments.get("ledger"))
     return ToolResult(
@@ -263,17 +269,31 @@ async def submit(
     )
 
 
-def request_cancel(job_id: str) -> dict[str, Any]:
+def _request_cancel_files(job_id: str) -> tuple[dict[str, Any], asyncio.Task[Any] | None, bool]:
     record = read_job(job_id)
     if record.get("status") in FINAL_STATUSES:
-        return record
+        return record, None, False
     cancel_event(job_id).set()
     record = update_job(job_id, status="cancelling", cancel_requested=True)
     task = _TASKS.get(job_id)
     if task is not None and record.get("kind") == "dock":
-        task.cancel()
-    elif task is None:
+        return record, task, True
+    if task is None:
         record = update_job(job_id, status="cancelled", finished_at=time.time())
+    return record, None, False
+
+
+def request_cancel(job_id: str) -> dict[str, Any]:
+    record, task, should_cancel = _request_cancel_files(job_id)
+    if should_cancel and task is not None:
+        task.cancel()
+    return record
+
+
+async def request_cancel_async(job_id: str) -> dict[str, Any]:
+    record, task, should_cancel = await asyncio.to_thread(_request_cancel_files, job_id)
+    if should_cancel and task is not None:
+        task.cancel()
     return record
 
 
@@ -356,7 +376,7 @@ def _resume_arguments(record: dict[str, Any]) -> tuple[dict[str, Any], str]:
 
 
 async def resume(job_id: str, ledger: Any) -> ToolResult:
-    record = reconcile(read_job(job_id))
+    record = await asyncio.to_thread(reconcile, await asyncio.to_thread(read_job, job_id))
     status = str(record.get("status") or "")
     if status not in RESUMABLE_STATUSES:
         return ToolResult(
@@ -364,14 +384,19 @@ async def resume(job_id: str, ledger: Any) -> ToolResult:
             failed=True,
         )
     kind = str(record.get("kind") or "")
-    problem = _verify_dock_inputs(record, ledger) if kind == "dock" else _verify_ingest_inputs(record)
+    problem = await asyncio.to_thread(
+        _verify_dock_inputs if kind == "dock" else _verify_ingest_inputs,
+        *( (record, ledger) if kind == "dock" else (record,) ),
+    )
     if problem:
         return ToolResult(output=problem, failed=True)
     arguments, problem = _resume_arguments(record)
     if problem:
         return ToolResult(output=problem, failed=True)
     _CANCEL.pop(job_id, None)
-    update_job(job_id, status="running", errors=[], cancel_requested=False)
+    await asyncio.to_thread(
+        update_job, job_id, status="running", errors=[], cancel_requested=False
+    )
     tool = _tool_for(kind)
     launch(job_id, tool, arguments, ledger)
     return ToolResult(
@@ -381,7 +406,7 @@ async def resume(job_id: str, ledger: Any) -> ToolResult:
 
 
 async def retry(job_id: str, ledger: Any) -> ToolResult:
-    record = reconcile(read_job(job_id))
+    record = await asyncio.to_thread(reconcile, await asyncio.to_thread(read_job, job_id))
     status = str(record.get("status") or "")
     if status not in RESUMABLE_STATUSES:
         return ToolResult(
@@ -389,12 +414,16 @@ async def retry(job_id: str, ledger: Any) -> ToolResult:
             failed=True,
         )
     kind = str(record.get("kind") or "")
-    problem = _verify_dock_inputs(record, ledger) if kind == "dock" else _verify_ingest_inputs(record)
+    problem = await asyncio.to_thread(
+        _verify_dock_inputs if kind == "dock" else _verify_ingest_inputs,
+        *( (record, ledger) if kind == "dock" else (record,) ),
+    )
     if problem:
         return ToolResult(output=problem, failed=True)
     arguments = dict(record.get("params") or {})
     _CANCEL.pop(job_id, None)
-    update_job(
+    await asyncio.to_thread(
+        update_job,
         job_id,
         status="running",
         errors=[],
@@ -473,10 +502,12 @@ def _status_signature(record: dict[str, Any]) -> str:
 
 async def wait_for_status(job_id: str, seconds: float) -> dict[str, Any]:
     """等作业状态变化或结束，最多等 `seconds` 秒；进度变化不提前返回。"""
-    initial = _status_signature(reconcile(read_job(job_id)))
+    initial = _status_signature(
+        await asyncio.to_thread(lambda: reconcile(read_job(job_id)))
+    )
     deadline = time.monotonic() + max(0.0, seconds)
     while True:
-        record = reconcile(read_job(job_id))
+        record = await asyncio.to_thread(lambda: reconcile(read_job(job_id)))
         if str(record.get("status") or "") not in ACTIVE_STATUSES:
             return record
         if _status_signature(record) != initial:
@@ -618,7 +649,7 @@ class JobTool(Tool):
                 output="action 只认 status / cancel / retry / resume。", failed=True
             )
         try:
-            record = read_job(job_id)
+            record = await asyncio.to_thread(read_job, job_id)
         except (OSError, ValueError) as error:
             return ToolResult(output=f"读不到作业 {job_id}：{error}", failed=True)
 
@@ -637,12 +668,12 @@ class JobTool(Tool):
                         ),
                         failed=True,
                     )
-            record = reconcile(record)
+            record = await asyncio.to_thread(reconcile, record)
             if seconds > 0 and str(record.get("status") or "") in ACTIVE_STATUSES:
                 record = await wait_for_status(job_id, seconds)
             return ToolResult(output=_status_text(record), meta=dict(record))
         if action == "cancel":
-            record = request_cancel(job_id)
+            record = await request_cancel_async(job_id)
             if record.get("status") == "cancelled":
                 text = f"作业 {job_id} 已取消；已完成的产物不受影响。"
             elif record.get("status") in FINAL_STATUSES:

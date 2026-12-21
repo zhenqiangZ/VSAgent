@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 from urllib.parse import urlencode
@@ -35,6 +36,11 @@ __all__ = [
     "ResponseError",
     "TEXT_PREVIEW",
     "USER_AGENT",
+    "aget_json",
+    "aget_text",
+    "aget_text_or_none",
+    "apost_json",
+    "aprobe",
     "get_json",
     "get_text",
     "get_text_or_none",
@@ -315,6 +321,74 @@ def _message(response: httpx.Response) -> str:
                 if isinstance(inner, str) and inner.strip():
                     return inner.strip()[:TEXT_PREVIEW]
     return json.dumps(payload, ensure_ascii=False)[:TEXT_PREVIEW]
+
+
+async def aget_json(
+    url: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    headers: dict[str, str] | None = None,
+    server_5xx_as_error: str = "",
+) -> Any:
+    return await asyncio.to_thread(
+        get_json,
+        url,
+        params,
+        timeout=timeout,
+        headers=headers,
+        server_5xx_as_error=server_5xx_as_error,
+    )
+
+
+async def apost_json(
+    url: str,
+    payload: Any,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    headers: dict[str, str] | None = None,
+    server_5xx_as_error: str = "",
+    retry_statuses: tuple[int, ...] = (),
+) -> Any:
+    return await asyncio.to_thread(
+        post_json,
+        url,
+        payload,
+        params=params,
+        timeout=timeout,
+        headers=headers,
+        server_5xx_as_error=server_5xx_as_error,
+        retry_statuses=retry_statuses,
+    )
+
+
+async def aget_text(
+    url: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    headers: dict[str, str] | None = None,
+) -> str:
+    return await asyncio.to_thread(
+        get_text, url, params, timeout=timeout, headers=headers
+    )
+
+
+async def aget_text_or_none(
+    url: str,
+    params: dict[str, Any] | None = None,
+    *,
+    timeout: float = DEFAULT_TIMEOUT,
+    headers: dict[str, str] | None = None,
+) -> str | None:
+    return await asyncio.to_thread(
+        get_text_or_none, url, params, timeout=timeout, headers=headers
+    )
+
+
+async def aprobe(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> int:
+    return await asyncio.to_thread(probe, url, timeout=timeout)
 
 
 def join_query(path: str, params: dict[str, Any]) -> str:

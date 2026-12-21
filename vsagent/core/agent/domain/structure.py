@@ -60,6 +60,7 @@ AlphaFold DB 的单体预测，解析、写盘、登记与 `load_structure(sourc
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -850,19 +851,21 @@ class FetchStructureTool(Tool):
         refresh = bool(arguments.get("refresh"))
         path = _structure_path(code)
 
-        text = None if refresh else _read_structure(path)
+        text = None if refresh else await asyncio.to_thread(_read_structure, path)
         # 读盘时也要认得出「这份是从 mmCIF 转来的」：那行 REMARK 就在正文里，
         # 不另存旁挂文件（见 CIF_CONVERTED_MARKER 的说明）。
         source_format = _source_format(text) if text else ""
         if text is None:
             try:
-                text, source_format = _download(code, timeout=DOWNLOAD_TIMEOUT)
+                text, source_format = await asyncio.to_thread(
+                    _download, code, timeout=DOWNLOAD_TIMEOUT
+                )
             except http.RetryableToolError as error:
                 return error.as_result()
             except http.ToolError as error:
                 return error.as_result()
             try:
-                _write_structure(path, text)
+                await asyncio.to_thread(_write_structure, path, text)
             except OSError as error:
                 return ToolResult(
                     output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
@@ -872,20 +875,23 @@ class FetchStructureTool(Tool):
         else:
             origin = "读自本地文件（未联网；需要刷新用 refresh=true）"
 
-        facts = parse_pdb(text, pdb_id=code)
+        facts = await asyncio.to_thread(parse_pdb, text, pdb_id=code)
         # 指纹从内存里的文本算，不再读一遍文件：_write_structure 用字节写入，两者必然
         # 一致（见那里的说明），所以这不会让同一份结构算出两个指纹。
-        fingerprint = fingerprint_text(text)
+        fingerprint = await asyncio.to_thread(fingerprint_text, text)
         size = len(text.encode("utf-8"))
 
         # 登记而不是每次新建：同一个编号被反复取用是常态（换着问链、问配体）。
         # include_archived 是必要的：切换受体会把旧条目移出默认视图，那时若看不见它，
         # 同一份结构会被重复登记一份——而重复的受体条目会让「产物属于哪个受体」变形。
-        existing = ledger.find(kind="receptor", fingerprint=fingerprint, include_archived=True)
+        existing = await asyncio.to_thread(
+            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
+        )
         if existing:
             registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
         else:
-            entry = ledger.add(
+            entry = await asyncio.to_thread(
+                ledger.add,
                 "receptor",
                 path=path,
                 summary=_entry_summary(facts),
@@ -1193,7 +1199,7 @@ class FetchAlphafoldTool(Tool):
             return ToolResult(output=str(error), failed=True)
 
         try:
-            entries = _af_entries(accession)
+            entries = await asyncio.to_thread(_af_entries, accession)
         except http.RetryableToolError as error:
             return error.as_result()
         except http.ToolError as error:
@@ -1205,17 +1211,19 @@ class FetchAlphafoldTool(Tool):
         path = _af_path(entry_id)
 
         refresh = bool(arguments.get("refresh"))
-        text = None if refresh else _read_structure(path)
+        text = None if refresh else await asyncio.to_thread(_read_structure, path)
         source_format = _source_format(text) if text else ""
         if text is None:
             try:
-                text, source_format = _af_download(model, timeout=DOWNLOAD_TIMEOUT)
+                text, source_format = await asyncio.to_thread(
+                    _af_download, model, timeout=DOWNLOAD_TIMEOUT
+                )
             except http.RetryableToolError as error:
                 return error.as_result()
             except http.ToolError as error:
                 return error.as_result()
             try:
-                _write_structure(path, text)
+                await asyncio.to_thread(_write_structure, path, text)
             except OSError as error:
                 return ToolResult(
                     output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
@@ -1225,7 +1233,7 @@ class FetchAlphafoldTool(Tool):
         else:
             origin = "读自本地缓存（未重新下载；要换版本用 refresh=true）"
 
-        facts = parse_pdb(text)
+        facts = await asyncio.to_thread(parse_pdb, text)
         # AF 的 PDB 没有 EXPDTA 段，直接解析会得到「方法未知」。填上这一句是为了
         # 让列表、meta 与后续会话都看得出「这份是算出来的」——那是最容易被忘掉的一条。
         # HEADER 里那个日期也清掉：对实验结构它是沉积日期，对预测模型只是文件生成日期，
@@ -1235,8 +1243,8 @@ class FetchAlphafoldTool(Tool):
             method=f"AlphaFold 预测模型 v{version}" if version else "AlphaFold 预测模型",
             deposition_date="",
         )
-        plddt = _plddt_facts(text)
-        fingerprint = fingerprint_text(text)
+        plddt = await asyncio.to_thread(_plddt_facts, text)
+        fingerprint = await asyncio.to_thread(fingerprint_text, text)
         size = len(text.encode("utf-8"))
 
         start = model.get("uniprotStart")
@@ -1256,11 +1264,14 @@ class FetchAlphafoldTool(Tool):
             "plddt_mean": round(plddt.mean, 1) if plddt else None,
         }
 
-        existing = ledger.find(kind="receptor", fingerprint=fingerprint, include_archived=True)
+        existing = await asyncio.to_thread(
+            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
+        )
         if existing:
             registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
         else:
-            item = ledger.add(
+            item = await asyncio.to_thread(
+                ledger.add,
                 "receptor",
                 path=path,
                 summary=_entry_summary(
@@ -1492,8 +1503,8 @@ class ImportStructureTool(Tool):
             )
         source = Path(str(arguments.get("path") or "")).expanduser()
         try:
-            payload = _check_importable(source)
-            facts, _ = _parse_imported(source, payload)
+            payload = await asyncio.to_thread(_check_importable, source)
+            facts, _ = await asyncio.to_thread(_parse_imported, source, payload)
         except http.ToolError as error:
             return ToolResult(output=str(error), failed=True)
 
@@ -1501,13 +1512,15 @@ class ImportStructureTool(Tool):
         # 用「解码再编码」后的文本算指纹，会在遇到非 UTF-8 字节时（replace 会把它们
         # 变成替代符）让两份不同内容的文件算出同一个指纹。下载那条路用文本算，
         # 因为它本来就是文本，而且写盘走同一段编码。
-        fingerprint = fingerprint_bytes(payload)
+        fingerprint = await asyncio.to_thread(fingerprint_bytes, payload)
         size = len(payload)
 
         # 先按指纹查重再写盘：重复导入是常态（换个会话、重跑一遍建模流程），
         # 而每导一次就在磁盘上多留一份拷贝，久了没人分得清哪份是哪次的结果。
         # include_archived 与 load_structure(source=pdb) 同理：切换受体后旧条目会移出默认视图。
-        existing = ledger.find(kind="receptor", fingerprint=fingerprint, include_archived=True)
+        existing = await asyncio.to_thread(
+            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
+        )
         if existing:
             return ToolResult(
                 output=_render(
@@ -1526,8 +1539,10 @@ class ImportStructureTool(Tool):
             )
 
         try:
-            target = _import_target(structure_dir(), _import_name(source, facts), payload)
-            _write_structure(target, payload)
+            target = await asyncio.to_thread(
+                _import_target, structure_dir(), _import_name(source, facts), payload
+            )
+            await asyncio.to_thread(_write_structure, target, payload)
         except http.ToolError as error:
             return ToolResult(output=str(error), failed=True)
         except OSError as error:
@@ -1536,7 +1551,9 @@ class ImportStructureTool(Tool):
                 failed=True,
             )
 
-        entry = ledger.add(
+        resolved_source = await asyncio.to_thread(source.resolve)
+        entry = await asyncio.to_thread(
+            ledger.add,
             "receptor",
             path=target,
             summary=_entry_summary(facts, source="local"),
@@ -1545,7 +1562,7 @@ class ImportStructureTool(Tool):
                 facts,
                 target,
                 source="local",
-                extra={"imported_from": str(source.resolve())},
+                extra={"imported_from": str(resolved_source)},
             ),
         )
         return ToolResult(
@@ -1792,12 +1809,16 @@ class AssessStructureTool(Tool):
                 failed=True,
             )
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            text = await asyncio.to_thread(
+                path.read_text, encoding="utf-8", errors="replace"
+            )
         except OSError as error:
             return ToolResult(output=f"读坐标失败：{error}", failed=True)
 
-        facts = parse_pdb(text, pdb_id=str((entry.meta or {}).get("pdb_id") or ""))
-        metals = _metals(text)
+        facts = await asyncio.to_thread(
+            parse_pdb, text, pdb_id=str((entry.meta or {}).get("pdb_id") or "")
+        )
+        metals = await asyncio.to_thread(_metals, text)
         source_format = str((entry.meta or {}).get("source_format") or _source_format(text))
         label = f"{entry.handle} · {facts.pdb_id or path.stem}"
         output = _render_assessment(label=label, facts=facts, metals=metals, path=path)
@@ -1872,18 +1893,22 @@ class AlignStructuresTool(Tool):
         if isinstance(top, bool) or not isinstance(top, int) or not 1 <= top <= 50:
             return ToolResult(output="top 要在 1 到 50 之间", failed=True)
 
-        fixed_text, failure = _structure_text(ledger, arguments.get("fixed"), "fixed")
+        fixed_text, failure = await asyncio.to_thread(
+            _structure_text, ledger, arguments.get("fixed"), "fixed"
+        )
         if failure is not None:
             return failure
-        moving_text, failure = _structure_text(ledger, arguments.get("moving"), "moving")
+        moving_text, failure = await asyncio.to_thread(
+            _structure_text, ledger, arguments.get("moving"), "moving"
+        )
         if failure is not None:
             return failure
 
         try:
             from . import align
 
-            fixed_seqs = align.sequences(fixed_text)
-            moving_seqs = align.sequences(moving_text)
+            fixed_seqs = await asyncio.to_thread(align.sequences, fixed_text)
+            moving_seqs = await asyncio.to_thread(align.sequences, moving_text)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         if not fixed_seqs or not moving_seqs:
@@ -1891,13 +1916,13 @@ class AlignStructuresTool(Tool):
                 output="有一侧读不出聚合物链，没法按 CA 配对（只有配体或水的坐标不算结构）。",
                 failed=True,
             )
-        pair = align.best_pair(fixed_seqs, moving_seqs)
+        pair = await asyncio.to_thread(align.best_pair, fixed_seqs, moving_seqs)
         assert pair is not None
         fixed_chain, moving_chain, identity, coverage = pair
 
         try:
-            fixed_ca = _ca_by_residue(fixed_text, fixed_chain)
-            moving_ca = _ca_by_residue(moving_text, moving_chain)
+            fixed_ca = await asyncio.to_thread(_ca_by_residue, fixed_text, fixed_chain)
+            moving_ca = await asyncio.to_thread(_ca_by_residue, moving_text, moving_chain)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         common = sorted(set(fixed_ca) & set(moving_ca))
@@ -1931,14 +1956,23 @@ class AlignStructuresTool(Tool):
 
         import numpy as np
 
-        fixed_xyz = np.array([fixed_ca[number] for number in wanted], dtype=float)
-        moving_xyz = np.array([moving_ca[number] for number in wanted], dtype=float)
-        matrix, offset, rmsd = align.kabsch(moving_xyz, fixed_xyz)
-        moved = (matrix @ moving_xyz.T).T + offset
-        deltas = {
-            number: float(np.linalg.norm(moved[index] - fixed_xyz[index]))
-            for index, number in enumerate(wanted)
-        }
+        def _fit() -> tuple[
+            Any,
+            tuple[float, ...],
+            float,
+            dict[int, float],
+        ]:
+            fixed_xyz = np.array([fixed_ca[number] for number in wanted], dtype=float)
+            moving_xyz = np.array([moving_ca[number] for number in wanted], dtype=float)
+            matrix, offset, rmsd = align.kabsch(moving_xyz, fixed_xyz)
+            moved = (matrix @ moving_xyz.T).T + offset
+            deltas = {
+                number: float(np.linalg.norm(moved[index] - fixed_xyz[index]))
+                for index, number in enumerate(wanted)
+            }
+            return matrix, offset, rmsd, deltas
+
+        matrix, offset, rmsd, deltas = await asyncio.to_thread(_fit)
 
         lines = [
             f"叠合 {arguments.get('moving')} 到 {arguments.get('fixed')}："

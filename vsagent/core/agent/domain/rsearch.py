@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
@@ -737,7 +738,7 @@ class SearchPdbTool(Tool):
             condition = f"文本「{query_text}」"
 
         try:
-            ids, total, _raw = search_entries(body)
+            ids, total, _raw = await asyncio.to_thread(search_entries, body)
         except SearchError as error:
             # 网络不可达 / 4xx / 5xx 都走这里：返回一句可读的失败，**不抛异常、不重试到底**。
             return ToolResult(
@@ -774,7 +775,7 @@ class SearchPdbTool(Tool):
                     # 化学组分字典，把「不是代号」「是代号但指别的东西」「这个靶点里没有」
                     # 三种情况分开写，否则「TTX 0 条」会被读成「没有河豚毒素复合物」。
                     try:
-                        record = chemcomp_record(ligand)
+                        record = await asyncio.to_thread(chemcomp_record, ligand)
                     except http.NotFound:
                         record = None
                     except Exception:
@@ -810,7 +811,7 @@ class SearchPdbTool(Tool):
         hits: dict[str, PdbHit] = {}
         ligand_note = ""
         try:
-            hits = fetch_ligands(ids[:size])
+            hits = await asyncio.to_thread(fetch_ligands, ids[:size])
         except SearchError as error:
             ligand_note = f"（配体清单这次没取到：{error}；条目 id 仍然可用）"
 

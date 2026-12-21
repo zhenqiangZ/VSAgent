@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -883,6 +884,9 @@ class WriteRunTool(Tool):
     task_argument = "state"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -2391,6 +2395,9 @@ class RecordViewPageTool(Tool):
     workspace_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         viewer = arguments.get("viewer")
         if not isinstance(ledger, SessionLedger):
@@ -2565,27 +2572,24 @@ class OpenViewerTool(Tool):
             "properties": {
                 "run": {
                     "type": "string",
-                    "description": (
-                        "产物条目引用，例如 artifact#3（运行目录或结构全景）。"
-                        "留空则指向首页"
-                    ),
+                    "description": "产物条目引用，如 artifact#3；留空指向首页",
                 },
                 "open_browser": {
                     "type": "boolean",
-                    "description": "是否顺手用系统默认浏览器打开。默认不开",
+                    "description": "用系统浏览器打开，默认否",
                 },
                 "pocket": {
                     "type": "string",
-                    "description": "口袋编号，例如 P2；给了就打开该口袋的视图",
+                    "description": "口袋编号，如 P2",
                 },
                 "molecule": {
                     "type": "string",
-                    "description": "分子 id，例如 mol-7；给了就打开该分子的详情与作用线",
+                    "description": "分子 id，如 mol-7",
                 },
                 "view": {
                     "type": "string",
                     "enum": ["local", "whole"],
-                    "description": "pocket 的取景，默认 local（局部）；whole 是整份结构",
+                    "description": "pocket 取景：local（默认）或 whole",
                 },
             },
         },
@@ -2595,6 +2599,9 @@ class OpenViewerTool(Tool):
     viewer_argument = "viewer"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         viewer = arguments.get("viewer")
         if not isinstance(ledger, SessionLedger):

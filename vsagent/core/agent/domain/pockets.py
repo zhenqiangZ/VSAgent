@@ -25,6 +25,7 @@ P2 与 P0 的分工在**清单从哪来**：P0 拿 UniProt 编号去检索，返
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import math
 import re
@@ -1529,8 +1530,10 @@ class DetectPocketsTool(Tool):
 
         try:
             coordinate = _coordinate_of(entry)
-            text = coordinate.read_text(encoding="utf-8", errors="replace")
-            doc = pdbtext.parse(text)
+            text = await asyncio.to_thread(
+                coordinate.read_text, encoding="utf-8", errors="replace"
+            )
+            doc = await asyncio.to_thread(pdbtext.parse, text)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         except OSError as error:
@@ -1542,7 +1545,7 @@ class DetectPocketsTool(Tool):
                 output=f"受体坐标无法按标准 PDB 列位解析：{error}", failed=True
             )
 
-        facts = structure.parse_pdb(text, pdb_id=pdb_id)
+        facts = await asyncio.to_thread(structure.parse_pdb, text, pdb_id=pdb_id)
         chains = _chains_of(entry, facts)
 
         collected: list[dict[str, Any]] = []
@@ -1616,8 +1619,12 @@ class DetectPocketsTool(Tool):
         }
         stem = f"{entry.handle}-pockets"
         try:
-            target, reused = products.content_dir(
-                pockets_dir(), stem, params, (POCKET_SET_FILE, SET_PARAMS_FILE)
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
+                pockets_dir(),
+                stem,
+                params,
+                (POCKET_SET_FILE, SET_PARAMS_FILE),
             )
         except OSError as error:
             return ToolResult(
@@ -1626,7 +1633,9 @@ class DetectPocketsTool(Tool):
 
         if reused:
             try:
-                payload = products.read_json(target / POCKET_SET_FILE)
+                payload = await asyncio.to_thread(
+                    products.read_json, target / POCKET_SET_FILE
+                )
             except (OSError, ValueError) as error:
                 return ToolResult(
                     output=f"复用旧产物时读 {POCKET_SET_FILE} 失败（{type(error).__name__}：{error}）",
@@ -1637,8 +1646,9 @@ class DetectPocketsTool(Tool):
                 return ToolResult(
                     output=f"旧产物 {target} 里没有口袋，删掉它重跑一次。", failed=True
                 )
-            fingerprint = fingerprint_path(target)
-            handle, ledger_reused = _register_set(
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            handle, ledger_reused = await asyncio.to_thread(
+                _register_set,
                 ledger,
                 target=target,
                 fingerprint=fingerprint,
@@ -1663,7 +1673,6 @@ class DetectPocketsTool(Tool):
                 },
             )
 
-        target.mkdir(parents=True, exist_ok=True)
         payload = {
             "kind": "pockets",
             "receptor": {
@@ -1674,17 +1683,23 @@ class DetectPocketsTool(Tool):
             "pockets": collected,
             "empty_reason": "",
         }
-        try:
+
+        def _persist() -> None:
+            target.mkdir(parents=True, exist_ok=True)
             products.write_json_atomic(target / POCKET_SET_FILE, payload)
             # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
             products.write_json_atomic(target / SET_PARAMS_FILE, params)
+
+        try:
+            await asyncio.to_thread(_persist)
         except OSError as error:
             return ToolResult(
                 output=f"写口袋产物失败（{type(error).__name__}：{error}）", failed=True
             )
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_set(
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_set,
             ledger,
             target=target,
             fingerprint=fingerprint,
@@ -1728,17 +1743,22 @@ class DetectPocketsTool(Tool):
             meta = getattr(entry, "meta", {}) or {}
             ligand_file = str(meta.get("ligand_file") or "").strip()
             path = getattr(entry, "path", None)
-            if ligand_file and path is not None and Path(path).is_dir():
+            if (
+                ligand_file
+                and path is not None
+                and await asyncio.to_thread(Path(path).is_dir)
+            ):
                 candidate = Path(path) / ligand_file
-                if candidate.is_file():
+                if await asyncio.to_thread(candidate.is_file):
                     try:
-                        ligand_text = candidate.read_text(
-                            encoding="utf-8", errors="replace"
+                        ligand_text = await asyncio.to_thread(
+                            candidate.read_text, encoding="utf-8", errors="replace"
                         )
                     except OSError:
                         ligand_text = ""
             if ligand_text:
-                return _ligand_bundle(
+                return await asyncio.to_thread(
+                    _ligand_bundle,
                     doc,
                     ligand_text=ligand_text,
                     ligand_label=str(meta.get("ligand_label") or ""),
@@ -1746,8 +1766,8 @@ class DetectPocketsTool(Tool):
                     radius=radius,
                     pdb_id=pdb_id,
                 )
-            return _structure_bundle(
-                text, chains=chains, radius=radius, pdb_id=pdb_id
+            return await asyncio.to_thread(
+                _structure_bundle, text, chains=chains, radius=radius, pdb_id=pdb_id
             )
 
         if layer == "complex":
@@ -1759,8 +1779,11 @@ class DetectPocketsTool(Tool):
                     ),
                     failed=True,
                 )
-            return complex_pockets(
-                uniprot=uniprot, receptor_chains=chains, radius=radius
+            return await asyncio.to_thread(
+                complex_pockets,
+                uniprot=uniprot,
+                receptor_chains=chains,
+                radius=radius,
             )
 
         if layer == "prior":
@@ -1772,7 +1795,8 @@ class DetectPocketsTool(Tool):
                     ),
                     failed=True,
                 )
-            bundle, verdicts = prior_pockets(
+            bundle, verdicts = await asyncio.to_thread(
+                prior_pockets,
                 receptor_text=text,
                 candidates=candidates,
                 receptor_chains=chains,
@@ -2109,8 +2133,10 @@ class DefinePocketTool(Tool):
 
         try:
             coordinate = _coordinate_of(receptor_entry)
-            text = coordinate.read_text(encoding="utf-8", errors="replace")
-            doc = pdbtext.parse(text)
+            text = await asyncio.to_thread(
+                coordinate.read_text, encoding="utf-8", errors="replace"
+            )
+            doc = await asyncio.to_thread(pdbtext.parse, text)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         except OSError as error:
@@ -2122,7 +2148,7 @@ class DefinePocketTool(Tool):
                 output=f"受体坐标无法按标准 PDB 列位解析：{error}", failed=True
             )
 
-        facts = structure.parse_pdb(text)
+        facts = await asyncio.to_thread(structure.parse_pdb, text)
         chains = _chains_of(receptor_entry, facts)
         receptor_frame = _frame_of(receptor_entry, chains)
         if raw_frame and receptor_frame and raw_frame != receptor_frame:
@@ -2143,7 +2169,10 @@ class DefinePocketTool(Tool):
                 index = int(index_raw)
             except (TypeError, ValueError):
                 return ToolResult(output="index 应当是整数（从 1 开始）。", failed=True)
-            if pockets_entry.path is None or not Path(pockets_entry.path).is_dir():
+            pocket_set_dir = (
+                Path(pockets_entry.path) if pockets_entry.path is not None else None
+            )
+            if pocket_set_dir is None or not await asyncio.to_thread(pocket_set_dir.is_dir):
                 return ToolResult(
                     output=(
                         f"{pockets_entry.handle} 的产物目录不在了（{pockets_entry.path}）。"
@@ -2152,7 +2181,9 @@ class DefinePocketTool(Tool):
                     failed=True,
                 )
             try:
-                payload = products.read_json(Path(pockets_entry.path) / POCKET_SET_FILE)
+                payload = await asyncio.to_thread(
+                    products.read_json, pocket_set_dir / POCKET_SET_FILE
+                )
             except (OSError, ValueError) as error:
                 return ToolResult(
                     output=(
@@ -2216,6 +2247,13 @@ class DefinePocketTool(Tool):
                 if key.icode:
                     entry_dict["icode"] = key.icode
                 residues.append(entry_dict)
+            def _profile() -> dict[str, Any]:
+                return build_profile(
+                    residues,
+                    protein=_protein_points(doc, chains),
+                    center=center,
+                )
+
             pocket = {
                 "center": [round(value, 3) for value in center],
                 "radius": 0.0,
@@ -2229,11 +2267,7 @@ class DefinePocketTool(Tool):
                     "source": "residues",
                 },
                 # 用户手给残基的口袋没有配体，画像只有壁与空腔那一半。
-                "profile": build_profile(
-                    residues,
-                    protein=_protein_points(doc, chains),
-                    center=center,
-                ),
+                "profile": await asyncio.to_thread(_profile),
             }
             source = "residues"
 
@@ -2288,8 +2322,12 @@ class DefinePocketTool(Tool):
         }
         stem = f"{receptor_entry.handle}-{name or source}-pocket"
         try:
-            target, reused = products.content_dir(
-                pockets_dir(), stem, params, (POCKET_FILE, SET_PARAMS_FILE)
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
+                pockets_dir(),
+                stem,
+                params,
+                (POCKET_FILE, SET_PARAMS_FILE),
             )
         except OSError as error:
             return ToolResult(
@@ -2298,15 +2336,18 @@ class DefinePocketTool(Tool):
 
         if reused:
             try:
-                payload = products.read_json(target / POCKET_FILE)
+                payload = await asyncio.to_thread(
+                    products.read_json, target / POCKET_FILE
+                )
             except (OSError, ValueError) as error:
                 return ToolResult(
                     output=f"复用旧产物时读 {POCKET_FILE} 失败（{type(error).__name__}：{error}）",
                     failed=True,
                 )
             pocket = payload
-            fingerprint = fingerprint_path(target)
-            handle, ledger_reused = _register_pocket(
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            handle, ledger_reused = await asyncio.to_thread(
+                _register_pocket,
                 ledger,
                 target=target,
                 fingerprint=fingerprint,
@@ -2322,17 +2363,22 @@ class DefinePocketTool(Tool):
             return self._render(handle, pocket, reused=True, ledger_reused=ledger_reused)
 
         pocket["summary"] = self._summary(pocket, source, name)
-        target.mkdir(parents=True, exist_ok=True)
-        try:
+
+        def _persist() -> None:
+            target.mkdir(parents=True, exist_ok=True)
             products.write_json_atomic(target / POCKET_FILE, pocket)
             products.write_json_atomic(target / SET_PARAMS_FILE, params)
+
+        try:
+            await asyncio.to_thread(_persist)
         except OSError as error:
             return ToolResult(
                 output=f"写口袋产物失败（{type(error).__name__}：{error}）", failed=True
             )
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_pocket(
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_pocket,
             ledger,
             target=target,
             fingerprint=fingerprint,

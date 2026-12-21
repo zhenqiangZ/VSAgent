@@ -29,8 +29,6 @@ sys.path.insert(0, str(ROOT))
 from vsagent.core.agent.coretools import build_core_tools  # noqa: E402
 from vsagent.core.agent.domain.all_tools import all_names, domain_tools  # noqa: E402
 from vsagent.core.agent.permission import load_disabled  # noqa: E402
-from vsagent.core.agent.planning.agent_router import validate_prerequisites  # noqa: E402
-from vsagent.core.agent.planning.intent_prompt import INTENT_PROMPT  # noqa: E402
 from vsagent.core.agent.roles import agents, catalog  # noqa: E402
 from vsagent.core.agent.roles.prompt import estimate_tokens  # noqa: E402
 from vsagent.core.agent.roles.templates import TEMPLATES, template_for  # noqa: E402
@@ -57,29 +55,28 @@ def _costs() -> dict[str, int]:
     return costs
 
 
-def _prompt_problems() -> list[str]:
-    problems: list[str] = []
-    for role in catalog.AGENTS:
-        if role not in INTENT_PROMPT:
-            problems.append(f"意图提示词里没有角色：{role}")
-        for duty in catalog.DUTIES[role]:
-            if duty not in INTENT_PROMPT:
-                problems.append(f"意图提示词里没有写 {role} 的工作：{duty}")
-    if "capability" in INTENT_PROMPT.lower():
-        problems.append("意图提示词里仍出现 capability 这个旧概念")
-    if len(INTENT_PROMPT) > 5_000:
-        problems.append(f"意图提示词 {len(INTENT_PROMPT)} 字符，超过 5000")
-    return problems
-
-
 def _template_problems() -> list[str]:
     problems: list[str] = []
     for role in catalog.AGENTS:
         if role not in TEMPLATES:
             problems.append(f"{role} 没有模板")
             continue
-        if not template_for(role).required_outputs:
-            problems.append(f"{role} 的模板没有交付物")
+        template = template_for(role)
+        if not template.supported_outputs:
+            problems.append(f"{role} 的模板没有支持交付物")
+        if len(template.supported_outputs) != len(set(template.supported_outputs)):
+            problems.append(f"{role} 的模板支持交付物有重复")
+        if len(template.required_outputs) != len(set(template.required_outputs)):
+            problems.append(f"{role} 的模板默认必交有重复")
+        unsupported = [
+            name
+            for name in template.required_outputs
+            if name not in set(template.supported_outputs)
+        ]
+        if unsupported:
+            problems.append(
+                f"{role} 的默认必交不在支持交付物里：{'、'.join(unsupported)}"
+            )
     extra = sorted(set(TEMPLATES) - set(catalog.AGENTS))
     if extra:
         problems.append(f"模板里有不存在的角色：{'、'.join(extra)}")
@@ -90,8 +87,6 @@ def main() -> int:
     verbose = "--verbose" in sys.argv[1:]
     problems = catalog.validate()
     problems.extend(validate_profiles())
-    problems.extend(validate_prerequisites())
-    problems.extend(_prompt_problems())
     problems.extend(_template_problems())
     costs = _costs()
     known = set(costs)

@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import xml.etree.ElementTree as ElementTree
@@ -357,13 +358,13 @@ class SearchLiteratureTool(Tool):
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         source = str(arguments.get("source") or "pubmed").strip().lower()
         if source == "europepmc":
-            return _search_europepmc(arguments)
+            return await asyncio.to_thread(_search_europepmc, arguments)
         if source != "pubmed":
             return ToolResult(
                 output=f"source 只认 pubmed / europepmc，收到 {source!r}",
                 failed=True,
             )
-        return self._pubmed(arguments)
+        return await asyncio.to_thread(self._pubmed, arguments)
 
     def _pubmed(self, arguments: dict[str, Any]) -> ToolResult:
         query = str(arguments.get("query") or "").strip()
@@ -983,7 +984,9 @@ class ReadFulltextTool(Tool):
         size = max(FULLTEXT_MIN_CHARS, min(requested, FULLTEXT_MAX_CHARS))
 
         try:
-            view = read_fulltext(article, section=section, max_chars=size)
+            view = await asyncio.to_thread(
+                read_fulltext, article, section=section, max_chars=size
+            )
         except LiteratureError as error:
             return ToolResult(output=f"这次没读到全文（{article}）：{error}", failed=True)
         except ValueError as error:

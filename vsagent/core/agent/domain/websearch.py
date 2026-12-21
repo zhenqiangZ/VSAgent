@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -244,6 +245,15 @@ def _index_pages(pages: list[corpus.WebPage]) -> dict[str, Any]:
     return {"indexed": indexed, "vectors": vectors}
 
 
+def _store_search_pages(
+    hits: list[WebHit], query: str
+) -> list[corpus.WebPage]:
+    return [
+        _store(hit, depth="summary", content=_summary_document(hit), query=query)
+        for hit in hits
+    ]
+
+
 def _summary_document(hit: WebHit) -> str:
     """摘要源的 `content.md`：标题 + 出处 + 摘要。
 
@@ -352,15 +362,19 @@ class SearchWebTool(Tool):
         refresh = bool(arguments.get("refresh"))
 
         path = cache_path("web", {"query": query})
-        body = None if refresh else read_cache(path, ttl=None)
+        body = (
+            None
+            if refresh
+            else await asyncio.to_thread(read_cache, path, ttl=None)
+        )
         cached = body is not None
 
         if body is None:
-            config = search_config.resolve()
+            config = await asyncio.to_thread(search_config.resolve)
             if config is None:
                 return _failed("搜索", search_config.missing_message())
             try:
-                body = http.post_json(
+                body = await http.apost_json(
                     config.search_url,
                     {"query": query, "count": REQUEST_COUNT, "need_content": False},
                     headers=_headers(config),
@@ -378,7 +392,7 @@ class SearchWebTool(Tool):
             except RetryableToolError:
                 # 429 / 5xx / 连不上：交给内核的重试策略，不在这里吞掉。
                 raise
-            write_cache(path, body)
+            await asyncio.to_thread(write_cache, path, body)
 
         hits = _hits_from(body)
         if not hits:
@@ -390,7 +404,7 @@ class SearchWebTool(Tool):
                 meta={"count": 0, "total": 0, "cached": cached, "sources": [], "reason": "checked"},
             )
 
-        built = corpus_config.load()
+        built = await asyncio.to_thread(corpus_config.load)
         if not built or not built.index_web:
             # 关掉之后它退回纯查询：一条结果都不落盘，也就不该给出引用号——
             # 给了一个指向不存在目录的 `web#…`，模型下一步会拿它去 read_source。
@@ -407,11 +421,8 @@ class SearchWebTool(Tool):
             )
 
         # **返回的每一条都入库**：一次请求的单价与条数无关，多存的几条以后免费可查。
-        pages = [
-            _store(hit, depth="summary", content=_summary_document(hit), query=query)
-            for hit in hits
-        ]
-        stored = _index_pages(pages)
+        pages = await asyncio.to_thread(_store_search_pages, hits, query)
+        stored = await asyncio.to_thread(_index_pages, pages)
         visible = pages[:shown]
         return ToolResult(
             output=_render_search(query, pages, visible, cached=cached),
@@ -473,15 +484,15 @@ class FetchWebpageTool(Tool):
         refresh = bool(arguments.get("refresh"))
 
         source_id = corpus.web_id(normalized)
-        existing = corpus.read_web_page(source_id)
+        existing = await asyncio.to_thread(corpus.read_web_page, source_id)
         if existing is not None and existing.meta.get("depth") == "full" and not refresh:
             return _local_hit(existing, limit)
 
-        config = search_config.resolve()
+        config = await asyncio.to_thread(search_config.resolve)
         if config is None:
             return _failed("抓取", search_config.missing_message())
         try:
-            body = http.post_json(
+            body = await http.apost_json(
                 config.fetch_url,
                 {"url": normalized},
                 headers=_headers(config),
@@ -514,13 +525,14 @@ class FetchWebpageTool(Tool):
 
         truncated = len(content) > FETCH_STORE_CHARS
         stored = content[:FETCH_STORE_CHARS] if truncated else content
-        page = _store(
+        page = await asyncio.to_thread(
+            _store,
             WebHit(title=title, url=normalized, summary=""),
             depth="full",
             content=stored,
             truncated=truncated,
         )
-        indexed = _index_pages([page])
+        indexed = await asyncio.to_thread(_index_pages, [page])
         return ToolResult(
             output=_render_page(page, limit, fetched=True),
             meta={

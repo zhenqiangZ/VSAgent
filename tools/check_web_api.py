@@ -37,8 +37,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from vsagent.core import index, live
-from vsagent.core.models import PartType
-from vsagent.core.session_manager import SESSIONS_DIRECTORY, SessionManager, default_state_path
+from vsagent.core.models import Event, Message, Part, PartType, Step, ToolStatus
+from vsagent.core.session_manager import SESSIONS_DIRECTORY, SessionManager
 
 FIXTURE_DIR = PROJECT_ROOT / ".probe" / "web-runs"
 STATE_COPY = PROJECT_ROOT / ".probe" / "web-state" / "state.toml"
@@ -147,15 +147,91 @@ def free_port():
 
 
 def prepare_state_copy():
-    """复制一份状态文件与正文目录，测并发时写的是副本。"""
+    """生成隔离状态夹具并清掉旧副本；不读取用户真实会话、凭据或运行记录。"""
+    if STATE_COPY.parent.exists():
+        shutil.rmtree(STATE_COPY.parent)
     STATE_COPY.parent.mkdir(parents=True, exist_ok=True)
-    source = default_state_path()
     sessions_copy = STATE_COPY.parent / SESSIONS_DIRECTORY
-    shutil.rmtree(sessions_copy, ignore_errors=True)
-    shutil.copy(source, STATE_COPY)
-    sessions_source = source.parent / SESSIONS_DIRECTORY
-    if sessions_source.is_dir():
-        shutil.copytree(sessions_source, sessions_copy)
+    if sessions_copy.exists():
+        shutil.rmtree(sessions_copy, ignore_errors=True)
+    manager = SessionManager(STATE_COPY)
+    main = manager.new_session("合成接口核对会话")
+    main.status = "done"
+    main.task_state.goal = "接口核对目标"
+    user = Message(role="user", session_id=main.id, id="msg_fixture_user")
+    user.add_part(Part(type=PartType.TEXT, text="请核对接口字段", id="prt_fixture_text"))
+    main.add_message(user)
+    reply = Message(role="assistant", session_id=main.id, id="msg_fixture_reply")
+    reply.tokens = {"input": 12, "output": 6}
+    reply.cost = 0.0
+    reply.add_part(Part(type=PartType.TEXT, text="已完成核对", id="prt_fixture_answer"))
+    reply.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="bash",
+            tool_input={"command": "echo ok"},
+            tool_output="ok",
+            tool_status=ToolStatus.COMPLETED,
+            id="prt_fixture_tool",
+        )
+    )
+    # 原状态夹具里本来就有一条空输出工具单元：接口应与源字段逐条比较，
+    # 保留空输出而判它是否与源一致，不能以「非空」替代字段核对。
+    reply.add_part(
+        Part(
+            type=PartType.TOOL,
+            tool_name="registry",
+            tool_input={},
+            tool_output="",
+            tool_status=ToolStatus.COMPLETED,
+            id="prt_fixture_empty_tool",
+        )
+    )
+    reply.add_part(
+        Part(
+            type=PartType.PATCH,
+            tool_name="patch",
+            tool_input={"path": "fixture.txt"},
+            tool_output="已修改",
+            patch_added=3,
+            patch_removed=1,
+            tool_status=ToolStatus.COMPLETED,
+            id="prt_fixture_patch",
+        )
+    )
+    main.add_message(reply)
+    main.events = [
+        Event(
+            id="evt_0001",
+            title="合成主题标题",
+            summary="合成主题摘要",
+            steps=[
+                Step(
+                    seq=1,
+                    intent="核对接口",
+                    tools=["bash", "registry", "patch"],
+                    result="成功",
+                    artifacts=[],
+                    message_index=1,
+                    part_start=0,
+                    part_end=4,
+                    task_id="task_fixture",
+                )
+            ],
+            cut_message=2,
+            cut_part=0,
+            step_start=1,
+            step_end=2,
+            kind="manual",
+            exit_reason="",
+        )
+    ]
+    other = manager.new_session("另一条合成会话")
+    other.status = "idle"
+    other_note = Message(role="user", session_id=other.id, id="msg_fixture_other")
+    other_note.add_part(Part(type=PartType.TEXT, text="独立会话", id="prt_fixture_other"))
+    other.add_message(other_note)
+    manager.save_to_toml()
     return STATE_COPY
 
 
@@ -537,7 +613,7 @@ def run_event_checks(base, state_path, session_id):
     )
 
 
-def write_synthetic_trace(path, session_id, messages, legacy=False):
+def write_synthetic_trace(path, session_id, messages):
     """造一份最小的 trace。
 
     只写分析要用的四类事件：消息写入、轮末、装配读数与状态。时间戳按消息顺序
@@ -580,28 +656,16 @@ def write_synthetic_trace(path, session_id, messages, legacy=False):
                     "degraded": [],
                     "events": 1,
                     "evidence_entries": 0,
-                    "usage": (
-                        {
-                            "prefix": 100,
-                            "memory": 80,
-                            "task": 0,
-                            "event": 50,
-                            "recent": 200,
-                            "evidence": 0,
-                            "history": -5,
-                        }
-                        if legacy
-                        else {
-                            "prefix": 100,
-                            "profile_memory": 20,
-                            "project_memory": 30,
-                            "task": 0,
-                            "event": 50,
-                            "recent": 200,
-                            "evidence": 0,
-                            "history": 10,
-                        }
-                    ),
+                    "usage": {
+                        "prefix": 100,
+                        "profile_memory": 20,
+                        "project_memory": 30,
+                        "task": 0,
+                        "event": 50,
+                        "recent": 200,
+                        "evidence": 0,
+                        "history": 10,
+                    },
                 },
             }
         )
@@ -704,40 +768,6 @@ def run_analysis_checks(base, state_path, session_id):
         f"{sorted(first['metrics'][0]['usage']) if first and first['metrics'] else '—'}",
     )
 
-    # 旧 trace 的聚合 memory 单独保留成兼容层，负值截成 0；
-    # 不能把旧数据里不存在的习惯 / 项目事实拆分凭空造出来。
-    write_synthetic_trace(trace_path, session_id, session.messages, legacy=True)
-    status, payload = request(f"{base}/api/sessions/{session_id}/analysis")
-    legacy_first = next(
-        (turn for turn in payload.get("turns") or [] if turn["has_reply"]), None
-    )
-    legacy_usage = (
-        legacy_first["metrics"][0]["usage"]
-        if legacy_first and legacy_first["metrics"]
-        else {}
-    )
-    check(
-        "旧口径的聚合记忆保留为兼容层，负值截成 0",
-        status == 200
-        and set(legacy_usage)
-        == {
-            "prefix",
-            "profile_memory",
-            "project_memory",
-            "task",
-            "event",
-            "recent",
-            "evidence",
-            "history",
-            "memory",
-        }
-        and legacy_usage.get("memory") == 80
-        and legacy_usage.get("history") == 0
-        and legacy_usage.get("profile_memory") == 0
-        and legacy_usage.get("project_memory") == 0,
-        f"{legacy_usage}",
-    )
-
     status, _ = request(f"{base}/api/sessions/ses_9999/analysis")
     check("不存在的会话没有分析", status == 404, f"状态 {status}")
 
@@ -836,6 +866,47 @@ def run_live_checks(base, state_path, session_id):
     target.unlink(missing_ok=True)
 
 
+def compare_tool_parts(got_tools, expected_tools):
+    """逐条比较接口工具单元与源字段；空输出合法，缺字段或篡改必须失败。"""
+    if len(got_tools) != len(expected_tools):
+        return False, (
+            f"条数不一致：接口 {len(got_tools)} 个，源 {len(expected_tools)} 个"
+        )
+    pairs = list(zip(got_tools, expected_tools))
+    name_mismatch = [
+        item for item in pairs if item[0].get("toolName") != item[1].tool_name
+    ]
+    missing_input = [
+        item for item in pairs if not isinstance(item[0].get("toolInput"), dict)
+    ]
+    input_mismatch = [
+        item
+        for item in pairs
+        if isinstance(item[0].get("toolInput"), dict)
+        and item[0].get("toolInput") != dict(item[1].tool_input or {})
+    ]
+    missing_output = [item for item in pairs if "toolOutput" not in item[0]]
+    output_mismatch = [
+        item
+        for item in pairs
+        if "toolOutput" in item[0]
+        and item[0].get("toolOutput") != item[1].tool_output
+    ]
+    ok = not (
+        name_mismatch
+        or missing_input
+        or input_mismatch
+        or missing_output
+        or output_mismatch
+    )
+    detail = (
+        f"{len(got_tools)} 个工具单元，名字不一致 {len(name_mismatch)} 个，"
+        f"输入缺字段 {len(missing_input)} 个，输入不一致 {len(input_mismatch)} 个，"
+        f"输出缺字段 {len(missing_output)} 个，输出与源不一致 {len(output_mismatch)} 个"
+    )
+    return ok, detail
+
+
 def run_checks(base, state_path, runs_dir, link_session, other_session):
     status, listing = request(f"{base}/api/sessions")
     reference = load_reference(state_path)
@@ -885,19 +956,8 @@ def run_checks(base, state_path, runs_dir, link_session, other_session):
         len(got_tools) == len(expected_tools),
         f"接口 {len(got_tools)} 个，状态文件 {len(expected_tools)} 个",
     )
-    check(
-        "工具单元的输入与输出都在",
-        all(part["toolName"] for part in got_tools)
-        # `toolInput` 只要求是**字典**，不要求非空：有工具本来就不收参数
-        # （`registry` 的入参全是可选的），空字典是它正确的输入而不是
-        # 丢了字段。按「非空」判会把这一类合法调用当成缺陷，而字段真的丢了
-        # 时它是 `None`——下面两处要盯的是这个。
-        and all(isinstance(part["toolInput"], dict) for part in got_tools)
-        and all(part["toolOutput"] for part in got_tools),
-        f"{len(got_tools)} 个工具单元，输入不是字典的 "
-        f"{sum(1 for p in got_tools if not isinstance(p['toolInput'], dict))} 个，"
-        f"缺输出 {sum(1 for p in got_tools if not p['toolOutput'])} 个",
-    )
+    matched, comparison_detail = compare_tool_parts(got_tools, expected_tools)
+    check("工具单元的输入与输出都在且与源字段逐条一致", matched, comparison_detail)
 
     expected_patches = [
         part

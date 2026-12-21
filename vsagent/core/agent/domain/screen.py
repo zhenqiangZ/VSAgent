@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import math
@@ -304,6 +305,9 @@ class ScreenSimilarityTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -694,6 +698,9 @@ class ScreenShapeTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -1126,6 +1133,9 @@ class PickDiverseTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

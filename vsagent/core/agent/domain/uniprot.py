@@ -666,7 +666,7 @@ class TargetLookupTool(Tool):
         if accession:
             return await self._fetch(arguments)
         if str(arguments.get("query") or "").strip():
-            return self._search(arguments)
+            return await asyncio.to_thread(self._search, arguments)
         return ToolResult(
             output=(
                 "query 与 accession 不能为空，二选一：查靶点填 query（名称或基因名），"
@@ -753,25 +753,28 @@ class TargetLookupTool(Tool):
         refresh = bool(arguments.get("refresh"))
         path = _record_path(code)
 
-        cached = None if refresh else _read_cached(path)
+        cached = None if refresh else await asyncio.to_thread(_read_cached, path)
         if cached is not None:
             record, fingerprint = cached
             origin = f"读自本地缓存 {_relative(path)}（未联网；需要刷新用 refresh=true）"
         else:
             record = await asyncio.to_thread(_fetch_record, code, timeout=60.0)
-            fingerprint = _write_cached(path, record)
+            fingerprint = await asyncio.to_thread(_write_cached, path, record)
             origin = f"已下载并写盘 {_relative(path)}"
 
         # 登记而不是每次新建：同一个编号被反复取用是常态（换着问功能、结构、定位），
         # 内容寻址之后「同一份东西」只该在登记表里出现一次。
         # include_archived 是必要的：靶点信息属于参考数据，但它登记时会被挂上当前受体
         # 作为父项，切换受体后会被搁置——那时若看不见它，同一份数据会被重复登记一份。
-        existing = ledger.find(kind="artifact", fingerprint=fingerprint, include_archived=True)
+        existing = await asyncio.to_thread(
+            ledger.find, kind="artifact", fingerprint=fingerprint, include_archived=True
+        )
         if existing:
             entry = existing[0]
             registered = f"登记表里已有同一份：{entry.handle}（未重复登记）"
         else:
-            entry = ledger.add(
+            entry = await asyncio.to_thread(
+                ledger.add,
                 "artifact",
                 path=path,
                 summary=_entry_summary(record),

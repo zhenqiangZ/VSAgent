@@ -33,6 +33,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from collections.abc import Sequence
@@ -1189,11 +1190,17 @@ class PrepareReceptorTool(Tool):
                 ),
                 failed=True,
             )
-        if entry.path is None or not entry.path.is_file():
+        path_exists = (
+            entry.path is not None and await asyncio.to_thread(entry.path.is_file)
+        )
+        if not path_exists:
             # 目录也要单独说一句：prepared 的受体登记的是一条**产物目录**，
             # 走到这里又没被上面那条拦住时，说「文件不在了」是错的——它明明在，
             # 只是不是坐标文件。诊断说错，用户就会去错的地方找。
-            if entry.path is not None and entry.path.is_dir():
+            path_is_dir = (
+                entry.path is not None and await asyncio.to_thread(entry.path.is_dir)
+            )
+            if path_is_dir:
                 return ToolResult(
                     output=(
                         f"{entry.handle} 指向的是一个目录（{entry.path}），不是坐标文件。"
@@ -1264,7 +1271,8 @@ class PrepareReceptorTool(Tool):
             )
             if not verdict.ok:
                 return ToolResult(output=verdict.message, failed=True)
-            if pocket_entry.path is None or not Path(pocket_entry.path).is_dir():
+            pocket_dir = Path(pocket_entry.path) if pocket_entry.path is not None else None
+            if pocket_dir is None or not await asyncio.to_thread(pocket_dir.is_dir):
                 return ToolResult(
                     output=(
                         f"口袋 {pocket_entry.handle} 的产物目录不在了"
@@ -1273,11 +1281,12 @@ class PrepareReceptorTool(Tool):
                     failed=True,
                 )
             try:
-                pocket_box = _read_pocket_box(
-                    Path(pocket_entry.path) / "pocket.json", str(pocket_entry.handle)
+                pocket_json = pocket_dir / "pocket.json"
+                pocket_box = await asyncio.to_thread(
+                    _read_pocket_box, pocket_json, str(pocket_entry.handle)
                 )
-                pocket_residues = _read_pocket_residues(
-                    Path(pocket_entry.path) / "pocket.json"
+                pocket_residues = await asyncio.to_thread(
+                    _read_pocket_residues, pocket_json
                 )
                 pocket_label = str(pocket_entry.handle)
             except (OSError, ValueError) as error:
@@ -1288,9 +1297,12 @@ class PrepareReceptorTool(Tool):
 
         confirm = bool(arguments.get("confirm"))
         try:
-            text = entry.path.read_text(encoding="utf-8", errors="replace")
+            text = await asyncio.to_thread(
+                entry.path.read_text, encoding="utf-8", errors="replace"
+            )
             log_read(entry.path, purpose="receptor.prepare", size=len(text.encode("utf-8")))
-            built = _build(
+            built = await asyncio.to_thread(
+                _build,
                 text,
                 chain_raw=str(arguments.get("chain") or ""),
                 ligand_raw=str(arguments.get("ligand") or ""),
@@ -1342,7 +1354,8 @@ class PrepareReceptorTool(Tool):
         params = plan.params(
             source_fingerprint=entry.fingerprint or "unknown", meeko_version=_meeko_version()
         )
-        product, reusable = _product_dir(
+        product, reusable = await asyncio.to_thread(
+            _product_dir,
             prepared_receptor_dir(),
             entry.path.stem,
             plan.chains,
@@ -1356,10 +1369,12 @@ class PrepareReceptorTool(Tool):
         if confirm and reusable:
             situation.reused = True
             # 指纹要在这里现算：产物在盘上才算得出来，而预演那条路径根本不写盘
-            handle, added = _register_prepared(
+            fingerprint = await asyncio.to_thread(fingerprint_path, product)
+            handle, added = await asyncio.to_thread(
+                _register_prepared,
                 ledger,
                 product=product,
-                fingerprint=fingerprint_path(product),
+                fingerprint=fingerprint,
                 source_handle=str(entry.handle),
                 situation=situation,
                 params=params,
@@ -1394,7 +1409,9 @@ class PrepareReceptorTool(Tool):
             )
 
         try:
-            situation.result = parameterize(built.doc.text, relax=plan.relax)
+            situation.result = await asyncio.to_thread(
+                parameterize, built.doc.text, relax=plan.relax
+            )
         except ChemRejection as rejection:
             # 拒绝是**可操作**的一档，交给模型与用户看清单——但它是失败：
             # 没有产物、没有登记，把它当成功会让下一步引用一个不存在的东西。
@@ -1416,7 +1433,7 @@ class PrepareReceptorTool(Tool):
                 },
             )
 
-        try:
+        def _persist() -> None:
             _write_product(
                 product,
                 receptor_text=built.doc.text,
@@ -1426,6 +1443,9 @@ class PrepareReceptorTool(Tool):
                 params=params,
                 report=_report(situation, plan, params, parse_pdb(text)),
             )
+
+        try:
+            await asyncio.to_thread(_persist)
         except OSError as error:
             return ToolResult(
                 output=f"写盘 {_relative(product)} 出错（{type(error).__name__}：{error}）",
@@ -1433,8 +1453,9 @@ class PrepareReceptorTool(Tool):
             )
 
         # 写盘之后才算指纹——那之前目录还不齐
-        fingerprint = fingerprint_path(product)
-        handle, added = _register_prepared(
+        fingerprint = await asyncio.to_thread(fingerprint_path, product)
+        handle, added = await asyncio.to_thread(
+            _register_prepared,
             ledger,
             product=product,
             fingerprint=fingerprint,

@@ -580,7 +580,8 @@ class SurveyStructuresTool(Tool):
             "format": SURVEY_FORMAT,
         }
         try:
-            target, _reused = products.content_dir(
+            target, _reused = await asyncio.to_thread(
+                products.content_dir,
                 surveys_dir(),
                 f"{accession}-survey",
                 params,
@@ -609,10 +610,13 @@ class SurveyStructuresTool(Tool):
             "entries": survey["entries"],
             "names_unavailable": missed,
         }
-        products.write_json_atomic(target / SURVEY_FILE, payload)
-        products.write_json_atomic(target / SURVEY_PARAMS_FILE, params)
+        await asyncio.to_thread(products.write_json_atomic, target / SURVEY_FILE, payload)
+        await asyncio.to_thread(
+            products.write_json_atomic, target / SURVEY_PARAMS_FILE, params
+        )
 
-        handle, ledger_reused = self._register(
+        handle, ledger_reused = await asyncio.to_thread(
+            self._register,
             ledger,
             target=target,
             survey=survey,

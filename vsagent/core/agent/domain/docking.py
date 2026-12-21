@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import sys
 import time
@@ -24,6 +25,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from vsagent.core.agent.budget import PROCESS_BUDGET, BudgetExceeded
 from vsagent.core.agent.state.ledger import (
     LigandSetHandle,
     ReceptorHandle,
@@ -449,36 +451,46 @@ async def prepare_grids(
     `receptor.maps.fld` 是「这套图算完了」的标记——它不存在就当没算过重来。
     """
     stem = products.safe_stem(f"{receptor_pdbqt.parent.name}-ad4")
-    try:
-        target, reused = products.content_dir(
-            grids_dir(), stem, cache_key, (GRID_MARKER,)
-        )
-    except OSError as error:
-        raise ToolError(f"亲和力图目录失败（{type(error).__name__}：{error}）") from error
+
+    def _prepare_inputs() -> tuple[Path, bool]:
+        try:
+            found, reused = products.content_dir(
+                grids_dir(), stem, cache_key, (GRID_MARKER,)
+            )
+        except OSError as error:
+            raise ToolError(
+                f"亲和力图目录失败（{type(error).__name__}：{error}）"
+            ) from error
+        if reused:
+            return found, True
+        try:
+            found.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(receptor_pdbqt, found / "receptor.pdbqt")
+            # 只在函数体里导入 RDKit 那一家（纪律 8 的同一条理由；meeko 会连带拉起 RDKit）
+            from meeko import gridbox
+
+            (found / GRID_PARAM_FILE).write_text(
+                gridbox.boron_silicon_atompar, encoding="utf-8"
+            )
+            gpf, _npts = gridbox.get_gpf_string(
+                box.center,
+                box.size,
+                "receptor.pdbqt",
+                list(AD4_RECEPTOR_TYPES),
+                list(ligand_types),
+                ff_param_fname=GRID_PARAM_FILE,
+            )
+            (found / "receptor.gpf").write_text(gpf, encoding="utf-8")
+        except OSError as error:
+            raise ToolError(
+                f"写 autogrid 输入失败（{type(error).__name__}：{error}）"
+            ) from error
+        return found, False
+
+    target, reused = await asyncio.to_thread(_prepare_inputs)
     prefix = target / "receptor"
     if reused:
         return prefix, True
-
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(receptor_pdbqt, target / "receptor.pdbqt")
-        # 只在函数体里导入 RDKit 那一家（纪律 8 的同一条理由；meeko 会连带拉起 RDKit）
-        from meeko import gridbox
-
-        (target / GRID_PARAM_FILE).write_text(
-            gridbox.boron_silicon_atompar, encoding="utf-8"
-        )
-        gpf, _npts = gridbox.get_gpf_string(
-            box.center,
-            box.size,
-            "receptor.pdbqt",
-            list(AD4_RECEPTOR_TYPES),
-            list(ligand_types),
-            ff_param_fname=GRID_PARAM_FILE,
-        )
-        (target / "receptor.gpf").write_text(gpf, encoding="utf-8")
-    except OSError as error:
-        raise ToolError(f"写 autogrid 输入失败（{type(error).__name__}：{error}）") from error
 
     log_path = target / "autogrid.log"
     run = await run_autogrid(
@@ -496,12 +508,20 @@ async def prepare_grids(
         raise ToolError(
             f"autogrid4 非零退出（{run.returncode}）。{_log_excerpt(run.output)}"
         )
-    if not (target / GRID_MARKER).is_file():
+    if not await asyncio.to_thread((target / GRID_MARKER).is_file):
         raise ToolError(
             "autogrid4 退出 0，但没有写出 receptor.maps.fld。"
             f"{_log_excerpt(run.output)}"
         )
-    missing = [name for name in ligand_types if not (target / f"receptor.{name}.map").is_file()]
+
+    def _missing_maps() -> list[str]:
+        return [
+            name
+            for name in ligand_types
+            if not (target / f"receptor.{name}.map").is_file()
+        ]
+
+    missing = await asyncio.to_thread(_missing_maps)
     if missing:
         raise ToolError(
             f"autogrid4 算完了，但缺这几张图：{'、'.join(missing)}。"
@@ -510,10 +530,13 @@ async def prepare_grids(
     # **最后写**：`content_dir` 靠它判断「这份产物是不是用同一套参数算的」，缺它永远
     # 不会复用（每次都重算一遍 autogrid）。放在校验之后写，崩溃在半路时它不存在，
     # 于是下一次会重算，而不是拿半套图去对接。
-    try:
-        products.write_json_atomic(target / PARAMS_FILE, cache_key)
-    except OSError as error:
-        raise ToolError(f"写图的参数文件失败（{type(error).__name__}：{error}）") from error
+    def _write_params() -> None:
+        try:
+            products.write_json_atomic(target / PARAMS_FILE, cache_key)
+        except OSError as error:
+            raise ToolError(f"写图的参数文件失败（{type(error).__name__}：{error}）") from error
+
+    await asyncio.to_thread(_write_params)
     return prefix, False
 
 
@@ -772,7 +795,9 @@ async def _run_subprocess(
 
     output = decode_output(raw or b"")
     try:
-        products.write_text_atomic(log_path, _truncate_log(output))
+        await asyncio.to_thread(
+            products.write_text_atomic, log_path, _truncate_log(output)
+        )
     except OSError:
         # 日志写不下不该把已经跑完的对接整批丢掉；manifest 里还有截断后的摘要。
         pass
@@ -1186,7 +1211,7 @@ async def _dock_vina(
                 log_text=run.output,
             ),
         )
-    if not plan.out_pdbqt.is_file():
+    if not await asyncio.to_thread(plan.out_pdbqt.is_file):
         return DockOutcome(
             plan.index,
             failure=_failure(
@@ -1198,7 +1223,9 @@ async def _dock_vina(
             ),
         )
     try:
-        text = plan.out_pdbqt.read_text(encoding="utf-8", errors="replace")
+        text = await asyncio.to_thread(
+            plan.out_pdbqt.read_text, encoding="utf-8", errors="replace"
+        )
     except OSError as error:
         return DockOutcome(
             plan.index,
@@ -1211,7 +1238,7 @@ async def _dock_vina(
             ),
         )
 
-    modes = parse_vina_results(text)
+    modes = await asyncio.to_thread(parse_vina_results, text)
     if not modes or not math.isfinite(modes[0].score):
         return DockOutcome(
             plan.index,
@@ -1225,7 +1252,7 @@ async def _dock_vina(
         )
 
     best = modes[0]
-    converted = best_pose_to_pdb(plan.out_pdbqt, plan.pose_pdb)
+    converted = await asyncio.to_thread(best_pose_to_pdb, plan.out_pdbqt, plan.pose_pdb)
     result = {
         "id": plan.record["id"],
         "name": plan.record["name"],
@@ -1306,7 +1333,7 @@ async def _dock_gnina(
                 log_text=run.output,
             ),
         )
-    if not plan.out_pdbqt.is_file():
+    if not await asyncio.to_thread(plan.out_pdbqt.is_file):
         return DockOutcome(
             plan.index,
             failure=_failure(
@@ -1318,7 +1345,9 @@ async def _dock_gnina(
             ),
         )
     try:
-        text = plan.out_pdbqt.read_text(encoding="utf-8", errors="replace")
+        text = await asyncio.to_thread(
+            plan.out_pdbqt.read_text, encoding="utf-8", errors="replace"
+        )
     except OSError as error:
         return DockOutcome(
             plan.index,
@@ -1331,7 +1360,7 @@ async def _dock_gnina(
             ),
         )
 
-    modes = parse_gnina_results(text)
+    modes = await asyncio.to_thread(parse_gnina_results, text)
     best = modes[0] if modes else None
     if best is None or best.affinity is None or not math.isfinite(best.affinity):
         return DockOutcome(
@@ -1345,7 +1374,7 @@ async def _dock_gnina(
             ),
         )
 
-    converted = best_pose_to_pdb(plan.out_pdbqt, plan.pose_pdb)
+    converted = await asyncio.to_thread(best_pose_to_pdb, plan.out_pdbqt, plan.pose_pdb)
     result = {
         "id": plan.record["id"],
         "name": plan.record["name"],
@@ -1617,33 +1646,37 @@ def cpu_budget() -> int:
     return value
 
 
-_USED_CORES = 0
-
-
 def _reserved_cores(scheduling: Scheduling) -> int:
     """这次执行要占住的核心数：jobs=1 且 cpu=0 时一个 Vina 吃满预算。"""
     per_job = scheduling.cpu_per_job or scheduling.cpu_budget
     return max(1, scheduling.effective_jobs * per_job)
 
 
-def _reserve_cores(cores: int, scheduling: Scheduling) -> None:
+def _reserve_cores(cores: int, scheduling: Scheduling) -> str:
     """并发额度只在进程内共享：单次调用内的 jobs × cpu 校验拦不住多个后台作业。"""
-    global _USED_CORES
-    budget = scheduling.cpu_budget
-    remaining = max(budget - _USED_CORES, 0)
-    if cores > remaining:
-        per_job = scheduling.cpu_per_job or budget
-        raise ToolError(
-            f"对接 CPU 预算已被其他作业占用：预算 {budget} 核，已占 {_USED_CORES} 核，"
-            f"剩 {remaining} 核，本次要 {cores} 核（jobs={scheduling.jobs}，"
-            f"每个 {per_job} 核）。等前面的作业结束再提交，或把 jobs 调小到剩余额度以内。"
+    reservation_id = f"dock_cpu:{os.getpid()}:{secrets.token_hex(6)}"
+    try:
+        PROCESS_BUDGET.reserve(
+            "dock_cpu",
+            cores,
+            reservation_id,
+            limit=scheduling.cpu_budget,
+            reason="对接作业占用 CPU",
         )
-    _USED_CORES += cores
+    except BudgetExceeded as error:
+        per_job = scheduling.cpu_per_job or error.limit
+        raise ToolError(
+            f"对接 CPU 预算已被其他作业占用：预算 {error.limit} 核，已用 {error.used} 核，"
+            f"预留中 {error.reserved} 核，剩 {error.remaining} 核，本次要 {cores} 核"
+            f"（jobs={scheduling.jobs}，每个 {per_job} 核）。"
+            "等前面的作业结束再提交，或把 jobs 调小到剩余额度以内。"
+        ) from None
+    PROCESS_BUDGET.activate(reservation_id)
+    return reservation_id
 
 
-def _release_cores(cores: int) -> None:
-    global _USED_CORES
-    _USED_CORES = max(_USED_CORES - cores, 0)
+def _release_cores(reservation_id: str, outcome: str = "release") -> None:
+    PROCESS_BUDGET.settle(reservation_id, outcome)
 
 
 def _resolve_scheduling(params: DockParams, selected_count: int) -> Scheduling:
@@ -1883,6 +1916,34 @@ def _lock_path(key: str) -> Path:
     return dockings_dir() / ".locks" / f"{key}.lock"
 
 
+def _try_acquire_lock(path: Path, *, stale_after: float) -> bool:
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            age = time.time() - path.stat().st_mtime
+        except FileNotFoundError:
+            return False
+        if age > stale_after:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        return False
+    try:
+        os.write(fd, str(os.getpid()).encode("ascii"))
+    finally:
+        os.close(fd)
+    return True
+
+
+def _release_lock(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
 @asynccontextmanager
 async def _input_lock(key: str, *, timeout: float = 1800.0):
     """同一输入同时只让一个调用算，其余等着它写完再复用。
@@ -1891,38 +1952,18 @@ async def _input_lock(key: str, *, timeout: float = 1800.0):
     等待用 `asyncio.sleep`，不占住事件循环。
     """
     path = _lock_path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(path.parent.mkdir, parents=True, exist_ok=True)
     deadline = time.monotonic() + timeout
     while True:
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            try:
-                age = time.time() - path.stat().st_mtime
-            except FileNotFoundError:
-                continue
-            if age > timeout * 2:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
-                continue
-            if time.monotonic() >= deadline:
-                raise TimeoutError(key)
-            await asyncio.sleep(0.1)
-            continue
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        finally:
-            os.close(fd)
-        break
+        if await asyncio.to_thread(_try_acquire_lock, path, stale_after=timeout * 2):
+            break
+        if time.monotonic() >= deadline:
+            raise TimeoutError(key)
+        await asyncio.sleep(0.1)
     try:
         yield path
     finally:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        await asyncio.to_thread(_release_lock, path)
 
 
 # ---------------------------------------------------------------------------
@@ -2113,18 +2154,18 @@ class DockTool(Tool):
 
         try:
             if params.backend == "gnina":
-                binary = resolve_gnina()
+                binary = await asyncio.to_thread(resolve_gnina)
                 version = binary.version or await gnina_version(binary.path)
             else:
-                binary = resolve_vina()
+                binary = await asyncio.to_thread(resolve_vina)
                 version = binary.version or await vina_version(binary.path)
         except ToolError as error:
             return error.as_result()
 
         try:
             if params.backend == "gnina":
-                resolved_device = compute_device.resolve_device(
-                    params.device, params.gpu_id
+                resolved_device = await asyncio.to_thread(
+                    compute_device.resolve_device, params.device, params.gpu_id
                 )
             else:
                 resolved_device = "cpu"
@@ -2133,8 +2174,8 @@ class DockTool(Tool):
         cnn_mode = params.cnn_scoring if params.backend == "gnina" else "none"
 
         try:
-            receptor_pdbqt, box = _receptor_inputs(receptor_entry)
-            records, inventory = _ligand_records(ligand_entry)
+            receptor_pdbqt, box = await asyncio.to_thread(_receptor_inputs, receptor_entry)
+            records, inventory = await asyncio.to_thread(_ligand_records, ligand_entry)
         except ToolError as error:
             return error.as_result()
         except OSError as error:
@@ -2142,7 +2183,9 @@ class DockTool(Tool):
                 output=f"读对接输入失败（{type(error).__name__}：{error}）", failed=True
             )
         try:
-            receptor_text = receptor_pdbqt.read_text(encoding="utf-8", errors="replace")
+            receptor_text = await asyncio.to_thread(
+                receptor_pdbqt.read_text, encoding="utf-8", errors="replace"
+            )
         except OSError as error:
             return ToolResult(
                 output=f"读取受体 PDBQT 失败（{type(error).__name__}：{error}）",
@@ -2150,7 +2193,8 @@ class DockTool(Tool):
             )
         # 盒子与受体必须在同一处。空网格交给 Vina 也会返回一堆接近零的分数，
         # 看起来像「分子都不结合」，实际上是计算前提错了。
-        setup_issues = docking_setup.validate_dock(
+        setup_issues = await asyncio.to_thread(
+            docking_setup.validate_dock,
             receptor_text,
             box=(box.center, box.size),
             chains_kept=_meta_chains(receptor_entry),
@@ -2261,12 +2305,18 @@ class DockTool(Tool):
                     failed=True,
                 )
             try:
-                autogrid = resolve_autogrid()
+                autogrid = await asyncio.to_thread(resolve_autogrid)
                 ligand_types: list[str] = []
-                for record in selected:
-                    for name in pdbqt_types(record["source"]):
-                        if name not in ligand_types:
-                            ligand_types.append(name)
+
+                def _ligand_types() -> list[str]:
+                    found: list[str] = []
+                    for record in selected:
+                        for name in pdbqt_types(record["source"]):
+                            if name not in found:
+                                found.append(name)
+                    return found
+
+                ligand_types = await asyncio.to_thread(_ligand_types)
                 if not ligand_types:
                     return ToolResult(
                         output=(
@@ -2323,21 +2373,29 @@ class DockTool(Tool):
         )
         execution_index = 1
         if params.force:
-            execution_index = _next_execution_index(dockings_dir(), input_key)
+            execution_index = await asyncio.to_thread(
+                _next_execution_index, dockings_dir(), input_key
+            )
             cache_params = {**cache_params, "run_index": execution_index}
         required = (MANIFEST_FILE, PARAMS_FILE)
         existing: Path | None = None
         if not params.force:
             try:
-                existing = _reuse_existing_docking(dockings_dir(), input_key, required)
+                existing = await asyncio.to_thread(
+                    _reuse_existing_docking, dockings_dir(), input_key, required
+                )
             except OSError:
                 existing = None
         if existing is not None:
             target, content_reused = existing, True
         else:
             try:
-                target, content_reused = products.content_dir(
-                    dockings_dir(), stem, cache_params, required
+                target, content_reused = await asyncio.to_thread(
+                    products.content_dir,
+                    dockings_dir(),
+                    stem,
+                    cache_params,
+                    required,
                 )
             except OSError as error:
                 return ToolResult(
@@ -2346,14 +2404,17 @@ class DockTool(Tool):
 
         if content_reused:
             try:
-                manifest = products.read_json(target / MANIFEST_FILE)
+                manifest = await asyncio.to_thread(
+                    products.read_json, target / MANIFEST_FILE
+                )
             except (OSError, json.JSONDecodeError) as error:
                 return ToolResult(
                     output=f"复用旧产物时读 {MANIFEST_FILE} 失败（{type(error).__name__}：{error}）",
                     failed=True,
                 )
-            fingerprint = fingerprint_path(target)
-            handle, ledger_reused = _register_docking(
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            handle, ledger_reused = await asyncio.to_thread(
+                _register_docking,
                 ledger,
                 target=target,
                 fingerprint=fingerprint,
@@ -2369,9 +2430,12 @@ class DockTool(Tool):
                 meta=_docking_meta_result(manifest, handle, fingerprint, ledger_reused),
             )
 
-        target.mkdir(parents=True, exist_ok=True)
-        (target / POSE_DIR).mkdir(parents=True, exist_ok=True)
-        (target / LOG_DIR).mkdir(parents=True, exist_ok=True)
+        def _make_dirs() -> None:
+            target.mkdir(parents=True, exist_ok=True)
+            (target / POSE_DIR).mkdir(parents=True, exist_ok=True)
+            (target / LOG_DIR).mkdir(parents=True, exist_ok=True)
+
+        await asyncio.to_thread(_make_dirs)
         used_names: set[str] = set()
         plans: list[DockPlan] = []
         for index, record in enumerate(selected):
@@ -2420,69 +2484,98 @@ class DockTool(Tool):
         selected_ids = [record["id"] for record in selected]
         breaker = {"consecutive": 0, "paused": False, "kind": ""}
 
-        def write_progress() -> None:
+        progress_wake = asyncio.Event()
+        progress_stop = False
+
+        def _progress_snapshot() -> tuple[
+            dict[str, Any], dict[str, Any], str, dict[str, Any] | None
+        ]:
+            now = time.time()
+            current = sorted(progress["current"])
             payload = {
                 "total": len(plans),
                 "done": progress["done"],
                 "docked": progress["docked"],
                 "failed": progress["failed"],
-                "current": sorted(progress["current"]),
-                "updated_at": time.time(),
+                "current": current,
+                "updated_at": now,
             }
-            try:
-                products.write_json_atomic(progress_path, payload)
-            except OSError:
-                # 进度是旁路信息；写不下不该把已经跑完的对接整批丢掉。
-                pass
             finished_ids = {str(item.result["id"]) for item in outcomes if item.result}
             finished_ids.update(
                 str(item.failure["id"]) for item in outcomes if item.failure
             )
             remaining_ids = [item for item in selected_ids if item not in finished_ids]
+            partial = {
+                "kind": "docking",
+                "input_key": input_key,
+                "selected_ids": selected_ids,
+                "results": [item.result for item in outcomes if item.result],
+                "failures": [item.failure for item in outcomes if item.failure],
+                "updated_at": now,
+            }
+            job_id = jobs.current_job_id()
+            job_progress = (
+                {
+                    "total": len(plans),
+                    "done": progress["done"],
+                    "docked": progress["docked"],
+                    "failed": progress["failed"],
+                    "current": current,
+                    "selected_ids": selected_ids,
+                    "completed_ids": sorted(finished_ids),
+                    "remaining_ids": remaining_ids,
+                    "failures": [
+                        {
+                            "id": item.failure.get("id"),
+                            "reason": item.failure.get("reason"),
+                            "detail": item.failure.get("detail"),
+                            "log": item.failure.get("log"),
+                            "log_excerpt": str(
+                                item.failure.get("log_excerpt") or ""
+                            )[:400],
+                        }
+                        for item in outcomes
+                        if item.failure
+                    ][:20],
+                }
+                if job_id
+                else None
+            )
+            return payload, partial, job_id, job_progress
+
+        def _flush_progress(
+            payload: dict[str, Any],
+            partial: dict[str, Any],
+            job_id: str,
+            job_progress: dict[str, Any] | None,
+        ) -> None:
             try:
-                products.write_json_atomic(
-                    partial_path,
-                    {
-                        "kind": "docking",
-                        "input_key": input_key,
-                        "selected_ids": selected_ids,
-                        "results": [item.result for item in outcomes if item.result],
-                        "failures": [item.failure for item in outcomes if item.failure],
-                        "updated_at": time.time(),
-                    },
-                )
+                products.write_json_atomic(progress_path, payload)
+            except OSError:
+                # 进度是旁路信息；写不下不该把已经跑完的对接整批丢掉。
+                pass
+            try:
+                products.write_json_atomic(partial_path, partial)
             except OSError:
                 pass
-            job_id = jobs.current_job_id()
-            if job_id:
-                jobs.update_job(
-                    job_id,
-                    progress={
-                        "total": len(plans),
-                        "done": progress["done"],
-                        "docked": progress["docked"],
-                        "failed": progress["failed"],
-                        "current": sorted(progress["current"]),
-                        "selected_ids": selected_ids,
-                        "completed_ids": sorted(finished_ids),
-                        "remaining_ids": remaining_ids,
-                        "failures": [
-                            {
-                                "id": item.failure.get("id"),
-                                "reason": item.failure.get("reason"),
-                                "detail": item.failure.get("detail"),
-                                "log": item.failure.get("log"),
-                                "log_excerpt": str(
-                                    item.failure.get("log_excerpt") or ""
-                                )[:400],
-                            }
-                            for item in outcomes
-                            if item.failure
-                        ][:20],
-                    },
-                )
+            if job_id and job_progress is not None:
+                jobs.update_job(job_id, progress=job_progress)
 
-        write_progress()
+        async def progress_loop() -> None:
+            while True:
+                await progress_wake.wait()
+                while True:
+                    progress_wake.clear()
+                    payload, partial, job_id, job_progress = _progress_snapshot()
+                    await asyncio.to_thread(
+                        _flush_progress, payload, partial, job_id, job_progress
+                    )
+                    if not progress_wake.is_set():
+                        break
+                if progress_stop:
+                    return
+
+        progress_wake.set()
         queue: asyncio.Queue[DockPlan] = asyncio.Queue()
         for plan in sorted(
             plans,
@@ -2499,7 +2592,7 @@ class DockTool(Tool):
                 except asyncio.QueueEmpty:
                     return
                 progress["current"].add(plan.record["id"])
-                write_progress()
+                progress_wake.set()
                 try:
                     outcome = await _dock_one(
                         plan,
@@ -2525,7 +2618,7 @@ class DockTool(Tool):
                         breaker["consecutive"] = 0
                     if breaker["consecutive"] >= DOCK_BREAKER_THRESHOLD:
                         breaker["paused"] = True
-                write_progress()
+                progress_wake.set()
 
         gpu_lease: compute_lease.GpuLease | None = None
         if params.backend == "gnina" and resolved_device == "cuda":
@@ -2539,11 +2632,15 @@ class DockTool(Tool):
                 return ToolResult(output=str(error), failed=True)
             gpu_env = gpu_lease.env
         reserved = _reserved_cores(scheduling)
+        progress_task: asyncio.Task[None] | None = None
+        outcome = "release"
         try:
             try:
-                _reserve_cores(reserved, scheduling)
+                reservation_id = _reserve_cores(reserved, scheduling)
             except ToolError as error:
                 return error.as_result()
+            progress_wake.set()
+            progress_task = asyncio.create_task(progress_loop())
             try:
                 workers = [
                     asyncio.create_task(worker())
@@ -2551,23 +2648,31 @@ class DockTool(Tool):
                 ]
                 try:
                     await asyncio.gather(*workers)
+                    outcome = "commit"
                 except asyncio.CancelledError:
                     for task in workers:
                         task.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+                    progress_task.cancel()
+                    await asyncio.gather(progress_task, return_exceptions=True)
                     raise
                 except Exception:
                     for task in workers:
                         task.cancel()
                     await asyncio.gather(*workers, return_exceptions=True)
+                    progress_task.cancel()
+                    await asyncio.gather(progress_task, return_exceptions=True)
                     raise
             finally:
-                _release_cores(reserved)
+                _release_cores(reservation_id, outcome)
         finally:
             if gpu_lease is not None:
                 gpu_lease.release()
         progress["current"].clear()
-        write_progress()
+        progress_wake.set()
+        progress_stop = True
+        if progress_task is not None:
+            await progress_task
 
         not_attempted: list[dict[str, Any]] = []
         while not queue.empty():
@@ -2778,17 +2883,24 @@ class DockTool(Tool):
             "failures": failures,
             "not_attempted": not_attempted,
         }
-        try:
-            products.write_json_atomic(target / MANIFEST_FILE, manifest)
-            # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
-            products.write_json_atomic(target / PARAMS_FILE, cache_params)
-        except OSError as error:
-            return ToolResult(
-                output=f"写对接产物失败（{type(error).__name__}：{error}）", failed=True
-            )
+        def _write_manifest() -> None:
+            try:
+                products.write_json_atomic(target / MANIFEST_FILE, manifest)
+                # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
+                products.write_json_atomic(target / PARAMS_FILE, cache_params)
+            except OSError as error:
+                raise ToolError(
+                    f"写对接产物失败（{type(error).__name__}：{error}）"
+                ) from error
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_docking(
+        try:
+            await asyncio.to_thread(_write_manifest)
+        except ToolError as error:
+            return error.as_result()
+
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_docking,
             ledger,
             target=target,
             fingerprint=fingerprint,

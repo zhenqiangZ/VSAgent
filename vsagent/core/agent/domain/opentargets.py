@@ -48,6 +48,7 @@ PubChem 说「这段结构是什么」。Open Targets 回答的是**更靠前**�
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -948,8 +949,11 @@ class CheckDruggabilityTool(Tool):
                 output="disease_limit / drug_limit 应当是整数", failed=True
             )
         try:
-            profile, note = target_profile(
-                target, disease_limit=disease_limit, drug_limit=drug_limit
+            profile, note = await asyncio.to_thread(
+                target_profile,
+                target,
+                disease_limit=disease_limit,
+                drug_limit=drug_limit,
             )
         except OpenTargetsError as error:
             return ToolResult(output=str(error), failed=True)
@@ -1021,7 +1025,7 @@ class DiseaseTargetsTool(Tool):
         if limit is None:
             return ToolResult(output="limit 应当是整数", failed=True)
         try:
-            profile = disease_targets(disease, limit=limit)
+            profile = await asyncio.to_thread(disease_targets, disease, limit=limit)
         except OpenTargetsError as error:
             return ToolResult(output=str(error), failed=True)
 

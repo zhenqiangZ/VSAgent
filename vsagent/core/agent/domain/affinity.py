@@ -776,11 +776,13 @@ class ScoreAffinityTool(Tool):
                 raise ToolError(
                     f"参数 ligands 要的是 prepared 的配体集或 dock 的产物，"
                     f"但收到 {ligand_entry.handle}（属于 {ligand_entry.handle.kind}）。")
-            python = dta_python()
-            root = dta_root()
-            receptor_pdb, center = _receptor_inputs(receptor_entry)
-            source_kind, records = _ligand_records(ligand_entry)
-            model_entry, model_config, model_pocket = _model_inputs(ledger, raw_model)
+            python = await asyncio.to_thread(dta_python)
+            root = await asyncio.to_thread(dta_root)
+            receptor_pdb, center = await asyncio.to_thread(_receptor_inputs, receptor_entry)
+            source_kind, records = await asyncio.to_thread(_ligand_records, ligand_entry)
+            model_entry, model_config, model_pocket = await asyncio.to_thread(
+                _model_inputs, ledger, raw_model
+            )
         except ToolError as error:
             return error.as_result()
         except Exception as error:          # LedgerError / OSError
@@ -788,13 +790,13 @@ class ScoreAffinityTool(Tool):
 
         device_note = ""
         try:
-            resolved_device = compute_device.resolve_device(
-                params.device, params.gpu_id
+            resolved_device = await asyncio.to_thread(
+                compute_device.resolve_device, params.device, params.gpu_id
             )
         except compute_device.DeviceError as error:
             return ToolResult(output=str(error), failed=True)
         if resolved_device == "cuda":
-            ready, detail = cuda_probe(python)
+            ready, detail = await asyncio.to_thread(cuda_probe, python)
             if not ready:
                 if params.device == "cuda":
                     return ToolResult(
@@ -858,7 +860,9 @@ class ScoreAffinityTool(Tool):
         from .affinity_checks import score_page
 
         try:
-            selected, page = score_page(records, params.offset, params.limit)
+            selected, page = await asyncio.to_thread(
+                score_page, records, params.offset, params.limit
+            )
         except ValueError as error:
             return ToolResult(output=str(error), failed=True)
 
@@ -877,36 +881,55 @@ class ScoreAffinityTool(Tool):
         stem = products.safe_stem(
             f"{Path(receptor_entry.path).name}-{Path(ligand_entry.path).name}-affinity")
         try:
-            target, content_reused = products.content_dir(
-                scorings_dir(), stem, cache_params, (MANIFEST_FILE, PARAMS_FILE))
+            target, content_reused = await asyncio.to_thread(
+                products.content_dir,
+                scorings_dir(),
+                stem,
+                cache_params,
+                (MANIFEST_FILE, PARAMS_FILE),
+            )
         except OSError as error:
             return ToolResult(
                 output=f"准备打分产物目录失败（{type(error).__name__}：{error}）", failed=True)
 
         if content_reused:
             try:
-                manifest = products.read_json(target / MANIFEST_FILE)
+                manifest = await asyncio.to_thread(
+                    products.read_json, target / MANIFEST_FILE
+                )
             except (OSError, json.JSONDecodeError) as error:
                 return ToolResult(
                     output=f"复用已有打分产物失败（{type(error).__name__}：{error}）",
                     failed=True)
-            fingerprint = fingerprint_path(target)
-            handle, ledger_reused = _register_affinity(
-                ledger, target=target, fingerprint=fingerprint,
-                summary=_summary_text(manifest, ""), manifest=manifest,
-                receptor=receptor_entry.handle, ligands=ligand_entry.handle)
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            handle, ledger_reused = await asyncio.to_thread(
+                _register_affinity,
+                ledger,
+                target=target,
+                fingerprint=fingerprint,
+                summary=_summary_text(manifest, ""),
+                manifest=manifest,
+                receptor=receptor_entry.handle,
+                ligands=ligand_entry.handle,
+            )
             return ToolResult(
                 output=_render_scored(handle=handle, reused=True, target=target,
                                       manifest=manifest),
                 meta=_meta_result(manifest, handle, fingerprint, ledger_reused))
 
         try:
-            target.mkdir(parents=True, exist_ok=True)
+            def _write_tasks() -> None:
+                target.mkdir(parents=True, exist_ok=True)
+                products.write_json_atomic(
+                    target / TASKS_FILE,
+                    [
+                        {"id": item["id"], "path": item["path"], "smiles": item["smiles"]}
+                        for item in selected
+                    ],
+                )
+
             tasks_path = target / TASKS_FILE
-            products.write_json_atomic(tasks_path, [
-                {"id": item["id"], "path": item["path"], "smiles": item["smiles"]}
-                for item in selected
-            ])
+            await asyncio.to_thread(_write_tasks)
         except OSError as error:
             return ToolResult(
                 output=f"写任务清单失败（{type(error).__name__}：{error}）", failed=True)
@@ -970,13 +993,13 @@ class ScoreAffinityTool(Tool):
                 failed=True)
 
         scores_path = target / SCORES_FILE
-        if not scores_path.is_file():
+        if not await asyncio.to_thread(scores_path.is_file):
             return ToolResult(
                 output=(f"打分进程没有产出 {SCORES_FILE}。日志：{run.log_path}\n"
                         f"{_log_excerpt(run.output)}"),
                 failed=True)
         try:
-            results = read_scores(scores_path)
+            results = await asyncio.to_thread(read_scores, scores_path)
         except OSError as error:
             return ToolResult(
                 output=f"读 {SCORES_FILE} 失败（{type(error).__name__}：{error}）", failed=True)
@@ -1143,18 +1166,28 @@ class ScoreAffinityTool(Tool):
             "log": f"{LOG_DIR}/{RUN_LOG}",
         }
         try:
-            products.write_json_atomic(target / MANIFEST_FILE, manifest)
+            await asyncio.to_thread(
+                products.write_json_atomic, target / MANIFEST_FILE, manifest
+            )
             # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
-            products.write_json_atomic(target / PARAMS_FILE, cache_params)
+            await asyncio.to_thread(
+                products.write_json_atomic, target / PARAMS_FILE, cache_params
+            )
         except OSError as error:
             return ToolResult(
                 output=f"写打分产物失败（{type(error).__name__}：{error}）", failed=True)
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_affinity(
-            ledger, target=target, fingerprint=fingerprint,
-            summary=_summary_text(manifest, ""), manifest=manifest,
-            receptor=receptor_entry.handle, ligands=ligand_entry.handle)
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_affinity,
+            ledger,
+            target=target,
+            fingerprint=fingerprint,
+            summary=_summary_text(manifest, ""),
+            manifest=manifest,
+            receptor=receptor_entry.handle,
+            ligands=ligand_entry.handle,
+        )
 
         rendered = _render_scored(handle=handle, reused=False, target=target,
                                   manifest=manifest)

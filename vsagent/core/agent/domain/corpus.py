@@ -62,6 +62,27 @@ REF_PATTERN = re.compile(r"^(doc|web)#([0-9a-f]{10})$")
 # ---------------------------------------------------------------------------
 # 一、入库
 # ---------------------------------------------------------------------------
+def _scan_documents(target: Path) -> tuple[str, list[Path], int]:
+    if not target.exists():
+        return "missing", [], 0
+    if target.is_file():
+        return "file", [target], 0
+    if not target.is_dir():
+        return "other", [], 0
+    entries = list(target.iterdir())
+    files = sorted(
+        item
+        for item in entries
+        if item.is_file() and item.suffix.lower() in SUPPORTED_SUFFIXES
+    )
+    ignored = sum(
+        1
+        for item in entries
+        if item.is_file() and item.suffix.lower() not in SUPPORTED_SUFFIXES
+    )
+    return "dir", files, ignored
+
+
 class ImportDocumentsTool(Tool):
     """把本机文献放进语料库。**会写盘、会建索引**，不是纯查询。"""
 
@@ -91,36 +112,22 @@ class ImportDocumentsTool(Tool):
         if not raw:
             return ToolResult(output="path 不能为空", failed=True)
         target = Path(raw).expanduser()
-        if not target.exists():
+        kind, files, ignored = await asyncio.to_thread(_scan_documents, target)
+        if kind == "missing":
             return ToolResult(output=f"找不到 {target}", failed=True)
-
-        if target.is_file():
-            files = [target]
-            ignored = 0
-        elif target.is_dir():
-            files = sorted(
-                item
-                for item in target.iterdir()
-                if item.is_file() and item.suffix.lower() in SUPPORTED_SUFFIXES
-            )
-            ignored = sum(
-                1
-                for item in target.iterdir()
-                if item.is_file() and item.suffix.lower() not in SUPPORTED_SUFFIXES
-            )
-            if not files:
-                return ToolResult(
-                    output=(
-                        f"目录 {target} 里没有可导入的文件"
-                        f"（只收 {' / '.join(SUPPORTED_SUFFIXES)}）。"
-                    ),
-                    failed=True,
-                )
-        else:
+        if kind == "other":
             return ToolResult(output=f"{target} 既不是文件也不是目录", failed=True)
+        if kind == "dir" and not files:
+            return ToolResult(
+                output=(
+                    f"目录 {target} 里没有可导入的文件"
+                    f"（只收 {' / '.join(SUPPORTED_SUFFIXES)}）。"
+                ),
+                failed=True,
+            )
 
         capped = files[:MAX_IMPORTS]
-        outcomes = ingest_files(capped)
+        outcomes = await asyncio.to_thread(ingest_files, capped)
         return ToolResult(
             output=_render_import(outcomes, skipped=len(files) - len(capped), ignored=ignored),
             failed=not any(item["status"] != "failed" for item in outcomes),
@@ -514,8 +521,8 @@ class ReadSourceTool(Tool):
         limit = _clamp(arguments.get("max_chars"), DEFAULT_PAGE_CHARS, 500, MAX_PAGE_CHARS)
 
         if kind == "web":
-            return _read_web(source_id, limit)
-        return _read_doc(source_id, arguments.get("page"), limit)
+            return await asyncio.to_thread(_read_web, source_id, limit)
+        return await asyncio.to_thread(_read_doc, source_id, arguments.get("page"), limit)
 
 
 def _read_web(source_id: str, limit: int) -> ToolResult:

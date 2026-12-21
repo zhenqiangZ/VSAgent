@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 from pathlib import Path
@@ -574,20 +575,16 @@ class RegistryTool(Tool):
                 "handles": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "要展开的编号，如 [\"receptor#1\"]；留空列清单",
+                    "description": "要展开的编号，如 receptor#1；留空列清单",
                 },
                 "detail": {
                     "type": "string",
                     "enum": list(DETAIL_MODES),
-                    "description": (
-                        "逐个（默认）、summary 计数、members 配体、rows 对接"
-                    ),
+                    "description": "detail 逐个（默认）/ summary 计数 / members 配体 / rows 对接",
                 },
                 "status": {
                     "type": "string",
-                    "description": (
-                        "过滤 ok/degraded/failed/skipped/unverified/no_pdb"
-                    ),
+                    "description": "按状态过滤：ok/degraded/failed/skipped/unverified/no_pdb",
                 },
                 "limit": {
                     "type": "integer",
@@ -600,24 +597,24 @@ class RegistryTool(Tool):
                 "kind": {
                     "type": "string",
                     "enum": ["receptor", "ligandset", "artifact"],
-                    "description": "只看某一类；留空全看",
+                    "description": "只列一类；留空全部",
                 },
                 "meta": {
                     "type": "object",
                     "additionalProperties": True,
-                    "description": "按 meta 键值筛选，如 {\"report_type\": \"reference_binding_mode\"}",
+                    "description": "按 meta 键值过滤",
                 },
                 "include_archived": {
                     "type": "boolean",
-                    "description": "连搁置的旧条目一起列出",
+                    "description": "含搁置的旧条目",
                 },
                 "include_inactive": {
                     "type": "boolean",
-                    "description": "连失效、被替代、待重验的条目一起列出",
+                    "description": "含失效、被替代、待重验条目",
                 },
                 "include_lineage": {
                     "type": "boolean",
-                    "description": "展开是否回溯完整血缘，默认 true",
+                    "description": "展开时回溯完整血缘，默认 true",
                 },
             },
         },
@@ -638,14 +635,16 @@ class RegistryTool(Tool):
         if wanted:
             detail = str(arguments.get("detail") or "detail").strip().lower()
             if detail in ("summary", "members", "rows"):
-                return self._manifest_view(ledger, wanted, arguments, detail)
+                return await asyncio.to_thread(
+                    self._manifest_view, ledger, wanted, arguments, detail
+                )
             if detail != "detail":
                 return ToolResult(
                     output=f"参数 detail 只认 {' / '.join(DETAIL_MODES)}，收到 {detail!r}。",
                     failed=True,
                 )
-            return self._detail(ledger, wanted, arguments)
-        return self._list(ledger, arguments)
+            return await asyncio.to_thread(self._detail, ledger, wanted, arguments)
+        return await asyncio.to_thread(self._list, ledger, arguments)
 
     def _detail(
         self,
@@ -658,7 +657,7 @@ class RegistryTool(Tool):
 
         # 与清单模式走同一次核对：两处显示的条目必须来自同一个口径，
         # 否则会出现「清单说还在、展开说没了」这种解释不清的差异。
-        ledger.reconcile()
+        ledger.reconcile(wanted)
 
         chunks: list[str] = []
         resolved = 0
@@ -723,7 +722,7 @@ class RegistryTool(Tool):
         detail: str,
     ) -> ToolResult:
         if len(wanted) > 1:
-            ledger.reconcile()
+            ledger.reconcile(wanted)
             statuses: list[str] = []
             readable: list[tuple[str, Any, tuple[Path, dict[str, Any], str]]] = []
             failed = 0
@@ -770,7 +769,7 @@ class RegistryTool(Tool):
                 entry = ledger.get(handle)
             except Exception as error:  # LedgerError：编号没查到
                 return ToolResult(output=f"{handle}：{error}", failed=True)
-            ledger.reconcile()
+            ledger.reconcile([handle])
             entry = ledger.get(handle)
             if entry.file_state != "ok":
                 reason = (
@@ -1009,11 +1008,11 @@ class SwitchReceptorTool(Tool):
             "properties": {
                 "receptor": {
                     "type": "string",
-                    "description": "目标受体，例如 receptor#2。**不要传文件路径**",
+                    "description": "目标受体 handle，如受体 receptor#2；勿传路径",
                 },
                 "confirm": {
                     "type": "boolean",
-                    "description": "true 才真正执行；false（默认）只预演影响范围",
+                    "description": "true 才执行；默认仅预演",
                 },
             },
             "required": ["receptor"],

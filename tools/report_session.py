@@ -51,7 +51,7 @@ TEMPLATE = """<!doctype html>
   --cached:#a9b8ca; --uncached:#2f6feb; --output:#e08a3c;
   --l-prefix:#4a6fa5; --l-profile-memory:#2f8f6b; --l-project-memory:#7a9e7e;
   --l-task:#c9a227; --l-event:#8a6fb0; --l-recent:#2f6feb; --l-evidence:#d0715e;
-  --l-history:#64748b; --l-memory:#9aa4b2;
+  --l-history:#64748b;
 }
 @media (prefers-color-scheme: dark){
   :root{
@@ -60,7 +60,7 @@ TEMPLATE = """<!doctype html>
     --cached:#4b5768; --uncached:#5b8def; --output:#e0a06a;
     --l-prefix:#6d8fc4; --l-profile-memory:#5cb37f; --l-project-memory:#8fb894;
     --l-task:#d4b34a; --l-event:#a88bc9; --l-recent:#5b8def; --l-evidence:#e08a7a;
-    --l-history:#8b98a8; --l-memory:#aab4c2;
+    --l-history:#8b98a8;
   }
 }
 *{box-sizing:border-box}
@@ -185,7 +185,7 @@ tbody tr.active{background:rgba(47,111,235,.12)}
       token 与费用取状态文件里助手消息自带的 tokens / cost；逐步的输入、缓存、输出取 trace 的 context.metrics。<br>
       步按助手消息里的 STEP_START 数；装配记录与步按顺序一一对应，条数不同时只取两边都有的那一段。<br>
       缓存命中 = cached / input，逐步取该步的读数，整轮取各步算术平均。<br>
-      分层占用取 context.metrics 的 usage，按八层装配顺序堆叠；旧 trace 把三类记忆合成一层 memory，单独标成「记忆（旧口径）」，缺失的层显示 0，负值时按 0 画。<br>
+      分层占用取 context.metrics 的 usage，按八层装配顺序堆叠；缺失的层显示 0，负值按 0 画。<br>
       事件层 degraded 的判据是「层里的主题数少于已封存数」，长会话里它每一步都为真，与这一步是否真的裁掉东西无关。
     </div>
   </section>
@@ -203,19 +203,17 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({'&':'&
 const money = (x) => x ? '$' + x.toFixed(4) : '—';
 
 // 上下文八层：与 core/agent/planning/context.py 的 LAYER_ORDER、网页分析页的
-// ANALYSIS_LAYERS 同一份口径。旧 trace 的聚合 memory 只作为兼容层出现。
+// ANALYSIS_LAYERS 同一份口径。
 const LAYER_ORDER = ['prefix', 'profile_memory', 'project_memory', 'task',
                      'event', 'recent', 'evidence', 'history'];
 const LAYER_COLORS = {
   prefix: '--l-prefix', profile_memory: '--l-profile-memory',
   project_memory: '--l-project-memory', task: '--l-task', event: '--l-event',
-  recent: '--l-recent', evidence: '--l-evidence', history: '--l-history',
-  memory: '--l-memory'
+  recent: '--l-recent', evidence: '--l-evidence', history: '--l-history'
 };
 const LAYER_NAMES = {
   prefix: '前缀', profile_memory: '习惯', project_memory: '项目事实', task: '任务',
-  event: '事件', recent: '最近', evidence: '证据', history: '历史摘要',
-  memory: '记忆（旧口径）'
+  event: '事件', recent: '最近', evidence: '证据', history: '历史摘要'
 };
 
 function statusTag(status) {

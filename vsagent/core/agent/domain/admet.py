@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from pathlib import Path
@@ -204,6 +205,9 @@ class AdmetTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

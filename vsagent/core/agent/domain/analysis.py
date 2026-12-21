@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -44,7 +45,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
     fingerprint_text,
 )
-from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
+from .constants import CANDIDATE_OBJECTIVES
 from vsagent.core.paths import config_home
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
 from . import (
@@ -901,7 +902,7 @@ class RankCandidatesTool(Tool):
     task_argument = "state"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        result = await self._rank(arguments)
+        result = await asyncio.to_thread(self._rank, arguments)
         if not arguments.get("with_controls") or result.failed:
             return result
         handle = str(result.meta.get("handle") or "")
@@ -920,7 +921,7 @@ class RankCandidatesTool(Tool):
             meta={**result.meta, "controls": controls.meta},
         )
 
-    async def _rank(self, arguments: dict[str, Any]) -> ToolResult:
+    def _rank(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -1345,6 +1346,9 @@ class AnnotateCandidatesTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -1588,6 +1592,9 @@ class ParetoFrontTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -2525,6 +2532,9 @@ class AnalyzePoseTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -2774,11 +2784,13 @@ class AlternativePosesTool(Tool):
                     output=f"top_molecules 1–{MAX_TOP_MOLECULES}（现在是 {top_molecules}）",
                     failed=True,
                 )
-            return await self._run_many(arguments, entry, top_molecules)
+            return await asyncio.to_thread(
+                self._run_many, arguments, entry, top_molecules
+            )
 
-        return await self._run_one(arguments, entry, molecule)
+        return await asyncio.to_thread(self._run_one, arguments, entry, molecule)
 
-    async def _run_many(
+    def _run_many(
         self, arguments: dict[str, Any], entry: Any, count: int
     ) -> ToolResult:
         try:
@@ -2809,7 +2821,7 @@ class AlternativePosesTool(Tool):
             single = dict(arguments)
             single.pop("top_molecules", None)
             single["molecule"] = str(item.get("id") or "")
-            result = await self._run_one(single, entry, single["molecule"])
+            result = self._run_one(single, entry, single["molecule"])
             if result.failed:
                 sections.append(f"{single['molecule']}：{result.output}")
                 continue
@@ -2825,7 +2837,7 @@ class AlternativePosesTool(Tool):
             failed=not metas,
         )
 
-    async def _run_one(
+    def _run_one(
         self, arguments: dict[str, Any], entry: Any, molecule: str
     ) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -3065,6 +3077,9 @@ class ContactMapTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -3957,6 +3972,9 @@ class InteractionKnowledgeTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -5028,6 +5046,9 @@ class CompareComputationsTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -5601,6 +5622,9 @@ class AnalyzeHydrophobicTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -5876,6 +5900,9 @@ class EfficiencyProfileTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -6133,6 +6160,9 @@ class ValidateDockingTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -6387,6 +6417,9 @@ class PickControlsTool(Tool):
     task_argument = "state"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -6575,6 +6608,9 @@ class ListPosesTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -7131,7 +7167,7 @@ def _render_pose_profile(
     return "\n".join(lines)
 
 
-async def _run_pose_profile(
+def _run_pose_profile(
     ledger: SessionLedger,
     arguments: dict[str, Any],
     *,
@@ -7225,7 +7261,7 @@ async def _run_pose_profile(
     )
 
 
-async def _run_contacts_from_source(
+def _run_contacts_from_source(
     ledger: SessionLedger,
     arguments: dict[str, Any],
     *,
@@ -7462,7 +7498,9 @@ class PoseTool(Tool):
                     output="内核装配问题：pose 需要一个会话登记表，但这次调用没有拿到。",
                     failed=True,
                 )
-            return await _run_pose_profile(ledger, arguments, workspace=workspace)
+            return await asyncio.to_thread(
+                _run_pose_profile, ledger, arguments, workspace=workspace
+            )
         if has_source:
             if action == "contacts":
                 if not isinstance(ledger, SessionLedger):
@@ -7470,8 +7508,11 @@ class PoseTool(Tool):
                         output="内核装配问题：pose 需要一个会话登记表，但这次调用没有拿到。",
                         failed=True,
                     )
-                return await _run_contacts_from_source(
-                    ledger, arguments, workspace=workspace
+                return await asyncio.to_thread(
+                    _run_contacts_from_source,
+                    ledger,
+                    arguments,
+                    workspace=workspace,
                 )
             return ToolResult(
                 output=(
@@ -7532,6 +7573,9 @@ class PoseGeometryTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -7923,7 +7967,7 @@ def _render_new_comparison(
     return "\n".join(lines)
 
 
-async def _run_legacy_compare(
+def _run_legacy_compare(
     ledger: SessionLedger,
     arguments: dict[str, Any],
     *,
@@ -8228,7 +8272,7 @@ def _render_batch_comparison(
     return "\n".join(lines)
 
 
-async def _run_batch_compare(
+def _run_batch_compare(
     ledger: SessionLedger,
     workspace: Any,
     arguments: dict[str, Any],
@@ -8663,7 +8707,9 @@ class ComparePosesTool(Tool):
                 failed=True,
             )
         if old_present:
-            return await _run_legacy_compare(ledger, arguments, cutoff=cutoff, top=top)
+            return await asyncio.to_thread(
+                _run_legacy_compare, ledger, arguments, cutoff=cutoff, top=top
+            )
         if batch_present and (
             arguments.get("reference") is not None
             or arguments.get("candidate") is not None
@@ -8681,12 +8727,20 @@ class ComparePosesTool(Tool):
                 ),
                 failed=True,
             )
-        options, failure = _compare_options(ledger, arguments)
+        options, failure = await asyncio.to_thread(
+            _compare_options, ledger, arguments
+        )
         if failure is not None:
             return failure
         if batch_present:
-            return await _run_batch_compare(
-                ledger, workspace, arguments, cutoff=cutoff, top=top, options=options
+            return await asyncio.to_thread(
+                _run_batch_compare,
+                ledger,
+                workspace,
+                arguments,
+                cutoff=cutoff,
+                top=top,
+                options=options,
             )
         alignment = str(options["alignment"])
         metrics_list = options["metrics"]
@@ -8700,13 +8754,14 @@ class ComparePosesTool(Tool):
             candidate_ref = pose_resolver.parse_pose_ref(
                 arguments.get("candidate"), label="candidate"
             )
-            reference_pose = pose_resolver.resolve_pose(
-                ledger, workspace, reference_ref
+            reference_pose = await asyncio.to_thread(
+                pose_resolver.resolve_pose, ledger, workspace, reference_ref
             )
-            candidate_pose = pose_resolver.resolve_pose(
-                ledger, workspace, candidate_ref
+            candidate_pose = await asyncio.to_thread(
+                pose_resolver.resolve_pose, ledger, workspace, candidate_ref
             )
-            result = pose_compare.compare(
+            result = await asyncio.to_thread(
+                pose_compare.compare,
                 reference_pose,
                 candidate_pose,
                 alignment=alignment,
@@ -8746,7 +8801,8 @@ class ComparePosesTool(Tool):
             "algorithm_version": pose_compare.ALGORITHM_VERSION,
         }
         try:
-            handle, target, reused = pose_compare.write_comparison(
+            handle, target, reused = await asyncio.to_thread(
+                pose_compare.write_comparison,
                 ledger,
                 result,
                 reference_handle=reference_handle,

@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from vsagent.core.agent.research import references
-from vsagent.core.agent.roles.contracts.task import CANDIDATE_OBJECTIVES
+from .constants import CANDIDATE_OBJECTIVES
 from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_path
 from vsagent.core.paths import config_home
 from ..tools import Tool, ToolResult, ToolSpec
@@ -120,13 +121,11 @@ def _int_argument(raw: Any, label: str, *, low: int = 1, high: int = 999) -> tup
 
 
 def _task_id(session: Any) -> str:
-    spec = getattr(session, "task_spec", None)
-    if isinstance(spec, Mapping):
-        value = str(spec.get("task_id") or "").strip()
-        if value:
-            return value
-    return str(getattr(session, "id", "") or "manual")
-
+    """本次执行的运行编号：子任务号优先，其次战役号；根会话无运行号时留空。"""
+    return (
+        str(getattr(session, "task_id", "") or "").strip()
+        or str(getattr(session, "campaign_id", "") or "").strip()
+    )
 
 def _manifest_name(kind: str) -> str:
     return {
@@ -1144,6 +1143,9 @@ class SubmitCandidateEvaluationTool(Tool):
     session_argument = "session"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import csv
 import re
 from dataclasses import dataclass
@@ -1247,13 +1248,11 @@ def _normalize_selectivity(
 
 
 def _task_id(session: Any) -> str:
-    spec = getattr(session, "task_spec", None)
-    if isinstance(spec, Mapping):
-        value = str(spec.get("task_id") or "").strip()
-        if value:
-            return value
-    return str(getattr(session, "id", "") or "manual")
-
+    """本次执行的运行编号：子任务号优先，其次战役号；根会话无运行号时留空。"""
+    return (
+        str(getattr(session, "task_id", "") or "").strip()
+        or str(getattr(session, "campaign_id", "") or "").strip()
+    )
 
 def _render(
     handle: str,
@@ -2710,6 +2709,9 @@ class SubmitMechanismReportTool(Tool):
     repair_on_argument = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -2974,6 +2976,9 @@ class ValidateMechanismReportTool(Tool):
     repair_on_argument = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

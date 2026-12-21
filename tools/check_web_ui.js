@@ -133,10 +133,9 @@ function buildRun(targetDir, sessionId) {
   execFileSync(PYTHON, args, { stdio: "ignore" });
 }
 
-// 给分析视图造一份最小的 trace：每条助手消息一次装配记录，上下文八层都有数；
-// legacy 参数写旧会话的六层聚合形状，用来核兼容层。判据要核的是「页面有没有
-// 把 usage 画出来」，不是 trace 写得好不好。
-function writeTrace(sessionId, messages, legacy = false) {
+// 给分析视图造一份最小的 trace：每条助手消息一次装配记录，上下文八层都有数。
+// 判据要核的是「页面有没有把 usage 画出来」，不是 trace 写得好不好。
+function writeTrace(sessionId, messages) {
   const base = 1700000000;
   const lines = [];
   messages.forEach((message, index) => {
@@ -167,18 +166,16 @@ function writeTrace(sessionId, messages, legacy = false) {
         degraded: [],
         events: 1,
         evidence_entries: 0,
-        usage: legacy
-          ? { prefix: 300, memory: 100, task: 50, event: 200, recent: 250, evidence: 100 }
-          : {
-              prefix: 300,
-              profile_memory: 40,
-              project_memory: 60,
-              task: 50,
-              event: 200,
-              recent: 250,
-              evidence: 100,
-              history: 30,
-            },
+        usage: {
+          prefix: 300,
+          profile_memory: 40,
+          project_memory: 60,
+          task: 50,
+          event: 200,
+          recent: 250,
+          evidence: 100,
+          history: 30,
+        },
       },
     });
   });
@@ -1067,29 +1064,6 @@ async function checkHistoryPage(page, listing, biggestId) {
     "分析带出每轮的上下文分层",
     layers.svgs === 1 && layers.legend === 8 && layers.segments > 0,
     `图例 ${layers.legend} 层，${layers.segments} 段`
-  );
-
-  // 旧 trace 把三类记忆合成一层 memory：页面要单列「记忆（旧口径）」，
-  // 缺失的层按 0 显示，不能把旧数据拆成新层。
-  writeTrace(biggestId, detail.messages, true);
-  await page.locator("#session-refresh").click();
-  await page.waitForFunction(
-    () =>
-      document.querySelectorAll("#an-chart-layers .analysis-chart-legend i").length === 9,
-    undefined,
-    { timeout: 60000 }
-  );
-  const legacyLayers = await page.locator("#an-chart-layers").evaluate((node) => ({
-    legend: node.querySelectorAll(".analysis-chart-legend i").length,
-    names: [...node.querySelectorAll(".analysis-chart-legend span")].map((item) =>
-      item.textContent.trim()
-    ),
-  }));
-  check(
-    "旧口径的聚合记忆单独标出，不拆成新层",
-    legacyLayers.legend === 9 &&
-      legacyLayers.names.some((name) => name.includes("记忆（旧口径）")),
-    `图例 ${legacyLayers.legend} 项：${legacyLayers.names.join("、")}`
   );
 
   await page.locator("#analysis-toggle").click();

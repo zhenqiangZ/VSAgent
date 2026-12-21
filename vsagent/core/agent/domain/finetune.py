@@ -651,7 +651,9 @@ class FitAffinityTool(Tool):
             )
         confirm = bool(arguments.get("confirm"))
 
-        report = _preflight(ledger, raw_receptor, raw_ligands, raw_pocket)
+        report = await asyncio.to_thread(
+            _preflight, ledger, raw_receptor, raw_ligands, raw_pocket
+        )
         if report.problems:
             head = "还不能开始训练：" if not confirm else "confirm=true 被拒绝，训练没有启动："
             tail = (
@@ -678,9 +680,13 @@ class FitAffinityTool(Tool):
         pocket = report.pocket
         try:
             if split_name == "random":
-                train, val, split = random_split(actives, seed=seed)
+                train, val, split = await asyncio.to_thread(
+                    random_split, actives, seed=seed
+                )
             else:
-                train, val, split = scaffold_split(actives, seed=seed)
+                train, val, split = await asyncio.to_thread(
+                    scaffold_split, actives, seed=seed
+                )
         except ImportError as error:
             return ToolResult(
                 output=f"切分骨架需要化学库（{error}）。pip install -r requirements.txt",
@@ -780,7 +786,9 @@ class FitAffinityTool(Tool):
 
         device_note = ""
         try:
-            resolved_device = compute_device.resolve_device(device, gpu_id)
+            resolved_device = await asyncio.to_thread(
+                compute_device.resolve_device, device, gpu_id
+            )
         except compute_device.DeviceError as error:
             return ToolResult(output=str(error), failed=True)
         if resolved_device == "cuda":
@@ -825,8 +833,11 @@ class FitAffinityTool(Tool):
         fingerprint = fingerprint_parts(fingerprint_inputs, length=16)
         existing = [
             item
-            for item in ledger.find(
-                kind="artifact", fingerprint=fingerprint, include_archived=True
+            for item in await asyncio.to_thread(
+                ledger.find,
+                kind="artifact",
+                fingerprint=fingerprint,
+                include_archived=True,
             )
             if str(item.meta.get("kind") or "") == "model"
         ]
@@ -841,35 +852,38 @@ class FitAffinityTool(Tool):
 
         work = work_root() / fingerprint
         try:
-            work.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(work.mkdir, parents=True, exist_ok=True)
         except OSError as error:
             return ToolResult(output=f"建工作目录失败：{error}", failed=True)
 
         # 1) 口袋：给了口袋 artifact 就按它的盒子截，否则从共晶配体截
-        doc = pdbtext.parse(receptor_inputs.pdb.read_text(encoding="utf-8", errors="replace"))
-        protein_only, _groups = pdbtext.strip_hetero(doc)
+        def _cut_pocket() -> tuple[str, list[Any], int]:
+            doc = pdbtext.parse(
+                receptor_inputs.pdb.read_text(encoding="utf-8", errors="replace")
+            )
+            protein_only, _groups = pdbtext.strip_hetero(doc)
+            if receptor_inputs.size is not None:
+                return cut_box(protein_only, receptor_inputs.center, receptor_inputs.size)
+            return cut_pocket(protein_only, receptor_inputs.ligand_coords)
+
+        pocket_text, residues, atoms = await asyncio.to_thread(_cut_pocket)
         pocket_path = work / "pocket.pdb"
-        if receptor_inputs.size is not None:
-            pocket_text, residues, atoms = cut_box(
-                protein_only, receptor_inputs.center, receptor_inputs.size
-            )
-        else:
-            pocket_text, residues, atoms = cut_pocket(
-                protein_only, receptor_inputs.ligand_coords
-            )
         if atoms == 0:
             return ToolResult(
                 output="截出来的口袋是空的——检查受体坐标与口袋中心是否在同一坐标系。",
                 failed=True,
             )
-        pocket_path.write_text(pocket_text, encoding="utf-8")
+        try:
+            await asyncio.to_thread(pocket_path.write_text, pocket_text, encoding="utf-8")
+        except OSError as error:
+            return ToolResult(output=f"写口袋文件失败：{error}", failed=True)
 
         # 2) 构象（切分在预演那一步已经算过，train/val 传进来）
         conformer_items = [
             {"id": str(item["id"]), "smiles": str(item["smiles"])}
             for item in train + val
         ]
-        conformer_work = conformer_cache_dir(conformer_items)
+        conformer_work = await asyncio.to_thread(conformer_cache_dir, conformer_items)
         try:
             conformers = await compute_manager.run(
                 "conformers",
@@ -904,18 +918,24 @@ class FitAffinityTool(Tool):
             return ToolResult(output="构象生成后训练或验证集为空，放弃。", failed=True)
 
         data_dir = work / "data"
-        for item in usable:
-            directory = data_dir / item["id"]
-            directory.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(paths[item["id"]], directory / f"{item['id']}_ligand.sdf")
-            shutil.copyfile(pocket_path, directory / f"{item['id']}_pocket.pdb")
-
         index_path = work / "INDEX"
-        write_index(index_path, usable)
         split_path = work / "split.json"
-        products.write_json_atomic(
-            split_path, {"train": train_ids, "val": val_ids, "test": []}
-        )
+
+        def _write_dataset() -> None:
+            for item in usable:
+                directory = data_dir / item["id"]
+                directory.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(paths[item["id"]], directory / f"{item['id']}_ligand.sdf")
+                shutil.copyfile(pocket_path, directory / f"{item['id']}_pocket.pdb")
+            write_index(index_path, usable)
+            products.write_json_atomic(
+                split_path, {"train": train_ids, "val": val_ids, "test": []}
+            )
+
+        try:
+            await asyncio.to_thread(_write_dataset)
+        except OSError as error:
+            return ToolResult(output=f"写训练数据目录失败：{error}", failed=True)
 
         spec = {
             "target": str(receptor.handle),
@@ -936,8 +956,11 @@ class FitAffinityTool(Tool):
             "device": resolved_device,
         }
         spec_path = work / "spec.json"
-        products.write_json_atomic(spec_path, spec)
-        if not Path(spec["base_checkpoint"]).is_file():
+        try:
+            await asyncio.to_thread(products.write_json_atomic, spec_path, spec)
+        except OSError as error:
+            return ToolResult(output=f"写训练配置失败：{error}", failed=True)
+        if not await asyncio.to_thread(Path(spec["base_checkpoint"]).is_file):
             return ToolResult(
                 output=f"基座权重不在：{spec['base_checkpoint']}",
                 failed=True,
@@ -1007,7 +1030,8 @@ class FitAffinityTool(Tool):
         metrics = {"val_rmse": result["best_val_rmse"]}
         if spearman is not None:
             metrics["val_spearman"] = spearman
-        entry = ledger.add(
+        entry = await asyncio.to_thread(
+            ledger.add,
             "artifact",
             path=work,
             summary=summary,

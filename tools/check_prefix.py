@@ -46,20 +46,22 @@ from vsagent.core.agent.roles.prompt import (  # noqa: E402
     stable_prefix,
     stage_rules,
 )
-from vsagent.core.agent.planning.stages import STAGES
+from vsagent.core.agent.roles.catalog import STAGES
 from vsagent.core.agent.roles import agents  # noqa: E402
+from vsagent.core.agent.coretools import build_core_tools  # noqa: E402
 from vsagent.core.agent.tools import (  # noqa: E402
     BashTool,
     GrepTool,
     PatchTool,
     ReadTool,
+    Tool,
     ToolRegistry,
     WriteTool,
 )
 from vsagent.core.agent.research.workspace import Workspace
 from vsagent.core.models import Session  # noqa: E402
 
-# 固定那几段的预算：身份、假设契约、路线判断、操作纪律、shell、登记表、记忆、事件。
+# 固定那几段的预算：身份、操作纪律、shell、登记表、记忆、事件。
 # 这几段每步都发，涨了会挤压最近几轮的原文，所以照旧卡住。
 PREFIX_BUDGET = 1900
 # 角色规则不设单份上限：规则是许可与判据的来源，少一条就可能让模型做一个
@@ -153,6 +155,54 @@ def tool_specs() -> dict[str, dict]:
     return {name: registry.get(name).spec.parameters for name in registry.names()}
 
 
+def duplicate_problems(core_tools: list[Tool], domain: list[Tool]) -> list[str]:
+    """按真实装配顺序核对重名：同一名字只许登记一次。
+
+    共享工具既可能由常驻装配提供，也可能由某个领域模块提供；角色名单里写名字
+    不算重复装配。这里只认两处装配清单里是否出现同名工具。
+    """
+    seen: dict[str, str] = {}
+    problems: list[str] = []
+    for origin, tools in (("常驻工具", core_tools), ("领域工具", domain)):
+        for tool in tools:
+            name = tool.spec.name
+            if name in seen:
+                problems.append(f"工具重复装配：{name} 同时出现在{seen[name]}与{origin}")
+            else:
+                seen[name] = origin
+    return problems
+
+
+def _assembly_problems() -> list[str]:
+    core_tools = build_core_tools(
+        root=ROOT, memory=None, sessions=None, bash_timeout=120
+    )
+    domain = domain_tools()
+    problems = duplicate_problems(core_tools, domain)
+    registry = ToolRegistry()
+    for tool in [*core_tools, *domain]:
+        if registry.get(tool.spec.name) is not None:
+            problems.append(f"注册表拒绝重复工具：{tool.spec.name}")
+        else:
+            registry.register(tool)
+    for name in ("write_run", "open_viewer"):
+        if registry.get(name) is None:
+            problems.append(f"{name} 不在实际装配里：主控与子会话都看不见它")
+    core_names = set(agents.core_tools("orchestrator", ROOT)) | set(
+        agents.core_tools("worker", ROOT)
+    )
+    shared = sorted(set(all_names()) & core_names)
+    for name in shared:
+        if registry.get(name) is None:
+            problems.append(f"共享工具 {name} 没有真正登记进注册表")
+    for name in sorted(set(agents.core_tools("orchestrator", ROOT)) | set(
+        agents.core_tools("worker", ROOT)
+    ) - {"*"}):
+        if registry.get(name) is None:
+            problems.append(f"基础档引用了未装配的工具：{name}")
+    return problems
+
+
 def main() -> int:
     failures: list[str] = []
     prefix = build()
@@ -210,8 +260,8 @@ def main() -> int:
             "它看不见，只会照着这句话去调一次"
         )
 
-    # 分级规则：全局、角色、阶段三层都会进入模型看到的文字（前两层进稳定前缀，
-    # 阶段层进任务块），所以「不点名首步看不见的工具」对它们同样成立。
+    # 分级规则：全局、角色与阶段资料都会进入可查阅文字（前两层进稳定前缀，
+    # 阶段资料当前不自动注入），所以「不点名首步看不见的工具」对它们同样成立。
     # 参考材料不默认注入，不在这一条的范围里——它本来就可以点名具体工具。
     base = rules_directory(ROOT)
     inventory = rule_inventory(base)
@@ -246,9 +296,8 @@ def main() -> int:
     per_step = (
         estimate_tokens(global_rules(base))
         + max(estimate_tokens(agent_rules(base, role)) for role in ROLES)
-        + max((estimate_tokens(stage_rules(stage, ROOT)) for stage in STAGES), default=0)
     )
-    print(f"  每一步最多 {per_step} token（全局 + 一份角色 + 一份阶段）")
+    print(f"  每一步最多 {per_step} token（全局 + 一份角色）")
     if tier_named:
         failures.append(
             f"分级规则里点名了领域工具 {tier_named}：它们首步看不见，点名等于教模型撞墙"
@@ -272,15 +321,7 @@ def main() -> int:
         if body and body in prefix:
             failures.append(f"参考材料 {name} 被默认注入了前缀：它应当按需读取")
 
-    core_names = set(agents.core_tools("orchestrator", ROOT)) | set(
-        agents.core_tools("worker", ROOT)
-    )
-    for name in ("write_run", "open_viewer"):
-        if name not in core_names:
-            failures.append(f"{name} 不在基础档里：主控与子会话都看不见它")
-    if set(all_names()) & core_names - {"survey_structures", "hypothesis", "open_viewer", "registry", "add_evidence", "workspace", "job"}:
-        overlap = sorted(set(all_names()) & core_names)
-        failures.append(f"这些工具既在领域清单又在基础档里：{overlap}")
+    failures.extend(_assembly_problems())
 
     # 越界判定认的那些参数名，必须在工具的参数表里真的存在。
     # 参数改名之后，这张表会**静默失效**：路径不再被检查，而一切看起来正常。

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -101,13 +102,13 @@ def _text_list(raw: Any, label: str) -> tuple[list[str], str]:
 
 
 def _task_id(session: Any, family_id: str) -> str:
-    spec = getattr(session, "task_spec", None)
-    if isinstance(spec, Mapping):
-        value = str(spec.get("task_id") or "").strip()
-        if value:
-            return value
-    return str(getattr(session, "id", "") or "") or family_id or "manual"
-
+    """本次执行的运行编号；根会话没有运行号时退回家族号。"""
+    return (
+        str(getattr(session, "task_id", "") or "").strip()
+        or str(getattr(session, "campaign_id", "") or "").strip()
+        or family_id
+        or "manual"
+    )
 
 def _decision_entries(
     ledger: SessionLedger, family_id: str, question: str
@@ -523,7 +524,9 @@ class RecordResearchDecisionTool(Tool):
             "supersedes": str(arguments.get("supersedes") or "").strip(),
         }
 
-        entries = _decision_entries(ledger, family_id, question)
+        entries = await asyncio.to_thread(
+            _decision_entries, ledger, family_id, question
+        )
         supplied_previous = str(arguments.get("previous") or "").strip()
         if supplied_previous and not any(
             str(entry.handle) == supplied_previous for entry in entries
@@ -547,7 +550,7 @@ class RecordResearchDecisionTool(Tool):
                 failed=True,
             )
 
-        same = _same_decision(entries, core)
+        same = await asyncio.to_thread(_same_decision, entries, core)
         if same is not None:
             return ToolResult(
                 output=f"这次决策已经登记过：{same.handle}（未重复写盘）。",
@@ -590,7 +593,8 @@ class RecordResearchDecisionTool(Tool):
             "previous": previous,
         }
         try:
-            target, reused = products.content_dir(
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
                 research_decisions_dir(),
                 f"{family_id}-decision",
                 params,
@@ -608,15 +612,20 @@ class RecordResearchDecisionTool(Tool):
             "previous": previous,
             "hypothesis_snapshot": snapshot,
         }
+
+        def _write_payload() -> None:
+            products.write_json_atomic(target / DECISION_FILE, payload)
+            products.write_json_atomic(target / products.PARAMS_FILE, params)
+
         if not reused:
             try:
-                products.write_json_atomic(target / DECISION_FILE, payload)
-                products.write_json_atomic(target / products.PARAMS_FILE, params)
+                await asyncio.to_thread(_write_payload)
             except OSError as error:
                 return ToolResult(output=f"写研究决策产物失败：{error}", failed=True)
 
-        fingerprint = fingerprint_path(target)
-        existing = ledger.find(
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        existing = await asyncio.to_thread(
+            ledger.find,
             kind="artifact",
             fingerprint=fingerprint,
             include_archived=True,
@@ -627,7 +636,8 @@ class RecordResearchDecisionTool(Tool):
                 handle = str(entry.handle)
                 break
         if not handle:
-            new_entry = ledger.add(
+            new_entry = await asyncio.to_thread(
+                ledger.add,
                 "artifact",
                 path=target,
                 summary=f"研究决策 · {iteration} · {question}",

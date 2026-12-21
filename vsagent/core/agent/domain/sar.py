@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import math
@@ -338,6 +339,9 @@ class ScaffoldAnalysisTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -346,7 +350,7 @@ class ScaffoldAnalysisTool(Tool):
             )
         mode = str(arguments.get("mode") or "groups").strip().lower()
         if mode == "mcs":
-            return await CommonFeaturesTool().run(arguments)
+            return CommonFeaturesTool()._run_sync(arguments)
         if mode != "groups":
             return ToolResult(
                 output=f"mode 只认 groups / mcs，收到 {mode!r}",
@@ -649,6 +653,9 @@ class CommonFeaturesTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -850,6 +857,9 @@ class MatchedPairsTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -1105,6 +1115,9 @@ class EnumerateAnalogsTool(Tool):
     context_argument = "ledger"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(
@@ -1515,6 +1528,9 @@ class RecordAssayTool(Tool):
     task_argument = "state"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        return await asyncio.to_thread(self._run_sync, arguments)
+
+    def _run_sync(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

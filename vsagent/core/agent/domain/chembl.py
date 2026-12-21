@@ -63,6 +63,7 @@ UniProt 回答「这是什么蛋白」，ChEMBL 回答「什么东西能结合�
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 import json
@@ -2172,7 +2173,8 @@ class SearchActivesTool(Tool):
         )
 
         try:
-            snapshot, choice, origin = activity_snapshot(
+            snapshot, choice, origin = await asyncio.to_thread(
+                activity_snapshot,
                 code,
                 floor=floor,
                 measure=measure,
@@ -2192,7 +2194,11 @@ class SearchActivesTool(Tool):
                 failed=True,
             )
 
-        pocket_ids = _pocket_refs(pocket, ledger) if pocket is not None else set()
+        pocket_ids = (
+            await asyncio.to_thread(_pocket_refs, pocket, ledger)
+            if pocket is not None
+            else set()
+        )
         assigned = [
             item
             for item in snapshot.molecules
@@ -2215,14 +2221,18 @@ class SearchActivesTool(Tool):
         # include_archived 是必要的：配体集登记时会挂上当前受体作为父项，切换受体后会被
         # 搁置——那时若看不见它，同一份数据会被重复登记一份。
         if snapshot.molecules:
-            existing = ledger.find(
-                kind="ligandset", fingerprint=snapshot.fingerprint, include_archived=True
+            existing = await asyncio.to_thread(
+                ledger.find,
+                kind="ligandset",
+                fingerprint=snapshot.fingerprint,
+                include_archived=True,
             )
             if existing:
                 registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
                 handle = str(existing[0].handle)
             else:
-                entry = ledger.add(
+                entry = await asyncio.to_thread(
+                    ledger.add,
                     "ligandset",
                     path=path,
                     summary=_entry_summary(code, choice, snapshot.molecules),
@@ -2245,11 +2255,12 @@ class SearchActivesTool(Tool):
         if pocket is not None:
             if assigned:
                 slug = re.sub(r"[^0-9A-Za-z._-]+", "_", pocket_arg).strip("_") or "pocket"
-                subset_text = _render_csv(assigned)
-                subset_fp = fingerprint_text(subset_text)
+                subset_text = await asyncio.to_thread(_render_csv, assigned)
+                subset_fp = await asyncio.to_thread(fingerprint_text, subset_text)
                 subset_path = path.parent / f"{code}_actives_{slug}_{subset_fp[:8]}.csv"
                 try:
-                    _write_cache(
+                    await asyncio.to_thread(
+                        _write_cache,
                         subset_path,
                         text=subset_text,
                         fingerprint=subset_fp,
@@ -2270,13 +2281,17 @@ class SearchActivesTool(Tool):
                         ),
                         failed=True,
                     )
-                existing = ledger.find(
-                    kind="ligandset", fingerprint=subset_fp, include_archived=True
+                existing = await asyncio.to_thread(
+                    ledger.find,
+                    kind="ligandset",
+                    fingerprint=subset_fp,
+                    include_archived=True,
                 )
                 if existing:
                     pocket_handle = str(existing[0].handle)
                 else:
-                    entry = ledger.add(
+                    entry = await asyncio.to_thread(
+                        ledger.add,
                         "ligandset",
                         path=subset_path,
                         summary=(
@@ -2436,8 +2451,8 @@ class SearchAnalogsTool(Tool):
 
         if not refresh:
             try:
-                cached = _read_cache(
-                    path, numbers=_ANALOG_NUMBERS, required=_ANALOG_REQUIRED
+                cached = await asyncio.to_thread(
+                    _read_cache, path, numbers=_ANALOG_NUMBERS, required=_ANALOG_REQUIRED
                 )
             except OSError:
                 cached = None
@@ -2457,19 +2472,26 @@ class SearchAnalogsTool(Tool):
         else:
             try:
                 if incoming_id:
-                    found = _molecule_query(incoming_id, timeout=TIMEOUT)
+                    found = await asyncio.to_thread(
+                        _molecule_query, incoming_id, timeout=TIMEOUT
+                    )
                 else:
                     found = _Query(smiles=query_smiles)
-                records, total = _fetch_analogs(
-                    found, threshold=threshold, want=want, timeout=TIMEOUT
+                records, total = await asyncio.to_thread(
+                    _fetch_analogs,
+                    found,
+                    threshold=threshold,
+                    want=want,
+                    timeout=TIMEOUT,
                 )
-                molecules, merged_away, without_structure = _select_analogs(
-                    records, query=found
+                molecules, merged_away, without_structure = await asyncio.to_thread(
+                    _select_analogs, records, query=found
                 )
             except http.ToolError as error:
                 return ToolResult(output=str(error), failed=True)
 
-            text = _render_csv(molecules, columns=ANALOG_COLUMNS)
+            text = await asyncio.to_thread(_render_csv, molecules, columns=ANALOG_COLUMNS)
+            rendered_fingerprint = await asyncio.to_thread(fingerprint_text, text)
             snapshot = _AnalogSnapshot(
                 molecules=molecules,
                 total_matched=total,
@@ -2479,10 +2501,11 @@ class SearchAnalogsTool(Tool):
                 query_smiles=found.smiles,
                 query_id=found.chembl_id,
                 query_name=found.name,
-                fingerprint=fingerprint_text(text),
+                fingerprint=rendered_fingerprint,
             )
             try:
-                _write_cache(
+                await asyncio.to_thread(
+                    _write_cache,
                     path,
                     text=text,
                     fingerprint=snapshot.fingerprint,
@@ -2500,14 +2523,18 @@ class SearchAnalogsTool(Tool):
             origin = f"已检索并写盘 {_relative(path)}（指纹 {snapshot.fingerprint}）"
 
         if snapshot.molecules:
-            existing = ledger.find(
-                kind="ligandset", fingerprint=snapshot.fingerprint, include_archived=True
+            existing = await asyncio.to_thread(
+                ledger.find,
+                kind="ligandset",
+                fingerprint=snapshot.fingerprint,
+                include_archived=True,
             )
             if existing:
                 registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
                 handle = str(existing[0].handle)
             else:
-                entry = ledger.add(
+                entry = await asyncio.to_thread(
+                    ledger.add,
                     "ligandset",
                     path=path,
                     summary=_analog_entry_summary(found, snapshot, threshold),

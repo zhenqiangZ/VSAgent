@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from vsagent.core.agent.state.ledger import Entry, LedgerError, SessionLedger
@@ -61,7 +62,9 @@ class InvalidateArtifactTool(Tool):
         reason = str(arguments.get("reason") or "").strip()
         cascade = True if arguments.get("cascade") is None else bool(arguments.get("cascade"))
         try:
-            changed = ledger.invalidate(handle, reason, cascade=cascade)
+            changed = await asyncio.to_thread(
+                ledger.invalidate, handle, reason, cascade=cascade
+            )
         except LedgerError as error:
             return ToolResult(output=str(error), failed=True)
         if not changed:
@@ -111,7 +114,7 @@ class SupersedeArtifactTool(Tool):
         new = str(arguments.get("new") or "").strip()
         reason = str(arguments.get("reason") or "").strip()
         try:
-            changed = ledger.supersede(old, new, reason)
+            changed = await asyncio.to_thread(ledger.supersede, old, new, reason)
         except LedgerError as error:
             return ToolResult(output=str(error), failed=True)
         return ToolResult(
@@ -157,7 +160,7 @@ class ArchiveArtifactTool(Tool):
         handle = str(arguments.get("handle") or "").strip()
         reason = str(arguments.get("reason") or "").strip()
         try:
-            entry = ledger.archive(handle, reason)
+            entry = await asyncio.to_thread(ledger.archive, handle, reason)
         except LedgerError as error:
             return ToolResult(output=str(error), failed=True)
         return ToolResult(
@@ -205,7 +208,7 @@ class RevalidateArtifactTool(Tool):
         basis = str(arguments.get("basis") or "").strip()
         by = str(arguments.get("by") or "").strip()
         try:
-            entry = ledger.revalidate(handle, basis, by=by)
+            entry = await asyncio.to_thread(ledger.revalidate, handle, basis, by=by)
         except LedgerError as error:
             return ToolResult(output=str(error), failed=True)
         return ToolResult(

@@ -13,7 +13,7 @@ from vsagent.core.models import Message, Part, PartType, ToolStatus  # noqa: E40
 from vsagent.core.session_manager import SessionManager  # noqa: E402
 
 DEFAULT_SIZES = (500, 2000, 5000, 10000)
-PART_KINDS = ("text", "reasoning", "tool", "route", "patch")
+PART_KINDS = ("text", "reasoning", "tool", "patch")
 
 
 def make_part(kind: str, index: int) -> Part:
@@ -38,8 +38,6 @@ def make_part(kind: str, index: int) -> Part:
             tool_output=f"读取结果 {index}：artifact#{index} 已登记",
             tool_meta={"artifact": f"artifact#{index}"},
         )
-    if kind == "route":
-        return Part(type=PartType.ROUTE, text=f"意图与任务\n调研 EGFR 耐药突变 {index}")
     return Part(type=PartType.PATCH, text=f"--- a/file_{index}.py\n+++ b/file_{index}.py\n@@ -1 +1 @@\n-old\n+new")
 
 

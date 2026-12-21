@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -945,7 +946,8 @@ class SubmitDossierTool(Tool):
         }
         params = {**dossier, "schema_version": 1}
         try:
-            target, reused = products.content_dir(
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
                 dossier_dir(),
                 f"{targets[0]['uniprot']}-dossier",
                 params,
@@ -957,18 +959,21 @@ class SubmitDossierTool(Tool):
                 failed=True,
             )
         if not reused:
-            try:
+            def _write_dossier() -> None:
                 products.write_json_atomic(target / DOSSIER_FILE, dossier)
                 products.write_json_atomic(target / products.PARAMS_FILE, params)
+
+            try:
+                await asyncio.to_thread(_write_dossier)
             except OSError as error:
                 return ToolResult(
                     output=f"写档案失败（{type(error).__name__}：{error}）",
                     failed=True,
                 )
 
-        fingerprint = fingerprint_path(target)
-        existing = ledger.find(
-            kind="artifact", fingerprint=fingerprint, include_archived=True
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        existing = await asyncio.to_thread(
+            ledger.find, kind="artifact", fingerprint=fingerprint, include_archived=True
         )
         entry = next(
             (
@@ -979,7 +984,8 @@ class SubmitDossierTool(Tool):
             None,
         )
         if entry is None:
-            entry = ledger.add(
+            entry = await asyncio.to_thread(
+                ledger.add,
                 "artifact",
                 path=target,
                 summary=(
@@ -1044,7 +1050,7 @@ class SubmitDossierTool(Tool):
             )
         except ObjectError as error:
             return ToolResult(output=f"登记报告对象失败：{error}", failed=True)
-        workspace.save()
+        await asyncio.to_thread(workspace.save)
 
         return ToolResult(
             output=_render(

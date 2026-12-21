@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
@@ -125,7 +126,7 @@ class RegisterObjectTool(Tool):
                 "提示：这个对象没有引用任何 handle 或文件。结论里引用它时，"
                 "别人查不到对应的产物——把产物 handle 补进 refs。"
             )
-        lines.append(_save(workspace))
+        lines.append(await asyncio.to_thread(_save, workspace))
         return ToolResult(output="".join(lines), meta=obj.to_dict())
 
 
@@ -216,7 +217,7 @@ class AddEvidenceTool(Tool):
             lines.append(f"支持：{'、'.join(obj.supports)}")
         if obj.refutes:
             lines.append(f"反驳：{'、'.join(obj.refutes)}")
-        lines.append(_save(workspace))
+        lines.append(await asyncio.to_thread(_save, workspace))
         return ToolResult(output="".join(lines), meta=obj.to_dict())
 
 
@@ -465,7 +466,9 @@ class ReviewHypothesisTool(Tool):
             return ToolResult(output=str(error), failed=True)
 
         try:
-            handle = _write_review(result, workspace, arguments["ledger"])
+            handle = await asyncio.to_thread(
+                _write_review, result, workspace, arguments["ledger"]
+            )
         except OSError as error:
             return ToolResult(
                 output=f"评审产物写盘失败（{type(error).__name__}：{error}）",

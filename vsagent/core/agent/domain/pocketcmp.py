@@ -258,6 +258,9 @@ class ComparePocketsTool(Tool):
                 output="mode 只认 anti / similar：比同靶与抗靶的口袋用 anti，找局部序列相似的口袋用 similar。",
                 failed=True,
             )
+        return await asyncio.to_thread(self._run_anti, arguments)
+
+    def _run_anti(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
         if not isinstance(ledger, SessionLedger):
             return ToolResult(

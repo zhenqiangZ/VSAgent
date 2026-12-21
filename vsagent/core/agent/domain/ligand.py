@@ -861,6 +861,15 @@ def _describe(item: PrepItem) -> dict[str, Any] | None:
             return None
 
 
+def _describe_sample(items: Sequence[PrepItem]) -> list[dict[str, Any]]:
+    descriptions: list[dict[str, Any]] = []
+    for item in items:
+        described = _describe(item)
+        if described:
+            descriptions.append(described)
+    return descriptions
+
+
 def _meeko_version() -> str:
     import meeko
 
@@ -1453,6 +1462,16 @@ def _pdb_sources(source: Path) -> tuple[list[Path], int]:
     return paths, skipped
 
 
+def _reusable_manifest(target: Path) -> dict[str, Any] | None:
+    pdbqt_dir = target / PDBQT_DIR
+    manifest_path = target / MANIFEST_FILE
+    if not pdbqt_dir.is_dir() or not manifest_path.is_file():
+        return None
+    if not any(pdbqt_dir.glob("*.pdbqt")):
+        return None
+    return products.read_json(manifest_path)
+
+
 def _listing_sha256(paths: Sequence[Path], root: Path) -> str:
     digest = hashlib.sha256()
     for path in paths:
@@ -1555,7 +1574,7 @@ class ImportLigandsetTool(Tool):
                 failed=True,
             )
         source = Path(raw_path).expanduser()
-        if not source.exists():
+        if not await asyncio.to_thread(source.exists):
             return ToolResult(
                 output=f"找不到这个文件：{source}。给绝对路径更稳。", failed=True
             )
@@ -1574,12 +1593,19 @@ class ImportLigandsetTool(Tool):
         smiles_column = str(arguments.get("smiles_column") or "").strip()
         name = str(arguments.get("name") or "").strip() or source.stem
 
-        if source.is_dir() or source.suffix.lower() == ".pdbqt":
-            return self._import_prepared(
-                source, ledger=ledger, name=name, limit=limit
+        if (
+            await asyncio.to_thread(source.is_dir)
+            or source.suffix.lower() == ".pdbqt"
+        ):
+            return await asyncio.to_thread(
+                self._import_prepared,
+                source,
+                ledger=ledger,
+                name=name,
+                limit=limit,
             )
 
-        if not source.is_file():
+        if not await asyncio.to_thread(source.is_file):
             return ToolResult(
                 output=f"导入要的是一个配体文件或装着 .pdbqt 的目录：{source}",
                 failed=True,
@@ -1591,8 +1617,8 @@ class ImportLigandsetTool(Tool):
             return error.as_result()
 
         try:
-            loaded = load_ligand_file(
-                source, smiles_column=smiles_column, limit=limit
+            loaded = await asyncio.to_thread(
+                load_ligand_file, source, smiles_column=smiles_column, limit=limit
             )
         except LigandError as error:
             return ToolResult(output=str(error), failed=True)
@@ -1620,34 +1646,45 @@ class ImportLigandsetTool(Tool):
             "limit": limit,
             "strip_salts": True,
             "dedupe": True,
-            "rdkit": _rdkit_version(),
+            "rdkit": await asyncio.to_thread(_rdkit_version),
         }
         required = (CSV_FILE, MANIFEST_FILE, PARAMS_FILE)
         try:
-            target, content_reused = products.content_dir(
-                raw_ligandset_dir(), name, params, required
+            target, content_reused = await asyncio.to_thread(
+                products.content_dir,
+                raw_ligandset_dir(),
+                name,
+                params,
+                required,
             )
             if not content_reused:
-                target.mkdir(parents=True, exist_ok=True)
-                products.write_text_atomic(target / CSV_FILE, _csv_text(loaded.records))
-                products.write_json_atomic(target / MANIFEST_FILE, _manifest(loaded, params))
-                # 最后写：目录存在但缺它，说明上一次写在中间崩了，不能当完整产物复用。
-                products.write_json_atomic(target / PARAMS_FILE, params)
+                def _write_import() -> None:
+                    target.mkdir(parents=True, exist_ok=True)
+                    products.write_text_atomic(target / CSV_FILE, _csv_text(loaded.records))
+                    products.write_json_atomic(target / MANIFEST_FILE, _manifest(loaded, params))
+                    # 最后写：目录存在但缺它，说明上一次写在中间崩了，不能当完整产物复用。
+                    products.write_json_atomic(target / PARAMS_FILE, params)
+
+                await asyncio.to_thread(_write_import)
         except OSError as error:
             return ToolResult(
                 output=f"写配体集失败（{type(error).__name__}：{error}）", failed=True
             )
 
-        fingerprint = fingerprint_path(target)
-        existing = ledger.find(
-            kind="ligandset", fingerprint=fingerprint, include_archived=True
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        existing = await asyncio.to_thread(
+            ledger.find,
+            kind="ligandset",
+            fingerprint=fingerprint,
+            include_archived=True,
         )
         if existing:
             entry = existing[0]
             handle = str(entry.handle)
             ledger_reused = True
         else:
-            entry = ledger.add(
+            entry = await asyncio.to_thread(
+                ledger.add,
                 "ligandset",
                 path=target,
                 summary=_summary(name, loaded),
@@ -1894,11 +1931,11 @@ class IngestLigandDirectoryTool(Tool):
                 output="缺少参数 source。给一个装着 .pdb 的目录。", failed=True
             )
         source = Path(raw_source).expanduser()
-        if not source.exists():
+        if not await asyncio.to_thread(source.exists):
             return ToolResult(
                 output=f"找不到这个目录：{source}。给绝对路径更稳。", failed=True
             )
-        if not source.is_dir():
+        if not await asyncio.to_thread(source.is_dir):
             return ToolResult(
                 output=(
                     f"ingest_ligand_directory 要一个目录：{source}。"
@@ -1912,7 +1949,7 @@ class IngestLigandDirectoryTool(Tool):
             return ToolResult(output="参数 confirm 只能是 true 或 false", failed=True)
 
         try:
-            paths, skipped = _pdb_sources(source)
+            paths, skipped = await asyncio.to_thread(_pdb_sources, source)
         except OSError as error:
             return ToolResult(
                 output=f"读目录失败（{type(error).__name__}：{error}）", failed=True
@@ -1980,7 +2017,7 @@ class IngestLigandDirectoryTool(Tool):
             )
 
         try:
-            obabel = _resolve_obabel()
+            obabel = await asyncio.to_thread(_resolve_obabel)
         except DependencyError as error:
             return error.as_result()
         try:
@@ -1988,7 +2025,9 @@ class IngestLigandDirectoryTool(Tool):
         except ToolError as error:
             return error.as_result()
 
-        obabel_version = _obabel_version(obabel)
+        obabel_version = await asyncio.to_thread(_obabel_version, obabel)
+        rdkit_version = await asyncio.to_thread(_rdkit_version)
+        meeko_version = await asyncio.to_thread(_meeko_version)
         params: dict[str, Any] = {
             "source_format": "pdb-dir",
             "listing_sha256": listing_hash,
@@ -1997,10 +2036,11 @@ class IngestLigandDirectoryTool(Tool):
             "limit": limit,
             "conversion": "obabel-mol2-meeko+fallback",
             "obabel": obabel_version,
-            "rdkit": _rdkit_version(),
-            "meeko": _meeko_version(),
+            "rdkit": rdkit_version,
+            "meeko": meeko_version,
         }
-        target, content_reused = products.content_dir(
+        target, content_reused = await asyncio.to_thread(
+            products.content_dir,
             prepared_ligandset_dir(),
             name,
             params,
@@ -2008,10 +2048,14 @@ class IngestLigandDirectoryTool(Tool):
         )
         if content_reused:
             manifest_path = target / MANIFEST_FILE
-            has_pdbqt = (target / PDBQT_DIR).is_dir() and any(
-                (target / PDBQT_DIR).glob("*.pdbqt")
-            )
-            if not has_pdbqt or not manifest_path.is_file():
+            try:
+                manifest = await asyncio.to_thread(_reusable_manifest, target)
+            except (OSError, json.JSONDecodeError) as error:
+                return ToolResult(
+                    output=f"读产物清单失败（{type(error).__name__}：{error}）",
+                    failed=True,
+                )
+            if manifest is None:
                 return ToolResult(
                     output=(
                         f"同参数的产物目录不完整，不能当成品复用：{target}。"
@@ -2019,15 +2063,9 @@ class IngestLigandDirectoryTool(Tool):
                     ),
                     failed=True,
                 )
-            try:
-                manifest = products.read_json(manifest_path)
-            except (OSError, json.JSONDecodeError) as error:
-                return ToolResult(
-                    output=f"读产物清单失败（{type(error).__name__}：{error}）",
-                    failed=True,
-                )
-            fingerprint = fingerprint_path(target)
-            handle, _ = _register_prepared(
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            handle, _ = await asyncio.to_thread(
+                _register_prepared,
                 ledger,
                 target=target,
                 fingerprint=fingerprint,
@@ -2120,7 +2158,7 @@ class IngestLigandDirectoryTool(Tool):
                 },
             )
 
-        report_progress()
+        await asyncio.to_thread(report_progress)
         with tempfile.TemporaryDirectory(prefix="vsagent-ingest-") as work:
             workdir = Path(work)
             preflight_error, preflight_kind = await asyncio.to_thread(
@@ -2156,7 +2194,7 @@ class IngestLigandDirectoryTool(Tool):
                     )
                     outcomes.extend(chunk_outcomes)
                     attempted += len(chunk)
-                    report_progress()
+                    await asyncio.to_thread(report_progress)
                     for _, conversion, _error, error_kind in chunk_outcomes:
                         consecutive = (
                             consecutive + 1
@@ -2299,8 +2337,8 @@ class IngestLigandDirectoryTool(Tool):
             },
             engine={
                 "obabel": obabel_version,
-                "rdkit": _rdkit_version(),
-                "meeko": _meeko_version(),
+                "rdkit": rdkit_version,
+                "meeko": meeko_version,
                 "conversion": "obabel-mol2-meeko+fallback",
             },
             counts=counts,
@@ -2308,20 +2346,24 @@ class IngestLigandDirectoryTool(Tool):
             records=records,
         )
         try:
-            target.mkdir(parents=True, exist_ok=True)
-            (target / PDBQT_DIR).mkdir(parents=True, exist_ok=True)
-            for filename, text in prepared_files:
-                products.write_text_atomic(target / PDBQT_DIR / filename, text)
-            products.write_json_atomic(target / MANIFEST_FILE, manifest)
-            # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
-            products.write_json_atomic(target / PARAMS_FILE, params)
+            def _write_ingested() -> None:
+                target.mkdir(parents=True, exist_ok=True)
+                (target / PDBQT_DIR).mkdir(parents=True, exist_ok=True)
+                for filename, text in prepared_files:
+                    products.write_text_atomic(target / PDBQT_DIR / filename, text)
+                products.write_json_atomic(target / MANIFEST_FILE, manifest)
+                # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
+                products.write_json_atomic(target / PARAMS_FILE, params)
+
+            await asyncio.to_thread(_write_ingested)
         except OSError as error:
             return ToolResult(
                 output=f"写配体集失败（{type(error).__name__}：{error}）", failed=True
             )
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_prepared(
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_prepared,
             ledger,
             target=target,
             fingerprint=fingerprint,
@@ -2520,7 +2562,9 @@ class PrepareLigandsTool(Tool):
                 failed=True,
             )
 
-        kept, counts = _unique_items(items, limit=limit, offset=offset)
+        kept, counts = await asyncio.to_thread(
+            _unique_items, items, limit=limit, offset=offset
+        )
         counts["selected"] = len(kept)
         counts["offset"] = offset
         counts["next_offset"] = offset + len(kept)
@@ -2537,11 +2581,9 @@ class PrepareLigandsTool(Tool):
             )
 
         if not confirm:
-            descriptions: list[dict[str, Any]] = []
-            for item in kept[:PREVIEW_SAMPLE]:
-                described = _describe(item)
-                if described:
-                    descriptions.append(described)
+            descriptions = await asyncio.to_thread(
+                _describe_sample, kept[:PREVIEW_SAMPLE]
+            )
             buckets = {"normal": 0, "complex": 0, "oversized": 0, "unknown": 0}
             for item in kept:
                 heavy = int(item.cleaned.heavy_atoms or 0)
@@ -2583,10 +2625,16 @@ class PrepareLigandsTool(Tool):
             )
 
         source_path = Path(entry.path) if entry.path is not None else None
+        source_is_file = (
+            source_path is not None
+            and await asyncio.to_thread(source_path.is_file)
+        )
         source_stem = (
-            source_path.stem if source_path is not None and source_path.is_file()
+            source_path.stem if source_is_file
             else (source_path.name if source_path is not None else "ligands")
         )
+        rdkit_version = await asyncio.to_thread(_rdkit_version)
+        meeko_version = await asyncio.to_thread(_meeko_version)
         params: dict[str, Any] = {
             "source_handle": str(entry.handle),
             "source_fingerprint": str(entry.fingerprint or ""),
@@ -2598,13 +2646,14 @@ class PrepareLigandsTool(Tool):
             "dedupe": True,
             "forcefield": "MMFF94/UFF",
             "etkdg": "ETKDGv3",
-            "rdkit": _rdkit_version(),
-            "meeko": _meeko_version(),
+            "rdkit": rdkit_version,
+            "meeko": meeko_version,
             "include_oversized": include_oversized,
             "max_heavy_atoms": OVERSIZED_HEAVY_ATOMS,
         }
         try:
-            target, content_reused = products.content_dir(
+            target, content_reused = await asyncio.to_thread(
+                products.content_dir,
                 prepared_ligandset_dir(),
                 f"{source_stem}-prepared",
                 params,
@@ -2662,7 +2711,7 @@ class PrepareLigandsTool(Tool):
             )
 
         if content_reused:
-            return _reuse_result(target, counts)
+            return await asyncio.to_thread(_reuse_result, target, counts)
 
         policy = {
             **compute_protocol.DEFAULT_POLICY,
@@ -2678,7 +2727,8 @@ class PrepareLigandsTool(Tool):
             }
             for item in kept
         ]
-        job_fingerprint = fingerprint_parts(
+        job_fingerprint = await asyncio.to_thread(
+            fingerprint_parts,
             {
                 "kind": "prepare_ligands",
                 "params": params,
@@ -2737,22 +2787,27 @@ class PrepareLigandsTool(Tool):
             )
 
         try:
-            target, content_reused = _claim_dir(
+            target, content_reused = await asyncio.to_thread(
+                _claim_dir,
                 prepared_ligandset_dir(),
                 f"{source_stem}-prepared",
                 params,
                 (MANIFEST_FILE, PARAMS_FILE),
             )
             if content_reused:
-                return _reuse_result(target, counts)
-            for record in records:
-                relative = str(record.get("pdbqt") or "")
-                if not relative:
-                    continue
-                source_file = outcome.work_dir / relative
-                destination = target / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source_file, destination)
+                return await asyncio.to_thread(_reuse_result, target, counts)
+
+            def _copy_prepared() -> None:
+                for record in records:
+                    relative = str(record.get("pdbqt") or "")
+                    if not relative:
+                        continue
+                    source_file = outcome.work_dir / relative
+                    destination = target / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source_file, destination)
+
+            await asyncio.to_thread(_copy_prepared)
         except OSError as error:
             return ToolResult(
                 output=f"提交 PDBQT 失败（{type(error).__name__}：{error}）",
@@ -2767,22 +2822,26 @@ class PrepareLigandsTool(Tool):
                 "path": str(source_path or ""),
                 "count": counts["input"],
             },
-            engine={"rdkit": _rdkit_version(), "meeko": _meeko_version()},
+            engine={"rdkit": rdkit_version, "meeko": meeko_version},
             counts=counts,
             params=params,
             records=records,
         )
         try:
-            products.write_json_atomic(target / MANIFEST_FILE, manifest)
-            # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
-            products.write_json_atomic(target / PARAMS_FILE, params)
+            def _write_prepared_manifest() -> None:
+                products.write_json_atomic(target / MANIFEST_FILE, manifest)
+                # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
+                products.write_json_atomic(target / PARAMS_FILE, params)
+
+            await asyncio.to_thread(_write_prepared_manifest)
         except OSError as error:
             return ToolResult(
                 output=f"写准备产物失败（{type(error).__name__}：{error}）", failed=True
             )
 
-        fingerprint = fingerprint_path(target)
-        handle, ledger_reused = _register_prepared(
+        fingerprint = await asyncio.to_thread(fingerprint_path, target)
+        handle, ledger_reused = await asyncio.to_thread(
+            _register_prepared,
             ledger,
             target=target,
             fingerprint=fingerprint,
@@ -3185,15 +3244,23 @@ class CurateLigandsTool(Tool):
         }
         stem = str(arguments.get("name") or entry.meta.get("name") or "curated")
         try:
-            target, reused = products.content_dir(
-                curated_ligandset_dir(), stem, params, (MANIFEST_FILE, CSV_FILE, products.PARAMS_FILE)
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
+                curated_ligandset_dir(),
+                stem,
+                params,
+                (MANIFEST_FILE, CSV_FILE, products.PARAMS_FILE),
             )
         except OSError as error:
             return ToolResult(output=f"建产物目录失败：{error}", failed=True)
 
         if reused:
-            existing = ledger.find(
-                kind="ligandset", fingerprint=fingerprint_path(target), include_archived=True
+            target_fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            existing = await asyncio.to_thread(
+                ledger.find,
+                kind="ligandset",
+                fingerprint=target_fingerprint,
+                include_archived=True,
             )
             for candidate in existing:
                 if str((candidate.meta or {}).get("stage") or "") == "curated":
@@ -3252,22 +3319,16 @@ class CurateLigandsTool(Tool):
             "dropped": dropped,
             "columns": list(CURATED_COLUMNS),
         }
-        try:
+        def _persist_curated() -> str:
             products.write_text_atomic(target / CSV_FILE, _curated_csv_text(records))
             products.write_json_atomic(target / MANIFEST_FILE, manifest)
             # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
             products.write_json_atomic(target / products.PARAMS_FILE, params)
-        except OSError as error:
-            return ToolResult(output=f"写筛选产物失败：{error}", failed=True)
-
-        fingerprint = fingerprint_path(target)
-        handle = ""
-        existing = ledger.find(kind="ligandset", fingerprint=fingerprint, include_archived=True)
-        for candidate in existing:
-            if str((candidate.meta or {}).get("stage") or "") == "curated":
-                handle = str(candidate.handle)
-                break
-        if not handle:
+            fingerprint = fingerprint_path(target)
+            existing = ledger.find(kind="ligandset", fingerprint=fingerprint, include_archived=True)
+            for candidate in existing:
+                if str((candidate.meta or {}).get("stage") or "") == "curated":
+                    return str(candidate.handle)
             registered = ledger.add(
                 "ligandset",
                 path=target,
@@ -3292,7 +3353,12 @@ class CurateLigandsTool(Tool):
                 # 配体库跨靶点：换受体时不该被搁置。
                 link_current_receptor=False,
             )
-            handle = str(registered.handle)
+            return str(registered.handle)
+
+        try:
+            handle = await asyncio.to_thread(_persist_curated)
+        except OSError as error:
+            return ToolResult(output=f"写筛选产物失败：{error}", failed=True)
 
         return ToolResult(
             output=_render_curated(
@@ -3392,6 +3458,60 @@ def _render_reference(
     return "\n".join(lines)
 
 
+def _choose_reference(
+    rows: Sequence[RawLigand],
+    *,
+    floor: float,
+    keep_max: int,
+    pains: bool,
+) -> tuple[list[dict[str, Any]], int, dict[str, int]]:
+    dropped = {"低于活性下限": 0, "没有活性值": 0, "结构解析失败": 0}
+    best: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.pchembl_value is None:
+            dropped["没有活性值"] += 1
+            continue
+        if row.pchembl_value < floor:
+            dropped["低于活性下限"] += 1
+            continue
+        try:
+            cleaned = canonicalize_smiles(row.smiles)
+        except LigandError:
+            dropped["结构解析失败"] += 1
+            continue
+        current = best.get(cleaned.smiles)
+        if current is None or row.pchembl_value > current["pchembl_value"]:
+            best[cleaned.smiles] = {
+                "id": row.id,
+                "name": row.name,
+                "smiles": cleaned.smiles,
+                "input_smiles": cleaned.input_smiles,
+                "heavy_atoms": cleaned.heavy_atoms,
+                "source_index": row.index,
+                "pchembl_value": float(row.pchembl_value),
+            }
+    kept = sorted(best.values(), key=lambda item: (-item["pchembl_value"], item["id"]))
+    kept = kept[:keep_max]
+    flagged = 0
+    if pains:
+        from rdkit import Chem, rdBase
+
+        catalog = _filter_catalog(["PAINS_A", "PAINS_B", "PAINS_C"])
+        with rdBase.BlockLogs():
+            for item in kept:
+                mol = Chem.MolFromSmiles(item["smiles"])
+                hits = [
+                    match.GetDescription() for match in catalog.GetMatches(mol)
+                ] if mol is not None else []
+                item["flags"] = [f"PAINS:{name}" for name in hits]
+                if hits:
+                    flagged += 1
+    else:
+        for item in kept:
+            item["flags"] = []
+    return kept, flagged, dropped
+
+
 class BuildReferenceSetTool(Tool):
     """从已知活性里挑出一批当参考集（可按活性下限截断）。"""
 
@@ -3466,38 +3586,20 @@ class BuildReferenceSetTool(Tool):
         except ToolError as error:
             return error.as_result()
         try:
-            rows = _activities_of(entry)
+            rows = await asyncio.to_thread(_activities_of, entry)
         except LigandError as error:
             return ToolResult(output=str(error), failed=True)
         if not rows:
             return ToolResult(output=f"{entry.handle} 里一条记录都没有。", failed=True)
 
-        dropped = {"低于活性下限": 0, "没有活性值": 0, "结构解析失败": 0}
-        best: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            if row.pchembl_value is None:
-                dropped["没有活性值"] += 1
-                continue
-            if row.pchembl_value < floor:
-                dropped["低于活性下限"] += 1
-                continue
-            try:
-                cleaned = canonicalize_smiles(row.smiles)
-            except LigandError:
-                dropped["结构解析失败"] += 1
-                continue
-            current = best.get(cleaned.smiles)
-            if current is None or row.pchembl_value > current["pchembl_value"]:
-                best[cleaned.smiles] = {
-                    "id": row.id,
-                    "name": row.name,
-                    "smiles": cleaned.smiles,
-                    "input_smiles": cleaned.input_smiles,
-                    "heavy_atoms": cleaned.heavy_atoms,
-                    "source_index": row.index,
-                    "pchembl_value": float(row.pchembl_value),
-                }
-        if not best:
+        kept, flagged, dropped = await asyncio.to_thread(
+            _choose_reference,
+            rows,
+            floor=floor,
+            keep_max=keep_max,
+            pains=want_pains is not False,
+        )
+        if not kept:
             detail = "、".join(f"{name} {count} 条" for name, count in dropped.items() if count)
             return ToolResult(
                 output=(
@@ -3506,26 +3608,6 @@ class BuildReferenceSetTool(Tool):
                 ),
                 failed=True,
             )
-
-        kept = sorted(best.values(), key=lambda item: (-item["pchembl_value"], item["id"]))
-        kept = kept[:keep_max]
-        flagged = 0
-        if want_pains is not False:
-            from rdkit import Chem, rdBase
-
-            catalog = _filter_catalog(["PAINS_A", "PAINS_B", "PAINS_C"])
-            with rdBase.BlockLogs():
-                for item in kept:
-                    mol = Chem.MolFromSmiles(item["smiles"])
-                    hits = [
-                        match.GetDescription() for match in catalog.GetMatches(mol)
-                    ] if mol is not None else []
-                    item["flags"] = [f"PAINS:{name}" for name in hits]
-                    if hits:
-                        flagged += 1
-        else:
-            for item in kept:
-                item["flags"] = []
 
         too_small = len(kept) < MIN_REFERENCE_SIZE
         params = {
@@ -3536,7 +3618,8 @@ class BuildReferenceSetTool(Tool):
         }
         stem = str(arguments.get("name") or entry.meta.get("accession") or "reference")
         try:
-            target, reused = products.content_dir(
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
                 reference_ligandset_dir(),
                 stem,
                 params,
@@ -3546,8 +3629,12 @@ class BuildReferenceSetTool(Tool):
             return ToolResult(output=f"建产物目录失败：{error}", failed=True)
 
         if reused:
-            existing = ledger.find(
-                kind="ligandset", fingerprint=fingerprint_path(target), include_archived=True
+            target_fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            existing = await asyncio.to_thread(
+                ledger.find,
+                kind="ligandset",
+                fingerprint=target_fingerprint,
+                include_archived=True,
             )
             for candidate in existing:
                 if str((candidate.meta or {}).get("stage") or "") == "reference":
@@ -3586,22 +3673,16 @@ class BuildReferenceSetTool(Tool):
             "too_small": too_small,
             "columns": list(CURATED_COLUMNS),
         }
-        try:
+        def _persist_reference() -> str:
             products.write_text_atomic(target / CSV_FILE, _curated_csv_text(kept))
             products.write_json_atomic(target / MANIFEST_FILE, manifest)
             # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
             products.write_json_atomic(target / products.PARAMS_FILE, params)
-        except OSError as error:
-            return ToolResult(output=f"写参考集失败：{error}", failed=True)
-
-        fingerprint = fingerprint_path(target)
-        handle = ""
-        existing = ledger.find(kind="ligandset", fingerprint=fingerprint, include_archived=True)
-        for candidate in existing:
-            if str((candidate.meta or {}).get("stage") or "") == "reference":
-                handle = str(candidate.handle)
-                break
-        if not handle:
+            fingerprint = fingerprint_path(target)
+            existing = ledger.find(kind="ligandset", fingerprint=fingerprint, include_archived=True)
+            for candidate in existing:
+                if str((candidate.meta or {}).get("stage") or "") == "reference":
+                    return str(candidate.handle)
             registered = ledger.add(
                 "ligandset",
                 path=target,
@@ -3623,7 +3704,12 @@ class BuildReferenceSetTool(Tool):
                 # 参考集跨靶点：换受体时不该被搁置。
                 link_current_receptor=False,
             )
-            handle = str(registered.handle)
+            return str(registered.handle)
+
+        try:
+            handle = await asyncio.to_thread(_persist_reference)
+        except OSError as error:
+            return ToolResult(output=f"写参考集失败：{error}", failed=True)
 
         return ToolResult(
             output=_render_reference(
@@ -3880,8 +3966,11 @@ class AlignLigandsTool(Tool):
         }
         stem = str(arguments.get("name") or "aligned")
         try:
-            target, reused = products.content_dir(
-                aligned_ligandset_dir(), stem, params,
+            target, reused = await asyncio.to_thread(
+                products.content_dir,
+                aligned_ligandset_dir(),
+                stem,
+                params,
                 (MANIFEST_FILE, CSV_FILE, ALIGNED_SDF, PARAMS_FILE),
             )
         except OSError as error:
@@ -3889,8 +3978,12 @@ class AlignLigandsTool(Tool):
 
         handle = ""
         if reused:
-            existing = ledger.find(
-                kind="ligandset", fingerprint=fingerprint_path(target), include_archived=True
+            target_fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            existing = await asyncio.to_thread(
+                ledger.find,
+                kind="ligandset",
+                fingerprint=target_fingerprint,
+                include_archived=True,
             )
             for candidate in existing:
                 if str((candidate.meta or {}).get("stage") or "") == "aligned":
@@ -3917,45 +4010,50 @@ class AlignLigandsTool(Tool):
                 "file": ALIGNED_SDF,
             }
             try:
-                # content_dir 只建了根目录：SDWriter 不会替我们建叶子目录
-                target.mkdir(parents=True, exist_ok=True)
-                writer = Chem.SDWriter(str(target / ALIGNED_SDF))
-                try:
-                    for item in aligned:
-                        item["mol"].SetProp("_Name", item["id"])
-                        writer.write(item["mol"])
-                finally:
-                    writer.close()
-                # 多一列 align_rmsd：`_csv_text` 的列是固定的（CSV_COLUMNS），这里自己写，
-                # 否则那一列会被静默丢掉——而它正是「这个分子叠得好不好」的唯一记录。
-                columns = list(CSV_COLUMNS) + ["align_rmsd"]
-                buffer = io.StringIO()
-                writer_csv = csv.DictWriter(
-                    buffer, fieldnames=columns, lineterminator="\n", extrasaction="ignore"
-                )
-                writer_csv.writeheader()
-                for item in aligned:
-                    writer_csv.writerow(
-                        {
-                            "id": item["id"],
-                            "name": item["name"],
-                            "smiles": item["smiles"],
-                            "input_smiles": item["input_smiles"],
-                            "heavy_atoms": item["heavy_atoms"],
-                            "source_index": item["source_index"],
-                            "align_rmsd": round(item["rmsd"], 3),
-                        }
+                def _persist_aligned() -> None:
+                    # content_dir 只建了根目录：SDWriter 不会替我们建叶子目录
+                    target.mkdir(parents=True, exist_ok=True)
+                    writer = Chem.SDWriter(str(target / ALIGNED_SDF))
+                    try:
+                        for item in aligned:
+                            item["mol"].SetProp("_Name", item["id"])
+                            writer.write(item["mol"])
+                    finally:
+                        writer.close()
+                    # 多一列 align_rmsd：`_csv_text` 的列是固定的（CSV_COLUMNS），这里自己写，
+                    # 否则那一列会被静默丢掉——而它正是「这个分子叠得好不好」的唯一记录。
+                    columns = list(CSV_COLUMNS) + ["align_rmsd"]
+                    buffer = io.StringIO()
+                    writer_csv = csv.DictWriter(
+                        buffer, fieldnames=columns, lineterminator="\n", extrasaction="ignore"
                     )
-                products.write_text_atomic(target / CSV_FILE, buffer.getvalue())
-                products.write_json_atomic(target / MANIFEST_FILE, manifest)
-                products.write_json_atomic(target / PARAMS_FILE, params)
+                    writer_csv.writeheader()
+                    for item in aligned:
+                        writer_csv.writerow(
+                            {
+                                "id": item["id"],
+                                "name": item["name"],
+                                "smiles": item["smiles"],
+                                "input_smiles": item["input_smiles"],
+                                "heavy_atoms": item["heavy_atoms"],
+                                "source_index": item["source_index"],
+                                "align_rmsd": round(item["rmsd"], 3),
+                            }
+                        )
+                    products.write_text_atomic(target / CSV_FILE, buffer.getvalue())
+                    products.write_json_atomic(target / MANIFEST_FILE, manifest)
+                    products.write_json_atomic(target / PARAMS_FILE, params)
+
+                await asyncio.to_thread(_persist_aligned)
             except OSError as error:
                 return ToolResult(output=f"写产物失败：{error}", failed=True)
-            registered = ledger.add(
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            registered = await asyncio.to_thread(
+                ledger.add,
                 "ligandset",
                 path=target,
                 summary=f"叠合后的配体集 · {len(aligned)} 个（{stem}）",
-                fingerprint=fingerprint_path(target),
+                fingerprint=fingerprint,
                 parents=[entry.handle],
                 meta={
                     "kind": "ligandset",

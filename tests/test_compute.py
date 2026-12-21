@@ -151,7 +151,15 @@ async def check_cancel_and_resume() -> None:
             policy={"normal_timeout_s": 5.0},
         )
     )
-    await asyncio.sleep(0.7)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        records = protocol.read_records(work)
+        terminal = protocol.terminal_map(records)
+        if 1 <= len(terminal) < len(items):
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError("取消前没有出现已有结果且仍有待执行项的状态")
     task.cancel()
     try:
         await task
@@ -237,16 +245,19 @@ async def check_parallel_resume() -> None:
             jobs=2,
         )
     )
-    deadline = time.monotonic() + 3.0
+    deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:
-        if any(
-            protocol.read_records(path.parent)
+        shard_records = [
+            row
             for path in work.glob("shards/**/records.jsonl")
-        ):
+            for row in protocol.read_records(path.parent)
+        ]
+        terminal = protocol.terminal_map(shard_records)
+        if 1 <= len(terminal) < len(items):
             break
         await asyncio.sleep(0.02)
     else:
-        raise AssertionError("并行任务在取消前没有写出任何分片记录")
+        raise AssertionError("并行任务在取消前没有出现已有结果且仍有待执行项的状态")
     task.cancel()
     try:
         await task

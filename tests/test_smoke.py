@@ -6,7 +6,9 @@ import json
 import os
 import pkgutil
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -14,10 +16,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-# 路由（意图解析）默认是 shadow，会在每一轮之前多问一次模型。这里的假服务按固定
-# 脚本应答，多出来的那一次会把整条脚本错开一位，后面的断言全部对不上。
-# 界面与循环的断言与那一次解析无关，整份冒烟测试关掉它。
-os.environ.setdefault("VSA_ROUTE", "off")
 # 搜索增强推理在应用层默认 shadow；冒烟检查按固定请求条数断言，先关掉。
 os.environ.setdefault("VSA_SAR", "off")
 
@@ -107,7 +105,6 @@ from vsagent.widgets.messages_pane import (  # noqa: E402
     MAX_MOUNTED_UNITS,
     MessagesPane,
     ReasoningPartView,
-    RoutePartView,
     SimplePartView,
     TextPartView,
     ToolCard,
@@ -157,6 +154,8 @@ REPLY_TEXT = "这是界面测试用的流式回复，分片到达之后再合并
 SUMMARY_TEXT = "看完了，就这些。"
 TOOL_MARK = "echo hi"
 TOOL_OUTPUT = "hi"
+READ_PREFIX = "smoke-read"
+READ_FILES: list[Path] = []
 
 # 每条分片之间的间隔。窗口合并那一条断言要求窗口里真的攒得住多份增量：分片间隔要明显短于
 # 合并窗口，否则每条分片各自进入一个窗口，合并就看不出来。服务把所有分片一次写完的话，
@@ -169,9 +168,9 @@ CHECKS: list[str] = []
 def build_app(state_path: Path, **options: object) -> VSAgentApp:
     """冒烟测试用的应用：判定层不拦任何工具。
 
-    这一组断言验的是界面。默认策略会让 bash 停下来等答复，而这里排的应答脚本
-    带一个 bash 工具调用，界面上没有东西去答复它。判定那一条链由 test_agent.py 验，
-    弹窗自己那几条断言在第 4 步单独开，那一条自己传 policy。
+    这一组断言验的是界面。默认策略会让需要确认的工具停下来等答复，而这里排的
+    应答脚本带一个主控获准的 read 调用，界面上没有东西去答复它。判定那一条链由
+    test_agent.py 验，弹窗自己那几条断言在第 4 步单独开，那一条自己传 policy。
     """
     return VSAgentApp(
         root=ROOT,
@@ -181,8 +180,23 @@ def build_app(state_path: Path, **options: object) -> VSAgentApp:
     )
 
 
-def script_reply(server: FakeModelServer) -> None:
+def _read_arguments() -> dict:
+    """每次脚本工具调用用一份新的只读夹具，避免同一会话的读取去重吞掉正文。"""
+    path = ROOT / ".probe" / f"{READ_PREFIX}-{len(READ_FILES) + 1}.txt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("hi\n", encoding="utf-8")
+    READ_FILES.append(path)
+    return {"path": str(path.relative_to(ROOT))}
+
+
+def script_reply(
+    server: FakeModelServer,
+    *,
+    tool_name: str = "read",
+    arguments: dict | None = None,
+) -> None:
     """给服务的下一次与下下次请求排好应答。"""
+    payload = arguments if arguments is not None else _read_arguments()
     server.script(
         Reply(
             chunks=[
@@ -193,8 +207,8 @@ def script_reply(server: FakeModelServer) -> None:
                         tool_call_delta(
                             0,
                             call_id="c1",
-                            name="bash",
-                            arguments=json.dumps({"command": TOOL_MARK}),
+                            name=tool_name,
+                            arguments=json.dumps(payload),
                         )
                     ]
                 ),
@@ -792,6 +806,125 @@ async def run_narrow_checks() -> None:
         check(rail.styles.display != "none", "回到 92 列聊天左栏又出现")
 
     path.unlink(missing_ok=True)
+
+
+async def run_status_bar_branch_checks() -> None:
+    """在隔离仓库里验证状态栏：有分支时显示，无分支时只显示路径。"""
+    base = ROOT / ".probe"
+    base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=base, prefix="status-bar-git-") as raw:
+        repo = Path(raw) / "workspace-with-a-long-name" / "nested-project"
+        repo.mkdir(parents=True)
+        git_env = os.environ.copy()
+        git_env["GIT_CONFIG_COUNT"] = "1"
+        git_env["GIT_CONFIG_KEY_0"] = "safe.directory"
+        git_env["GIT_CONFIG_VALUE_0"] = str(repo)
+        subprocess.run(
+            ["git", "init"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=VSAgent",
+                "-c",
+                "user.email=vsa@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        branch = "vsa-status-branch"
+        subprocess.run(
+            ["git", "branch", "-M", branch],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=git_env,
+        )
+        nonrepo = Path(raw) / "plainfolder"
+        nonrepo.mkdir()
+        old_cwd = Path.cwd()
+        git_keys = (
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        )
+        old_git_env = {key: os.environ.get(key) for key in git_keys}
+
+        class _BarApp(App):
+            def compose(self) -> ComposeResult:
+                yield StatusBar()
+
+        try:
+            os.environ["GIT_CONFIG_COUNT"] = "1"
+            os.environ["GIT_CONFIG_KEY_0"] = "safe.directory"
+            os.environ["GIT_CONFIG_VALUE_0"] = str(repo)
+            os.chdir(repo)
+            for size in ((120, 40), (40, 12)):
+                app = _BarApp()
+                async with app.run_test(size=size) as pilot:
+                    await pilot.pause()
+                    bar = app.query_one(StatusBar)
+                    for _ in range(40):
+                        if bar._branch:
+                            break
+                        await pilot.pause(0.1)
+                    check(
+                        bar._branch == branch,
+                        f"{size} 下后台补入真实分支：{bar._branch!r}",
+                    )
+                    shown = str(bar.query_one("#status-left").render())
+                    check(
+                        shorten_path(bar._cwd) in shown,
+                        f"{size} 下状态栏保留长路径：{shown}",
+                    )
+                    check(
+                        branch in shown,
+                        f"{size} 下状态栏写入真实分支：{shown}",
+                    )
+                    check(
+                        len(shorten_path(bar._cwd)) == 28,
+                        f"{size} 下长路径按 28 字符截断：{shorten_path(bar._cwd)}",
+                    )
+
+            os.chdir(nonrepo)
+            app = _BarApp()
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                bar = app.query_one(StatusBar)
+                for _ in range(40):
+                    if bar._branch:
+                        break
+                    await pilot.pause(0.1)
+                shown = str(bar.query_one("#status-left").render())
+                check(
+                    bar._branch == "-",
+                    f"非 Git 目录不伪造分支：{bar._branch!r}",
+                )
+                check(
+                    shown.rstrip().endswith(shorten_path(bar._cwd)),
+                    f"非 Git 目录仍显示路径且不把 - 当分支：{shown}",
+                )
+        finally:
+            os.chdir(old_cwd)
+            for key, value in old_git_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
 
 async def run_splitter_checks() -> None:
@@ -1462,6 +1595,7 @@ async def run() -> None:
         await run_tools_panel_checks()
         await run_rail_checks()
         await run_narrow_checks()
+        await run_status_bar_branch_checks()
         await run_splitter_checks()
         await run_chat_rail_checks()
         await run_modal_click_checks()
@@ -1473,6 +1607,8 @@ async def run() -> None:
         await run_interface_checks(server)
     finally:
         server.stop()
+        for path in READ_FILES:
+            path.unlink(missing_ok=True)
 
 
 async def run_async_persistence_checks() -> None:
@@ -2542,11 +2678,12 @@ def last_tool_part(app: VSAgentApp) -> Part:
 async def run_permission_round(server: FakeModelServer, key: str) -> tuple[ToolStatus, str]:
     """按一个按键走完一轮生成，返回工具最终状态与卡片上的输出。"""
     server.clear()
-    script_reply(server)
+    script_reply(server, tool_name="bash", arguments={"command": TOOL_MARK})
     PERMISSION_STATE_PATH.unlink(missing_ok=True)
     app = VSAgentApp(root=ROOT, state_path=PERMISSION_STATE_PATH)
     async with app.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
+        app.session_manager.current.agent_role = "worker"
         await type_text(pilot, "run it")
         await pilot.press("enter")
         dialog = await wait_for_screen(app, pilot, PermissionDialog)
@@ -3040,7 +3177,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             f"状态栏左端先写会话名：{left.render()}",
         )
         check(
-            shorten_path(ROOT) in str(left.render()),
+            shorten_path(bar._cwd) in str(left.render()),
             f"状态栏左端同时写着项目路径：{left.render()}",
         )
         check(
@@ -3178,10 +3315,23 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             bar._branch == expected_branch,
             f"后台线程把分支写回了状态栏：{bar._branch!r}，期望 {expected_branch!r}",
         )
+        rendered_left = str(left.render())
         check(
-            shorten_path(bar._cwd) in str(left.render()) and expected_branch in str(left.render()),
-            f"补进分支之后左端同时写着路径与分支：{left.render()}",
+            shorten_path(bar._cwd) in rendered_left,
+            f"状态栏左端始终保留路径：{rendered_left}",
         )
+        if expected_branch == "-":
+            # 当前 checkout 可能因所有权保护而不可读；隔离仓库的分支渲染由
+            # run_status_bar_branch_checks 单独验证，这里只核对不伪造分支。
+            check(
+                rendered_left.rstrip().endswith(shorten_path(bar._cwd)),
+                f"Git 不可读时只显示路径：{rendered_left}",
+            )
+        else:
+            check(
+                expected_branch in rendered_left,
+                f"补进分支之后左端同时写着路径与分支：{rendered_left}",
+            )
 
         await pilot.press("enter")
         await pilot.pause()
@@ -3278,8 +3428,12 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         )
         tool_parts = [part for part in assistant.parts if part.type is PartType.TOOL]
         check(bool(tool_parts), "assistant 消息包含工具 Part")
-        check(tool_parts[0].tool_status is ToolStatus.COMPLETED, "工具 Part 最终为 completed")
-        check(tool_parts[0].tool_name == "bash", f"工具名来自模型：{tool_parts[0].tool_name}")
+        check(
+            tool_parts[0].tool_status is ToolStatus.COMPLETED,
+            f"工具 Part 最终为 completed：{tool_parts[0].tool_status!r} / "
+            f"{tool_parts[0].tool_output!r} / {tool_parts[0].tool_failure!r}",
+        )
+        check(tool_parts[0].tool_name == "read", f"工具名来自模型：{tool_parts[0].tool_name}")
         check(
             TOOL_OUTPUT in tool_parts[0].tool_output,
             f"工具卡片上写着真实输出：{tool_parts[0].tool_output!r}",
@@ -3589,6 +3743,9 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         await pilot.pause()
         check(isinstance(app.screen, ChatScreen), "escape 关闭帮助界面")
 
+        # 主控角色没有 bash；直接命令模式改用一个具备 bash 的通用 worker 会话验收，
+        # 仍按原断言核对真实命令输出。
+        app.session_manager.current.agent_role = "worker"
         await type_text(pilot, "!echo hi")
         check(editor.mode == "bash", "! 开头进入 bash 模式")
         await pilot.press("enter")
@@ -4224,7 +4381,6 @@ async def run_interface_checks(server: FakeModelServer) -> None:
             PartType.TOOL,
             PartType.PATCH,
             PartType.ERROR,
-            PartType.ROUTE,
             PartType.SAR,
         }
         unrouted = sorted(item.value for item in set(PartType) - routed)
@@ -4252,37 +4408,6 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         check(
             (restored.patch_added, restored.patch_removed) == (7, 2),
             "补丁统计随会话一起存取",
-        )
-
-        # 意图与任务那一块：ROUTE 必须走折叠块，第一次出现就是收起的，
-        # 标题取文本第一行（`route_adapter.describe` 的约定），余下才是正文。
-        route_text = (
-            "意图与任务 · 新任务 · 1 个角色 · shadow\n\n"
-            "[意图]\n  类型：structure_discovery\n\n"
-            "[任务]\n  task_0123abcd · rev 0 · ready"
-        )
-        route_view = MessagesPane()._build_part(Part(type=PartType.ROUTE, text=route_text))
-        check(
-            isinstance(route_view, RoutePartView),
-            f"ROUTE 走折叠块：{type(route_view).__name__}",
-        )
-        check(
-            route_view._title == "意图与任务 · 新任务 · 1 个角色 · shadow",
-            f"标题取第一行：{route_view._title!r}",
-        )
-        check(not route_view._expanded, "过程记录默认收起")
-        check(route_view._body is None, "默认收起时不建正文组件")
-        route_view._expanded = True
-        route_view._ensure_body()
-        route_view.flush_text()
-        route_body = str(route_view._body.render())
-        check(
-            "[任务]" in route_body and "task_0123abcd" in route_body,
-            f"正文是余下的那几段：{route_body!r}",
-        )
-        check(
-            "意图与任务" not in route_body,
-            "标题那一行不重复进正文",
         )
 
         # 文件补全要跳过生成目录。造一棵自己的小目录树，免得这条检查随仓库里有什么而变。
@@ -4522,8 +4647,8 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         check("## 你" in exported, "导出内容含 user 消息标题")
         check(REPLY_TEXT in exported, "导出内容含 assistant 正文")
         check("<details>" in exported, "导出内容把思考块折叠起来")
-        check("工具 `bash`" in exported, "导出内容含工具调用")
-        check(TOOL_MARK in exported, "导出内容含工具输出")
+        check("工具 `read`" in exported, "导出内容含工具调用")
+        check(READ_PREFIX in exported, "导出内容含工具输出")
         export_target.unlink()
 
         previous_visual_env = os.environ.get("VISUAL")
@@ -4671,10 +4796,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         sample_message = Message(role="assistant")
         for sample in PART_SAMPLES.values():
             sample_message.add_part(sample)
-        legacy_sample = sample_message.add_part(
-            Part.from_dict({"type": "summary", "text": "一、这一轮停下了"})
-        )
-        check(legacy_sample.type is PartType.TEXT, "旧记录的 summary 类型按正文还原")
+        sample_message.add_part(Part(type=PartType.TEXT, text="一、这一轮停下了"))
         exported_session.add_message(sample_message)
         check(export_filename(exported_session) == f"vsagent-export-{exported_session.id}.md", "导出文件名用会话编号")
         exported_text = render_session_markdown(exported_session)
@@ -4694,8 +4816,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
         }
         for part_type, marker in exported_markers.items():
             check(marker in exported_text, f"{part_type.value} 这一类 Part 也导出了内容：{marker!r}")
-        check("一、这一轮停下了" in exported_text, "旧记录的收尾答复也按普通正文导出")
-        check("## 收尾总结" not in exported_text, "旧格式的收尾总结不再单独起标题")
+        check("一、这一轮停下了" in exported_text, "收尾答复按普通正文导出")
 
         await pilot.pause()
         app.execute_command("/no-such-command")
@@ -5286,6 +5407,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
     third = build_app(STATE_PATH)
     async with third.run_test(size=(120, 40)) as pilot:
         await pilot.pause()
+        third.session_manager.current.agent_role = "worker"
         await pilot.press(*list("第一轮"))
         await pilot.press("enter")
         for _ in range(80):

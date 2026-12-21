@@ -1,0 +1,1221 @@
+{
+  "schema_version": 1,
+  "evaluation": "autonomy-stage6-offline",
+  "version": {
+    "package": "1.18.32",
+    "git_head": "0f5468378307c65ec3d5ec547c24f88f9e2cbbe4"
+  },
+  "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+  "legacy_is_original_version": false,
+  "model": "fake-model",
+  "network": "仅本机回环 FakeModelServer，无外部服务与付费调用",
+  "scope": "只证明离线行为与兼容性，不能据此判断科研质量提升",
+  "budget_limits": {
+    "billed_calls": 10,
+    "molecules": 5,
+    "task_runs": 4
+  },
+  "authorization": {
+    "allowed_tools": [
+      "save_report",
+      "dispatch_campaign"
+    ],
+    "default_ask": [
+      "dispatch_campaign",
+      "save_report"
+    ]
+  },
+  "toolsets": {
+    "legacy": {
+      "route": "enforce",
+      "tools": [
+        "read",
+        "route_intent",
+        "save_report",
+        "dispatch_campaign"
+      ],
+      "spawner": true
+    },
+    "free_report": {
+      "route": "off",
+      "tools": [
+        "read",
+        "save_report"
+      ],
+      "spawner": false
+    },
+    "optional_plan": {
+      "route": "shadow",
+      "tools": [
+        "read",
+        "route_intent",
+        "save_report"
+      ],
+      "spawner": false
+    },
+    "dynamic_collab": {
+      "route": "shadow",
+      "tools": [
+        "read",
+        "route_intent",
+        "save_report",
+        "dispatch_campaign"
+      ],
+      "spawner": true
+    }
+  },
+  "cases": [
+    "direct_explain",
+    "explicit_report",
+    "delegation_task"
+  ],
+  "records": [
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "legacy",
+      "mode_label": "原实现复现（当前代码 enforce 旧强制路由，不是历史原始版本）",
+      "baseline_kind": "current_code_enforce_reproduction",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "enforce",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "direct_explain",
+      "input_version": "938c949c9e450500",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 2,
+      "tool_calls": 0,
+      "tool_calls_root": 0,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {},
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": null,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 10,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 0,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "explicit_deliverable_completion: 输入没有明确交付要求",
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "free_report",
+      "mode_label": "仅自由报告",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "off",
+        "tools": [
+          "read",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "direct_explain",
+      "input_version": "938c949c9e450500",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 1,
+      "tool_calls": 0,
+      "tool_calls_root": 0,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {},
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": null,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 5,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 0,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "explicit_deliverable_completion: 输入没有明确交付要求",
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "optional_plan",
+      "mode_label": "可选规划",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "direct_explain",
+      "input_version": "938c949c9e450500",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 1,
+      "tool_calls": 0,
+      "tool_calls_root": 0,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {},
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": null,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 5,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 0,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "explicit_deliverable_completion: 输入没有明确交付要求",
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "dynamic_collab",
+      "mode_label": "动态协作",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "direct_explain",
+      "input_version": "938c949c9e450500",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 1,
+      "tool_calls": 0,
+      "tool_calls_root": 0,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {},
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": null,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 5,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 0,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "explicit_deliverable_completion: 输入没有明确交付要求",
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "legacy",
+      "mode_label": "原实现复现（当前代码 enforce 旧强制路由，不是历史原始版本）",
+      "baseline_kind": "current_code_enforce_reproduction",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "enforce",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "explicit_report",
+      "input_version": "e2c1ea2393e89845",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 2,
+      "tool_calls_root": 2,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "route_intent": 1,
+        "save_report": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 1,
+      "explicit_deliverable_completion": 1.0,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 15,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 2,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [
+        "task_ce0d9ef5"
+      ],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "free_report",
+      "mode_label": "仅自由报告",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "off",
+        "tools": [
+          "read",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "explicit_report",
+      "input_version": "e2c1ea2393e89845",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 2,
+      "tool_calls_root": 2,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "route_intent": 1,
+        "save_report": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 1,
+      "explicit_deliverable_completion": 1.0,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 15,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 2,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {
+        "argument": 1
+      },
+      "failure_details": [
+        {
+          "session_id": "ses_0006",
+          "tool_name": "route_intent",
+          "tool_input": {
+            "task_relation": "new",
+            "conversation_action": "execute",
+            "goal": "把候选 A 的结论整理成报告并保存，带上初始证据引用。",
+            "objects": [
+              {
+                "type": "target",
+                "label": "EGFR",
+                "ref": "",
+                "origin": "new"
+              }
+            ],
+            "operations": [
+              "pocket"
+            ],
+            "subgoals": [
+              {
+                "agent": "pocket",
+                "goal": "获取符合范围的实验结构并建立结构目录"
+              }
+            ],
+            "constraints": [],
+            "exclusions": []
+          },
+          "failure_kind": "argument",
+          "output": "这一轮不需要再解析意图：按已有任务继续，或者直接回答用户。",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "expected_negative_failures": [
+        {
+          "session_id": "ses_0006",
+          "tool_name": "route_intent",
+          "tool_input": {
+            "task_relation": "new",
+            "conversation_action": "execute",
+            "goal": "把候选 A 的结论整理成报告并保存，带上初始证据引用。",
+            "objects": [
+              {
+                "type": "target",
+                "label": "EGFR",
+                "ref": "",
+                "origin": "new"
+              }
+            ],
+            "operations": [
+              "pocket"
+            ],
+            "subgoals": [
+              {
+                "agent": "pocket",
+                "goal": "获取符合范围的实验结构并建立结构目录"
+              }
+            ],
+            "constraints": [],
+            "exclusions": []
+          },
+          "failure_kind": "argument",
+          "output": "这一轮不需要再解析意图：按已有任务继续，或者直接回答用户。",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "optional_plan",
+      "mode_label": "可选规划",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "explicit_report",
+      "input_version": "e2c1ea2393e89845",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 2,
+      "tool_calls_root": 2,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "route_intent": 1,
+        "save_report": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 1,
+      "explicit_deliverable_completion": 1.0,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 15,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 2,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [
+        "task_ce0d9ef5"
+      ],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "dynamic_collab",
+      "mode_label": "动态协作",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "explicit_report",
+      "input_version": "e2c1ea2393e89845",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 2,
+      "tool_calls_root": 2,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "route_intent": 1,
+        "save_report": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 1,
+      "explicit_deliverable_completion": 1.0,
+      "delegation_evaluation": null,
+      "parent_child_consumption": {
+        "root_tokens": 15,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 2,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [
+        "task_ce0d9ef5"
+      ],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "legacy",
+      "mode_label": "原实现复现（当前代码 enforce 旧强制路由，不是历史原始版本）",
+      "baseline_kind": "current_code_enforce_reproduction",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "enforce",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "delegation_task",
+      "input_version": "941dc6aa4358ee62",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 1,
+      "tool_calls_root": 1,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "dispatch_campaign": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": 0.0,
+      "delegation_evaluation": {
+        "passed": false,
+        "reasons": [
+          "dispatch_tool_not_completed:failed"
+        ],
+        "matched_child_session_ids": [],
+        "unrelated_child_session_ids": [],
+        "children": [],
+        "dispatch_calls": 1
+      },
+      "parent_child_consumption": {
+        "root_tokens": 15,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 1,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {
+        "argument": 1
+      },
+      "failure_details": [
+        {
+          "session_id": "ses_0009",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "本轮还没形成结构化意图：先调用 route_intent，再按它编译出来的计划做。",
+          "classification": "expected_negative_route_enforced",
+          "reason": "legacy enforce 首轮必须先调用 route_intent"
+        }
+      ],
+      "expected_negative_failures": [
+        {
+          "session_id": "ses_0009",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "本轮还没形成结构化意图：先调用 route_intent，再按它编译出来的计划做。",
+          "classification": "expected_negative_route_enforced",
+          "reason": "legacy enforce 首轮必须先调用 route_intent"
+        }
+      ],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "free_report",
+      "mode_label": "仅自由报告",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "off",
+        "tools": [
+          "read",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "delegation_task",
+      "input_version": "941dc6aa4358ee62",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 2,
+      "tool_calls": 1,
+      "tool_calls_root": 1,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "dispatch_campaign": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": 0.0,
+      "delegation_evaluation": {
+        "passed": false,
+        "reasons": [
+          "dispatch_tool_not_completed:failed"
+        ],
+        "matched_child_session_ids": [],
+        "unrelated_child_session_ids": [],
+        "children": [],
+        "dispatch_calls": 1
+      },
+      "parent_child_consumption": {
+        "root_tokens": 10,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 1,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {
+        "argument": 1
+      },
+      "failure_details": [
+        {
+          "session_id": "ses_0010",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "unknown tool: dispatch_campaign",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "expected_negative_failures": [
+        {
+          "session_id": "ses_0010",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "unknown tool: dispatch_campaign",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "optional_plan",
+      "mode_label": "可选规划",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report"
+        ],
+        "spawner": false,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "delegation_task",
+      "input_version": "941dc6aa4358ee62",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 2,
+      "tool_calls": 1,
+      "tool_calls_root": 1,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "dispatch_campaign": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": 0.0,
+      "delegation_evaluation": {
+        "passed": false,
+        "reasons": [
+          "dispatch_tool_not_completed:failed"
+        ],
+        "matched_child_session_ids": [],
+        "unrelated_child_session_ids": [],
+        "children": [],
+        "dispatch_calls": 1
+      },
+      "parent_child_consumption": {
+        "root_tokens": 10,
+        "child_tokens": null,
+        "total_tokens": null,
+        "root_tool_calls": 1,
+        "child_tool_calls": 0,
+        "child_sessions": 0
+      },
+      "task_ids": [],
+      "failure_categories": {
+        "argument": 1
+      },
+      "failure_details": [
+        {
+          "session_id": "ses_0011",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "unknown tool: dispatch_campaign",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "expected_negative_failures": [
+        {
+          "session_id": "ses_0011",
+          "tool_name": "dispatch_campaign",
+          "tool_input": {
+            "agent": "research",
+            "task": "查询 EGFR 已知配体"
+          },
+          "failure_kind": "argument",
+          "output": "unknown tool: dispatch_campaign",
+          "classification": "expected_negative_unavailable_tool",
+          "reason": "该模式未装配这个工具，刻意保留为不可用工具负例"
+        }
+      ],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "child_tokens: 没有子会话，无真实子会话 Token 用量",
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    },
+    {
+      "version": {
+        "package": "1.18.32"
+      },
+      "mode": "dynamic_collab",
+      "mode_label": "动态协作",
+      "baseline_kind": "current_code_mode_configuration",
+      "historical_baseline": false,
+      "legacy_note": "legacy 是当前代码保留的 enforce 旧强制路由复现模式，不是历史原始版本或独立基线构建；其余模式同样是当前代码的配置组合。",
+      "mode_config": {
+        "route": "shadow",
+        "tools": [
+          "read",
+          "route_intent",
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "spawner": true,
+        "toolset_filter": "默认角色过滤"
+      },
+      "task_id": "delegation_task",
+      "input_version": "941dc6aa4358ee62",
+      "initial_workspace": {
+        "source.md": "bf60925cac657de39a1641f69ee27aa8e299b009bd3dbf30efeb7625a89edded",
+        "input.txt": "ef350dad08128fbb3ea99ded7f0fe87f43a3b33bef0fb2b3ed6d3e497e99e7d8"
+      },
+      "initial_authorization": {
+        "allowed_tools": [
+          "save_report",
+          "dispatch_campaign"
+        ],
+        "scope": {
+          "max_runtime_hours": 24.0,
+          "overwrite_existing": false,
+          "allow_retry": true,
+          "max_retries": 2,
+          "tool": "save_report"
+        },
+        "status": "active",
+        "kind": "family"
+      },
+      "resource_limits": {
+        "billed_calls": 10,
+        "molecules": 5,
+        "task_runs": 4
+      },
+      "model": "fake-model",
+      "model_requests": 3,
+      "tool_calls": 1,
+      "tool_calls_root": 1,
+      "tool_calls_child": 0,
+      "tool_calls_by_name": {
+        "dispatch_campaign": 1
+      },
+      "format_retries": 0,
+      "valid_refs": 0,
+      "explicit_deliverable_completion": 1.0,
+      "delegation_evaluation": {
+        "passed": true,
+        "reasons": [],
+        "matched_child_session_ids": [
+          "ses_0013"
+        ],
+        "unrelated_child_session_ids": [],
+        "children": [
+          {
+            "session_id": "ses_0013",
+            "status": "done",
+            "answer_nonempty": true,
+            "answer_chars": 37,
+            "report_status": "completed",
+            "report_acceptable": true,
+            "report_problems": [],
+            "passed": true,
+            "reasons": []
+          }
+        ],
+        "dispatch_calls": 1
+      },
+      "parent_child_consumption": {
+        "root_tokens": 10,
+        "child_tokens": 5,
+        "total_tokens": 15,
+        "root_tool_calls": 1,
+        "child_tool_calls": 0,
+        "child_sessions": 1
+      },
+      "task_ids": [
+        "task_5e59c5406024:research",
+        "task_5e59c5406024:research"
+      ],
+      "failure_categories": {},
+      "failure_details": [],
+      "expected_negative_failures": [],
+      "real_failures": [],
+      "exit_reason": "",
+      "final_text_present": true,
+      "missing_fields": [
+        "claim_support_rate: 离线确定性夹具无法判定科研论断支持率",
+        "scientific_quality: 离线行为夹具不能测量真实模型科研质量"
+      ]
+    }
+  ]
+}

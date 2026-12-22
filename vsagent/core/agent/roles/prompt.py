@@ -528,6 +528,75 @@ def reference_files(root: Path) -> list[str]:
     return sorted(path.name for path in home.glob("*.md"))
 
 
+POCKET_REFERENCE_TOPICS: tuple[tuple[str, str], ...] = (
+    ("pocket_overview.md", "不确定问题属于哪个方向"),
+    ("pocket_geometry.md", "空间指标、边界和单位"),
+    ("pocket_environment.md", "残基、组分与局部性质"),
+    ("pocket_comparison.md", "跨结构对应与差异"),
+    ("pocket_data_quality.md", "缺失、编号与版本"),
+    ("pocket_evidence.md", "结论边界和矛盾证据"),
+    ("pocket_examples.md", "工作范围与停止示例"),
+    ("structure_methods.md", "结构资料的适用范围"),
+    ("structure_computing.md", "执行环境、输入及脚本复核"),
+)
+
+
+def pocket_reference_directory(
+    session: Session,
+    workspace_root: Path,
+    tools: list[dict[str, Any]],
+    registry: Any,
+    policy: Any,
+) -> str:
+    """只向能用现有读取入口的 Pocket 展示当前可选主题。"""
+    from vsagent.core.agent.permission import Verdict
+
+    if _session_role(session) != "pocket":
+        return ""
+    if not any(item.get("function", {}).get("name") == "read" for item in tools):
+        return ""
+    reader = registry.get("read")
+    if reader is None or getattr(reader, "cwd", None) is None:
+        return ""
+    workspace = workspace_root.resolve()
+    if reader.cwd.resolve() != workspace:
+        return ""
+    from vsagent.core.agent.execution.pocket_scope import scope_for
+
+    scope = scope_for(session, workspace)
+    if policy.workspace_root is not None and policy.workspace_root.resolve() != workspace:
+        return ""
+    home = (rules_home(workspace) / REFERENCE_RULE_DIR).resolve()
+    if not home.is_dir() or not home.is_relative_to(workspace):
+        return ""
+    if (rules_directory(workspace) / RULES_SUBDIR).is_symlink() or (rules_home(workspace) / REFERENCE_RULE_DIR).is_symlink():
+        return ""
+    topics: list[str] = []
+    for name, description in POCKET_REFERENCE_TOPICS:
+        path = home / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home):
+            continue
+        relative = f"references/{name}"
+        permitted, _reason = scope.permitted("read", {"path": relative})
+        if not permitted or policy.check(reader, {"path": str(resolved)}, session.agent_name, worker=session.depth > 0).verdict is not Verdict.ALLOW:
+            continue
+        if not resolved.stat().st_size:
+            continue
+        topics.append(f"- {name}：{description}")
+    if not topics:
+        return ""
+    reference_root = "references/"
+    return (
+        f"可选专业资料位于 {reference_root}。已有依据能回答时直接作答。"
+        "有疑点时可直接选择最相关的资料，无需先读概览。方法示例仅供选择，用户明确要求优先。"
+        "参考资料可解释概念，具体结论仍须引用本次可核查的数据。\n"
+        + "\n".join(topics)
+    )
+
+
 def rule_inventory(root: Path) -> dict[str, list[str]]:
     """这一套规则里有哪些文件。判据用它核对角色与阶段是否齐全。"""
     home = rules_home(root)
@@ -721,7 +790,7 @@ def _identity(agent_name: str, role: str = "principal") -> str:
             "查口袋情报、对接、重对接验证与参照集、打分与微调、写运行目录、登记视图页、"
             "批量筛选与排序、"
             "药效团构建与筛选、结构叠合、性质预测、骨架、配对与枚举分析、"
-            "记录实验数据、提交调研档案，以及 bash、写文件、改文件。\n"
+            "记录实验数据、提交调研档案、登记普通文件，以及 bash、写文件、改文件。\n"
             "需要这些动作时给出方案与参数，交给用户在 Build 方式下执行。"
         )
     else:

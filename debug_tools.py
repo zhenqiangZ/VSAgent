@@ -67,6 +67,7 @@ from vsagent.core.agent.research.research_workspace import ResearchWorkspace
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import Tool, ToolError, argument_error
 from vsagent.core.models import Session, TaskState
+from vsagent.core.paths import project_root
 from vsagent.env import load_env
 
 # 全跑时依次调用的每一个工具：**顺序与参数都写在这里，一次一行**。
@@ -469,7 +470,9 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("revalidate_artifact", {"handle": "{artifact}", "basis": "调试复核"}),
     ("archive_artifact", {"handle": "{artifact}", "reason": "调试归档"}),
     ("invalidate_artifact", {"handle": "{artifact}", "reason": "调试失效", "cascade": False}),
-    # 自由报告：保存中文 Markdown 原文，再按关键词搜索并按 handle 读取正文。
+    # 普通文件登记：这一条用的是仓库原件，会照实被拒——原始输入不能冒充本任务交付。
+    # 成功那一半要有任务目录里的文件，放在 tests/test_pk4_delivery.py 里跑。
+    ("register_artifact", {"path": "tests/fixtures/1iep.pdb", "summary": "调试：原始输入不得冒充交付"}),
     ("save_report", {
         "title": "调试研究报告",
         "content": "# 调试研究报告\n\n结论：候选 A 更优。\n",
@@ -846,6 +849,7 @@ def _execute(
                 viewer=_ViewerStub(),
                 workspace=_debug_workspace(),
                 session=Session(id="debug", title="调试"),
+                root=project_root(),
             )
         )
     except ToolError as error:

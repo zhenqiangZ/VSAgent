@@ -1315,8 +1315,8 @@ class FetchAlphafoldTool(Tool):
             )
         lines.extend(_plddt_lines(plddt))
         lines.append(
-            "  这是预测模型：没有共晶配体可借，detect_pockets 只能等你用 define_pocket 手工给"
-            "盒子或残基；评估里的几何检查能跑，但它说明不了构象对不对。"
+            "  这是预测模型：没有共晶配体可借，也没有记录在案的口袋；需要正式区域时依据"
+            "当前任务明确给出受体与盒子或残基定义。几何检查能跑，但它说明不了构象对不对。"
         )
         if fragments > 1:
             lines.append(

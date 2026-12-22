@@ -374,9 +374,6 @@ class VSAgentApp(App[None]):
         self,
         memory: MemoryStore,
         disabled: frozenset[str] | None = None,
-        *,
-        profile: str = "full",
-        role: str = "",
     ) -> ToolRegistry:
         """装配全部工具。每个工具的工作基准都是项目目录，
         与系统提示里写出来的路径是同一个。
@@ -393,8 +390,7 @@ class VSAgentApp(App[None]):
         拿到完整清单：面板要能列出被关掉的那些，否则关掉之后就再也打不开了。
 
         注册表只装一份、含全部工具。**哪一步发哪些名字由 `agents.toml` 的角色名单
-        决定**，在 `tool_specs()` 处过滤；这里不再按档位裁。`profile` 与 `role`
-        两个参数留着只为旧调用不报错，装配结果与它们无关。
+        决定**，在 `tool_specs()` 处过滤；这里不再按档位裁。
         """
         if disabled is None:
             disabled = self._disabled_tools()

@@ -1314,7 +1314,7 @@ def _register_set(
         kind="artifact", fingerprint=fingerprint, include_archived=True
     )
     for candidate in existing:
-        if str(candidate.meta.get("kind") or "") == "pockets":
+        if str(candidate.meta.get("kind") or "") == "pockets" and candidate.status == "active" and candidate.file_state == "ok" and candidate.path == target:
             return str(candidate.handle), True
     entry = ledger.add(
         "artifact",
@@ -1644,7 +1644,7 @@ class DetectPocketsTool(Tool):
             pockets = payload.get("pockets") or []
             if not pockets:
                 return ToolResult(
-                    output=f"旧产物 {target} 里没有口袋，删掉它重跑一次。", failed=True
+                    output=f"旧产物 {target} 里没有口袋，无法复用；请核对来源文件。", failed=True
                 )
             fingerprint = await asyncio.to_thread(fingerprint_path, target)
             handle, ledger_reused = await asyncio.to_thread(
@@ -1943,17 +1943,17 @@ class DefinePocketTool(Tool):
     spec = ToolSpec(
         name="define_pocket",
         description=(
-            "口袋集里该选哪一处，或者按残基自己定一处？\n"
-            "输入：三路互斥：pockets 加 index 选现成的，residues 写链:序号，center 与 size 给坐标；同时给两路直接报错。\n"
-            "输出：单个口袋，登记成口袋集里的一条，供 prepare_receptor 的 pocket 使用。\n"
-            "边界：盒子由代码算，残基那一路取重原子包围盒再四周外扩；写错的残基会连同该链的实际编号范围一起列出，不会静默丢掉。"
+            "已确定的单个区域或完整候选集合需要正式登记吗？\n"
+            "输入：单项可选 pockets+index、receptor+residues 或 receptor+center+size；集合用 receptor+collection_file，各路互斥。\n"
+            "输出：核对来源、归属和文件后返回单个口袋或完整集合的稳定引用。\n"
+            "边界：临时分析无需登记；登记不代表确认，也不自动计算画像。"
         ),
         parameters={
             "type": "object",
             "properties": {
                 "pockets": {
                     "type": "string",
-                    "description": "detect_pockets 的口袋集 handle，例如 artifact#3",
+                    "description": "已有可用的口袋集 handle，例如 artifact#3",
                 },
                 "index": {
                     "type": "integer",
@@ -2002,6 +2002,10 @@ class DefinePocketTool(Tool):
                     "type": "string",
                     "description": "被本口袋替代的旧口袋 handle；给了才建立替代关系",
                 },
+                "collection_file": {
+                    "type": "string",
+                    "description": "已生成的候选集合 JSON；与单对象输入互斥",
+                },
             },
             "additionalProperties": False,
         },
@@ -2009,6 +2013,10 @@ class DefinePocketTool(Tool):
     primary_argument = "pockets"
     evidence_key = ("receptor",)
     context_argument = "ledger"
+    session_argument = "session"
+    session_optional = True
+    root_argument = "root"
+    root_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -2017,6 +2025,15 @@ class DefinePocketTool(Tool):
                 output="内核装配问题：define_pocket 需要一个会话登记表，但这次调用没有拿到。",
                 failed=True,
             )
+
+        collection_raw = arguments.get("collection_file")
+        if collection_raw is not None:
+            if not isinstance(collection_raw, str) or not collection_raw.strip():
+                return ToolResult(output="collection_file 应当是非空的本任务文件路径。", failed=True)
+            incompatible = ("pockets", "index", "residues", "center", "size", "padding", "name", "site", "frame", "evidence_class", "replaces")
+            if any(arguments.get(key) is not None for key in incompatible):
+                return ToolResult(output="集合登记与单个口袋定义参数互斥；只提供 collection_file 和 receptor。", failed=True)
+            return await self._register_collection(arguments, ledger, collection_raw.strip())
 
         raw_pockets = str(arguments.get("pockets") or "").strip()
         raw_residues = str(arguments.get("residues") or "").strip()
@@ -2051,8 +2068,8 @@ class DefinePocketTool(Tool):
         if not raw_pockets and not manual:
             return ToolResult(
                 output=(
-                    "三路要给一路：pockets+index（选现成的）/ residues（链:序号）/ "
-                    "center+size（显式坐标）。先用 detect_pockets 看有哪些口袋。"
+                    "请提供一路单项定义：pockets+index、receptor+residues 或 "
+                    "receptor+center+size；完整集合使用 receptor+collection_file。"
                 ),
                 failed=True,
             )
@@ -2077,6 +2094,11 @@ class DefinePocketTool(Tool):
         receptor_entry = None
         pockets_entry = None
         if raw_pockets:
+            from vsagent.core.agent.validators.inputs import unusable
+
+            bad = await asyncio.to_thread(unusable, [raw_pockets], ledger)
+            if bad:
+                return ToolResult(output=f"口袋集不可用：{bad[0][1]}", failed=True)
             try:
                 pockets_entry = ledger.get(raw_pockets)
                 expect_handle(pockets_entry, ArtifactHandle, "pockets")
@@ -2087,7 +2109,7 @@ class DefinePocketTool(Tool):
                     output=(
                         f"{pockets_entry.handle} 不是口袋集（meta.kind="
                         f"{pockets_entry.meta.get('kind') or '空'}）。"
-                        "先用 detect_pockets 算一份。"
+                        "请核对集合的类型、状态和来源。"
                     ),
                     failed=True,
                 )
@@ -2176,7 +2198,7 @@ class DefinePocketTool(Tool):
                 return ToolResult(
                     output=(
                         f"{pockets_entry.handle} 的产物目录不在了（{pockets_entry.path}）。"
-                        "重新跑一次 detect_pockets。"
+                        "请核对该集合的持久文件是否仍可用。"
                     ),
                     failed=True,
                 )
@@ -2188,7 +2210,7 @@ class DefinePocketTool(Tool):
                 return ToolResult(
                     output=(
                         f"读口袋集失败（{type(error).__name__}：{error}）。"
-                        "重新跑一次 detect_pockets。"
+                        "请核对该集合的持久文件是否仍可用。"
                     ),
                     failed=True,
                 )
@@ -2247,13 +2269,6 @@ class DefinePocketTool(Tool):
                 if key.icode:
                     entry_dict["icode"] = key.icode
                 residues.append(entry_dict)
-            def _profile() -> dict[str, Any]:
-                return build_profile(
-                    residues,
-                    protein=_protein_points(doc, chains),
-                    center=center,
-                )
-
             pocket = {
                 "center": [round(value, 3) for value in center],
                 "radius": 0.0,
@@ -2266,8 +2281,6 @@ class DefinePocketTool(Tool):
                     "size": [round(value, 3) for value in size],
                     "source": "residues",
                 },
-                # 用户手给残基的口袋没有配体，画像只有壁与空腔那一半。
-                "profile": await asyncio.to_thread(_profile),
             }
             source = "residues"
 
@@ -2393,6 +2406,79 @@ class DefinePocketTool(Tool):
         )
         return self._render(handle, pocket, reused=False, ledger_reused=ledger_reused)
 
+    async def _register_collection(self, arguments: dict[str, Any], ledger: SessionLedger, raw: str) -> ToolResult:
+        from vsagent.core.agent.execution.pocket_scope import scope_for
+        from vsagent.core.agent.validators.inputs import unusable
+
+        session = arguments.get("session")
+        root = arguments.get("root")
+        if session is None or root is None:
+            return ToolResult(output="集合登记需要当前任务及工作目录，无法核对来源。", failed=True)
+        scope = scope_for(session, root)
+        permitted, reason = scope.permitted("read", {"path": raw})
+        if not permitted:
+            return ToolResult(output=f"集合未登记：{reason}", failed=True)
+        given = Path(raw).expanduser()
+        source = (given if given.is_absolute() else scope.workspace / given).resolve()
+        if not source.is_file() or not source.is_relative_to(scope.writable):
+            return ToolResult(output="集合未登记：文件缺失、类型不符或不属于本任务。", failed=True)
+        receptor_raw = arguments.get("receptor")
+        if not isinstance(receptor_raw, str) or not receptor_raw.strip():
+            return ToolResult(output="集合未登记：需要明确 receptor 来源。", failed=True)
+        bad = await asyncio.to_thread(unusable, [receptor_raw], ledger)
+        if bad:
+            return ToolResult(output=f"集合未登记：受体不可用：{bad[0][1]}", failed=True)
+        try:
+            receptor = ledger.get(receptor_raw)
+            expect_handle(receptor, ReceptorHandle, "receptor")
+        except Exception as error:
+            return ToolResult(output=f"集合未登记：{error}", failed=True)
+        try:
+            payload = await asyncio.to_thread(products.read_json, source)
+        except (OSError, ValueError) as error:
+            return ToolResult(output=f"集合未登记：JSON 读取失败：{error}", failed=True)
+        if not isinstance(payload, dict) or set(payload) != {"receptor", "pockets"}:
+            return ToolResult(output="集合未登记：只接受 receptor 与 pockets 两个字段。", failed=True)
+        if payload["receptor"] != str(receptor.handle):
+            return ToolResult(output="集合未登记：文件中的受体引用与本次指定受体不一致。", failed=True)
+        rows = payload["pockets"]
+        if not isinstance(rows, list) or not rows:
+            return ToolResult(output="集合未登记：正式集合需要至少一条有效候选。", failed=True)
+        validated: list[dict[str, Any]] = []
+        for index, item in enumerate(rows, 1):
+            if not isinstance(item, dict) or set(item) != {"center", "size", "source"}:
+                return ToolResult(output=f"集合未登记：第 {index} 条字段不完整或含未授权状态。", failed=True)
+            center, size, provenance = item["center"], item["size"], item["source"]
+            if not isinstance(center, list) or not isinstance(size, list) or len(center) != 3 or len(size) != 3 or not isinstance(provenance, str) or not provenance.strip():
+                return ToolResult(output=f"集合未登记：第 {index} 条坐标、大小或来源不合格。", failed=True)
+            if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) for value in center + size) or any(value <= 0 for value in size):
+                return ToolResult(output=f"集合未登记：第 {index} 条包含无效数字。", failed=True)
+            if any(item["center"] == center and item["box"]["size"] == size for item in validated):
+                return ToolResult(output=f"集合未登记：第 {index} 条区域与已有候选重复。", failed=True)
+            validated.append({"index": index, "center": center, "box": {"center": center, "size": size, "source": "explicit"}, "source": provenance.strip(), "layer": "manual", "residues": [], "support": {"complexes": 0, "pdb_ids": [], "ligands": []}})
+        params = {"format": 1, "mode": "file", "receptor": str(receptor.handle), "fingerprint": receptor.fingerprint, "source_hash": await asyncio.to_thread(fingerprint_path, source)}
+        try:
+            target, reused = await asyncio.to_thread(products.content_dir, pockets_dir(), f"{receptor.handle}-collection", params, (POCKET_SET_FILE, SET_PARAMS_FILE))
+            if not reused:
+                def persist() -> None:
+                    target.mkdir(parents=True, exist_ok=True)
+                    products.write_json_atomic(target / POCKET_SET_FILE, {"kind": "pockets", "receptor": {"handle": str(receptor.handle), "fingerprint": receptor.fingerprint}, "params": params, "pockets": validated, "empty_reason": ""})
+                    products.write_json_atomic(target / SET_PARAMS_FILE, params)
+                await asyncio.to_thread(persist)
+            else:
+                existing_payload = await asyncio.to_thread(products.read_json, target / POCKET_SET_FILE)
+                if existing_payload.get("pockets") != validated or existing_payload.get("receptor", {}).get("handle") != str(receptor.handle):
+                    return ToolResult(output="集合未登记：同参数旧集合内容与本次候选不一致。", failed=True)
+            if await asyncio.to_thread(fingerprint_path, source) != params["source_hash"]:
+                return ToolResult(output="集合未登记：写入期间来源文件发生变化。", failed=True)
+            fingerprint = await asyncio.to_thread(fingerprint_path, target)
+            await asyncio.to_thread(ledger.reconcile)
+            handle, ledger_reused = await asyncio.to_thread(_register_set, ledger, target=target, fingerprint=fingerprint, summary=_set_summary(validated), pockets=validated, receptor=receptor.handle, params=params)
+        except OSError as error:
+            return ToolResult(output=f"集合未登记：持久化失败：{error}", failed=True)
+        return ToolResult(output=f"已登记候选集合 {handle}，共 {len(validated)} 项；可用 define_pocket 的 pockets+index 核对单项。",
+                          meta={"handle": handle, "count": len(validated), "reused": ledger_reused, "source": str(source)})
+
     @staticmethod
     def _summary(pocket: dict[str, Any], source: str, name: str) -> str:
         center = pocket.get("center") or [0.0, 0.0, 0.0]
@@ -2429,10 +2515,9 @@ class DefinePocketTool(Tool):
             )
             rest = len(residues) - 8
             lines.append(f"残基：{shown}" + (f" 等 {len(residues)} 个" if rest > 0 else ""))
-        lines.extend(profile_lines(pocket.get("profile") or {}))
-        lines.append(
-            f"下一步：prepare_receptor(structure=<raw 受体>, pocket={handle}, confirm=...)"
-        )
+        if pocket.get("profile"):
+            lines.extend(profile_lines(pocket["profile"]))
+        lines.append("已登记对象；需要下游准备时请先核对任务授权与输入。")
         return ToolResult(
             output="\n".join(lines),
             meta={

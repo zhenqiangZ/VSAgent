@@ -33,6 +33,7 @@ DEFAULT_ASK = frozenset(
         "write",
         "patch",
         "bash",
+        "register_artifact",
         "dock",
         "score_affinity",
         "fit_affinity",
@@ -55,7 +56,7 @@ DEFAULT_ASK = frozenset(
 # 都是读或取；取结构固然会写盘，但那是**把远端的东西拿回来**（下载缓存），
 # 与「改动用户的工程」不是一回事；把它们一并挡掉会让 Plan 方式连查资料都做不到。
 PLAN_DENY = frozenset(
-    {"write", "patch", "bash", "prepare_receptor", "prepare_ligands",
+    {"write", "patch", "bash", "register_artifact", "prepare_receptor", "prepare_ligands",
      "ingest_ligand_directory", "dock",
      "score_affinity", "fit_affinity", "write_run", "detect_pockets", "define_pocket",
      "rank_candidates", "curate_ligands", "screen",

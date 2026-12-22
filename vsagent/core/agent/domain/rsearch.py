@@ -662,8 +662,8 @@ class SearchPdbTool(Tool):
         name="search_pdb",
         description=(
             "某条蛋白或某组条件下有哪些 PDB 结构，各自的配体是什么？\n"
-            "输入：uniprot 走属性检索（结果可复现），只给 query 走文本检索；两个至少给一个，查某个蛋白有哪些结构优先用 uniprot。\n"
-            "输出：候选清单（条目号、标题、分辨率、实验方法、配体代号与名称）与命中总数。\n"
+            "输入：query、uniprot、ligand 或 method 至少给一项；属性条件与 query 同给时优先属性检索；detail=ids 只取编号。\n"
+            "输出：实际生效条件、命中与展示数量；full 模式再取条目元数据。\n"
             "边界：这是候选，不筛配体、不判结合位点；文本检索的结果随说法变，不要用它猜条目。"
         ),
         parameters={
@@ -685,7 +685,7 @@ class SearchPdbTool(Tool):
                     "description": (
                         "配体**代号**（chem_comp id，三位字母数字，如 STI、9SR）。给出它则按"
                         "「含该配体」筛。名称（如 tetrodotoxin）要先换成代号，"
-                        "`survey_structures` 会给出这个靶点的代号与常用名"
+                        "请核对名称与数据库代号的对应关系"
                     ),
                 },
                 "method": {
@@ -696,6 +696,7 @@ class SearchPdbTool(Tool):
                     "type": "integer",
                     "description": f"最多列多少条，上限 {MAX_LIMIT}；命中更多时会在末尾写明",
                 },
+                "detail": {"type": "string", "enum": ["full", "ids"], "description": "ids 仅列编号，不取配体等详情；默认 full"},
             },
         },
     )
@@ -706,6 +707,9 @@ class SearchPdbTool(Tool):
         uniprot = str(arguments.get("uniprot") or "").strip()
         ligand = str(arguments.get("ligand") or "").strip()
         method = str(arguments.get("method") or "").strip()
+        detail = arguments.get("detail", "full")
+        if detail not in ("full", "ids"):
+            return ToolResult(output="detail 只能是 full 或 ids。", failed=True)
 
         try:
             requested = int(arguments.get("limit") or DEFAULT_LIMIT)
@@ -761,8 +765,7 @@ class SearchPdbTool(Tool):
             if ligand:
                 hint = (
                     "\n`ligand` 只认配体代号（`chem_comp` id，三位字母数字，例如 9SR）。"
-                    "名称要先换成代号：`survey_structures` 会列出这个靶点出现过的"
-                    "代号与常用名。"
+                    "名称与代号应从本次可查的化学组分记录核对。"
                 )
                 if len(ligand) != 3:
                     hint += (
@@ -795,8 +798,7 @@ class SearchPdbTool(Tool):
                             detail += f"（{float(weight):.1f} Da）"
                         hint += (
                             f"\n{ligand} 是登记过的代号{detail}，这个靶点里没有它。"
-                            "如果刚才那个是化合物的名称，代号要去 `survey_structures` "
-                            "的结果里找——缩写常常对不上。"
+                            "如果刚才输入的是名称，需另核对名称与代号——缩写可能对应别的组分。"
                         )
             return ToolResult(
                 output=(
@@ -805,6 +807,14 @@ class SearchPdbTool(Tool):
                     "但不必当成工具出错。）" + hint
                 ),
                 meta=_empty_meta("checked", total=total),
+            )
+
+        if detail == "ids":
+            shown = ids[:size]
+            rest = f"；尚未展示 {total - len(shown)} 条" if total > len(shown) else ""
+            return ToolResult(
+                output=f"{how} {condition}：命中 {total} 条，展示 {len(shown)} 条编号{rest}。本次未取详情。编号：{'、'.join(shown)}",
+                meta={"count": len(shown), "total": total, "shown": len(shown), "truncated": total > len(shown), "ids": shown, "entries": [], "detail": "ids"},
             )
 
         # ---- 批量取配体：拿不到就只给 id，别把整次检索判失败 ----
@@ -874,9 +884,8 @@ def _render(
             lines.append(f"      配体：{'、'.join(hit.ligands)}")
     if total > len(entries):
         lines.append(
-            f"（命中 {total} 条，这里只列了 {len(entries)} 条；要更全请把条件写细，"
-            "或调大 limit。要看某个靶点的全部实验结构，用 survey_structures："
-            "它一次取回全部明细并按配体分组，避免把列表里的几条当成全集）"
+            f"（命中 {total} 条，本次只列了 {len(entries)} 条；尚有 {total - len(entries)} 条未覆盖。"
+            "可细化条件或在允许范围内增加 limit；当前接口展示上限不能证明全集。）"
         )
     lines.append(
         "以上是候选清单，**不含任何归类判断**：哪些配体算真配体、哪个是结合位点，"

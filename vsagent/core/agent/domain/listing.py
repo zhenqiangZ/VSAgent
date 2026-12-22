@@ -499,7 +499,8 @@ def _format_pocket(row: dict[str, Any], *, confidence: bool) -> str:
             for value in center[:3]
         )
         line += f" · 中心=({values})"
-    line += f" · 残基={row.get('residues', 0)}"
+    if row.get("residues"):
+        line += f" · 残基={row['residues']}"
     return line
 
 

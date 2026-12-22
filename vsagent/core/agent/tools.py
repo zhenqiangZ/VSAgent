@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import hashlib
 import os
 import re
 import signal
 import subprocess
 import sys
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -400,6 +402,9 @@ class Tool(ABC):
     # 被 `tools.toml` 关掉了。不读这个的话，它会对着被关掉的工具说「已装入」——
     # 实测模型照着这句话去调，撞上禁用文案后转去用 bash 自己实现了一遍。
     registry_argument: ClassVar[str] = ""
+    # 本次工作目录由循环层注入，文件登记不能取进程 cwd 推断权限范围。
+    root_argument: ClassVar[str] = ""
+    root_optional: ClassVar[bool] = False
 
     @abstractmethod
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
@@ -418,6 +423,7 @@ class Tool(ABC):
         event_runtime: Any = None,
         registry: Any = None,
         workspace: Any = None,
+        root: Path | None = None,
         on_arguments: Callable[[dict[str, Any]], None] | None = None,
     ) -> ToolResult:
         """内核唯一的调用入口：注入 context、任务状态、证据收集器与结构服务之后再走 `run`。
@@ -448,6 +454,7 @@ class Tool(ABC):
             (self.event_argument, event_runtime, "事件运行时"),
             (self.registry_argument, registry, "工具注册表"),
             (self.workspace_argument, workspace, "科研工作区"),
+            (self.root_argument, root, "任务工作目录"),
         ):
             if not name:
                 continue
@@ -455,6 +462,7 @@ class Tool(ABC):
                 if (
                     (name == self.workspace_argument and self.workspace_optional)
                     or (name == self.session_argument and self.session_optional)
+                    or (name == self.root_argument and self.root_optional)
                 ):
                     continue
                 return ToolResult(
@@ -808,6 +816,8 @@ class BashTool(Tool):
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
             raise ToolError("缺少参数 command")
+        started = time.monotonic()
+        digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
         # POSIX 上让子进程自成会话，`terminate_tree` 才能按进程组把孙子进程一起收掉。
         # Windows 不支持这个开关，那边靠 taskkill /T。
         extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
@@ -834,8 +844,19 @@ class BashTool(Tool):
         stdout = await self._collect(process)
         # 封顶放在这里而不是交给装配器：工具结果是「这一步看见了什么」的原文，
         # 之后每一步都要重发，进来多少就留多少。
-        output = clip_bash_output(decode_output(stdout).strip())
-        return ToolResult(output=output or "（命令没有输出）", failed=process.returncode != 0)
+        raw_output = decode_output(stdout).strip()
+        output = clip_bash_output(raw_output)
+        return ToolResult(
+            output=output or "（命令没有输出）",
+            failed=process.returncode != 0,
+            meta={
+                "command_sha256": digest,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+                "exit_code": process.returncode,
+                "cancelled": False,
+                "truncated": output != raw_output,
+            },
+        )
 
     async def _collect(self, process: asyncio.subprocess.Process) -> bytes:
         """等命令结束并收下它的输出。超时与被取消都把整棵进程树收掉，再原样报出去。

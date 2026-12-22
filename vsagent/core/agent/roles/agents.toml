@@ -24,6 +24,10 @@ tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
 tools = ["registry", "job",
          "add_evidence", "workspace"]
 
+[core.scientific_worker]
+tools = ["read", "grep", "write", "patch", "bash",
+         "registry", "job", "add_evidence", "workspace"]
+
 # 调试与回滚用：全部工具。
 [core.full]
 tools = ["*"]
@@ -39,10 +43,9 @@ prerequisites = []
 limits = ["literature_evidence_only"]
 
 [agents.pocket]
-core = "worker_ro"
-tools = ["survey_structures", "search_pdb", "load_structure",
-         "assess_structure", "detect_pockets", "define_pocket",
-         "compare_pockets", "align_structures", "switch_receptor"]
+core = "scientific_worker"
+tools = ["search_pdb", "load_structure", "define_pocket",
+         "switch_receptor", "register_artifact"]
 inputs = []
 outputs = ["pocket"]
 prerequisites = []

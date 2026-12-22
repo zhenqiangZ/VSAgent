@@ -125,6 +125,7 @@ __all__ = [
     "rsearch",
     "sar",
     "screen",
+    "script_artifact",
     "structure",
     "survey",
     "uniprot",

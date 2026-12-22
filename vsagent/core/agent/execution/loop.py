@@ -28,6 +28,7 @@ from vsagent.core.agent.state.event_log import (TOPIC_SOFT_LIMIT, EventRuntime, 
 from vsagent.core.agent.validators import check_tool
 from vsagent.core.agent.roles.agents import allowed_tools
 from vsagent.core.agent.execution.hooks import POST_TOOL_USE, PRE_TOOL_USE, STOP, HookReport, HookRunner
+from vsagent.core.agent.execution.pocket_scope import FILE_TOOLS, output_snapshot, scope_for
 from vsagent.core.agent.execution.turn_record import (
     ArtifactRecord,
     ConfirmationRecord,
@@ -52,6 +53,7 @@ from vsagent.core.agent.roles.prompt import (
     KEEP_MESSAGES,
     environment_block,
     estimate_tokens,
+    pocket_reference_directory,
     stable_prefix,
     summary_messages,
 )
@@ -63,6 +65,7 @@ from vsagent.core.agent.provider import (
     ProviderEventType,
 )
 from vsagent.core.agent.tools import (
+    BASH_TIMEOUT,
     FailureKind,
     RetryableToolError,
     Tool,
@@ -176,7 +179,7 @@ EXECUTE_TOOLS = frozenset({
     "score_affinity", "screen", "build_pharmacophore",
     "align_ligands", "detect_pockets", "define_pocket", "switch_receptor",
     "rank_candidates", "predict_admet", "efficiency_profile", "record_assay",
-    "sar", "write_run",
+    "sar", "write_run", "register_artifact",
 })
 
 # 收尾被拒时给模型的话。旧文案让所有角色都去调 `write_run`，而它只对
@@ -199,14 +202,14 @@ CLOSING_HINT_ROOT = (
 )
 
 
-def closing_tools(session: Session) -> frozenset[str]:
+def closing_tools(session: Session, root: Path | None = None) -> frozenset[str]:
     """这一步只放行哪些工具：该角色自己的名单，减去会开新工作的那些。
 
     名单按角色现算，不再手写一张全量表：手写表漏掉了研究与可视化角色自己的
     交付工具（`submit_dossier`、`open_viewer`），最后三步反而交不出东西。
     full 档没有角色名单（调试用），退回手写的那两张表。
     """
-    names = allowed_tools(session)
+    names = allowed_tools(session, root)
     if names is None:
         if int(getattr(session, "depth", 0) or 0) > 0:
             role = str(getattr(session, "agent_role", "") or "").strip()
@@ -218,6 +221,10 @@ def closing_tools(session: Session) -> frozenset[str]:
     closing = (
         frozenset(names) - EXECUTE_TOOLS - CLOSING_EXTRA_DENY
     ) | {"close_topic", "task"}
+    # 登记把已有文件落成可复核交付，不再开新计算；收尾阶段仍允许，
+    # 否则最后一步跑完的文件交不出去。
+    if role == "pocket" and "register_artifact" in names:
+        closing |= {"register_artifact"}
     if role in RUN_CLOSING_ROLES:
         closing |= RUN_CLOSING
     return closing
@@ -761,13 +768,18 @@ class AgentLoop:
         tool: Tool,
         asked: PermissionDecision,
     ) -> PermissionDecision:
-        granted = self._family_decision(session, tool.spec.name, part.tool_input)
+        granted = (
+            None if session.agent_role == "pocket" and tool.spec.name in {"bash", "write", "patch", "register_artifact"}
+            else self._family_decision(session, tool.spec.name, part.tool_input)
+        )
         decision = (
             granted
             if granted is not None
             else await self._ask_permission(session, message, part, tool, asked)
         )
-        if decision.verdict is Verdict.ALLOW and decision.family:
+        if decision.verdict is Verdict.ALLOW and decision.family and not (
+            session.agent_role == "pocket" and tool.spec.name in {"bash", "write", "patch", "register_artifact"}
+        ):
             self._grant_family(session, tool.spec.name, part.tool_input)
         return decision
 
@@ -2003,7 +2015,24 @@ class AgentLoop:
         """
         allowed = allowed_tools(session, self.workspace_root)
         only = None if allowed is None else set(allowed)
-        return self.registry.specs(only=only)
+        specs = self.registry.specs(only=only)
+        if session.agent_role != "pocket":
+            return specs
+        scope = scope_for(session, self.workspace_root)
+        described: list[dict[str, Any]] = []
+        for spec in specs:
+            name = spec.get("function", {}).get("name")
+            if name in FILE_TOOLS | {"bash", "register_artifact", "define_pocket"}:
+                item = {**spec, "function": dict(spec["function"])}
+                item["function"]["description"] += (
+                    f" Pocket 可读本次输入、任务文件和获准主题；程序与结果只能写入"
+                    f" {scope.writable.relative_to(scope.workspace).as_posix()}。"
+                    " Bash 每次单独确认；命令不受系统级目录隔离。"
+                )
+                described.append(item)
+            else:
+                described.append(spec)
+        return described
 
     def _step_tools(self, session: Session, final_step: bool) -> list[dict[str, Any]]:
         """这一步发出去的工具定义；最后一步不再发工具，留给答复。"""
@@ -2039,6 +2068,8 @@ class AgentLoop:
             if tools_override is not None
             else (self.tool_specs(session) if with_tools else [])
         )
+        pocket_scope = scope_for(session, self.workspace_root) if session.agent_role == "pocket" and tools else None
+        tool_names = {item.get("function", {}).get("name") for item in tools}
         return ContextAssembler(self.context_window).build(
             session,
             prefix,
@@ -2048,7 +2079,28 @@ class AgentLoop:
             hint_text=hint_text,
             task_text=self._task_with_answer(session),
             digest_text=self._digest_text(),
-            env_text=self._env_text(),
+            env_text="\n\n".join(
+                piece for piece in (
+                    self._env_text(),
+                    pocket_reference_directory(
+                        session, self.workspace_root, tools, self.registry, self.policy
+                    ),
+                    (
+                        "先确定用户要得到的答案或文件。已有资料足够时直接引用。"
+                        "有专业疑点才选择相关主题；已有工具只覆盖部分需求时只补缺少的计算。"
+                        "保留用户指定的口径、单位、范围、顺序与排除项。"
+                        f"本任务可读输入：{', '.join(str(path) for path in pocket_scope.inputs) or '无已确认附件'}；"
+                        + (f"可编辑位置：{pocket_scope.writable.relative_to(pocket_scope.workspace).as_posix()}。" if {"write", "patch"} & tool_names else "")
+                        + "原件与参考只读；程序错误按诊断修订工作副本。"
+                        + "程序退出与交付完成分别检查，完成后停止。"
+                    ) if pocket_scope else "",
+                    (
+                        f"单次命令上限 {BASH_TIMEOUT:g} 秒。"
+                        "可直接运行本次必要的命令或程序；每次使用新的解释器，"
+                        "命令没有系统级目录隔离且需逐次确认。"
+                    ) if pocket_scope and "bash" in tool_names else "",
+                ) if piece
+            ),
             evidence=self.evidence.items(),
             steps_left=steps_left,
         )
@@ -3049,10 +3101,23 @@ class AgentLoop:
                     FailureKind.PERMISSION,
                 )
                 return
+        if session.agent_role == "pocket" and not explicit and part.tool_name in FILE_TOOLS:
+            scope = scope_for(session, self.workspace_root)
+            permitted, reason = scope.permitted(part.tool_name, part.tool_input)
+            if not permitted:
+                self._fail_tool(message, part, reason, FailureKind.PERMISSION)
+                return
+            if part.tool_name == "read" and str(part.tool_input.get("path") or "").startswith("references/"):
+                key = part.tool_input["path"].removeprefix("references/")
+                part.tool_input = {**part.tool_input, "path": str(scope.references / key)}
+                permitted, reason = scope.permitted("read", part.tool_input)
+                if not permitted:
+                    self._fail_tool(message, part, reason, FailureKind.PERMISSION)
+                    return
         if (
             self._closing
             and not explicit
-            and tool.spec.name not in closing_tools(session)
+            and tool.spec.name not in closing_tools(session, self.workspace_root)
         ):
             # 收束阶段：不再开新工作，只允许登记、写交付物、核对、收主题与记状态。
             # 与走到 0 步直接断开相比，这一步把「还剩几步」交给模型自己安排。
@@ -3132,6 +3197,11 @@ class AgentLoop:
             budget=family_budget,
         )
         approved = explicit or self.policy.allows_all
+        if session.agent_role == "pocket" and tool.spec.name in {"bash", "write", "patch", "register_artifact"} and not explicit:
+            if self.cancelled or session.agent_name == "Plan":
+                decision = PermissionDecision(Verdict.DENY, reason="Pocket 当前方式不允许执行或改文件")
+            elif decision.verdict is not Verdict.DENY:
+                decision = PermissionDecision(Verdict.ASK, reason="Pocket 程序与文件修改需要逐次确认")
         if decision.verdict is Verdict.ASK:
             # 家族授权先于弹窗：同一件事的后续几步不再逐次打断用户。
             # 它只覆盖判定层已经判成 ASK 的那一类，Plan 与钩子仍拦在前面。
@@ -3144,6 +3214,11 @@ class AgentLoop:
         if decision.verdict is not Verdict.ALLOW:
             self._fail_tool(message, part, decision.note(), FailureKind.PERMISSION)
             return
+        pocket_before = (
+            output_snapshot(scope_for(session, self.workspace_root))
+            if session.agent_role == "pocket" and tool.spec.name == "bash" and not explicit
+            else None
+        )
         holds: list[tuple[str, str]] = []
         returned = False
         succeeded = False
@@ -3238,6 +3313,17 @@ class AgentLoop:
                     return
                 part.tool_input = given
 
+            if session.agent_role == "pocket" and not explicit and tool.spec.name in {"write", "patch"}:
+                scope = scope_for(session, self.workspace_root)
+                permitted, reason = scope.permitted(tool.spec.name, part.tool_input)
+                if not permitted:
+                    self._fail_tool(message, part, reason, FailureKind.PERMISSION)
+                    return
+                scope.writable.mkdir(parents=True, exist_ok=True)
+                permitted, reason = scope_for(session, self.workspace_root).permitted(tool.spec.name, part.tool_input)
+                if not permitted:
+                    self._fail_tool(message, part, reason, FailureKind.PERMISSION)
+                    return
             # 可重试的瞬时故障在这里重试，**不重跑权限与钩子**：那两步是本地判定，
             # 用户已经点过允许，重跑只会把同一个问题问第二遍，还会让钩子看见两次调用。
             attempt = 0
@@ -3255,6 +3341,7 @@ class AgentLoop:
                         event_runtime=self._event_runtime(session),
                         registry=self.registry,
                         workspace=self.workspace,
+                        root=self.workspace_root,
                         on_arguments=record_arguments,
                     )
                     returned = True
@@ -3305,6 +3392,22 @@ class AgentLoop:
                         FailureKind.INTERNAL,
                     )
                     raise
+            if pocket_before is not None:
+                after = output_snapshot(scope_for(session, self.workspace_root))
+                changed = sorted(name for name, digest in after.items() if pocket_before.get(name) != digest)
+                result.meta = {
+                    **result.meta,
+                    "changed_files": changed,
+                    "created_files": [name for name in changed if name not in pocket_before],
+                    "modified_files": [name for name in changed if name in pocket_before],
+                }
+                result.meta = {**result.meta, "task_output_count": len(after)}
+                if changed:
+                    result.output += "\n本次任务目录新增或修改：" + "、".join(changed[:20])
+                    if len(changed) > 20:
+                        result.output += f" 等 {len(changed)} 个"
+                elif not result.failed:
+                    result.output += "\n本次任务目录没有新增或修改文件；若要求文件交付，请核查目标。"
             part.tool_output = result.output
             part.patch_added = result.added
             part.patch_removed = result.removed

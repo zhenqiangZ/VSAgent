@@ -176,6 +176,7 @@ from vsagent.core.agent.roles.prompt import (  # noqa: E402
     estimate_tokens,
     is_key_line,
     platform_note,
+    pocket_reference_directory,
     project_rules,
     rules_directory,
     stable_prefix,
@@ -1388,6 +1389,45 @@ def check_packaging() -> None:
     check(
         "DISTPATH" in spec_text and "copytree" in spec_text,
         "spec 把规则复制到可执行文件旁边（DISTPATH），不是靠人工",
+    )
+
+    # 受保护的测试副本不进包：包内清单与程序旁复制两路都要排除，九份正式主题照常进包。
+    excluded = "rules/references/write-probe.txt"
+    check(
+        f'_RULES_EXCLUDED = "{excluded}"' in spec_text,
+        "spec 用精确相对路径标出要排除的测试副本",
+    )
+    check(
+        "a.datas" in spec_text and "_RULES_EXCLUDED" in spec_text.split("pyz = PYZ", 1)[1].split("if _build_mode", 1)[0],
+        "包内 datas 清单排除了这一个测试副本",
+    )
+    check(
+        "ignore=_skip_excluded" in spec_text and "references" in spec_text.split("_skip_excluded", 1)[1][:400],
+        "程序旁复制同样排除，不只管包内那一路",
+    )
+    shipped_rules = [
+        "rules/" + path.relative_to(RULES_ROOT / "rules").as_posix()
+        for path in (RULES_ROOT / "rules").rglob("*")
+        if path.is_file()
+    ]
+    topics = sorted(
+        path.name for path in (RULES_ROOT / "rules" / "references").glob("*.md")
+    )
+    check(
+        excluded in shipped_rules,
+        f"磁盘上确实存在这份受保护副本，排除规则不是空转：{excluded}",
+    )
+    projected = {name for name in shipped_rules if name != excluded}
+    check(
+        excluded not in projected
+        and "rules/global/scientific_integrity.md" in projected
+        and "rules/agents/pocket.md" in projected
+        and "rules/references/pocket_geometry.md" in projected,
+        "排除后全局、角色与正式主题都还在",
+    )
+    check(
+        len(topics) >= 9 and "pocket_geometry.md" in topics and "write-probe.txt" not in topics,
+        f"九份正式主题仍在打包来源里：{len(topics)} 份",
     )
 
     # 冻结那一支：旁边优先、包里兜底。两边都要能读。
@@ -29711,7 +29751,7 @@ async def check_catalog() -> None:
     analysis = set(agents.role_tools("analysis", ROOT))
     mechanism = set(agents.role_tools("mechanism", ROOT))
     check("pose" not in pocket, f"口袋角色不再分析对接位姿：{pocket}")
-    check("align_structures" in pocket, "结构叠合仍归口袋角色")
+    check("align_structures" not in pocket and "define_pocket" in pocket, "口袋默认保留定义并隐藏高层叠合")
     check(
         "pose" in analysis and "pose" in mechanism,
         "位姿分析留给分析与机制角色",
@@ -32652,7 +32692,15 @@ async def check_dispatch() -> None:
         and first.session.task_dependencies == ["prepare_receptor"],
         f"角色、任务号与依赖写在子会话上：{first.session.agent_role}/{first.session.task_id}/{first.session.task_dependencies}",
     )
-    check(first.session.title == "口袋", f"默认标题取说明书：{first.session.title}")
+    # 标题断言不用 `_title_for` 的同一套拆法自证：这里写死目录里的当前标题，
+    # 标题若被改动，这一行要跟着改，改动才会被看见。
+    from vsagent.core.agent.roles import catalog as _catalog
+
+    check(
+        first.session.title == "结构与口袋自主分析"
+        and _catalog.TITLES["pocket"].startswith(first.session.title),
+        f"默认标题取说明书：{first.session.title}",
+    )
 
     book = str(host.calls[0]["task"])
     for wanted in ("4HJO", "receptor#1", "只报体积最大的三个", "按任务与限制直接作答"):
@@ -39914,6 +39962,173 @@ async def check_flow_hypothesis() -> None:
         mechanism_module.mechanism_report_dir = original_dir
 
 
+async def check_pocket_references() -> None:
+    """Pocket 资料目录只在现有读取入口确实允许时展示。"""
+    from vsagent.core.agent.roles import agents as role_agents
+    from vsagent.core.agent.roles.prompt import POCKET_REFERENCE_TOPICS, reference_files
+
+    names = [name for name, _description in POCKET_REFERENCE_TOPICS]
+    check(len(names) == 9 and len(set(names)) == 9, "Pocket 目录九个主题且没有重复")
+    check(set(names) <= set(reference_files(ROOT)), "九份资料在通用清点中可查")
+    source = RULES_ROOT / "rules" / "references"
+    check(all((source / name).read_text(encoding="utf-8").strip() for name in names), "九份资料正文可读取")
+    pocket = Session(id="ses_pk3_pocket", depth=1, agent_role="pocket", agent_name="Build")
+    research = Session(id="ses_pk3_research", depth=1, agent_role="research", agent_name="Build")
+    principal = Session(id="ses_pk3_principal", agent_role="principal", agent_name="Build")
+    registry = ToolRegistry()
+    registry.register(ReadTool(cwd=ROOT))
+    policy = PermissionPolicy(default_ask=frozenset(), workspace_root=ROOT)
+    read_specs = registry.specs(only={"read"})
+    check("read" in role_agents.allowed_tools(pocket, ROOT), "默认 Pocket 清单已有 read")
+    check(
+        not pocket_reference_directory(pocket, ROOT, [], registry, policy),
+        "本步不发送 read 时隐藏资料目录",
+    )
+    read_session = Session(id="ses_pk3_read", depth=1, agent_role="pocket", agent_name="Build")
+    check(
+        "read" in role_agents.allowed_tools(read_session, ROOT),
+        "默认 Pocket 子会话可见 read",
+    )
+    check(
+        not pocket_reference_directory(research, ROOT, read_specs, registry, policy)
+        and not pocket_reference_directory(principal, ROOT, read_specs, registry, policy),
+        "其他角色不显示 Pocket 目录",
+    )
+    check(
+        "可选专业资料" not in stable_prefix(Workspace(pocket.id, ROOT), pocket),
+        "稳定前缀不放会变化的资料目录",
+    )
+
+    work = PROBE / "pk3-02" / "reference-cases"
+    work.mkdir(parents=True, exist_ok=True)
+    bundle = work / "complete"
+    home = bundle / "rules" / "references"
+    home.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        item = home / name
+        if not item.exists():
+            item.write_bytes((source / name).read_bytes())
+        check(item.read_bytes() == (source / name).read_bytes(), f"隔离正文仍与项目资料相同：{name}")
+    other = home / "campaign_methods.md"
+    if not other.exists():
+        other.write_bytes((source / "campaign_methods.md").read_bytes())
+    missing = work / "missing-one" / "rules" / "references"
+    missing.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if name != "pocket_geometry.md":
+            item = missing / name
+            if not item.exists():
+                item.write_bytes((source / name).read_bytes())
+            check(item.read_bytes() == (source / name).read_bytes(), f"缺项场景原件未改变：{name}")
+    check(not (missing / "pocket_geometry.md").exists(), "缺项场景没有目标文件")
+    empty = work / "empty"
+    empty.mkdir(parents=True, exist_ok=True)
+    external = work / "outside.md"
+    if not external.exists():
+        external.write_text("外部内容", encoding="utf-8")
+    check(external.read_text(encoding="utf-8") == "外部内容", "隔离链接目标未改变")
+    link_home = work / "linked" / "rules" / "references"
+    link_home.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if name == "pocket_geometry.md":
+            link = link_home / name
+            if not link.is_symlink():
+                check(not link.exists(), "符号链接判据位置没有被其他文件占用")
+                link.symlink_to(external)
+            check(link.resolve() == external, "越界链接保持指向本次隔离文件")
+        else:
+            item = link_home / name
+            if not item.exists():
+                item.write_bytes((source / name).read_bytes())
+            check(item.read_bytes() == (source / name).read_bytes(), f"链接场景原件未改变：{name}")
+
+    config = ProviderConfig(base_url="http://127.0.0.1:1", api_key="", model="offline")
+    loop = AgentLoop(
+        EventBus(), OpenAICompatProvider(config), registry, config,
+        workspace_root=ROOT, policy=policy,
+    )
+    saved = os.environ.get(RULES_DIR_ENV)
+    try:
+        os.environ[RULES_DIR_ENV] = str(bundle)
+        text = pocket_reference_directory(pocket, ROOT, read_specs, registry, policy)
+        check(all(f"- {name}：" in text for name in names), "受限读取入口逐项显示九个有效主题")
+        check("campaign_methods.md" not in text and "# 多口袋" not in text, "不展示其他角色资料或参考正文")
+        check("无需先读概览" in text and "已有依据能回答时直接作答" in text, "目录允许直达和零调用")
+        relative = str((home / "pocket_geometry.md").relative_to(ROOT))
+        check(policy.check(registry.get("read"), {"path": relative}, "Build", worker=True).verdict is Verdict.ALLOW,
+              "隔离配置下读取仍经权限判定")
+        result = await registry.get("read").execute({"path": relative, "offset": 1, "limit": 3}, session=pocket)
+        check(not result.failed and "空间描述与结果解释" in result.output, "现有 ReadTool 分段读取真实参考正文")
+        bundle_text = "\n".join(str(item.get("content") or "") for item in loop._assemble(pocket, "前缀").messages)
+        check("pocket_geometry.md" in bundle_text, "正常 Pocket 装配在 read 可见时展示目录")
+        os.environ[RULES_DIR_ENV] = str(missing.parent.parent)
+        missing_text = pocket_reference_directory(pocket, ROOT, read_specs, registry, policy)
+        check("pocket_geometry.md" not in missing_text and "pocket_evidence.md" in missing_text,
+              "缺单文件仅隐藏对应主题")
+        os.environ[RULES_DIR_ENV] = str(empty)
+        check(not pocket_reference_directory(pocket, ROOT, read_specs, registry, policy), "全部缺失时隐藏目录")
+        os.environ[RULES_DIR_ENV] = str(link_home.parent.parent)
+        linked = pocket_reference_directory(pocket, ROOT, read_specs, registry, policy)
+        check("pocket_geometry.md" not in linked and "pocket_evidence.md" in linked,
+              "越界符号链接不能进入目录")
+        os.environ[RULES_DIR_ENV] = str(external.parent)
+        check(not pocket_reference_directory(pocket, ROOT, read_specs, registry, policy),
+              "越界目录不能进入目录提示")
+        os.environ[RULES_DIR_ENV] = str(bundle)
+        disabled = ToolRegistry(disabled=frozenset({"read"}))
+        disabled.register(ReadTool(cwd=ROOT))
+        check(not pocket_reference_directory(pocket, ROOT, read_specs, disabled, policy), "禁用 read 后隐藏目录")
+        denied = PermissionPolicy(
+            project_rules=[PermissionRule("read", "*", Verdict.DENY, "隔离判据")],
+            default_ask=frozenset(), workspace_root=ROOT,
+        )
+        check(not pocket_reference_directory(pocket, ROOT, read_specs, registry, denied), "拒绝读取时隐藏目录")
+        check(not pocket_reference_directory(pocket, work, read_specs, registry, policy),
+              "非项目工作目录不显示失效路径")
+        check(not pocket_reference_directory(pocket, ROOT, [], registry, policy), "本步撤销读取入口即隐藏目录")
+    finally:
+        if saved is None:
+            os.environ.pop(RULES_DIR_ENV, None)
+        else:
+            os.environ[RULES_DIR_ENV] = saved
+
+
+async def check_pk3_runtime() -> None:
+    """Pocket 默认清单、参考读取与真实程序反馈。"""
+    import test_pk3_runtime
+
+    test_pk3_runtime.CHECKS.clear()
+    await test_pk3_runtime.main()
+    check(len(test_pk3_runtime.CHECKS) >= 34, "PK3 运行判据已完整执行")
+
+
+async def check_pk4_delivery() -> None:
+    """普通文件、单个口袋与完整候选集合各走真实持久路径。"""
+    import test_pk4_delivery
+
+    test_pk4_delivery.CHECKS.clear()
+    await test_pk4_delivery.main()
+    check(len(test_pk4_delivery.CHECKS) >= 48, "PK4 三种交付路径已执行")
+
+
+async def check_pocket_autonomy() -> None:
+    """简单咨询、按需计算、三类交付与权限边界的离线对照。"""
+    import test_pocket_autonomy
+
+    test_pocket_autonomy.CHECKS.clear()
+    await test_pocket_autonomy.main()
+    check(len(test_pocket_autonomy.CHECKS) >= 42, "Pocket 自主与交付口径已核对")
+
+
+async def check_script_execution() -> None:
+    """自定义脚本、取消语义与重复登记的离线回归。"""
+    import test_script_execution
+
+    test_script_execution.CHECKS.clear()
+    await test_script_execution.main()
+    check(len(test_script_execution.CHECKS) >= 20, "脚本执行与取消判据已核对")
+
+
 GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("types", check_agent_types),
     ("arguments", check_arguments),
@@ -40060,6 +40275,11 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("research-tools", check_research_tools),
     ("worker-guard", check_worker_guard),
     ("rules-split", check_rules_split),
+    ("pocket-references", check_pocket_references),
+    ("pk3-runtime", check_pk3_runtime),
+    ("pk4-delivery", check_pk4_delivery),
+    ("pocket-autonomy", check_pocket_autonomy),
+    ("script-execution", check_script_execution),
     ("orchestrator-tools", check_orchestrator_tools),
     ("core-tools-profile", check_core_tools_profile),
     ("debug-tools", check_debug_tools),

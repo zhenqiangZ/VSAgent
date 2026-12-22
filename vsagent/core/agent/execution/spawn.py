@@ -289,7 +289,6 @@ async def _light_delegation(
     from vsagent.core.agent.execution.reports import digest, prepare_report_dir
     from vsagent.core.agent.execution.scheduler import AgentScheduler
     from vsagent.core.agent.roles.profiles import profile, role_label
-    from vsagent.core.agent.validators import inputs as input_checks
 
     raw_role = arguments.get("agent")
     if not isinstance(raw_role, str) or not raw_role.strip():

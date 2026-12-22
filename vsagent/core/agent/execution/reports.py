@@ -22,6 +22,7 @@ from pathlib import Path
 
 from vsagent.core.agent.execution.campaign_state import classify_outcome
 from vsagent.core.agent.roles.contracts import AgentReport
+from vsagent.core.agent.state.ledger import LedgerError
 from vsagent.core.agent.tools import FailureKind
 from vsagent.core.models import PartType, Session, ToolStatus
 from vsagent.core.agent.roles.profiles import AgentProfile
@@ -112,10 +113,9 @@ def returned_refs_for(child: Session, built: object = None, ledger: object = Non
     for value in getattr(report, "artifact_refs", ()) or ():
         if str(value) not in candidates:
             candidates.append(str(value))
-    if not candidates:
-        for value in _handles(child)[0]:
-            if value not in candidates:
-                candidates.append(value)
+    for value in _handles(child)[0]:
+        if value not in candidates:
+            candidates.append(value)
     tokens: list[str] = []
     for value in candidates:
         for token in input_checks.handle_tokens(value):
@@ -123,8 +123,34 @@ def returned_refs_for(child: Session, built: object = None, ledger: object = Non
                 tokens.append(token)
     if not tokens:
         return []
+    unowned = _published_elsewhere(child, tokens, ledger)
     bad = {handle for handle, _ in input_checks.unusable(tokens, ledger)}
-    return [token for token in tokens if token not in bad]
+    return [token for token in tokens if token not in bad and token not in unowned]
+
+
+def _published_elsewhere(child: Session, tokens: list[str], ledger: object) -> set[str]:
+    """挑出由别的任务登记的文件：引用可以复用，冒领成交付不行。
+
+    只有 `register_artifact` 会写 `published_by`，其余领域对象没有归属标记，
+    这一层不替它们猜。没有标记的按可复用引用处理。
+    """
+    own = {
+        str(getattr(child, "id", "") or ""),
+        str(getattr(child, "task_id", "") or ""),
+        str(getattr(child, "logical_task_id", "") or ""),
+    }
+    own.discard("")
+    out: set[str] = set()
+    for token in tokens:
+        try:
+            entry = ledger.get(token)  # type: ignore[attr-defined]
+        except LedgerError:
+            # 不在登记表里的交给 unusable 那一层报失效，这里只判归属。
+            continue
+        owner = str(getattr(entry, "published_by", "") or "")
+        if owner and owner not in own:
+            out.add(token)
+    return out
 
 
 def save_report(
@@ -211,6 +237,22 @@ def _lines(text: str) -> list[str]:
     return out
 
 
+# 这些工具只读不产出，输出里的句柄是「提到」而不是「交出」。与循环层
+# `READ_ONLY_TOOLS` 同一口径：那边判空转，这边判冒领。两处都改才生效，
+# 所以测试会核对两个集合相等。
+MENTION_ONLY_TOOLS = frozenset(
+    {
+        "read",
+        "grep",
+        "registry",
+        "read_turn",
+        "search_history",
+        "recall_event",
+        "bash",
+    }
+)
+
+
 def _handles(session: Session) -> tuple[list[str], list[str]]:
     """返回（产物引用, 由工具产出的发现）。同一个句柄只记一次。"""
     refs: list[str] = []
@@ -218,6 +260,8 @@ def _handles(session: Session) -> tuple[list[str], list[str]]:
     for message in session.messages:
         for part in message.parts:
             if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
+                continue
+            if part.tool_name in MENTION_ONLY_TOOLS:
                 continue
             for match in HANDLE_RE.finditer(part.tool_output or ""):
                 handle = f"{match.group(1)}#{match.group(2)}"

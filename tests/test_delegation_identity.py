@@ -73,10 +73,18 @@ async def _call(
     agent: str = "pocket",
     task: str = "找出受体上的候选口袋",
     inputs: dict[str, str] | None = None,
+    requested_outputs: list[str] | None = None,
 ):
     tool = DispatchCampaignTool()
+    payload: dict[str, Any] = {
+        "agent": agent,
+        "task": task,
+        "inputs": inputs or {},
+    }
+    if requested_outputs is not None:
+        payload["requested_outputs"] = requested_outputs
     return await tool.execute(
-        {"agent": agent, "task": task, "inputs": inputs or {}},
+        payload,
         session=root,
         spawner=host,
         context=host.ledger_for(root),
@@ -228,6 +236,19 @@ async def main() -> None:
     check(two.failed, "第二份请求因额度被拒")
     check("剩余工作" in two.output and "预算" in two.output, f"失败说明剩余工作与预算：{two.output}")
     check(len(host.children_of(root.id)) == 1, "额度拒绝没有新建子会话")
+    await _close(host)
+
+    # 9. 带交付要求时仍能接收子会话结果，不能因接收路径缺导入而中断。
+    host = _host(PROBE / "outputs")
+    root = host.manager.new_session("交付根")
+    result = await _call(
+        host,
+        root,
+        "root/outputs/prt_0001",
+        requested_outputs=["活性小分子候选表（含实测活性数据）"],
+    )
+    check(not result.failed, f"带交付要求时委派正常结束：{result.output}")
+    check("已结束" in result.output, f"结果写明已结束：{result.output}")
     await _close(host)
 
 

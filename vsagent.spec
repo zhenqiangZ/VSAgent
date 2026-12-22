@@ -61,6 +61,13 @@ datas.append(
 # 仓根不保留副本），这里从 `dist/` 取，冻结后由 `datas` 放进 `_MEIPASS` 兜底。
 # 漏了不会报错：`read_rule` 读不到返回空串，程序照常运行，只是模型少读几档规则。
 # `tests/verify_exe.py` 会逐个条目与这份规则比对字节，打包后跑一次就能发现。
+_RULES_EXCLUDED = "rules/references/write-probe.txt"
+"""受保护的测试副本：不是正式参考资料，不随包分发。
+
+它被 `CHAT_REFERENCE_PROTECTED` 挡着删不掉，但打包清单可以只排除这一个相对路径；
+九份正式主题照常进包。两路（包内 `datas` 与程序旁复制）都用这一个常量。
+"""
+
 datas += [
     (str(root / "dist" / "AGENTS.md"), "."),
     (str(root / "dist" / "rules"), "rules"),
@@ -128,6 +135,11 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+# 清单里去掉那一个受保护的测试副本；其余 `rules/` 条目原样保留。
+a.datas = [
+    item for item in a.datas if item[0].replace("\\", "/") != _RULES_EXCLUDED
+]
+
 if _build_mode == "onedir":
     exe = EXE(
         pyz,
@@ -183,10 +195,27 @@ else:
 # 换一个 `--distpath` 时两份都要带过去，否则「旁边优先」这条路径没有被覆盖到。
 _rules_source = root / "dist"
 _rules_target.mkdir(parents=True, exist_ok=True)
+
+
+def _skip_excluded(directory: str, names: list[str]) -> set[str]:
+    """复制的第二路也要排除同一个测试副本；只认 `references/` 这一层的那一个名字。"""
+    here = Path(directory).resolve()
+    try:
+        relative = here.relative_to((_rules_source / "rules").resolve()).as_posix()
+    except ValueError:
+        return set()
+    if relative == "references" and Path(_RULES_EXCLUDED).name in names:
+        return {Path(_RULES_EXCLUDED).name}
+    return set()
+
+
 if _rules_source.resolve() != _rules_target.resolve():
     shutil.copy2(_rules_source / "AGENTS.md", _rules_target / "AGENTS.md")
     shutil.copytree(
-        _rules_source / "rules", _rules_target / "rules", dirs_exist_ok=True
+        _rules_source / "rules",
+        _rules_target / "rules",
+        dirs_exist_ok=True,
+        ignore=_skip_excluded,
     )
 
 # `.env` 只维护仓库根的一份：带一份到产物目录，exe 离开仓库之后才有配置可读。

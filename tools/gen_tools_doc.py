@@ -43,6 +43,7 @@ MODULE_TITLES: dict[str, str] = {
     "rsearch": "实验结构检索",
     "structure": "实验结构与预测结构",
     "pockets": "结合口袋",
+    "script_artifact": "普通文件交付",
     "pocket_intel": "口袋情报",
     "pocketcmp": "口袋比较",
     "chembl": "已知活性",

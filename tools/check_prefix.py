@@ -80,6 +80,7 @@ PLAN_ACTIONS: dict[str, str] = {
     "write": "写文件",
     "patch": "改文件",
     "bash": "bash",
+    "register_artifact": "登记普通文件",
     "prepare_receptor": "准备受体与配体",
     "prepare_ligands": "准备受体与配体",
     "ingest_ligand_directory": "准备受体与配体",

@@ -71,9 +71,12 @@ class RegisterArtifactTool(Tool):
         permitted, reason = scope.permitted("write", {"path": path_raw})
         if not permitted:
             return ToolResult(output=f"文件未登记：{reason}", failed=True)
-        given = Path(path_raw).expanduser()
-        source = (given if given.is_absolute() else scope.workspace / given).resolve()
-        if not source.is_file() or source.is_symlink() or not source.is_relative_to(scope.writable):
+        source = scope.write_path(path_raw)
+        deliverables = scope.outputs.resolve() if scope.outputs is not None else None
+        owned = source.is_relative_to(scope.writable) or (
+            deliverables is not None and source.is_relative_to(deliverables)
+        )
+        if not source.is_file() or source.is_symlink() or not owned:
             return ToolResult(output="文件未登记：目标不存在、不属于本任务或不是普通文件。", failed=True)
         if any(not isinstance(item, str) or not item.strip() for item in parents):
             return ToolResult(output="文件未登记：来源 handle 不能为空。", failed=True)

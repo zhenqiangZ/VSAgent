@@ -105,13 +105,6 @@ def family_tools(
         for name in role_tools(role, root):
             if name in DEFAULT_ASK:
                 names.add(name)
-    if role == "pocket":
-        if current in {"bash", "write", "patch"}:
-            return ()
-        if current == "switch_receptor":
-            names.difference_update({"bash", "write", "patch", "register_artifact"})
-        else:
-            names.difference_update({"bash", "write", "patch", "register_artifact", "switch_receptor"})
     return tuple(sorted(name for name in names if name))
 
 

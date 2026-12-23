@@ -2418,8 +2418,7 @@ class DefinePocketTool(Tool):
         permitted, reason = scope.permitted("read", {"path": raw})
         if not permitted:
             return ToolResult(output=f"集合未登记：{reason}", failed=True)
-        given = Path(raw).expanduser()
-        source = (given if given.is_absolute() else scope.workspace / given).resolve()
+        source = scope.read_path(raw)
         if not source.is_file() or not source.is_relative_to(scope.writable):
             return ToolResult(output="集合未登记：文件缺失、类型不符或不属于本任务。", failed=True)
         receptor_raw = arguments.get("receptor")

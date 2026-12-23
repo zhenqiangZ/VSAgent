@@ -28,6 +28,9 @@ TOOLS_FILE = "tools.toml"
 #（`AGENTS.md` §5.3 的第三个确认点）。2026-11-13 之前这两个动作对子 agent 是
 # 一律 DENY，结果是「主 agent 纯编排之后，没有任何会话能准备受体」；现在改成
 # 交给承担该能力的角色做，但每次仍要用户点一次头——拦的从「谁」换成「有没有确认」。
+# 任务级授权只覆盖受控的文件/执行操作；网络、费用、安装和共享状态不在里面。
+TASK_GRANT_TOOLS = frozenset({"write", "patch", "bash", "register_artifact"})
+
 DEFAULT_ASK = frozenset(
     {
         "write",
@@ -296,6 +299,8 @@ class PermissionDecision:
     reason: str = ""
     family: bool = False
     hold: bool = False
+    # The allow came from an in-memory task-scoped grant (not family/persistent).
+    task: bool = False
 
     def note(self) -> str:
         """记进 Part 的那一句话。"""

@@ -89,6 +89,34 @@ def resolve_path(base: Path | None, raw: str) -> Path:
     return path.resolve()
 
 
+def _task_scope(session: Any) -> Any:
+    """任务会话的文件范围；根会话的软件维护目录返回 None。"""
+    if session is None:
+        return None
+    from vsagent.core.agent.execution.workspace import is_task_workspace
+
+    if not is_task_workspace(session):
+        return None
+    from vsagent.core.agent.execution.pocket_scope import scope_for
+    from vsagent.core.paths import project_root
+
+    return scope_for(session, project_root())
+
+
+def _resolve_for_tool(
+    session: Any, raw: str, *, write: bool, fallback: Path | None
+) -> tuple[Path, Any]:
+    scope = _task_scope(session)
+    if scope is None:
+        return resolve_path(fallback, raw), None
+    path = scope.write_path(raw) if write else scope.read_path(raw)
+    name = "write" if write else "read"
+    permitted, reason = scope.permitted(name, {"path": str(path)})
+    if not permitted:
+        raise ToolError(reason)
+    return path, scope
+
+
 def count_lines(text: str) -> int:
     """数一段文本里的行数。空文本算 0 行。"""
     if not text:
@@ -381,6 +409,11 @@ class Tool(ABC):
     # `children_of` / `wait`。工具只调这几个方法，不认它的类型，
     # 这一层因此不必导入 host。
     spawn_argument: ClassVar[str] = ""
+    # 收本轮读取缓存的参数名。只有历史回读工具声明。
+    #
+    # 与 context_argument 分开：登记表是共享工作区，读取缓存是**本轮**的
+    # 临时账本，轮末就丢；混成一个口子，工具会拿到上一轮的内容。
+    cache_argument: ClassVar[str] = ""
     # 收事件运行时的参数名。只有收口事件的那个工具声明。
     #
     # 事件挂在会话上，收口位置要问到「这一轮写到第几条了」，所以它拿的是
@@ -421,6 +454,7 @@ class Tool(ABC):
         viewer: Any = None,
         spawner: Any = None,
         event_runtime: Any = None,
+        cache: Any = None,
         registry: Any = None,
         workspace: Any = None,
         root: Path | None = None,
@@ -452,6 +486,7 @@ class Tool(ABC):
             (self.viewer_argument, viewer, "本地结构服务"),
             (self.spawn_argument, spawner, "子 agent 派发器"),
             (self.event_argument, event_runtime, "事件运行时"),
+            (self.cache_argument, cache, "读取缓存"),
             (self.registry_argument, registry, "工具注册表"),
             (self.workspace_argument, workspace, "科研工作区"),
             (self.root_argument, root, "任务工作目录"),
@@ -463,6 +498,7 @@ class Tool(ABC):
                     (name == self.workspace_argument and self.workspace_optional)
                     or (name == self.session_argument and self.session_optional)
                     or (name == self.root_argument and self.root_optional)
+                    or name == self.cache_argument
                 ):
                     continue
                 return ToolResult(
@@ -806,6 +842,9 @@ class BashTool(Tool):
         },
     )
     primary_argument = "command"
+    session_argument = "session"
+    session_optional = True
+    cache_argument = "cache"
 
     def __init__(self, cwd: Path | None = None, timeout: float = BASH_TIMEOUT) -> None:
         self.cwd = cwd
@@ -818,6 +857,22 @@ class BashTool(Tool):
             raise ToolError("缺少参数 command")
         started = time.monotonic()
         digest = hashlib.sha256(command.encode("utf-8")).hexdigest()
+        session = arguments.get("session")
+        cache = arguments.get("cache")
+        task = None
+        if session is not None:
+            from vsagent.core.agent.execution.workspace import workspace_for
+
+            task = workspace_for(session)
+        isolated = False
+        sandbox_meta: dict[str, Any] = {"backend": "none", "directory": False}
+        argv = ["/bin/bash", "-c", command]
+        cwd = Path(task.work) if task is not None else self.cwd
+        if task is not None:
+            from vsagent.core.agent.execution.sandbox import Sandbox
+
+            argv, isolated, sandbox_meta = Sandbox(task).wrap(command)
+            cwd = None if isolated else task.work
         # POSIX 上让子进程自成会话，`terminate_tree` 才能按进程组把孙子进程一起收掉。
         # Windows 不支持这个开关，那边靠 taskkill /T。
         extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
@@ -826,21 +881,21 @@ class BashTool(Tool):
                 command,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                cwd=str(self.cwd) if self.cwd else None,
+                cwd=str(cwd) if cwd else None,
                 **extra,
             )
         else:
             # 工具名叫 bash，就用 bash 解释：`/bin/sh` 不认 `[[ ]]`、数组与 `pipefail`，
             # 模型按 bash 写出来的命令会在无关处失败。
             process = await asyncio.create_subprocess_exec(
-                "/bin/bash",
-                "-c",
-                command,
+                *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                cwd=str(self.cwd) if self.cwd else None,
+                cwd=str(cwd) if cwd else None,
                 **extra,
             )
+        if cache is not None:
+            cache.invalidate(reason="bash")
         stdout = await self._collect(process)
         # 封顶放在这里而不是交给装配器：工具结果是「这一步看见了什么」的原文，
         # 之后每一步都要重发，进来多少就留多少。
@@ -855,6 +910,8 @@ class BashTool(Tool):
                 "exit_code": process.returncode,
                 "cancelled": False,
                 "truncated": output != raw_output,
+                "isolated": isolated,
+                "sandbox": sandbox_meta,
             },
         )
 
@@ -936,6 +993,10 @@ def _session_step(session: Any) -> int:
     return 0
 
 
+class _ReadProblem(Exception):
+    """读取给不出内容：路径不存在、不是文本、超出上限等。"""
+
+
 class ReadTool(Tool):
     """读一个文本文件，输出带绝对行号。
 
@@ -962,6 +1023,10 @@ class ReadTool(Tool):
                     "type": "integer",
                     "description": "最多行数，默认 2000",
                 },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "用户明确要求刷新时重新读文件，默认 false",
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -970,64 +1035,85 @@ class ReadTool(Tool):
     primary_argument = "path"
     session_argument = "session"
 
+    cache_argument = "cache"
+    invocation_argument = "invocation"
+
     def __init__(self, cwd: Path | None = None, limit: int = READ_LIMIT) -> None:
         self.cwd = cwd
         self.limit = limit
-        self._reads: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
 
-    def _duplicate_result(self, path: Path, offset: int, seen: dict[str, Any]) -> ToolResult:
-        end = int(seen.get("end") or offset)
-        step = int(seen.get("step") or 0)
-        where = f"第 {step} 步" if step else "之前的步骤"
-        next_offset = int(seen.get("next_offset") or 0)
-        lines = [
-            f"同一会话已经读过 {path} 第 {offset}-{end} 行（{where}，文件未变化），结果仍在上文。",
-            (
-                f"接着读下一段用 offset={next_offset}；"
-                if next_offset
-                else "该范围已经读完并留在上文；"
-            ),
-            "只有核对具体数值、原文或引文时再按行号补读缺失区间，不要从同一个 offset 重读。",
-        ]
-        return ToolResult(
-            output="\n".join(lines),
-            meta={
-                "duplicate": True,
-                "path": str(path),
-                "offset": offset,
-                "end": end,
-                "next_offset": next_offset,
-            },
-        )
+    @staticmethod
+    def _scope(session: Any) -> Any:
+        if session is None:
+            return None
+        from vsagent.core.agent.execution.workspace import is_task_workspace
+
+        if not is_task_workspace(session):
+            return None
+        from vsagent.core.agent.execution.pocket_scope import scope_for
+        from vsagent.core.paths import project_root
+
+        return scope_for(session, project_root())
+
+    def _resolve(self, session: Any, raw: str) -> tuple[Path, Any]:
+        scope = self._scope(session)
+        if scope is None:
+            return resolve_path(self.cwd, raw), None
+        try:
+            path = scope.read_path(raw)
+        except ToolError as error:
+            raise _ReadProblem(str(error)) from error
+        permitted, reason = scope.permitted("read", {"path": str(path)})
+        if not permitted:
+            raise _ReadProblem(reason)
+        return path, scope
+
+    async def _read_output(self, path: Path, offset: int, limit: int) -> tuple[str, dict[str, Any]]:
+        if not path.exists():
+            log_read(path, purpose="tool.read", ok=False, detail="文件不存在")
+            raise _ReadProblem(f"文件不存在：{path}")
+        if path.is_dir():
+            log_read(path, purpose="tool.read", ok=False, detail="是目录")
+            raise _ReadProblem(f"{path} 是目录，读它需要给出具体的文件名")
+        if not path.is_file():
+            log_read(path, purpose="tool.read", ok=False, detail="不是普通文件")
+            raise _ReadProblem(f"{path} 不是普通文件，读不出来")
+        size = path.stat().st_size
+        if size > MAX_READ_BYTES:
+            log_read(path, purpose="tool.read", ok=False, size=size, detail="超过读取上限")
+            raise _ReadProblem(
+                f"{path} 有 {size / 1024 / 1024:.1f} MB，超过 "
+                f"{MAX_READ_BYTES // 1024 // 1024} MB 上限；"
+                "先用 grep 定位，或换一个更小的文件"
+            )
+        try:
+            blob = await asyncio.to_thread(path.read_bytes)
+        except OSError as error:
+            log_read(path, purpose="tool.read", ok=False, detail=f"{type(error).__name__}：{error}")
+            raise _ReadProblem(f"读 {path} 出错：{error}") from error
+        text = decode_text(blob)
+        if text is None:
+            log_read(path, purpose="tool.read", ok=False, size=len(blob), detail="不是文本文件")
+            raise _ReadProblem(f"{path} 不是文本文件，读不出来")
+        log_read(path, purpose="tool.read", size=len(blob))
+        lines = text.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        total = len(lines)
+        if offset > total and total:
+            raise _ReadProblem(f"{path} 只有 {total} 行，读不到第 {offset} 行")
+        window = lines[offset - 1 : offset - 1 + limit]
+        if not window:
+            return "", {"offset": offset, "end": offset - 1, "next_offset": 0}
+        output, end, next_offset = _read_page(window, offset, total)
+        return output, {"offset": offset, "end": end, "next_offset": next_offset}
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """读出文件内容。"""
         raw = arguments.get("path")
         if not isinstance(raw, str) or not raw.strip():
             raise ToolError("缺少参数 path")
-        path = resolve_path(self.cwd, raw)
-        if not path.exists():
-            log_read(path, purpose="tool.read", ok=False, detail="文件不存在")
-            return ToolResult(output=f"文件不存在：{path}", failed=True)
-        if path.is_dir():
-            log_read(path, purpose="tool.read", ok=False, detail="是目录")
-            return ToolResult(output=f"{path} 是目录，读它需要给出具体的文件名", failed=True)
-        if not path.is_file():
-            # 设备节点与管道会一直读下去，读之前先确认是普通文件。
-            log_read(path, purpose="tool.read", ok=False, detail="不是普通文件")
-            return ToolResult(output=f"{path} 不是普通文件，读不出来", failed=True)
-        stat_result = path.stat()
-        size = stat_result.st_size
-        if size > MAX_READ_BYTES:
-            log_read(path, purpose="tool.read", ok=False, size=size, detail="超过读取上限")
-            return ToolResult(
-                output=(
-                    f"{path} 有 {size / 1024 / 1024:.1f} MB，超过 "
-                    f"{MAX_READ_BYTES // 1024 // 1024} MB 上限；"
-                    "先用 grep 定位，或换一个更小的文件"
-                ),
-                failed=True,
-            )
+        session = arguments.get("session")
         offset = arguments.get("offset")
         if offset is None:
             offset = 1
@@ -1040,53 +1126,86 @@ class ReadTool(Tool):
             raise ToolError("参数 limit 应当是大于 0 的整数")
         if limit is None:
             limit = self.limit
-        session = arguments.get("session")
-        session_key = str(getattr(session, "id", "") or "")
-        fingerprint = (stat_result.st_size, stat_result.st_mtime_ns)
-        if session_key:
-            seen = self._reads.get(session_key, {}).get(str(path), {}).get(offset)
-            if seen is not None and seen.get("fingerprint") == fingerprint:
-                return self._duplicate_result(path, offset, seen)
         try:
-            blob = await asyncio.to_thread(path.read_bytes)
-        except OSError as error:
-            log_read(path, purpose="tool.read", ok=False, detail=f"{type(error).__name__}：{error}")
-            return ToolResult(output=f"读 {path} 出错：{error}", failed=True)
-        text = decode_text(blob)
-        if text is None:
-            log_read(path, purpose="tool.read", ok=False, size=len(blob), detail="不是文本文件")
-            return ToolResult(output=f"{path} 不是文本文件，读不出来", failed=True)
-        log_read(path, purpose="tool.read", size=len(blob))
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines.pop()
-        total = len(lines)
-        if offset > total and total:
-            return ToolResult(
-                output=f"{path} 只有 {total} 行，读不到第 {offset} 行", failed=True
-            )
-        start = offset - 1
-        window = lines[start : start + limit]
-        if not window:
-            return ToolResult(output="")
-        output, end, next_offset = _read_page(window, offset, total)
-        if session_key:
-            store = self._reads.setdefault(session_key, {})
-            if len(store) > 64:
-                store.pop(next(iter(store)))
-            by_offset = store.setdefault(str(path), {})
-            by_offset[offset] = {
-                "fingerprint": fingerprint,
-                "end": end,
-                "next_offset": next_offset,
-                "step": _session_step(session),
-            }
-        return ToolResult(
-            output=output,
-            meta={"offset": offset, "end": end, "next_offset": next_offset},
+            path, scope = self._resolve(session, raw)
+        except _ReadProblem as error:
+            return ToolResult(output=str(error), failed=True)
+        cache = arguments.get("cache")
+        invocation = str(arguments.get("invocation") or "")
+        refresh = arguments.get("refresh") is True
+        if cache is None:
+            try:
+                output, meta = await self._read_output(path, offset, limit)
+            except _ReadProblem as error:
+                return ToolResult(output=str(error), failed=True)
+            return ToolResult(output=output, meta=meta)
+
+        from vsagent.core.agent.execution.read_cache import (
+            file_version,
+            request_key,
+            tool_allowed,
+            tool_scope,
         )
 
+        version = file_version(path)
+        where = f"read {path} 第 {offset} 行起"
+        summary = f"{path.name} 第 {offset} 行起"
+        key = request_key(
+            caller_id=str(getattr(session, "id", "") or ""),
+            target_id=str(getattr(session, "id", "") or ""),
+            task_id=str(getattr(session, "task_id", "") or ""),
+            attempt=int(getattr(session, "task_attempt", 0) or 0),
+            auth=tool_scope(session, "read") if session is not None else (),
+            tool="read",
+            params={"path": str(path), "offset": offset, "limit": limit},
+        )
 
+        def valid() -> bool:
+            if session is None:
+                return True
+            if not tool_allowed(session, "read"):
+                return False
+            if scope is None:
+                return True
+            permitted, _reason = scope.permitted("read", {"path": str(path)})
+            return permitted
+
+        async def loader() -> str:
+            output, _meta = await self._read_output(path, offset, limit)
+            return output
+
+        try:
+            answer = await cache.fetch(
+                key,
+                version=version,
+                loader=loader,
+                valid=valid,
+                version_now=lambda: file_version(path),
+                where=where,
+                summary=summary,
+                invocation=invocation,
+                refresh=refresh,
+            )
+        except _ReadProblem as error:
+            return ToolResult(output=str(error), failed=True)
+        except Exception as error:  # noqa: BLE001 - 读取失败要给模型可读原因
+            return ToolResult(output=f"读 {path} 出错：{error}", failed=True)
+        if answer.denied:
+            return ToolResult(output="权限已撤回或路径已不在本次任务范围，不能读取。", failed=True)
+        if answer.stale:
+            return ToolResult(
+                output="读取期间文件发生变化，这次结果没有采用；请重新读取。",
+                failed=True,
+            )
+        return ToolResult(
+            output=answer.output,
+            meta={
+                "path": str(path),
+                "offset": offset,
+                "cache": "hit" if answer.hit else "miss",
+                "replay": answer.replay or "full",
+            },
+        )
 class WriteTool(Tool):
     """把内容写进一个文件，父目录不存在时一并建出来。
 
@@ -1110,6 +1229,9 @@ class WriteTool(Tool):
         },
     )
     primary_argument = "path"
+    session_argument = "session"
+    session_optional = True
+    cache_argument = "cache"
 
     def __init__(self, cwd: Path | None = None) -> None:
         self.cwd = cwd
@@ -1122,7 +1244,15 @@ class WriteTool(Tool):
         content = arguments.get("content")
         if not isinstance(content, str):
             raise ToolError("缺少参数 content")
-        path = resolve_path(self.cwd, raw)
+        try:
+            path, _scope = _resolve_for_tool(
+                arguments.get("session"), raw, write=True, fallback=self.cwd
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        cache = arguments.get("cache")
+        if cache is not None:
+            cache.invalidate(reason="write")
         if path.is_dir():
             return ToolResult(output=f"{path} 是目录，写不进去", failed=True)
         before = ""
@@ -1172,6 +1302,9 @@ class PatchTool(Tool):
         },
     )
     primary_argument = "path"
+    session_argument = "session"
+    session_optional = True
+    cache_argument = "cache"
 
     def __init__(self, cwd: Path | None = None) -> None:
         self.cwd = cwd
@@ -1187,7 +1320,15 @@ class PatchTool(Tool):
         new = arguments.get("new")
         if not isinstance(new, str):
             raise ToolError("缺少参数 new")
-        path = resolve_path(self.cwd, raw)
+        try:
+            path, _scope = _resolve_for_tool(
+                arguments.get("session"), raw, write=True, fallback=self.cwd
+            )
+        except ToolError as error:
+            return ToolResult(output=str(error), failed=True)
+        cache = arguments.get("cache")
+        if cache is not None:
+            cache.invalidate(reason="patch")
         if not path.exists():
             return ToolResult(output=f"文件不存在：{path}", failed=True)
         if path.is_dir():
@@ -1247,12 +1388,18 @@ class GrepTool(Tool):
                 "path": {"type": "string", "description": "搜索目录或文件，默认工作目录"},
                 "glob": {"type": "string", "description": "文件名通配，如 *.py"},
                 "ignore_case": {"type": "boolean", "description": "不分大小写，默认否"},
+                "offset": {
+                    "type": "integer",
+                    "description": "从第几条命中开始，默认 0；翻页用上一次的 next_offset",
+                },
             },
             "required": ["pattern"],
             "additionalProperties": False,
         },
     )
     primary_argument = "pattern"
+    session_argument = "session"
+    session_optional = True
 
     def __init__(
         self,
@@ -1274,13 +1421,26 @@ class GrepTool(Tool):
             matcher = re.compile(pattern, flags)
         except re.error as error:
             return ToolResult(output=f"正则表达式写错了：{error}", failed=True)
+        offset = arguments.get("offset") or 0
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            return ToolResult(output="参数 offset 应当是非负整数", failed=True)
+        scope = _task_scope(arguments.get("session"))
         raw = arguments.get("path")
         if raw is None:
-            root = self.cwd or Path.cwd()
+            root = scope.writable if scope is not None else (self.cwd or Path.cwd())
         elif not isinstance(raw, str) or not raw.strip():
             raise ToolError("参数 path 应当是字符串")
         else:
-            root = resolve_path(self.cwd, raw)
+            if scope is not None:
+                try:
+                    root = scope.read_path(raw)
+                except ToolError as error:
+                    return ToolResult(output=str(error), failed=True)
+                permitted, reason = scope.permitted("grep", {"path": str(root), "pattern": pattern})
+                if not permitted:
+                    return ToolResult(output=reason, failed=True)
+            else:
+                root = resolve_path(self.cwd, raw)
         if not root.exists():
             return ToolResult(output=f"路径不存在：{root}", failed=True)
         glob = arguments.get("glob")
@@ -1291,20 +1451,33 @@ class GrepTool(Tool):
             if root.is_file()
             else await asyncio.to_thread(self._walk, root, glob)
         )
-        matches, hit_files, scanned, truncated = await asyncio.to_thread(
-            self._collect, files, matcher
+        page, hit_files, scanned, more, next_offset = await asyncio.to_thread(
+            self._collect, files, matcher, offset, self.limit
         )
-        # 一次 grep 会读很多文件，逐个记会把日志淹掉；这里只记一条汇总，
-        # 看得到「搜了哪儿、扫了几个、命中几个」就够判断读取有没有发生。
         log_read(
             root,
             purpose="tool.grep",
-            detail=f"扫描 {scanned} 个文件，命中 {hit_files} 个",
+            detail=f"扫描 {scanned} 个文件，命中 {hit_files} 个，从第 {offset} 条起",
         )
-        if not matches:
-            return ToolResult(output=f"没有找到匹配 {pattern} 的行")
-        tail = "（命中太多，只列出前面的）" if truncated else ""
-        return ToolResult(output="\n".join(matches) + (f"\n{tail}" if tail else ""))
+        if scope is not None:
+            summary = f"命中 {hit_files} 个文件，扫描 {scanned} 个文件。"
+        else:
+            summary = ""
+        if not page:
+            text = f"{summary}没有找到匹配 {pattern} 的行" if summary else f"没有找到匹配 {pattern} 的行"
+            return ToolResult(output=text, meta={"offset": offset, "next_offset": 0})
+        text = "\n".join(page)
+        if more or offset:
+            text += (
+                f"\n（显示第 {offset + 1}–{offset + len(page)} 条；"
+                f"继续用 offset={next_offset}）"
+            )
+        if summary:
+            text = f"{summary}\n{text}"
+        return ToolResult(
+            output=text,
+            meta={"offset": offset, "next_offset": next_offset if more else 0, "more": more},
+        )
 
     def _walk(self, root: Path, glob: str | None) -> list[Path]:
         """列出一棵目录里该搜的文件。"""
@@ -1317,38 +1490,51 @@ class GrepTool(Tool):
                 for path in root.rglob("*")
                 if path.is_file() and path.suffix.lower() in CODE_EXTENSIONS
             )
+        base = root.resolve()
         return [
             path
             for path in candidates
-            if path.is_file() and not _skip_path(path, root)
+            if path.is_file()
+            and not path.is_symlink()
+            and path.resolve().is_relative_to(base)
+            and not _skip_path(path, root)
         ]
 
     def _collect(
-        self, files: list[Path], matcher: re.Pattern[str]
-    ) -> tuple[list[str], int, int, bool]:
-        """扫完这批文件，返回命中行、命中文件数、扫描文件数、是否截断。
+        self,
+        files: list[Path],
+        matcher: re.Pattern[str],
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> tuple[list[str], int, int, bool, int]:
+        """扫这批文件，返回（这一页, 命中文件数, 扫描文件数, 是否还有, 下一页 offset）。
 
-        整段放进后台线程：几十上百个文件全文读进内存再匹配，占着界面线程
-        会把它卡住，而按中断要等这段同步代码跑完才送得进来。
+        翻页按命中条数算：先跳过 offset 条，再取 limit 条；多取一条判断还有没有。
         """
-        matches: list[str] = []
+        limit = self.limit if limit is None else max(1, limit)
+        page: list[str] = []
         hit_files = 0
         scanned = 0
-        truncated = False
+        seen = 0
+        more = False
         for path in files:
-            if len(matches) >= self.limit:
-                truncated = True
+            if more:
                 break
             scanned += 1
             found = self._scan(path, matcher)
             if not found:
                 continue
             hit_files += 1
-            if hit_files > self.file_limit:
-                truncated = True
-                break
-            matches.extend(found[: self.limit - len(matches)])
-        return matches, hit_files, scanned, truncated
+            for line in found:
+                if seen < offset:
+                    seen += 1
+                    continue
+                if len(page) >= limit:
+                    more = True
+                    break
+                page.append(line)
+                seen += 1
+        return page, hit_files, scanned, more, offset + len(page)
 
     def _scan(self, path: Path, matcher: re.Pattern[str]) -> list[str]:
         """扫一个文件，给出 `路径:行号:内容` 形式的命中行。"""
@@ -1393,6 +1579,10 @@ READ_TURN_MAX_TOKENS = 4000
 中文一行几十个字，400 行能有上万 token，按行限制挡不住。"""
 
 
+class _ReadProblem(Exception):
+    """这一步给不出可读内容：空步或 offset 越界。"""
+
+
 class ReadTurnTool(Tool):
     """按步号取回会话里某一步的原文。
 
@@ -1431,12 +1621,18 @@ class ReadTurnTool(Tool):
                     "type": "boolean",
                     "description": "带思考过程，默认 false",
                 },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "用户明确要求刷新时重新取数，默认 false",
+                },
             },
             "required": ["step"],
             "additionalProperties": False,
         },
     )
     session_argument = "session"
+    cache_argument = "cache"
+    invocation_argument = "invocation"
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """按步号取一段原文。"""
@@ -1460,22 +1656,116 @@ class ReadTurnTool(Tool):
             return ToolResult(output="参数 limit 应当是正整数", failed=True)
         limit = min(limit, READ_TURN_MAX)
         with_reasoning = arguments.get("reasoning") is True
-        text = render_turn_text(session, turn, with_reasoning)
-        if not text:
-            return ToolResult(output=f"step {index} 没有可读内容。", failed=True)
-        lines = text.splitlines()
+        refresh = arguments.get("refresh") is True
+        cache = arguments.get("cache")
+        invocation = str(arguments.get("invocation") or "")
         head = f"step {turn.step_no}（会话第 {turn.message_index + 1} 条消息）"
-        page, next_offset, remaining = page_lines(
-            lines, offset, limit, READ_TURN_MAX_TOKENS
+
+        def render() -> str:
+            text = render_turn_text(session, turn, with_reasoning)
+            if not text:
+                raise _ReadProblem(f"step {index} 没有可读内容。")
+            rows = text.splitlines()
+            page, next_offset, remaining = page_lines(
+                rows, offset, limit, READ_TURN_MAX_TOKENS
+            )
+            if not page:
+                raise _ReadProblem(
+                    f"{head}：offset {offset} 超出范围，共 {len(rows)} 行。"
+                )
+            note = (
+                f"\n（还有 {remaining} 行，用 offset={next_offset} 继续）"
+                if remaining > 0
+                else ""
+            )
+            return f"{head}\n" + "\n".join(page) + note
+
+        if cache is None:
+            try:
+                return ToolResult(output=render())
+            except _ReadProblem as error:
+                return ToolResult(output=str(error), failed=True)
+
+        from vsagent.core.agent.execution.read_cache import (
+            range_part_ids,
+            request_key,
+            step_version,
+            tool_allowed,
+            tool_scope,
         )
-        if not page:
+
+        start = (turn.message_index, turn.part_start)
+        end = (turn.message_index, turn.part_end)
+        version = step_version(
+            session, turn.message_index, turn.part_start, turn.part_end
+        )
+        source = range_part_ids(session, start, end)
+        names: list[str] = []
+        for item in turn.messages:
+            for call in item.get("tool_calls") or ():
+                name = str(call.get("function", {}).get("name") or "")
+                if name and name not in names:
+                    names.append(name)
+        summary = "、".join(names) or "对话原文"
+        where = f"read_turn step {turn.step_no}（第 {offset} 行起）"
+        key = request_key(
+            caller_id=str(getattr(session, "id", "") or ""),
+            target_id=str(getattr(session, "id", "") or ""),
+            task_id=str(getattr(session, "task_id", "") or ""),
+            attempt=int(getattr(session, "task_attempt", 0) or 0),
+            auth=tool_scope(session, "read_turn"),
+            tool="read_turn",
+            params={
+                "step": turn.step_no,
+                "offset": offset,
+                "limit": limit,
+                "reasoning": with_reasoning,
+            },
+        )
+
+        def valid() -> bool:
+            return tool_allowed(session, "read_turn")
+
+        def version_now() -> str:
+            current = step_at(session, index)
+            if current is None:
+                return "missing"
+            return step_version(
+                session, current.message_index, current.part_start, current.part_end
+            )
+
+        async def loader() -> str:
+            return render()
+
+        try:
+            answer = await cache.fetch(
+                key,
+                version=version,
+                loader=loader,
+                valid=valid,
+                version_now=version_now,
+                where=where,
+                summary=summary,
+                source_parts=source,
+                invocation=invocation,
+                refresh=refresh,
+            )
+        except _ReadProblem as error:
+            return ToolResult(output=str(error), failed=True)
+        except Exception as error:  # noqa: BLE001 - 回读失败要给模型可读原因
+            return ToolResult(output=f"读取步骤失败：{error}", failed=True)
+        if answer.denied:
+            return ToolResult(output="权限已撤回，不能读取这段步骤。", failed=True)
+        if answer.stale:
             return ToolResult(
-                output=f"{head}：offset {offset} 超出范围，共 {len(lines)} 行。",
+                output="读取期间步骤内容发生变化，这次结果没有采用；请重新读取。",
                 failed=True,
             )
-        note = (
-            f"\n（还有 {remaining} 行，用 offset={next_offset} 继续）"
-            if remaining > 0
-            else ""
+        return ToolResult(
+            output=answer.output,
+            meta={
+                "step": turn.step_no,
+                "cache": "hit" if answer.hit else "miss",
+                "replay": answer.replay or "full",
+            },
         )
-        return ToolResult(output=f"{head}\n" + "\n".join(page) + note)

@@ -193,9 +193,15 @@ class SessionManager:
             session = self.new_session()
         return session
 
-    def new_session(self, title: str = "New Session") -> Session:
-        """创建新会话并切换为当前会话。"""
-        session = self.create_session(title)
+    def new_session(
+        self, title: str = "New Session", *, workspace_mode: str = ""
+    ) -> Session:
+        """创建新会话并切换为当前会话。
+
+        `workspace_mode` 由产品入口显式传入：科研主控用 `task`，软件维护用
+        `project`。库本身的默认空值保留给直接构造会话的测试与工具。
+        """
+        session = self.create_session(title, workspace_mode=workspace_mode)
         self.current_session_id = session.id
         self.mark_dirty()
         return session
@@ -212,6 +218,7 @@ class SessionManager:
         seed_end: int = 0,
         status: str = "idle",
         spawned_at: float = 0.0,
+        workspace_mode: str = "",
     ) -> Session:
         """创建一个会话，**不切换**当前会话。
 
@@ -229,6 +236,7 @@ class SessionManager:
         session.seed_end = seed_end
         session.status = status
         session.spawned_at = spawned_at
+        session.workspace_mode = str(workspace_mode or "")
         self.sessions[session.id] = session
         self.mark_dirty(session.id)
         return session

@@ -22,14 +22,22 @@ from pathlib import Path
 __all__ = [
     "CONFIG_DIRECTORY",
     "SURVEY_DIRECTORY",
+    "TASK_WORK_DIRECTORIES",
+    "WORKSPACE_DIRECTORY",
     "config_home",
     "project_root",
+    "workspaces_root",
 ]
 
 # 用户目录下的配置/状态目录名。
 CONFIG_DIRECTORY = ".vsagent"
 
 SURVEY_DIRECTORY = "surveys"
+
+WORKSPACE_DIRECTORY = "workspaces"
+"""`~/.vsagent/workspaces`：科研任务的输入、工作、交付与临时目录。"""
+
+TASK_WORK_DIRECTORIES: tuple[str, ...] = ("inputs", "work", "outputs", "tmp")
 """`~/.vsagent/surveys`：结构全景产物。
 
 写它的是 `domain/survey.py`，读它的是网页端的 `/api/survey/<id>`。两侧各写一份
@@ -47,3 +55,8 @@ def project_root() -> Path:
 def config_home(home: Path | None = None) -> Path:
     """用户目录下那一份数据目录：`~/.vsagent`。"""
     return (home or Path.home()) / CONFIG_DIRECTORY
+
+
+def workspaces_root(home: Path | None = None) -> Path:
+    """任务工作空间的根：`~/.vsagent/workspaces`。"""
+    return config_home(home) / WORKSPACE_DIRECTORY

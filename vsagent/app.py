@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import os
 from collections import deque
 from pathlib import Path
 
@@ -102,6 +103,14 @@ def subagent_label(session: object) -> str:
     if title and title != name:
         return f"{name}（{role}）· {title}"
     return f"{name}（{role}）"
+
+
+def _root_workspace_mode() -> str:
+    """根会话默认使用任务工作区；软件维护显式设 VSA_WORKSPACE_MODE=project。
+
+    这是启动时的一次显式选择，不按会话历史或模型提到的路径推断。
+    """
+    return os.environ.get("VSA_WORKSPACE_MODE", "task").strip() or "task"
 
 
 class VSAgentApp(App[None]):
@@ -494,7 +503,7 @@ class VSAgentApp(App[None]):
         if loaded:
             self.theme = self.session_manager.theme
         if not self.session_manager.sessions:
-            self.session_manager.new_session()
+            self.session_manager.new_session(workspace_mode=_root_workspace_mode())
         # 会话里记着的模型是上一次选的那个：地址与密钥按连接配置走，模型名以会话为准。
         # 不同步的话状态行写着 A、请求体里发的却是连接配置里的 B。
         session = self.session_manager.current
@@ -559,7 +568,7 @@ class VSAgentApp(App[None]):
         """
         session = self.session_manager.current
         if self.is_configured and session.messages:
-            self.session_manager.new_session()
+            self.session_manager.new_session(workspace_mode=_root_workspace_mode())
             session = self.session_manager.current
         self.set_placeholder_title(session, prompt)
         self.switch_screen(ChatScreen(self.root, initial_prompt=prompt))
@@ -636,7 +645,7 @@ class VSAgentApp(App[None]):
                     future.set_result({"error": "这一轮还没结束", "status": 409})
                     return
             else:
-                session = self.session_manager.create_session()
+                session = self.session_manager.create_session(workspace_mode=_root_workspace_mode())
                 self.set_placeholder_title(session, text)
                 created = True
             if not self.host.prompt(session.id, text):
@@ -758,7 +767,7 @@ class VSAgentApp(App[None]):
 
     def _command_new(self) -> None:
         """新建会话。"""
-        self.session_manager.new_session()
+        self.session_manager.new_session(workspace_mode=_root_workspace_mode())
         self._ensure_chat_screen()
         self.save_state()
         self.show_toast("已创建新会话", "success")
@@ -1227,11 +1236,34 @@ class VSAgentApp(App[None]):
                 subagent_label(session) if session.is_subagent else session.agent_name
             )
             self._permission_active = True
+            task_scope = data.get("task_scope")
+            if not isinstance(task_scope, dict):
+                task_scope = None
             self.push_screen(
-                PermissionDialog(part.tool_name, argument, label, part.permission),
+                PermissionDialog(
+                    part.tool_name,
+                    argument,
+                    label,
+                    part.permission,
+                    task_mode=bool(data.get("task_mode")),
+                    task_scope=task_scope,
+                ),
                 lambda answer, sid=session_id, pid=part_id: self._answer_permission(
                     sid, pid, answer
                 ),
+            )
+            # The loop can only count published events.  This event means the
+            # real dialog was actually placed on screen; a headless subscriber
+            # must not be treated as a display.
+            self.event_bus.publish(
+                "permission.displayed",
+                {
+                    "session_id": session_id,
+                    "message_id": message_id,
+                    "part_id": part_id,
+                    "request_id": str(data.get("request_id") or ""),
+                    "task_mode": bool(data.get("task_mode")),
+                },
             )
             return
 
@@ -1252,11 +1284,16 @@ class VSAgentApp(App[None]):
                 answer.remember,
                 family=answer.family,
                 hold=answer.hold,
+                task=answer.task,
             )
             # 弹窗关掉之后界面上什么都不剩，用户没法确认刚才那次按的是「全部允许」。
             # 一条提示把授权范围与恢复方式说出来，免得下一轮静默跑完一批命令。
             if answer.remember and answer.verdict is Verdict.ALLOW:
                 self.show_toast("本会话已开启自动授权，后续工具调用不再询问；切换会话恢复", "info")
+            elif answer.task and answer.verdict is Verdict.ALLOW:
+                self.show_toast(
+                    "已允许当前任务的范围；任务结束或撤销后失效", "info"
+                )
             elif answer.family and answer.verdict is Verdict.ALLOW:
                 self.show_toast(
                     "已给这个任务放行同类调用（带工具名单、预算与有效期，可撤销）", "info"

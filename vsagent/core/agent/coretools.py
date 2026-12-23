@@ -16,6 +16,7 @@ from .domain.export import OpenViewerTool, RecordViewPageTool, WriteRunTool
 from .domain.research_decision import RecordResearchDecisionTool
 from .domain.screening import RecordScreeningPlanTool
 from .domain.survey import SurveyStructuresTool
+from .execution.finish import FinishTaskTool
 from vsagent.core.agent.state.adopt import AdoptHypothesisTool
 from vsagent.core.agent.state.event_log import domain_tools as event_tools
 from vsagent.core.agent.state.history import SearchHistoryTool
@@ -40,6 +41,8 @@ def build_core_tools(
     `dispatch_campaign`，模型连名字都看不到。
     其余工具两者的清单相同，差异由档位在装配处过滤。
     """
+    # `cwd=root` 只服务无会话的直接调用与显式软件维护；任务会话在
+    # `Tool.execute(session=...)` 中改用任务工作区，不能靠这个默认值工作。
     tools: list[Tool] = [
         BashTool(cwd=root, timeout=bash_timeout),
         ReadTool(cwd=root),
@@ -50,6 +53,8 @@ def build_core_tools(
         RecallTool(memory),
         # 任务状态与假设都挂在会话上，由内核每次调用现取，不需要传东西进来。
         TaskTool(),
+        # 子任务的结束声明；主控名单里没有它，装配后也看不到。
+        FinishTaskTool(),
         HypothesisTool(),
         # 结构全景：常驻注册，按角色名单决定可见性；是否取数由当前任务与授权决定。
         SurveyStructuresTool(),

@@ -42,6 +42,50 @@ APPROVAL_TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 
+DELEGATION_TEMPLATE = """请解决以下问题。
+{goal}
+
+用户原始要求
+{user_request}
+
+已确认信息与可用输入
+{confirmed_context}
+
+必须遵守的条件与排除项
+{constraints}
+
+用户期望的交付
+{deliverables}
+
+请在现有权限内自主选择方法。返回主控可直接交付的正式回答及必要依据。未完成时指出具体缺口、原因和影响。"""
+
+
+def delegation_prompt(
+    *,
+    goal: str,
+    user_request: str = "",
+    confirmed_context: str = "",
+    constraints: str = "",
+    deliverables: str = "",
+) -> str:
+    """Render the delegation template, omitting blank optional sections."""
+    parts = ["请解决以下问题。", goal.strip()]
+    for heading, value in (
+        ("用户原始要求", user_request),
+        ("已确认信息与可用输入", confirmed_context),
+        ("必须遵守的条件与排除项", constraints),
+        ("用户期望的交付", deliverables),
+    ):
+        text = value.strip()
+        if text:
+            parts.extend((heading, text))
+    parts.append(
+        "请在现有权限内自主选择方法。返回主控可直接交付的正式回答及必要依据。"
+        "未完成时指出具体缺口、原因和影响。"
+    )
+    return "\n\n".join(part for part in parts if part).strip() + "\n"
+
+
 @dataclass(frozen=True)
 class RoleTemplate:
     """一个角色的模板：能力、交付物与限制。"""

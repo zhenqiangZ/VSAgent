@@ -46,7 +46,10 @@ AGENT_TASK_STATUSES: tuple[str, ...] = (
     "cancelled",
 )
 
-REPORT_STATUSES: tuple[str, ...] = ("completed", "partial", "failed", "cancelled")
+EXECUTION_STATUSES: tuple[str, ...] = ("finished", "failed", "cancelled", "interrupted")
+# 任务做到哪一步。与运行状态分开：正常退出可以只做到 partial，中途停下也可以
+# 已经交出全部成果。
+TASK_STATUSES: tuple[str, ...] = ("completed", "partial", "blocked", "failed", "cancelled")
 
 
 def _acceptance(rows: Any) -> list[dict[str, Any]]:
@@ -178,62 +181,73 @@ class AgentTask:
 
 @dataclass
 class AgentReport:
-    """一个专业 Agent 交回来的结构化报告。"""
+    """一个专业 Agent 交回来的结构化报告。
+
+    运行状态（怎么结束）与任务状态（做到哪一步）分开：正常退出不等于完成，
+    中途停下也不等于没交付。`answer` 是本次确认的正式正文，`produced_refs`
+    是本次真正交出的引用；父会话按这两个字段判断，不再从最后一段文字里猜。
+    """
 
     task_id: str
     agent_role: str
-    status: str = "completed"
+    execution_status: str = "finished"
+    task_status: str = "completed"
     campaign_id: str = ""
-    findings: list[dict[str, Any]] = field(default_factory=list)
-    evidence_refs: tuple[str, ...] = ()
-    # 子会话查回来的证据对象（编号、正文、来源、类别、时间）。父会话据此
-    # 建立一场的证据池；`evidence_refs` 保留作为轻量引用。
+    session_id: str = ""
+    # 报告文件的绝对路径；报告还没归档时为空。
+    report_ref: str = ""
+    # 本次确认的正式回答。多段按出现顺序拼接，已经去掉过程草稿与文件通知。
+    answer: str = ""
+    # 子任务自己给的可交付概要；回答超长时摘要优先用它，不另发模型请求。
+    summary: str = ""
+    key_findings: list[str] = field(default_factory=list)
+    # 子会话查回来的证据对象（编号、正文、来源、类别、时间）。
     evidence: list[dict[str, Any]] = field(default_factory=list)
-    artifact_refs: tuple[str, ...] = ()
-    conclusions: list[dict[str, Any]] = field(default_factory=list)
+    # 本次用到的引用（输入、只读查询里提到的对象）与本次产出的引用，分开记。
+    used_refs: tuple[str, ...] = ()
+    produced_refs: tuple[str, ...] = ()
+    # 交付物：{ref, path, kind, readable}。文件任务按它核对真实存在与可读。
+    deliverables: list[dict[str, Any]] = field(default_factory=list)
     limitations: tuple[str, ...] = ()
     unresolved_questions: tuple[str, ...] = ()
-    suggested_followups: list[dict[str, Any]] = field(default_factory=list)
-    # 三项分开：执行是否正常结束、最终答复是否满足用户要求、科研判断原文。
-    execution_completed: bool = False
-    requirements_met: bool = False
-    scientific_judgment: str = ""
+    blocked_reason: str = ""
+    next_action: str = ""
     schema_version: int = SCHEMA_VERSION
 
     def __post_init__(self) -> None:
         self.task_id = text(self.task_id, "AgentReport.task_id")
         self.agent_role = text(self.agent_role, "AgentReport.agent_role")
         self.campaign_id = text(self.campaign_id, "AgentReport.campaign_id", allow_empty=True)
-        self.status = choice(self.status, REPORT_STATUSES, "AgentReport.status")
-        self.findings = self._claims(self.findings, "AgentReport.findings")
-        self.conclusions = self._claims(self.conclusions, "AgentReport.conclusions")
-        self.evidence_refs = texts(self.evidence_refs, "AgentReport.evidence_refs")
+        self.session_id = text(self.session_id, "AgentReport.session_id", allow_empty=True)
+        self.report_ref = text(self.report_ref, "AgentReport.report_ref", allow_empty=True)
+        self.execution_status = choice(
+            self.execution_status, EXECUTION_STATUSES, "AgentReport.execution_status"
+        )
+        self.task_status = choice(
+            self.task_status, TASK_STATUSES, "AgentReport.task_status"
+        )
+        self.answer = text(self.answer, "AgentReport.answer", allow_empty=True)
+        self.summary = text(self.summary, "AgentReport.summary", allow_empty=True)
+        self.key_findings = texts(self.key_findings, "AgentReport.key_findings")
         self.evidence = self._evidence(self.evidence, "AgentReport.evidence")
-        self.artifact_refs = texts(self.artifact_refs, "AgentReport.artifact_refs")
+        self.used_refs = texts(self.used_refs, "AgentReport.used_refs")
+        self.produced_refs = texts(self.produced_refs, "AgentReport.produced_refs")
+        self.deliverables = self._deliverables(self.deliverables, "AgentReport.deliverables")
         self.limitations = texts(self.limitations, "AgentReport.limitations")
         self.unresolved_questions = texts(
             self.unresolved_questions, "AgentReport.unresolved_questions"
         )
-        self.suggested_followups = self._claims(
-            self.suggested_followups, "AgentReport.suggested_followups", key="action"
+        self.blocked_reason = text(
+            self.blocked_reason, "AgentReport.blocked_reason", allow_empty=True
         )
-        self.execution_completed = bool(self.execution_completed)
-        self.requirements_met = bool(self.requirements_met)
-        self.scientific_judgment = text(
-            self.scientific_judgment, "AgentReport.scientific_judgment", allow_empty=True
-        )
-        if self.status == "completed" and not (self.findings or self.conclusions):
+        self.next_action = text(self.next_action, "AgentReport.next_action", allow_empty=True)
+        if self.task_status == "completed" and not (
+            self.answer.strip() or self.produced_refs or self.deliverables
+        ):
             raise ContractError(
-                "AgentReport.status=completed 却没有 findings 与 conclusions："
-                "空报告应当标 partial 或 failed，否则汇总时会被当成有结论"
+                "AgentReport.task_status=completed 却没有正式回答与有效交付："
+                "空报告应当标 partial 或 blocked，否则汇总时会被当成已完成"
             )
-
-    @staticmethod
-    def _claims(rows: Any, field_name: str, *, key: str = "text") -> list[dict[str, Any]]:
-        out = records(rows, field_name)
-        for index, row in enumerate(out):
-            row[key] = text(row.get(key), f"{field_name}[{index}].{key}")
-        return out
 
     @staticmethod
     def _evidence(rows: Any, field_name: str) -> list[dict[str, Any]]:
@@ -250,24 +264,42 @@ class AgentReport:
             row.setdefault("url", "")
         return out
 
+    @staticmethod
+    def _deliverables(rows: Any, field_name: str) -> list[dict[str, Any]]:
+        """交付物至少要有引用或路径；可读性由框架核对后写回。"""
+        out = records(rows, field_name)
+        for index, row in enumerate(out):
+            ref = text(row.get("ref"), f"{field_name}[{index}].ref", allow_empty=True)
+            path = text(row.get("path"), f"{field_name}[{index}].path", allow_empty=True)
+            if not ref and not path:
+                raise ContractError(f"{field_name}[{index}] 至少要给 ref 或 path")
+            row["ref"] = ref
+            row["path"] = path
+            row["kind"] = text(row.get("kind"), f"{field_name}[{index}].kind", allow_empty=True)
+            row["readable"] = bool(row.get("readable", False))
+        return out
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "task_id": self.task_id,
             "campaign_id": self.campaign_id,
             "agent_role": self.agent_role,
-            "status": self.status,
-            "findings": [dict(row) for row in self.findings],
-            "evidence_refs": list(self.evidence_refs),
+            "session_id": self.session_id,
+            "report_ref": self.report_ref,
+            "execution_status": self.execution_status,
+            "task_status": self.task_status,
+            "answer": self.answer,
+            "summary": self.summary,
+            "key_findings": list(self.key_findings),
             "evidence": [dict(row) for row in self.evidence],
-            "artifact_refs": list(self.artifact_refs),
-            "conclusions": [dict(row) for row in self.conclusions],
+            "used_refs": list(self.used_refs),
+            "produced_refs": list(self.produced_refs),
+            "deliverables": [dict(row) for row in self.deliverables],
             "limitations": list(self.limitations),
             "unresolved_questions": list(self.unresolved_questions),
-            "suggested_followups": [dict(row) for row in self.suggested_followups],
-            "execution_completed": bool(self.execution_completed),
-            "requirements_met": bool(self.requirements_met),
-            "scientific_judgment": self.scientific_judgment,
+            "blocked_reason": self.blocked_reason,
+            "next_action": self.next_action,
         }
 
     @classmethod
@@ -279,36 +311,42 @@ class AgentReport:
                 "task_id",
                 "campaign_id",
                 "agent_role",
-                "status",
-                "findings",
-                "evidence_refs",
+                "session_id",
+                "report_ref",
+                "execution_status",
+                "task_status",
+                "answer",
+                "summary",
+                "key_findings",
                 "evidence",
-                "artifact_refs",
-                "conclusions",
+                "used_refs",
+                "produced_refs",
+                "deliverables",
                 "limitations",
                 "unresolved_questions",
-                "suggested_followups",
-                "execution_completed",
-                "requirements_met",
-                "scientific_judgment",
+                "blocked_reason",
+                "next_action",
             },
             name="AgentReport",
         )
         return cls(
             task_id=data.get("task_id"),
             agent_role=data.get("agent_role"),
-            status=data.get("status", "completed"),
+            execution_status=data.get("execution_status", "finished"),
+            task_status=data.get("task_status", "completed"),
             campaign_id=data.get("campaign_id", ""),
-            findings=data.get("findings") or [],
-            evidence_refs=tuple(data.get("evidence_refs") or ()),
+            session_id=data.get("session_id", ""),
+            report_ref=data.get("report_ref", ""),
+            answer=data.get("answer", ""),
+            summary=data.get("summary", ""),
+            key_findings=data.get("key_findings") or [],
             evidence=data.get("evidence") or [],
-            artifact_refs=tuple(data.get("artifact_refs") or ()),
-            conclusions=data.get("conclusions") or [],
+            used_refs=tuple(data.get("used_refs") or ()),
+            produced_refs=tuple(data.get("produced_refs") or ()),
+            deliverables=data.get("deliverables") or [],
             limitations=tuple(data.get("limitations") or ()),
             unresolved_questions=tuple(data.get("unresolved_questions") or ()),
-            suggested_followups=data.get("suggested_followups") or [],
-            execution_completed=bool(data.get("execution_completed", False)),
-            requirements_met=bool(data.get("requirements_met", False)),
-            scientific_judgment=str(data.get("scientific_judgment") or ""),
+            blocked_reason=data.get("blocked_reason", ""),
+            next_action=data.get("next_action", ""),
             schema_version=check_version(data.get("schema_version"), name="AgentReport"),
         )

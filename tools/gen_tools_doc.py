@@ -24,7 +24,7 @@ from vsagent.core.agent.roles.prompt import estimate_tokens  # noqa: E402
 
 CORE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("文件与命令", ("bash", "read", "write", "patch", "grep")),
-    ("记忆、任务与假设", ("remember", "recall", "task", "hypothesis")),
+    ("记忆、任务与假设", ("remember", "recall", "task", "finish_task", "hypothesis")),
     ("会话历史", ("read_turn", "search_history", "close_topic", "recall_event")),
     ("开工盘点", ("survey_structures",)),
     ("呈现与交付", ("write_run", "open_viewer", "record_view_page")),

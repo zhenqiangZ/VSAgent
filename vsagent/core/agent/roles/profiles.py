@@ -4,62 +4,34 @@ Profile 是“角色说明书”，不是运行期对象。数据全部来自 `r
 
 - **工作**：`DUTIES` 说明这个角色能做什么，只用于展示与提示词。
 - **权限**：`PERMISSIONS` 说明它允许哪几类动作，派发前核对任务授权。
-- **报告底线**：署名一致，且报告里至少有一条结论；非正常结束时结论要能
-  说清做到哪一步。字段清单不再作为扣分项：任务书不下发这些字段，子 agent
-  补不补由任务需要决定。
+- **报告底线**：署名一致；completed 必须有正式回答，非 completed 至少要有
+  正文、缺口、阻塞原因或交付物之一。字段清单不作为扣分项：任务书不下发这些
+  字段，子 agent 补不补由任务需要决定。
 
-`findings` 与 `conclusions` 的非空由 `AgentReport` 的构造校验管住。但“非空”
-不等于“能用”：非正常结束的报告还要再说一条，见 `check_report`。
+空报告由 `AgentReport` 的构造校验管住：既无正式回答又无有效交付不得标
+completed。
 """
 
 from __future__ import annotations
 
-import re
+from collections.abc import Iterable
 from dataclasses import dataclass
+from pathlib import Path
 
 from vsagent.core.agent.roles import catalog
 from vsagent.core.agent.roles.contracts import AgentReport, AgentTask
 
 REPORT_FIELDS: tuple[str, ...] = (
-    "evidence_refs",
-    "artifact_refs",
+    "produced_refs",
+    "deliverables",
     "limitations",
     "unresolved_questions",
 )
-# 非正常结束时，结论至少要有一句能判断的话。2026-11-18 的 ses_0060
-# 只交了「本轮写入：…/ha2_structure_catalog.md」，报告判据却因为引用非空
-# 判了合格。引用回答「东西在哪」，结论要回答「做到了哪一步、还差什么」。
-CONCLUSION_MIN_CHARS = 30
 
 TITLES: dict[str, str] = catalog.TITLES
 REPORT_REQUIREMENTS: dict[str, tuple[str, ...]] = catalog.REPORT_REQUIREMENTS
 TIMEOUT_MINUTES: dict[str, float | None] = catalog.TIMEOUT_MINUTES
 NOTES: dict[str, str] = catalog.NOTES
-
-
-def _conclusions(report: AgentReport) -> list[str]:
-    """报告里的结论行。契约已经规范成 `{"text": ...}`，这里只取非空行。"""
-    out: list[str] = []
-    for row in report.conclusions or ():
-        text = str(row.get("text") or "").strip() if isinstance(row, dict) else str(row).strip()
-        if text:
-            out.append(text)
-    return out
-
-
-# 路径、网址和一长串编号不算“说清了一件事”：`runs/ha2_structure_catalog.md`
-# 有三十多个字符，但它只回答东西在哪。量长度前先把这些片段去掉；只认带扩展名
-# 的文件路径，免得把 `kcal/mol` 这类单位也当成路径。
-_LOCATOR = re.compile(
-    r"https?://\S+"
-    r"|\S+\.(?:md|json|csv|txt|pdb|cif|sdf|mol2|png|html?|py|toml|log|ya?ml)\b"
-    r"|\b[A-Za-z0-9_.:-]{16,}\b"
-)
-
-
-def _readable_length(text: str) -> int:
-    """一句结论里“实际说了多少内容”的长度，去掉路径与编号。"""
-    return len(_LOCATOR.sub("", text).strip())
 
 
 @dataclass(frozen=True)
@@ -77,22 +49,28 @@ class AgentProfile:
     def check_report(self, report: AgentReport) -> list[str]:
         """报告是否满足这个角色的底线。返回问题清单，空列表表示合格。
 
-        只判两件事：署名是否对得上，结论是否说得清。产物、证据与局限有就带上，
-        没有也不扣分：任务书没有向子 agent 下发这些字段。
+        只判两件事：署名是否对得上，交付是否说得清。completed 必须有正式回答；
+        非 completed 至少有正文、缺口、阻塞原因或交付物之一。产物与证据有就带上，
+        没有不扣分：普通回答不被逼成固定模板。
         """
         problems: list[str] = []
         if report.agent_role != self.role:
             problems.append(f"报告署名是 {report.agent_role}，这张说明书是 {self.role} 的")
-        rows = _conclusions(report)
-        if not rows:
-            problems.append(f"{self.role} 的报告缺结论：父会话拿不到可以判断的东西")
-        elif report.status != "completed" and not any(
-            _readable_length(row) >= CONCLUSION_MIN_CHARS for row in rows
+        answer = report.answer.strip()
+        if report.task_status == "completed":
+            if not answer:
+                problems.append(
+                    f"{self.role} 的报告标 completed，却没有正式回答：父会话拿不到可交付正文"
+                )
+        elif not (
+            answer
+            or report.unresolved_questions
+            or report.blocked_reason.strip()
+            or report.deliverables
+            or report.produced_refs
         ):
             problems.append(
-                f"{self.role} 的报告结论没有一条说清一件事"
-                f"（去掉路径与编号后不足 {CONCLUSION_MIN_CHARS} 字）；"
-                "非正常结束时要把做到哪一步、还差什么写清楚"
+                f"{self.role} 的报告没有可判断的内容：正文、缺口、阻塞原因与交付物都是空的"
             )
         return problems
 
@@ -112,6 +90,80 @@ class AgentProfile:
                 f"它能做的只有 {'、'.join(self.permissions) or '无'}"
             )
         return problems
+
+
+@dataclass(frozen=True)
+class CapabilityEntry:
+    """Compact, machine-checkable directory row for one configured role."""
+
+    role: str
+    title: str
+    duties: tuple[str, ...]
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    prerequisites: tuple[str, ...]
+    tools: tuple[str, ...]
+    limits: tuple[str, ...]
+    deliverables: tuple[str, ...]
+
+    def render(self) -> str:
+        def listed(value: tuple[str, ...]) -> str:
+            return "、".join(value) if value else "无"
+
+        return "；".join(
+            (
+                f"{self.role}（{self.title}）",
+                f"职责：{listed(self.duties)}",
+                f"可接受输入：{listed(self.inputs)}",
+                f"前置：{listed(self.prerequisites)}",
+                f"当前能力：{listed(self.tools)}",
+                f"限制：{listed(self.limits)}",
+                f"交付：{listed(self.deliverables)}",
+            )
+        )
+
+
+def capability_directory(
+    root: Path | None = None,
+    *,
+    available: Iterable[str] | None = None,
+) -> tuple[CapabilityEntry, ...]:
+    """Build the compact capability directory from the live role configuration.
+
+    ``available`` lets a caller pass the actually registered tool names.  A
+    missing optional tool does not make the role itself impossible; it is just
+    omitted from the row.  The directory never infers a capability from a role
+    name alone.
+    """
+    from vsagent.core.agent.roles import agents
+    from vsagent.core.agent.roles.templates import supported_outputs_for
+
+    allowed = None if available is None else {str(item) for item in available}
+    rows: list[CapabilityEntry] = []
+    for role in catalog.AGENTS:
+        item = profile(role)
+        values = agents.capability(role, Path(root) if root is not None else None)
+        configured = tuple(
+            name for name in agents.role_tools(role, Path(root) if root is not None else None)
+            if name != "*"
+        )
+        tools = configured if allowed is None else tuple(
+            name for name in configured if name in allowed
+        )
+        rows.append(
+            CapabilityEntry(
+                role=role,
+                title=item.title,
+                duties=item.duties,
+                inputs=tuple(values.get("inputs", ())),
+                outputs=tuple(values.get("outputs", ())),
+                prerequisites=tuple(values.get("prerequisites", ())),
+                tools=tools,
+                limits=tuple(values.get("limits", ())),
+                deliverables=supported_outputs_for(role),
+            )
+        )
+    return tuple(rows)
 
 
 def profile(role: str) -> AgentProfile:

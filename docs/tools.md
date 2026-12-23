@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **79 个**：常驻 21 个，领域 58 个（31 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **80 个**：常驻 22 个，领域 58 个（31 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -24,7 +24,7 @@
 
 ---
 
-## 1. 常驻工具（21 个）
+## 1. 常驻工具（22 个）
 
 常驻工具的顺序就是请求体里的顺序。子会话看不到 `dispatch_campaign`。
 
@@ -47,6 +47,7 @@
 | `path` | string | 是 | 文件路径，相对路径按工作目录 |
 | `offset` | integer | 否 | 起始行号，从 1 数起；默认 1 |
 | `limit` | integer | 否 | 最多行数，默认 2000 |
+| `refresh` | boolean | 否 | 用户明确要求刷新时重新读文件，默认 false |
 
 #### write
 
@@ -77,6 +78,7 @@
 | `path` | string | 否 | 搜索目录或文件，默认工作目录 |
 | `glob` | string | 否 | 文件名通配，如 *.py |
 | `ignore_case` | boolean | 否 | 不分大小写，默认否 |
+| `offset` | integer | 否 | 从第几条命中开始，默认 0；翻页用上一次的 next_offset |
 
 ### 1.2 记忆、任务与假设
 
@@ -96,7 +98,7 @@
 
 #### recall
 
-按关键词检索项目记忆，返回之前记住的项目事实。在向用户追问「上次那个受体在哪」之前先查一次——记忆是跨会话的，上一轮做过的事情这里可能已经有记录。留空 query 则返回全部记忆。
+按关键词检索项目记忆，返回之前记住的项目事实。只有当前任务确实依赖某条已记住的事实、而关键细节缺失时才查；记忆是跨会话的，上一轮做过的事情这里可能已经有记录。留空 query 则返回全部记忆。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -114,6 +116,25 @@
 | `done` | array[string] | 否 | 已完成步骤，整段替换 |
 | `todo` | array[string] | 否 | 待办步骤，整段替换 |
 | `blockers` | array[string] | 否 | 当前阻塞，整段替换 |
+
+#### finish_task
+
+结束本次委派任务前，登记完成程度与缺口。主控按这份声明判断能否交付，不再从正文措辞里猜。
+
+status：completed（用户要求全部满足）、partial（有可用结果但仍有缺口）、blocked（缺少必要输入或前置条件，无法继续）、failed（执行失败且没有可用结果）。
+
+completed：已满足的要求或已交付物，逐条写；gaps：仍未满足的要求，逐条写；blocked 时用 blocked_reason 写缺少的必要条件及影响；next_action 写解除阻塞后先做什么。声明 completed 时不要留 gaps；声明 blocked 时必须写 blocked_reason。
+
+只登记事实，不要用程序退出或文件生成代替完成判断。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `status` | string | 是 | 可选值：`completed` / `partial` / `blocked` / `failed`。本次任务的完成程度 |
+| `summary` | string | 否 | 可交付概要：一两句话说清交出了什么；摘要超长时主控优先用它 |
+| `completed` | array[string] | 否 | 已满足的要求或已交付物，逐条写 |
+| `gaps` | array[string] | 否 | 仍未满足的用户要求，逐条写 |
+| `blocked_reason` | string | 否 | status=blocked 时必填：缺少的必要条件及影响 |
+| `next_action` | string | 否 | 下一步先做什么；没有时留空 |
 
 #### hypothesis
 
@@ -162,10 +183,11 @@
 | `offset` | integer | 否 | 起始行，默认 0 |
 | `limit` | integer | 否 | 最多行数，默认 200，上限 400 |
 | `reasoning` | boolean | 否 | 带思考过程，默认 false |
+| `refresh` | boolean | 否 | 用户明确要求刷新时重新取数，默认 false |
 
 #### search_history
 
-按关键词检索已封存的历史主题，返回主题编号、结论、产物与原文位置。用户提到「上次」「之前」「刚才讨论过的」而你说不出是哪一段时用它；默认只查本会话；scope=all 查这台机器上的全部会话（不含子 agent），命中行带会话编号，原文用 recall_event session_id=… event=… 取回。
+按关键词检索已封存的历史主题，返回主题编号、结论、产物与原文位置。先看当前对话与任务状态；只有关键细节确实缺失、判断不出所指时用它；默认只查本会话；scope=all 查这台机器上的全部会话（不含子 agent），命中行带会话编号，原文用 recall_event session_id=… event=… 取回。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -190,7 +212,7 @@
 
 #### recall_event
 
-不带参数时列出全部主题；带 event 编号时给出该主题的流水、结论与原文。带 step 时只给那一步的原文（工具输出正文）。封存之后只有摘要留在上下文里，要核对参数或原始输出时用它。默认读当前会话；session_id 指向别的会话，跨会话检索的命中行里带着它。默认不含思考过程，要当时的推演传 reasoning=true。原文按 offset / limit 分页，默认 120 行，每次最多 4000 token。query 按 handle、路径或关键词检索主题；不知道编号时先用它。文件内容用 `read`。
+不带参数时列出全部主题；带 event 编号时给出该主题的流水、结论与原文。带 step 时只给那一步的原文（工具输出正文）。封存之后只有摘要留在上下文里，要核对参数或原始输出时用它。默认读当前会话；session_id 指向别的会话，跨会话检索的命中行里带着它。默认不含思考过程，要当时的推演传 reasoning=true。原文按 offset / limit 分页，默认 120 行，每次最多 4000 token。query 按 handle、路径或关键词检索主题；不知道编号时先用它。用户明确要求刷新时传 refresh=true，重新从会话取数。文件内容用 `read`。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -201,6 +223,7 @@
 | `offset` | integer | 否 | 起始行，默认 0 |
 | `limit` | integer | 否 | 最多行数，默认 120 |
 | `reasoning` | boolean | 否 | 带当时思考过程，默认 false |
+| `refresh` | boolean | 否 | 用户明确要求刷新时重新取数，默认 false |
 
 ### 1.4 开工盘点
 
@@ -1601,7 +1624,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `candidate_evaluation` | 1 | `submit_candidate_evaluation` |
 | `reporting` | 3 | `save_report`、`read_report`、`search_reports` |
 
-常驻 21 个，领域 58 个，合计 79 个。
+常驻 22 个，领域 58 个，合计 80 个。
 
 ### 3.2 按任务找工具
 

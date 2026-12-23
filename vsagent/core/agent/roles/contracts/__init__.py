@@ -10,7 +10,8 @@
 from vsagent.core.agent.roles.contracts.agent import (
     ACCEPTANCE_KINDS,
     AGENT_TASK_STATUSES,
-    REPORT_STATUSES,
+    EXECUTION_STATUSES,
+    TASK_STATUSES,
     AgentReport,
     AgentTask,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "AgentReport",
     "AgentTask",
     "ContractError",
-    "REPORT_STATUSES",
+    "EXECUTION_STATUSES",
     "SCHEMA_VERSION",
+    "TASK_STATUSES",
 ]

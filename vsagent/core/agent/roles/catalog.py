@@ -360,7 +360,7 @@ def validate() -> list[str]:
             if permission not in ("read", "analyze", "execute", "write"):
                 problems.append(f"{role} 的权限取值不认识：{permission}")
         for field in REPORT_REQUIREMENTS.get(role, ()):
-            if field not in ("evidence_refs", "artifact_refs", "limitations", "unresolved_questions"):
+            if field not in ("produced_refs", "deliverables", "limitations", "unresolved_questions"):
                 problems.append(f"{role} 要求了不认识的报告字段：{field}")
         if role != "principal" and not TIMEOUT_MINUTES.get(role):
             problems.append(f"{role} 没有执行时限")

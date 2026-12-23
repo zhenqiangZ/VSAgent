@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 """当前协议版本。
 
 11：`AgentTask` 增加可选的 `logical_task_id` 与 `invocation_id`。运行编号由持久化的

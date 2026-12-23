@@ -218,12 +218,20 @@ def allowed_tools(session: object, root: Path | None = None) -> tuple[str, ...] 
         return None
     role = str(getattr(session, "agent_role", "") or "").strip()
     if role:
-        return role_tools(role, root)
+        names = list(role_tools(role, root))
+        nested = bool(getattr(session, "parent_id", "")) or int(getattr(session, "depth", 0) or 0) > 0
+        if nested and "finish_task" not in names:
+            # 结束声明是子任务的协议口，不占任何角色的能力名额。
+            names.append("finish_task")
+        return tuple(names)
     # 没有角色的会话：根会话给 orchestrator，子会话给 worker。
     # 子会话可能还没写角色（刚建出来），按父子关系判，不按空串一律当根。
     nested = bool(getattr(session, "parent_id", "")) or int(getattr(session, "depth", 0) or 0) > 0
     base = core_tools("worker" if nested else "orchestrator", root)
-    return tuple(name for name in base if name != "*")
+    names = [name for name in base if name != "*"]
+    if nested and "finish_task" not in names:
+        names.append("finish_task")
+    return tuple(names)
 
 
 def known_roles(root: Path | None = None) -> tuple[str, ...]:

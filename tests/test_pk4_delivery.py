@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.domain import pockets, products
@@ -35,7 +37,7 @@ async def main() -> None:
     check(source.is_file(), "真实受体夹具存在")
     receptor = ledger.add("receptor", path=source, summary="隔离受体", fingerprint=fingerprint_text(source.read_text()), meta={"stage":"raw", "chains":[{"chain_id":"A"}]})
     session = Session(id="ses_pk4_baseline", depth=1, agent_role="pocket")
-    check(len(agents.allowed_tools(session, ROOT)) == 14, "三路交付通过后 Pocket 默认十四项")
+    check(len(agents.allowed_tools(session, ROOT)) == 15, "三路交付与结束声明后 Pocket 默认十五项")
     check("register_artifact" in all_names(), "普通文件登记入口已经进入注册表")
     from vsagent.core.agent.execution.loop import closing_tools
 
@@ -79,10 +81,11 @@ async def main() -> None:
         from vsagent.core.agent.execution import reports
 
         prior = ledger.add("artifact", path=result_file, summary="已有报告引用", meta={"kind": "analysis_result"}, link_current_receptor=False)
-        built.report.artifact_refs = (str(prior.handle),)
+        built.report.produced_refs = (str(prior.handle),)
         combined = reports.returned_refs_for(child, built, ledger)
-        check({str(prior.handle), table_result.meta["handle"], code_result.meta["handle"]} <= set(combined),
+        check({table_result.meta["handle"], code_result.meta["handle"]} <= set(combined),
               "已有报告引用不遮盖后来登记的两个文件")
+        check(str(prior.handle) not in combined, "报告里自带的旧引用不算本次产出")
         bad_path = await register.execute({"path": str(source), "summary": "原件"}, context=ledger, session=child, root=ROOT)
         check(bad_path.failed, "原始输入不能冒充本次交付")
         wrong_source = await register.execute({"path": str(table), "summary": "错误来源", "parents": ["receptor#9999"]}, context=ledger, session=child, root=ROOT)
@@ -238,7 +241,7 @@ async def main() -> None:
         row["function"]["name"]: row["function"]["description"]
         for row in AgentLoop.tool_specs(_Described(), child)
     }
-    writable_text = scope.writable.relative_to(ROOT).as_posix()
+    writable_text = scope.writable.relative_to(scope.workspace).as_posix()
     check(writable_text in described["register_artifact"], "登记文件说明写清本次可写目录")
     check(writable_text in described["define_pocket"], "口袋定义说明写清本次可写目录")
     print(f"通过 {len(CHECKS)} 项检查：")

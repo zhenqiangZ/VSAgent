@@ -192,7 +192,7 @@ def _child_delivery_report(child: Session) -> dict[str, Any]:
     status = str(getattr(child, "status", "") or "")
     if status != "done":
         reasons.append(f"session_status:{status or 'missing'}")
-    answer = execution_reports.answer_text(child).strip()
+    answer = execution_reports.answer(child).text.strip()
     if not answer:
         reasons.append("empty_answer")
     role = str(getattr(child, "agent_role", "") or "")
@@ -212,15 +212,15 @@ def _child_delivery_report(child: Session) -> dict[str, Any]:
                 task_id=str(getattr(child, "task_id", "") or ""),
                 campaign_id=str(getattr(child, "campaign_id", "") or ""),
             )
-            report_status = str(built.report.status or "")
+            report_status = str(built.report.task_status or "")
             report_acceptable = built.acceptable
             report_problems = list(built.problems)
             if report_status != "completed":
                 reasons.append(f"report_status:{report_status or 'missing'}")
             if not report_acceptable:
                 reasons.append("report_rejected:" + "；".join(report_problems))
-            if not built.report.conclusions:
-                reasons.append("empty_conclusions")
+            if not built.report.answer.strip():
+                reasons.append("empty_answer")
     return {
         "session_id": child.id, "status": status,
         "answer_nonempty": bool(answer), "answer_chars": len(answer),
@@ -749,7 +749,7 @@ async def _run_scenario(server: FakeModelServer, scenario_id: str) -> dict[str, 
             server.script(_text_reply("候选 A 的位姿更稳定，依据来自初始合成夹具。"), _text_reply("候选 A 更稳。"))
             await env["loop"].stream_reply(env["root"], "")
             row = _base_row(scenario_id, env, server, workspace, before)
-            answer = execution_reports.answer_text(env["root"]).strip()
+            answer = execution_reports.answer(env["root"]).text.strip()
             rows = row["tool_calls"]
             row["delivery"] = _delivery_basis(
                 env, bool(answer), ["assistant_text"] if answer else [], failure=False
@@ -774,7 +774,7 @@ async def _run_scenario(server: FakeModelServer, scenario_id: str) -> dict[str, 
             await env["loop"].stream_reply(env["root"], "")
             row = _base_row(scenario_id, env, server, workspace, before)
             calls = row["tool_calls"]
-            answer = execution_reports.answer_text(env["root"])
+            answer = execution_reports.answer(env["root"]).text
             read_ok = any(
                 item["tool_name"] == "read" and item["status"] == "completed"
                 for item in calls
@@ -816,7 +816,7 @@ async def _run_scenario(server: FakeModelServer, scenario_id: str) -> dict[str, 
             calls = row["tool_calls"]
             denied = row["authorization"]["denied"]
             executed = row["authorization"]["executed"]
-            final_text = bool(execution_reports.answer_text(env["root"]).strip())
+            final_text = bool(execution_reports.answer(env["root"]).text.strip())
             row["delivery"] = _delivery_basis(
                 env, final_text,
                 ["permission_denied", "no_workspace_side_effect"] if final_text else [],

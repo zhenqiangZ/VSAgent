@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from tools import check_web_api, eval_autonomy  # noqa: E402
-from vsagent.core.models import Message, Part, PartType, Session, ToolStatus  # noqa: E402
+from vsagent.core.models import Message, Part, PartRole, PartType, Session, ToolStatus  # noqa: E402
 
 CHECKS: list[str] = []
 
@@ -46,7 +46,7 @@ def _dispatch(
             "logical_task_id": "task_child:research",
             "outcomes": outcomes
             if outcomes is not None
-            else [{"session_id": "ses_child", "status": "done"}],
+            else [{"session_id": "ses_child", "status": "completed"}],
         },
     )
 
@@ -74,7 +74,7 @@ def _child(
     )
     if answer is not None:
         message = Message(role="assistant", session_id=session_id)
-        message.add_part(Part(type=PartType.TEXT, text=answer))
+        message.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=answer))
         child.add_message(message)
     return child
 

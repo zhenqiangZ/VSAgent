@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
+# 根会话夹具做软件维护与工具替身，显式使用项目目录。
+os.environ.setdefault("VSA_WORKSPACE_MODE", "project")
 # 规则的唯一一份在 `dist/`（与打包产物同一个目录，仓根不保留副本）。
 RULES_ROOT = ROOT / "dist"
 sys.path.insert(0, str(ROOT))
@@ -284,6 +287,7 @@ from vsagent.core.models import (  # noqa: E402
     Event,
     Message,
     Part,
+    PartRole,
     PartType,
     Session,
     Step,
@@ -935,23 +939,34 @@ async def check_file_tools() -> None:
     dedupe_message = Message(role="assistant", session_id=dedupe_session.id)
     dedupe_message.add_part(Part(type=PartType.STEP_START, text="7 · model"))
     dedupe_session.add_message(dedupe_message)
-    first_read = await read.execute({"path": "notes/a.txt"}, session=dedupe_session)
-    repeated = await read.execute({"path": "notes/a.txt"}, session=dedupe_session)
-    check(
-        first_read.meta.get("duplicate") is not True
-        and repeated.meta.get("duplicate") is True,
-        "同一会话同一文件同一 offset 的重复读取被识别",
+    from vsagent.core.agent.execution.read_cache import ReadCache
+
+    dedupe_cache = ReadCache()
+    first_read = await read.execute(
+        {"path": "notes/a.txt"}, session=dedupe_session,
+        cache=dedupe_cache, invocation="ses/m/prt_1",
+    )
+    dedupe_cache.set_visible({"prt_1"})
+    repeated = await read.execute(
+        {"path": "notes/a.txt"}, session=dedupe_session,
+        cache=dedupe_cache, invocation="ses/m/prt_2",
     )
     check(
-        "第 7 步" in repeated.output and "不要从同一个 offset 重读" in repeated.output,
-        f"重复读取的提示说明上次步骤与不重复读：{repeated.output}",
+        first_read.meta.get("cache") == "miss"
+        and repeated.meta.get("replay") == "locator",
+        "同一会话同一文件同一 offset 的重复读取给定位",
+    )
+    check(
+        "已在" in repeated.output and "未重复展开" in repeated.output,
+        f"重复读取的提示说明内容仍在上文：{repeated.output}",
     )
     check("     1 | 甲" not in repeated.output, "重复读取不再回灌同一段正文")
     moved = await read.execute(
-        {"path": "notes/a.txt", "offset": 2}, session=dedupe_session
+        {"path": "notes/a.txt", "offset": 2}, session=dedupe_session,
+        cache=dedupe_cache, invocation="ses/m/prt_3",
     )
     check(
-        not moved.failed and moved.meta.get("duplicate") is not True and "乙" in moved.output,
+        not moved.failed and moved.meta.get("replay") != "locator" and "乙" in moved.output,
         "换一个 offset 的补读照常返回",
     )
     (root / "notes" / "a.txt").write_text("改过的\n乙\n丙\n", encoding="utf-8")
@@ -1062,7 +1077,7 @@ async def check_file_tools() -> None:
     many = GrepTool(cwd=root, limit=2, file_limit=10)
     capped = await many.run({"pattern": "价值", "path": "search"})
     check(len([line for line in capped.output.split("\n") if ":1:" in line or ":2:" in line]) <= 2, "命中条数按上限截住")
-    check("只列出前面的" in capped.output, "截住的时候告诉模型还有更多")
+    check("继续用 offset=" in capped.output, "截住的时候给出下一页 offset")
 
     git_dir = root / "search" / ".git"
     git_dir.mkdir(exist_ok=True)
@@ -3019,8 +3034,8 @@ def check_principal_entry() -> None:
         )
         child = Session(id="ses_child_plain", parent_id="ses_root", depth=1)
         check(
-            agents.allowed_tools(child, root) == worker,
-            "无角色的子会话拿 worker 名单",
+            agents.allowed_tools(child, root) == (*worker, "finish_task"),
+            "无角色的子会话拿 worker 名单，并保留结束声明口",
         )
         names = [
             tool.spec.name
@@ -3028,7 +3043,10 @@ def check_principal_entry() -> None:
                 root=root, memory=None, sessions=None, bash_timeout=120
             )
         ]
-        check("read" in names and "task" in names, "常驻工具装配包含当前基础工具")
+        check(
+            "read" in names and "task" in names and "finish_task" in names,
+            "常驻工具装配包含当前基础工具与结束声明口",
+        )
         os.environ["VSA_TOOLSET"] = "full"
         check(agents.allowed_tools(session, root) is None, "显式 full 档不做过滤")
     finally:
@@ -29913,55 +29931,59 @@ async def check_profiles() -> None:
     good = AgentReport(
         task_id="t1",
         agent_role="pocket",
-        findings=[{"text": "找到 3 个候选口袋"}],
-        evidence_refs=("PDB 1IEP",),
-        artifact_refs=("receptor#1",),
-        conclusions=[{"text": "6 套结构里 3 套有共晶小分子，推荐 3EYM 作为后续定案的参照。"}],
+        answer="6 套结构里 3 套有共晶小分子，推荐 3EYM 作为后续定案的参照。",
+        produced_refs=("receptor#1",),
+        evidence=[
+            {
+                "id": "url:https://www.rcsb.org/structure/3EYM",
+                "content": "3EYM",
+                "source": "PDB",
+                "source_type": "database",
+            }
+        ],
     )
     check(not profile("pocket").check_report(good), "要求都满足时报告合格")
 
-    # 非正常结束、结论只有一句「东西在哪」时判不合格：引用回答位置，
-    # 结论要回答做到哪一步（2026-11-18 的 ses_0060 只交了文件路径）。
-    terse = AgentReport(
+    # 非 completed：正文、缺口、阻塞原因或交付物至少有一项就能判断。
+    partial = AgentReport(
         task_id="t1",
         agent_role="pocket",
-        evidence_refs=("PDB 1IEP",),
-        artifact_refs=("receptor#1",),
-        conclusions=[{"text": "本轮写入：runs/ha2_structure_catalog.md"}],
-        status="partial",
+        task_status="partial",
+        produced_refs=("receptor#1",),
     )
-    check(
-        any("结论" in item for item in profile("pocket").check_report(terse)),
-        "非正常结束只有一句路径时要指出来",
-    )
+    check(not profile("pocket").check_report(partial), "有交付的 partial 可以交给父会话")
 
-    # 正常完成的短结论不拦：对接这类角色本来就可能只是一行数字。
+    blocked = AgentReport(
+        task_id="t1",
+        agent_role="pocket",
+        task_status="blocked",
+        blocked_reason="缺少 raw receptor handle",
+    )
+    check(not profile("pocket").check_report(blocked), "写明阻塞原因的报告可以交给父会话")
+
+    try:
+        AgentReport(task_id="t1", agent_role="pocket")
+    except Exception as error:  # noqa: BLE001 - 协议层校验
+        check("正式回答" in str(error), f"空报告不能标 completed：{error}")
+    else:
+        raise AssertionError("既无正文又无交付的报告不应构造成功")
+
     brief = AgentReport(
         task_id="t1",
         agent_role="pocket",
-        evidence_refs=("PDB 1IEP",),
-        artifact_refs=("receptor#1",),
-        conclusions=[{"text": "最好 -8.2 kcal/mol。"}],
-        status="completed",
+        answer="最好 -8.2 kcal/mol。",
+        produced_refs=("receptor#1",),
     )
     check(not profile("pocket").check_report(brief), "正常完成的短结论不判不合格")
 
     lean = AgentReport(
         task_id="t1",
         agent_role="pocket",
-        conclusions=[{"text": "三处候选口袋都位于铰链区，按体积排序后取前两个。"}],
+        answer="三处候选口袋都位于铰链区，按体积排序后取前两个。",
     )
-    check(not profile("pocket").check_report(lean), "有结论时不再要求产物与证据")
+    check(not profile("pocket").check_report(lean), "纯文字回答不要求产物与证据")
 
-    bare = AgentReport(task_id="t1", agent_role="pocket", findings=[{"text": "做完了"}])
-    issues = profile("pocket").check_report(bare)
-    check(any("结论" in item for item in issues), f"缺结论时要指出来：{issues}")
-    check(
-        not any("evidence_refs" in item or "artifact_refs" in item for item in issues),
-        f"产物与证据不再是扣分项：{issues}",
-    )
-
-    wrong = AgentReport(task_id="t1", agent_role="research", findings=[{"text": "x"}])
+    wrong = AgentReport(task_id="t1", agent_role="research", answer="x")
     check(
         any("署名" in item for item in profile("pocket").check_report(wrong)),
         "报告署名与说明书不一致要指出来",
@@ -30205,8 +30227,17 @@ def check_acceptance() -> None:
     report = AgentReport(
         task_id="task_accept",
         agent_role="research",
-        findings=[{"text": "找到 3 个口袋"}],
-        evidence_refs=("https://example.org/pockets",),
+        key_findings=["找到 3 个口袋"],
+        answer="找到 3 个口袋",
+        evidence=[
+            {
+                "id": "url:https://example.org/pockets",
+                "content": "https://example.org/pockets",
+                "source": "https://example.org/pockets",
+                "source_type": "web",
+                "url": "https://example.org/pockets",
+            }
+        ],
     )
     session = Session(id="ses_accept", agent_role="research")
     message = session.add_message(Message(role="assistant", session_id=session.id))
@@ -30237,7 +30268,8 @@ def check_acceptance() -> None:
         empty_report = AgentReport(
             task_id="task_accept",
             agent_role="research",
-            findings=[{"text": "做完了，但没有留下出处"}],
+            key_findings=["做完了，但没有留下出处"],
+            answer="做完了，但没有留下出处",
         )
         failed = acceptance.check(
             task(),
@@ -30360,14 +30392,21 @@ def check_acceptance() -> None:
         f"输入失效要拦住这一段：{stale_input.problems()}",
     )
 
-def _report_session(answer: str, *, exit_reason: str = "") -> Session:
+def _report_session(
+    answer: str,
+    *,
+    exit_reason: str = "",
+    role: str = "pocket",
+    declaration: dict | None = None,
+) -> Session:
     """造一份跑完的子会话：一次成功的结构调用、一次失败的口袋调用、一段回答。"""
-    session = Session(id="ses_report")
+    session = Session(id="ses_report", agent_role=role, depth=1, status="done")
     user = Message(role="user", session_id=session.id)
     user.add_part(Part(type=PartType.TEXT, text="看一下 1IEP 有什么口袋"))
     session.add_message(user)
 
     assistant = Message(role="assistant", session_id=session.id)
+    assistant.add_part(Part(type=PartType.STEP_START, text="1 · model"))
     assistant.add_part(
         Part(
             type=PartType.TOOL,
@@ -30384,119 +30423,173 @@ def _report_session(answer: str, *, exit_reason: str = "") -> Session:
             tool_output="口袋检测超时，未产出 receptor#9",
         )
     )
-    assistant.add_part(Part(type=PartType.TEXT, text=answer))
+    if answer:
+        assistant.add_part(
+            Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=answer)
+        )
+    assistant.add_part(
+        Part(type=PartType.STEP_FINISH, role=PartRole.RUNTIME, text="1 · 10 tok · 1 ms")
+    )
     session.add_message(assistant)
     session.last_exit_reason = exit_reason
+    if declaration is not None:
+        session.finish_declaration = dict(declaration)
     return session
 
 
 async def check_reports() -> None:
-    """报告生成：结论、产物、证据、局限全部机械抽取，没有结论才不收。"""
+    """报告生成：正式正文、产出引用、证据、交付状态与摘要。"""
     from vsagent.core.agent.roles.profiles import profile
-    from vsagent.core.agent.execution.reports import MAX_CONCLUSIONS, MAX_REFS, build, digest
+    from vsagent.core.agent.execution.reports import MAX_REFS, answer, build, digest
 
-    answer = "- 找到 3 个候选口袋\n2. 最大口袋体积 812 Å³\n\n* 建议先看第 2 个"
-    built = build(_report_session(answer), profile("pocket"), task_id="t1")
-    texts = [row["text"] for row in built.report.conclusions]
-    check(
-        texts == ["找到 3 个候选口袋", "最大口袋体积 812 Å³", "建议先看第 2 个"],
-        f"结论按行拆开并去掉列表符号：{texts}",
-    )
+    answer_text = "- 找到 3 个候选口袋\n2. 最大口袋体积 812 Å³\n\n* 建议先看第 2 个"
+    built = build(_report_session(answer_text), profile("pocket"), task_id="t1")
+    report = built.report
+    check(report.answer == answer_text, f"正式正文完整保留：{report.answer!r}")
+    check(report.task_status == "completed", f"有正文即完成：{report.task_status}")
+    check(report.execution_status == "finished", "正常结束的运行状态")
 
     # 只认成功调用产出的句柄：失败那次的 `receptor#9` 不是产物。
+    check(report.produced_refs == ("receptor#1",), f"产物取真实登记：{report.produced_refs}")
     check(
-        built.report.artifact_refs == ("receptor#1",),
-        f"产物取登记表里的句柄：{built.report.artifact_refs}",
+        tuple(report.key_findings) == ("fetch_structure 产出 receptor#1",),
+        f"每个句柄配一条发现：{report.key_findings}",
     )
+    urls = [row.get("url") for row in report.evidence]
+    check("https://www.rcsb.org/structure/1IEP" in urls, f"证据带来源链接：{urls}")
     check(
-        built.report.findings == [{"text": "fetch_structure 产出 receptor#1"}],
-        f"每个句柄配一条发现：{built.report.findings}",
+        report.limitations == ("这些工具调用失败后没有恢复：detect_pockets",),
+        f"未恢复的工具写进局限：{report.limitations}",
     )
-    check(
-        built.report.evidence_refs == ("https://www.rcsb.org/structure/1IEP",),
-        f"证据取正文里的链接并去掉句末标点：{built.report.evidence_refs}",
-    )
-    check(
-        built.report.limitations == ("这些工具调用失败过：detect_pockets",),
-        f"失败的工具写进局限：{built.report.limitations}",
-    )
-    check(
-        built.report.suggested_followups == [{"action": "重试 detect_pockets"}],
-        f"失败的工具同时给出后续动作：{built.report.suggested_followups}",
-    )
-    check(built.report.task_id == "t1" and built.report.agent_role == "pocket", "署名与任务号")
+    check(report.task_id == "t1" and report.agent_role == "pocket", "署名与任务号")
     check(built.acceptable and not built.problems, f"要求都满足时收下：{built.problems}")
 
-    # 状态：空串算正常跑完，四种停因各有对应状态。
-    for reason, want in (
-        ("", "completed"),
+    # 运行状态按停因分，任务状态独立判断。
+    for reason, want_execution in (
+        ("", "finished"),
         ("cancelled", "cancelled"),
         ("error", "failed"),
-        ("exhausted", "partial"),
-        ("tool_failed", "partial"),
-        ("topic_full", "partial"),
+        ("exhausted", "interrupted"),
+        ("tool_failed", "interrupted"),
+        ("topic_full", "interrupted"),
     ):
-        got = build(_report_session(answer, exit_reason=reason), profile("pocket")).report
-        check(got.status == want, f"停因 {reason or '空'} → {want}：{got.status}")
+        got = build(_report_session(answer_text, exit_reason=reason), profile("pocket")).report
+        check(
+            got.execution_status == want_execution,
+            f"停因 {reason or '空'} → {want_execution}：{got.execution_status}",
+        )
+        check(got.answer == answer_text, "停因不改变正式正文")
 
-    # 没有回答却标完成，说明交付方什么也没说，降成 partial。
+    # 没有回答却标完成，说明交付方什么也没说：按受阻收，不收空报告。
     quiet_built = build(_report_session(""), profile("pocket"))
     quiet = quiet_built.report
-    check(quiet.status == "partial", f"空报告不标完成：{quiet.status}")
-    check(not quiet.conclusions, "空回答抽不出结论，不编")
-    check(
-        not quiet_built.acceptable and any("结论" in item for item in quiet_built.problems),
-        f"没有结论的报告不收：{quiet_built.problems}",
-    )
+    check(quiet.task_status == "partial", f"空报告不标完成：{quiet.task_status}")
+    check(not quiet.answer, "空回答就是空，不借上一轮")
+    check(quiet_built.acceptable, f"有产物、只是缺正文的报告仍可收下：{quiet_built.problems}")
+
+    nothing_session = Session(id="ses_nothing", status="done")
+    nothing_message = Message(role="assistant", session_id=nothing_session.id)
+    nothing_message.add_part(Part(type=PartType.TEXT, text="只有过程"))
+    nothing_session.add_message(nothing_message)
+    nothing_built = build(nothing_session, profile("pocket"))
+    check(nothing_built.report.task_status == "blocked", "既无正文也无交付按受阻")
+    check(bool(nothing_built.report.blocked_reason), "受阻报告写明原因")
+    check(nothing_built.acceptable, "写明受阻原因的报告可以交给父会话")
 
     # 只有一句结论也可以收：产物与证据有就带上，没有不扣分。
     bare_session = Session(id="ses_bare")
     message = Message(role="assistant", session_id=bare_session.id)
-    message.add_part(Part(type=PartType.TEXT, text="做完了"))
+    message.add_part(
+        Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="做完了")
+    )
     bare_session.add_message(message)
     bare = build(bare_session, profile("pocket"))
-    check(bare.acceptable, f"有结论的报告收下：{bare.problems}")
+    check(bare.acceptable, f"有正文的报告收下：{bare.problems}")
 
-    from vsagent.core.agent.execution.reports import answer_text
-
-    summary = (
-        "结构清单已经写成 113 行，含分辨率、共晶配体与缺失残基；"
-        "目前还差 4KOL 的配体证据没有登记，下一轮补。"
+    # D01：正文之后追加文件通知与统计，正式回答不被覆盖。
+    late = _report_session(
+        "结构清单已经写成 113 行，含分辨率、共晶配体与缺失残基；812 Å³。",
+        exit_reason="",
     )
-    late = _report_session("本轮写入：runs/ha2_structure_catalog.md", exit_reason="exhausted")
-    late.messages[-1].parts = [
-        part for part in late.messages[-1].parts if part.type is not PartType.TEXT
-    ]
     late.messages[-1].add_part(
-        Part(type=PartType.TEXT, text="本轮写入：runs/ha2_structure_catalog.md")
+        Part(
+            type=PartType.TEXT,
+            role=PartRole.FILE_NOTICE,
+            text="本轮写入：runs/ha2_structure_catalog.md",
+        )
     )
-    late.messages[-1].add_part(Part(type=PartType.TEXT, text=summary))
-    check(answer_text(late) == summary, "当前记录取最后一段正文作为收尾答复")
-
-    # 新记录把收尾答复直接写成普通正文：最后一段正文就是最终答复。
-    current = _report_session("最后一步的草稿", exit_reason="exhausted")
-    current.messages[-1].add_part(Part(type=PartType.TEXT, text=summary))
-    check(answer_text(current) == summary, "新记录取最后一段正文作为答复")
+    late.messages[-1].add_part(
+        Part(type=PartType.STEP_FINISH, role=PartRole.RUNTIME, text="2 · 20 tok · 2 ms")
+    )
+    late_answer = answer(late)
+    check("113 行" in late_answer.text and "本轮写入" not in late_answer.text, "文件通知不顶替正文")
     late_built = build(late, profile("pocket"))
-    check(
-        late_built.report.conclusions
-        and "113 行" in late_built.report.conclusions[0]["text"],
-        f"报告结论也取总结：{late_built.report.conclusions}",
+    check("113 行" in late_built.report.answer, "报告正文取正式回答")
+    check(late_built.acceptable, f"正文说清时报告照常收下：{late_built.problems}")
+
+    # D02：这一轮没有正式正文时，不向上取上一轮答案。
+    two_turns = _report_session("上一轮已经答过：812 Å³。")
+    current = Message(role="assistant", session_id=two_turns.id)
+    current.add_part(Part(type=PartType.TEXT, text="这一轮只有过程说明"))
+    two_turns.add_message(current)
+    check(answer(two_turns).text == "", "没有标记的正文时不回退上一轮")
+    check(build(two_turns, profile("pocket")).report.answer == "", "报告也不借上一轮")
+
+    # 恢复过的错误只进审计：同一工具后来成功，不算未恢复。
+    recovered = _report_session(
+        "对接完成，结果见 receptor#1。",
+        declaration={"status": "completed", "completed": ["完成对接"]},
     )
-    check(late_built.acceptable, f"总结写得清楚时报告照常收下：{late_built.problems}")
+    recovered.messages[-1].parts.insert(
+        3,
+        Part(
+            type=PartType.TOOL,
+            tool_name="detect_pockets",
+            tool_status=ToolStatus.COMPLETED,
+            tool_output="已登记 pocket 集合 artifact#2",
+        ),
+    )
+    recovered_built = build(recovered, profile("pocket"))
+    check(recovered_built.report.task_status == "completed", "恢复后仍可完成")
+    check(
+        not any("没有恢复" in item for item in recovered_built.report.limitations),
+        f"恢复的错误不写进局限：{recovered_built.report.limitations}",
+    )
 
-    # 上限：结论与引用都不能无限长，父会话只拿一段摘要。
-    long_session = _report_session("\n".join(f"结论 {i}" for i in range(MAX_CONCLUSIONS + 5)))
-    long_built = build(long_session, profile("pocket")).report
-    check(len(long_built.conclusions) == MAX_CONCLUSIONS, f"结论最多 {MAX_CONCLUSIONS} 条")
-    check(len(long_built.artifact_refs) <= MAX_REFS, "产物引用有上限")
+    # 上限：引用不能无限长。
+    long_session = _report_session("\n".join(f"结论 {i}" for i in range(MAX_REFS + 5)))
+    long_report = build(long_session, profile("pocket")).report
+    check(len(long_report.produced_refs) <= MAX_REFS, "产物引用有上限")
 
-    text = digest(built.report)
-    check("角色：pocket" in text and "状态：completed" in text, f"摘要带角色与状态：{text}")
+    text = digest(report)
+    check("任务：completed" in text and "运行：finished" in text, f"摘要带两类状态：{text[:40]}")
+    check(answer_text in text, "普通回答完整传递，父级不必补读")
     check("receptor#1" in text and "rcsb.org" in text, "摘要带产物与证据")
     check("detect_pockets" in text, "摘要带局限")
-    huge = digest(built.report, limit=40)
-    check(len(huge) == 40 and huge.endswith("…"), f"摘要按上限截断：{huge}")
+
+    # 超长回答：优先用子任务给的可交付概要，并保留全文位置。
+    long_answer = "\n".join(f"第 {i} 段：体积 {800 + i} Å³" for i in range(400))
+    summary = "三个口袋，最大 812 Å³；其余见全文。"
+    huge_session = _report_session(
+        long_answer, declaration={"status": "completed", "summary": summary}
+    )
+    huge_built = build(huge_session, profile("pocket"), task_id="t2")
+    huge_built.report.report_ref = "/tmp/report.md"
+    huge = digest(huge_built.report)
+    check(summary in huge, "超长回答优先用子任务给的概要")
+    check("/tmp/report.md" in huge, "摘要保留可定位的全文位置")
+    check(len(huge) <= 6000, f"摘要按预算裁剪：{len(huge)}")
+
+    # 表格不切半：预算只够表头时整张表一起省略，并写明省略范围。
+    table = "| 口袋 | 体积 |\n| --- | --- |\n" + "\n".join(
+        f"| P{i} | {800 + i} |" for i in range(200)
+    )
+    table_session = _report_session(table)
+    table_built = build(table_session, profile("pocket"))
+    table_built.report.report_ref = "/tmp/table.md"
+    table_text = digest(table_built.report, limit=300)
+    check("| 口袋 | 体积 |" not in table_text or "P199" in table_text, "表格不切半")
+    check("省略" in table_text and "/tmp/table.md" in table_text, f"省略范围可定位：{table_text[-80:]}")
 
 
 async def check_worker_guard() -> None:
@@ -30603,7 +30696,7 @@ async def check_core_tools_profile() -> None:
         for tool in tools
     }
     check(len(names) == len(set(names)), "常驻工具没有重名")
-    check(len(names) == 21, f"常驻工具按清单装配：{len(names)} 个")
+    check(len(names) == 22, f"常驻工具按清单装配：{len(names)} 个")
     check(names[0] == "bash", "装配顺序从 bash 开始（顺序就是请求体里的顺序）")
     check(
         names[-3:] == [
@@ -31718,10 +31811,14 @@ async def check_event_log() -> None:
         steps=[Step(seq=index, intent=f"调用 {index}", result="成功") for index in range(1, 31)],
     )
     long_block = ContextAssembler(128_000)._event_block([long_event])
-    check("中间省略 24 步" in long_block, f"超过 12 步只留首尾：{long_block}")
+    check("中间省略第 4–27 步" in long_block, f"超过 12 步只留首尾：{long_block}")
     check("  1. " in long_block and "  30. " in long_block, "首尾两步都在")
     check("  15. " not in long_block, "中间那些确实没铺开")
-    check("recall_event evt_0099 step=" in long_block, "省略处写明怎么取回来")
+    check(
+        "recall_event 定位缺失的事件或步骤" in long_block
+        and long_block.count("recall_event 定位缺失的事件或步骤") == 1,
+        "事件层只留一次统一尾注",
+    )
 
     # event_step_detail：压成「一主题一行」，标题与结论还在。
     flat = ContextAssembler(128_000)._event_block([manual], detail=False)
@@ -32869,7 +32966,13 @@ async def check_dispatch() -> None:
             tool_output="登记为 artifact#7",
         )
     )
-    reply.add_part(Part(type=PartType.TEXT, text="找到三个口袋，见 https://example.org/pockets"))
+    reply.add_part(
+        Part(
+            type=PartType.TEXT,
+            role=PartRole.FINAL_ANSWER,
+            text="找到三个口袋，见 https://example.org/pockets",
+        )
+    )
     child.add_message(reply)
 
     built = dispatcher.collect(child)
@@ -32880,7 +32983,10 @@ async def check_dispatch() -> None:
     thin.status = "done"
     thin.add_message(Message(role="assistant", session_id=thin.id))
     thin_built = dispatcher.collect(thin)
-    check(thin_built is not None and not thin_built.acceptable, "没有结论的报告不合格")
+    check(
+        thin_built is not None and thin_built.report.task_status == "blocked",
+        "空报告按受阻交给父会话",
+    )
 
     plain = Session(id="ses_plain", parent_id=parent.id, depth=1)
     check(dispatcher.collect(plain) is None, "没有角色的子会话不做角色判定")
@@ -32899,10 +33005,10 @@ async def check_dispatch() -> None:
     )
     thin_lines = _report_lines(thin)
     check(
-        any("报告：不合格" in item for item in thin_lines),
-        f"不合格的报告明说：{thin_lines}",
+        any("任务 blocked" in item for item in thin_lines),
+        f"受阻的报告明说状态：{thin_lines}",
     )
-    check("结论" in "".join(thin_lines), "不合格时指出缺结论")
+    check("阻塞" in "".join(thin_lines), "受阻时写明原因")
 
     # 角色与任务号要能跟着状态文件活过重启。
     restored = Session.from_dict(child.to_dict())
@@ -33070,6 +33176,7 @@ async def check_scheduler() -> None:
                 message.add_part(
                     Part(
                         type=PartType.TEXT,
+                        role=PartRole.FINAL_ANSWER,
                         text=f"结论：见 https://example.org/{child.task_id}",
                     )
                 )
@@ -33087,7 +33194,9 @@ async def check_scheduler() -> None:
                         )
                     )
             else:
-                message.add_part(Part(type=PartType.TEXT, text="做完了"))
+                message.add_part(
+                    Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="做完了")
+                )
             child.add_message(message)
 
     parent = Session(id="ses_sched", title="父")
@@ -33102,12 +33211,12 @@ async def check_scheduler() -> None:
     result = await scheduler.run(parent, tasks)
     check(
         [result.outcomes[key].status for key in ("t_struct", "t_pocket2", "t_lit")]
-        == ["done", "done", "done"],
+        == ["completed", "completed", "completed"],
         f"三个并行任务都完成：{[(k, v.status) for k, v in result.outcomes.items()]}",
     )
     # 报告字段不再是扣分项：准备角色没有失败工具也能照常完成。
     check(
-        result.outcomes["t_screen"].status == "done"
+        result.outcomes["t_screen"].status == "completed"
         and not result.outcomes["t_screen"].problems,
         f"缺局限不压成 partial：{result.outcomes['t_screen']}",
     )
@@ -33135,7 +33244,7 @@ async def check_scheduler() -> None:
     )
     check(result.outcomes["t_a"].status == "failed", "失败的那个标 failed")
     check(result.outcomes["t_b"].status == "blocked", "依赖它的标 blocked，不是 failed")
-    check(result.outcomes["t_c"].status == "done", "并行的那个照常跑完")
+    check(result.outcomes["t_c"].status == "completed", "并行的那个照常跑完")
     check(
         "t_b" not in [call["task_id"] for call in host.calls],
         "被卡住的任务根本不派发",
@@ -33158,7 +33267,7 @@ async def check_scheduler() -> None:
         finished_scheduler.run(parent, [task("t_done", "research")]), timeout=2
     )
     check(
-        finished.outcomes["t_done"].status == "done",
+        finished.outcomes["t_done"].status == "completed",
         f"等待表没返回也按会话状态结算：{finished.outcomes['t_done']}",
     )
 
@@ -33212,12 +33321,12 @@ async def check_scheduler() -> None:
         parent,
         [task("t_struct", "pocket"), task("t_next", "pocket", "t_struct")],
     )
-    check(result.outcomes["t_struct"].status == "done", "只有结论的报告算完成")
+    check(result.outcomes["t_struct"].status == "completed", "只有结论的报告算完成")
     check(
         not result.outcomes["t_struct"].problems,
         f"没有产物与证据也不报问题：{result.outcomes['t_struct'].problems}",
     )
-    check(result.outcomes["t_next"].status == "done", "上游完成不拦下游")
+    check(result.outcomes["t_next"].status == "completed", "上游完成不拦下游")
     check(result.partial() == [], f"没有 partial：{result.partial()}")
 
     # --- 没有结论：算 partial，不进完成，下游也不放行 ---
@@ -33227,15 +33336,11 @@ async def check_scheduler() -> None:
         parent,
         [task("t_struct", "pocket"), task("t_next", "pocket", "t_struct")],
     )
-    check(result.outcomes["t_struct"].status == "partial", "没有结论的报告算 partial")
-    check(
-        any("结论" in item for item in result.outcomes["t_struct"].problems),
-        f"partial 要说清缺结论：{result.outcomes['t_struct'].problems}",
-    )
-    check(result.outcomes["t_next"].status == "blocked", "上游 partial 不进完成，下游不派")
-    check("t_struct" not in result.done(), "partial 不进完成集合")
-    check("t_struct" in result.unfinished(), "partial 归入未通过验收")
-    check(result.partial() == ["t_struct"], f"partial 单列：{result.partial()}")
+    check(result.outcomes["t_struct"].status == "blocked", "没有正文与交付的报告按受阻")
+    check(result.outcomes["t_next"].status == "blocked", "上游受阻不进完成，下游不派")
+    check("t_struct" not in result.done(), "受阻不进完成集合")
+    check("t_struct" in result.unfinished(), "受阻归入未通过验收")
+    check("t_struct" not in result.partial(), "受阻与部分完成分开")
 
     # --- 报告已验收、会话在收尾请求上失败：算完成并留一条建议 ---
     class _FailedWithReportHost(_Host):
@@ -33261,6 +33366,7 @@ async def check_scheduler() -> None:
                 child.status = "failed"
                 child.last_exit_reason = "error"
                 self._fill(child)
+                child.finish_declaration = {"status": "completed", "gaps": []}
                 out.append(child.id)
             return out
 
@@ -33269,7 +33375,7 @@ async def check_scheduler() -> None:
     salvaged = await scheduler.run(parent, [task("t_salvage", "pocket")])
     outcome = salvaged.outcomes["t_salvage"]
     check(
-        outcome.status == "done",
+        outcome.status == "completed",
         f"报告已交付时收尾失败不算没做完：{outcome}",
     )
     check(
@@ -33304,7 +33410,7 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
     accepted = await scheduler.run(parent, [accept_task])
     check(
-        accepted.outcomes["t_accept"].status == "done",
+        accepted.outcomes["t_accept"].status == "completed",
         f"合同条件满足时照常完成：{accepted.outcomes['t_accept']}",
     )
 
@@ -33312,7 +33418,7 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
     rejected = await scheduler.run(parent, [accept_task])
     check(
-        rejected.outcomes["t_accept"].status == "done",
+        rejected.outcomes["t_accept"].status == "completed",
         "交付条件不满足也不改状态",
     )
     check(
@@ -33359,7 +33465,7 @@ async def check_scheduler() -> None:
     scheduler = AgentScheduler(AgentDispatcher(host), max_parallel=1, poll=0.01)
     contract_done = await scheduler.run(parent, [contract_task])
     check(
-        contract_done.outcomes["t_contract"].status == "done",
+        contract_done.outcomes["t_contract"].status == "completed",
         f"合同条件满足时照常完成：{contract_done.outcomes['t_contract']}",
     )
 
@@ -35504,11 +35610,11 @@ async def check_subagent() -> None:
     )
     long_answer = "结论内容" * 400
     answer = Message(role="assistant", session_id=report_child.id)
-    answer.add_part(Part(type=PartType.TEXT, text=long_answer))
+    answer.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=long_answer))
     report_child.add_message(answer)
     probe_reports = ROOT / ".probe" / "reports"
     reports_module.report_root = lambda: probe_reports
-    answer.add_part(Part(type=PartType.TEXT, text="本轮停在步数上限。"))
+    answer.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="本轮停在步数上限。"))
     answer.add_part(
         Part(
             type=PartType.TOOL,
@@ -35526,7 +35632,7 @@ async def check_subagent() -> None:
     check(saved.exists(), "全文写到了磁盘")
     body = saved.read_text(encoding="utf-8")
     check(long_answer in body, f"全文没有被 800 字截断：{len(body)} 字")
-    check("## 结论" in body and "角色：research" in body, "文件里有结构化摘要")
+    check("## 正式回答" in body and "角色：research" in body, "文件里有结构化摘要")
     check("停在步数上限" in body, "收尾答复也写进全文")
     check("## 收尾总结" not in body, "收尾答复不再单独起一段")
     check("## 失败的工具调用" in body, "全文里有失败工具段")
@@ -40054,10 +40160,12 @@ async def check_pocket_references() -> None:
         check(all(f"- {name}：" in text for name in names), "受限读取入口逐项显示九个有效主题")
         check("campaign_methods.md" not in text and "# 多口袋" not in text, "不展示其他角色资料或参考正文")
         check("无需先读概览" in text and "已有依据能回答时直接作答" in text, "目录允许直达和零调用")
-        relative = str((home / "pocket_geometry.md").relative_to(ROOT))
-        check(policy.check(registry.get("read"), {"path": relative}, "Build", worker=True).verdict is Verdict.ALLOW,
+        policy_path = str(home / "pocket_geometry.md")
+        check(policy.check(registry.get("read"), {"path": policy_path}, "Build", worker=True).verdict is Verdict.ALLOW,
               "隔离配置下读取仍经权限判定")
-        result = await registry.get("read").execute({"path": relative, "offset": 1, "limit": 3}, session=pocket)
+        result = await registry.get("read").execute(
+            {"path": "references/pocket_geometry.md", "offset": 1, "limit": 3}, session=pocket
+        )
         check(not result.failed and "空间描述与结果解释" in result.output, "现有 ReadTool 分段读取真实参考正文")
         bundle_text = "\n".join(str(item.get("content") or "") for item in loop._assemble(pocket, "前缀").messages)
         check("pocket_geometry.md" in bundle_text, "正常 Pocket 装配在 read 可见时展示目录")

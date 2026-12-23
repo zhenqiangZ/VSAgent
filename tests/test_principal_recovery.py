@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import os
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent import authorization
@@ -19,7 +21,7 @@ from vsagent.core.agent.roles import agents as role_agents
 from vsagent.core.agent.state.ledger import SessionLedger
 from vsagent.core.agent.tools import ToolError
 from vsagent.core.event_bus import EventBus
-from vsagent.core.models import Message, Part, PartType, Session, ToolStatus
+from vsagent.core.models import Message, Part, PartRole, PartType, Session, ToolStatus
 from vsagent.core.session_manager import SessionManager
 
 PROBE = ROOT / ".probe" / "rx8d01" / "recovery"
@@ -53,7 +55,7 @@ class _Loop:
             type=PartType.TOOL, tool_name="detect_pockets",
             tool_status=ToolStatus.COMPLETED, tool_output="登记为 artifact#1",
         ))
-        message.add_part(Part(type=PartType.TEXT, text="结论：已完成，见 https://example.org/result"))
+        message.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="结论：已完成，见 https://example.org/result"))
         session.add_message(message)
 
     def cancel(self) -> None:
@@ -144,8 +146,9 @@ async def main() -> None:
         f"重开后预算只扣一次：{snapshot}",
     )
     check(
-        role_agents.allowed_tools(child) == role_agents.role_tools("pocket"),
-        "重开后子会话仍按真实角色过滤工具",
+        role_agents.allowed_tools(child)
+        == (*role_agents.role_tools("pocket"), "finish_task"),
+        "重开后子会话仍按真实角色过滤工具，并保留结束声明口",
     )
     manager.save_to_toml()
 

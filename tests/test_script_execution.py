@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import csv
 import hashlib
+import os
 import sys
 import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.domain import script_artifact  # noqa: E402

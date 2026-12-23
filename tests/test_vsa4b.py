@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
@@ -29,7 +31,7 @@ from vsagent.core.agent.provider import OpenAICompatProvider, ProviderConfig  # 
 from vsagent.core.agent.state.ledger import SessionLedger  # noqa: E402
 from vsagent.core.agent.tools import ToolError, ToolRegistry  # noqa: E402
 from vsagent.core.event_bus import EventBus  # noqa: E402
-from vsagent.core.models import Message, Part, PartType, Session, ToolStatus  # noqa: E402
+from vsagent.core.models import Message, Part, PartRole, PartType, Session, ToolStatus  # noqa: E402
 from vsagent.core.session_manager import SessionManager  # noqa: E402
 
 PROBE = ROOT / ".probe" / "vsa4b"
@@ -81,7 +83,7 @@ class _Loop:
             raise RuntimeError("故意失败")
         text = f"结论：已处理 {session.task_id or session.id}（{session.id}）"
         message = Message(role="assistant", session_id=session.id)
-        message.add_part(Part(type=PartType.TEXT, text=text))
+        message.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=text))
         session.add_message(message)
         self.replies.append(text)
 
@@ -471,6 +473,7 @@ async def _scheduler_cases() -> None:
                     message.add_part(
                         Part(
                             type=PartType.TEXT,
+                            role=PartRole.FINAL_ANSWER,
                             text=f"结论：完成任务 {child.task_id}",
                         )
                     )
@@ -508,10 +511,10 @@ async def _scheduler_cases() -> None:
             task("z:research"),
         ],
     )
-    check(schedule.outcomes["a:research"].status == "done", "独立节点完成")
+    check(schedule.outcomes["a:research"].status == "completed", "独立节点完成")
     check(schedule.outcomes["x:research"].status == "failed", "失败节点记失败")
     check(schedule.outcomes["y:research"].status == "blocked", "依赖失败的上游被阻塞")
-    check(schedule.outcomes["z:research"].status == "done", "兄弟独立分支不被失败波及")
+    check(schedule.outcomes["z:research"].status == "completed", "兄弟独立分支不被失败波及")
     check("y:research" not in host.spawns, "阻塞节点不派发")
     check("z:research" in host.spawns, "独立分支照常派发")
 
@@ -590,7 +593,7 @@ async def _append_and_recover() -> None:
                 objective="先完成独立任务甲",
             )
             first = await scheduler.run(root, [task_a], reuse_completed=True, ledger=ledger)
-            check(first.outcomes[task_a.task_id].status == "done", "首批任务完成")
+            check(first.outcomes[task_a.task_id].status == "completed", "首批任务完成")
             children_a = host.children_of(root.id)
             check(len(children_a) == 1, "首批建一个子会话")
             child_a = children_a[0]
@@ -602,8 +605,8 @@ async def _append_and_recover() -> None:
             second = await scheduler.run(
                 root, [task_a, task_b], reuse_completed=True, ledger=ledger
             )
-            check(second.outcomes[task_a.task_id].status == "done", "已完成任务仍保留完成结果")
-            check(second.outcomes[task_b.task_id].status == "done", "追加分支完成")
+            check(second.outcomes[task_a.task_id].status == "completed", "已完成任务仍保留完成结果")
+            check(second.outcomes[task_b.task_id].status == "completed", "追加分支完成")
             check(len(host.children_of(root.id)) == 2, "追加只新建独立分支")
             check(host.children_of(root.id)[0].id == child_a.id, "已完成任务没有重复启动")
             check(replies == 2, f"追加任务不重跑已完成：{replies}")
@@ -683,6 +686,7 @@ async def _output_and_report_cases() -> None:
                     message.add_part(
                         Part(
                             type=PartType.TEXT,
+                            role=PartRole.FINAL_ANSWER,
                             text=(
                                 f"结论：已交付 {claimed}（{session.id}）"
                                 if claimed
@@ -752,7 +756,7 @@ async def _output_and_report_cases() -> None:
                 invocation="root/outputs/prt_0002",
             )
             check(missing.failed, "未登记交付不能假成功")
-            check(missing.meta["status"] != "done", f"未登记交付状态：{missing.meta['status']}")
+            check(missing.meta["status"] != "completed", f"未登记交付状态：{missing.meta['status']}")
             check(missing.meta["missing_requested_outputs"] == ["artifact#999"], "未登记交付列明缺口")
             check(not missing.meta["returned_refs"], "未登记交付不返回假引用")
             check("未交付要求的产物" in missing.output, "未登记交付在结果中说明缺口")

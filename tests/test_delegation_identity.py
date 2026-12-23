@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.execution import reports as reports_module
@@ -15,7 +17,7 @@ from vsagent.core.agent.execution.projection import invocation_task_id
 from vsagent.core.agent.execution.spawn import DispatchCampaignTool
 from vsagent.core.agent.tools import ToolError, argument_error
 from vsagent.core.event_bus import EventBus
-from vsagent.core.models import Message, Part, PartType, Session, ToolStatus
+from vsagent.core.models import Message, Part, PartRole, PartType, Session, ToolStatus
 from vsagent.core.session_manager import SessionManager
 
 PROBE = ROOT / ".probe" / "rx8c01" / "delegation"
@@ -52,7 +54,11 @@ class _Loop:
             )
         )
         message.add_part(
-            Part(type=PartType.TEXT, text="结论：见 https://example.org/result")
+            Part(
+                type=PartType.TEXT,
+                role=PartRole.FINAL_ANSWER,
+                text="结论：见 https://example.org/result",
+            )
         )
         session.add_message(message)
 

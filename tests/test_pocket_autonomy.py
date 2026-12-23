@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import sys
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.domain import pockets, rsearch, script_artifact, structure  # noqa: E402
@@ -24,7 +26,7 @@ from vsagent.core.agent.roles.prompt import stable_prefix  # noqa: E402
 from vsagent.core.agent.roles.profiles import profile  # noqa: E402
 from vsagent.core.agent.state.ledger import SessionLedger, fingerprint_text  # noqa: E402
 from vsagent.core.agent.tools import ReadTool, ToolRegistry  # noqa: E402
-from vsagent.core.models import Message, Part, PartType, Session, ToolStatus  # noqa: E402
+from vsagent.core.models import Message, Part, PartRole, PartType, Session, ToolStatus  # noqa: E402
 
 CHECKS: list[str] = []
 
@@ -96,7 +98,7 @@ async def _report_checks(work: Path) -> SessionLedger:
         Message(
             role="assistant",
             parts=[
-                Part(type=PartType.TEXT, text="交付一张表与一份程序。"),
+                Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="交付一张表与一份程序。"),
                 Part(type=PartType.TOOL, tool_name="registry", tool_status=ToolStatus.COMPLETED,
                      tool_output=f"artifact#{other.handle.seq} 别的任务的表"),
                 Part(type=PartType.TOOL, tool_name="read", tool_status=ToolStatus.COMPLETED,
@@ -110,11 +112,13 @@ async def _report_checks(work: Path) -> SessionLedger:
             ],
         )
     )
+    child.input_refs = {"已有报告": str(prior.handle)}
     built = reports.build(child, profile("pocket"))
-    built.report.artifact_refs = (str(prior.handle),)
     refs = reports.returned_refs_for(child, built, ledger)
-    check(set(refs) == {str(prior.handle), str(mine.handle), str(code.handle)},
-          f"两份应交文件加已有引用都到达主控：{refs}")
+    check(set(refs) == {str(mine.handle), str(code.handle)},
+          f"两份应交文件到达主控：{refs}")
+    check(str(prior.handle) in built.report.used_refs, "输入引用记为用过")
+    check(str(prior.handle) not in refs, "输入引用不算本次产出")
     check(str(other.handle) not in refs, "只在查询与正文里提到的其他任务文件不算交付")
     check(not reports.returned_refs_for(pocket("ses_pk5_text", "task_text"), reports.build(pocket("ses_pk5_text2", "task_text"), profile("pocket")), ledger),
           "纯文字答复没有伪造引用")
@@ -339,7 +343,7 @@ async def main() -> None:
     one_entry = one_ledger.add("artifact", path=one_file, summary="一份", meta={"kind": "analysis_result"}, link_current_receptor=False, published_by="task_one")
     one_child = pocket("ses_pk5_one", "task_one")
     one_child.add_message(Message(role="assistant", parts=[
-        Part(type=PartType.TEXT, text="交一份表。"),
+        Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text="交一份表。"),
         Part(type=PartType.TOOL, tool_name="register_artifact", tool_status=ToolStatus.COMPLETED, tool_output=f"已登记 {one_entry.handle}"),
     ]))
     one_built = reports.build(one_child, profile("pocket"))

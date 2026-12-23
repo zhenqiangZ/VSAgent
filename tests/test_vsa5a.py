@@ -7,6 +7,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
+import os
 import sys
 
 sys.path.insert(0, str(ROOT))
@@ -124,19 +126,18 @@ def _authorize(session: Session, report, proposal_ids: list[str], **options) -> 
 
 
 def test_outcome_and_report_fields() -> None:
+    from vsagent.core.models import PartRole
+
     negative = "否定结论：该突变不提高活性。"
     session = Session(id="ses_neg", status="done", agent_role="research")
     message = Message(role="assistant")
-    message.add_part(Part(type=PartType.TEXT, text=negative))
+    message.add_part(Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=negative))
     session.messages = [message]
     built = execution_reports.build(session, profile("research"), task_id="task-neg")
-    check(built.report.execution_completed is True, "否定结论仍算执行完成")
-    check(built.report.requirements_met is True, "有答复即满足用户要求")
-    check(built.report.scientific_judgment == negative, "科研判断保留原文")
-    check(
-        built.report.conclusions and built.report.conclusions[0]["text"].startswith("否定"),
-        "否定结论进入结论列表",
-    )
+    check(built.report.task_status == "completed", "否定结论仍是完成任务")
+    check(built.report.execution_status == "finished", "正常结束的运行状态")
+    check(built.report.answer == negative, "正式回答保留原文")
+    check(not built.report.key_findings, "纯文字答复不编造发现")
 
     cancelled = Session(id="ses_cancel", status="done", agent_role="research")
     cancelled.last_exit_reason = "cancelled"
@@ -144,30 +145,29 @@ def test_outcome_and_report_fields() -> None:
     cancelled_built = execution_reports.build(
         cancelled, profile("research"), task_id="task-cancel"
     )
-    check(cancelled_built.report.execution_completed is False, "取消不算执行完成")
-    check(cancelled_built.report.requirements_met is False, "取消不算满足要求")
-    check(
-        cancelled_built.report.scientific_judgment == negative,
-        "取消时仍保留已给出的判断原文",
-    )
+    check(cancelled_built.report.task_status == "cancelled", "取消优先于完成")
+    check(cancelled_built.report.execution_status == "cancelled", "取消的运行状态")
+    check(cancelled_built.report.answer == negative, "取消时仍保留已给出的正文")
 
-    failed_tool = classify_outcome(
-        status="completed",
-        failed_tools=("dock",),
+    recovered = classify_outcome(
+        exit_reason="",
         has_answer=True,
+        produced_refs=("receptor#1",),
     )
-    check(failed_tool.execution_completed is False, "失败工具不算执行完成")
-    check(failed_tool.requirements_met is False, "失败工具不算满足要求")
-    check(bool(failed_tool.reasons), "失败原因可读")
-    error_outcome = classify_outcome(status="failed", exit_reason="error", has_answer=True)
-    check(not error_outcome.execution_completed, "错误退出不算完成")
-    partial = classify_outcome(status="partial", has_answer=True)
-    check(not partial.execution_completed and not partial.requirements_met, "部分完成不算完成")
+    check(recovered.task_status == "completed", "已恢复的错误不挡完成")
+    check(recovered.execution_status == "finished", "正常结束")
+
+    error_outcome = classify_outcome(exit_reason="error", has_answer=True)
+    check(error_outcome.execution_status == "failed", "错误退出的运行状态")
+    check(error_outcome.task_status == "partial", "有正文但请求出错按部分完成")
+
+    empty = classify_outcome(exit_reason="", has_answer=False)
+    check(empty.task_status == "blocked", "正常退出但什么也没交出按受阻")
 
     check(
         AgentReport.from_dict(built.report.to_dict()).to_dict()
         == built.report.to_dict(),
-        "AgentReport 往返保留执行、要求与判断字段",
+        "AgentReport 往返保留运行、任务与正文",
     )
 
     state = TaskState(goal="新任务", constraints=["保留用户约束"])

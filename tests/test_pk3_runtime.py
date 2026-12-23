@@ -9,12 +9,13 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
 sys.path.insert(0, str(ROOT))
 
-from vsagent.core.agent.authorization import family_tools
 from vsagent.core.agent.coretools import build_core_tools
 from vsagent.core.agent.execution.loop import AgentLoop
 from vsagent.core.agent.execution.pocket_scope import scope_for
+from vsagent.core.agent.execution.workspace import workspaces_home
 from vsagent.core.agent.permission import PermissionPolicy, PermissionRule, Verdict
 from vsagent.core.agent.provider import OpenAICompatProvider, ProviderConfig
 from vsagent.core.agent.roles import agents
@@ -84,11 +85,11 @@ async def main() -> None:
     expected = ref.read_bytes()
     session = pocket("ses_pk303_default")
     tools = agents.allowed_tools(session, root)
-    check(len(tools) == 14 and {"read", "grep", "write", "patch", "bash", "register_artifact"} <= set(tools), "默认 Pocket 十四工具并保留文件登记")
+    check(len(tools) == 15 and {"read", "grep", "write", "patch", "bash", "register_artifact", "finish_task"} <= set(tools), "默认 Pocket 十五工具并保留文件登记")
     principal = Session(id="ses_principal", agent_role="principal")
     check(len(agents.allowed_tools(principal, root)) == 14, "Principal 清单不变")
     research = Session(id="ses_research", depth=1, agent_role="research")
-    check(len(agents.allowed_tools(research, root)) == 16 and "bash" not in agents.allowed_tools(research, root), "Research 清单不变")
+    check(len(agents.allowed_tools(research, root)) == 17 and "bash" not in agents.allowed_tools(research, root) and "finish_task" in agents.allowed_tools(research, root), "Research 清单加结束声明口")
     items = registry(root)
     policy = PermissionPolicy(workspace_root=root)
     loop = loop_for(root, items, policy)
@@ -144,18 +145,14 @@ async def main() -> None:
         check(not link.exists(), "链接判据位置未被其他文件占用")
         link.symlink_to(ref)
     check(not scope_at_start.permitted("read", {"path": str(link)})[0], "链接路径不能冒充参考资料")
-    check("switch_receptor" not in family_tools(session, "read", root=root), "读取授权不含正式切换")
-    check(family_tools(session, "bash", root=root) == (), "命令不建立家族授权")
-    check("bash" not in family_tools(session, "switch_receptor", root=root), "切换授权不含命令")
     stale_record = {"authorization_id": "auth#old", "root_id": session.family_id, "task_id": "", "revision": 0,
                     "allowed_tools": ["bash", "write", "switch_receptor"], "scope": {"max_runtime_hours": 24},
                     "status": "active"}
     session.authorizations.append(stale_record)
-    check(loop._family_decision(session, "bash", {"command": "printf hi"}) is not None,
-          "旧记录若直接查询可命中，调用入口仍须逐次确认")
+    check(loop._task_grant_decision(session, "bash", {"command": "printf hi"}) is None,
+          "任务会话不继承旧家族记录")
     check(policy.check(items.get("bash"), {"command": "printf hi"}, "Plan").verdict is Verdict.DENY, "Plan 不可运行命令")
     check(policy.check(items.get("bash"), {"command": "printf hi"}, "Build").verdict is Verdict.ASK, "Build 命令仍需确认")
-    check(not any(item["authorization_id"] != "auth#old" for item in session.authorizations), "本轮没有新建宽泛授权")
     plan_session = pocket("ses_pk303_plan")
     plan_session.agent_name = "Plan"
     plan_part = await call(loop, plan_session, "write", {"path": str(scope_for(plan_session, root).writable / "plan.txt"), "content": "禁止"})
@@ -165,16 +162,18 @@ async def main() -> None:
     check(old["pocket"]["has_specialized_priority"] is False and old["pocket"]["has_minimal_priority"] is False, "第一阶段两句不恢复")
     scope = scope_for(session, root)
     scope.writable.mkdir(parents=True, exist_ok=True)
-    check(scope.writable.is_relative_to(root / ".probe/pocket-tasks"), "输出在会话任务目录")
+    check(scope.writable.is_relative_to(workspaces_home()), "输出在会话任务目录")
     other = scope_for(pocket("ses_pk303_other"), root)
     check(other.writable != scope.writable and not scope.permitted("write", {"path": str(other.writable / "program.py")})[0], "并发任务同名文件隔离")
     source = root / "tests/fixtures/assay.csv"
     source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
     session.messages[0].parts.append(Part(type=PartType.FILE, file_path=str(source)))
     scope = scope_for(session, root)
-    check(scope.permitted("read", {"path": str(source)})[0] and not scope.permitted("write", {"path": str(source)})[0], "真实用户附件只读")
-    check(scope.permitted("grep", {"path": str(source), "pattern": "aspirin"})[0], "单个原始输入可以检索")
-    forbidden_input = await call(loop, session, "patch", {"path": str(source), "old": "aspirin", "new": "禁止"})
+    copied = scope.inputs[0]
+    check(copied.read_bytes() == source.read_bytes(), "用户附件复制为本次只读输入")
+    check(scope.permitted("read", {"path": str(copied)})[0] and not scope.permitted("write", {"path": str(copied)})[0], "真实用户附件只读")
+    check(scope.permitted("grep", {"path": str(copied), "pattern": "aspirin"})[0], "单个原始输入可以检索")
+    forbidden_input = await call(loop, session, "patch", {"path": str(copied), "old": "aspirin", "new": "禁止"})
     check(forbidden_input.tool_status is ToolStatus.FAILED and hashlib.sha256(source.read_bytes()).hexdigest() == source_digest, "内核拒绝原始附件修改")
     script = scope.writable / "analysis.py"
     program = "import csv,sys\nwith open(sys.argv[1], newline='', encoding='utf-8-sig') as f:\n rows=list(csv.DictReader(f))\nwith open(sys.argv[2], 'w', newline='', encoding='utf-8') as f:\n w=csv.writer(f);w.writerow(['molecule','value']);w.writerows((r['molecule'],r['amount']) for r in rows)\n"
@@ -182,7 +181,7 @@ async def main() -> None:
     check(written.tool_status is ToolStatus.COMPLETED and script.read_text(encoding="utf-8") == program,
           "获准文件工具创建程序副本")
     first_digest = hashlib.sha256(script.read_bytes()).hexdigest()
-    command = f"{sys.executable} {script} {source} {scope.writable / 'report.csv'}"
+    command = f"{sys.executable} {script} {copied} {scope.writable / 'report.csv'}"
     first = await items.get("bash").run({"command": command})
     check(first.failed and first.meta["exit_code"] != 0 and "KeyError" in first.output and "amount" in first.output, "字段错误合并流可见")
     revised = program.replace("r['amount']", "r['value']")
@@ -207,7 +206,7 @@ async def main() -> None:
     while (scope.writable / f"new_report_pk303_{next_version}.csv").exists():
         next_version += 1
     new_target = scope.writable / f"new_report_pk303_{next_version}.csv"
-    new_command = f"{sys.executable} {script} {source} {new_target}"
+    new_command = f"{sys.executable} {script} {copied} {new_target}"
     created = await ask_then_decide(loop, session, "bash", {"command": new_command}, Verdict.ALLOW)
     check(created.tool_status is ToolStatus.COMPLETED and new_target.name in created.tool_meta["created_files"]
           and new_target.name in created.tool_output, "循环层向模型报告本次真实新文件")

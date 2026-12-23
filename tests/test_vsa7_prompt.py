@@ -379,7 +379,7 @@ async def _principal_runtime_assembly(server: FakeModelServer) -> None:
     first = server.requests[0]
     system = _system_text(first)
     check("你是 VSAgent 的主控科研助手" in system, "主控首轮实际装配 F1 规则")
-    check(system.count("## 1. 你的职责") == 1, "主控规则只注入一次")
+    check(system.count("## 1. 角色与目标") == 1, "主控规则只注入一次")
     check("Minimum Sufficient Execution" not in system, "主控不继承子角色最小执行段")
     check("route_intent" not in system, "主控首轮无旧路由指导")
     first_tools = _tool_names(first)
@@ -416,7 +416,7 @@ async def _principal_runtime_assembly(server: FakeModelServer) -> None:
         await loop2.stream_reply(restored, "")
         reopened = server.requests[0]
         check(_system_text(reopened) == system, "重开后前缀保持当前主控规则")
-        check(_system_text(reopened).count("## 1. 你的职责") == 1, "重开后规则不重复")
+        check(_system_text(reopened).count("## 1. 角色与目标") == 1, "重开后规则不重复")
         check("route_intent" not in _system_text(reopened), "重开后无旧路由指导")
         check(_tool_names(reopened) == first_tools, "重开后工具与授权一致")
 
@@ -434,7 +434,7 @@ async def _principal_runtime_assembly(server: FakeModelServer) -> None:
     server.script(_text_reply("结论：已有材料。"))
     await child_loop.stream_reply(child, "")
     child_system = _system_text(server.requests[0])
-    check("Minimum Sufficient Execution" in child_system, "专业助手装配最小执行段")
+    check("你是由 Principal 派发的专业 Worker Agent" in child_system, "专业助手装配最小执行边界")
     check("# Principal Agent" not in child_system and "## 1. 你的职责" not in child_system, "专业助手不继承主控专属规则")
     check("简单问题可以直接回答" in child_system, "专业助手装配本角色规则")
     check("route_intent" not in child_system, "专业助手无旧路由指导")

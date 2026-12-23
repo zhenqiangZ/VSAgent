@@ -14,6 +14,9 @@ import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces"))
+# 冒烟夹具验证根会话的软件维护工具，显式使用项目目录，不混入任务隔离。
+os.environ.setdefault("VSA_WORKSPACE_MODE", "project")
 sys.path.insert(0, str(ROOT))
 
 # 搜索增强推理在应用层默认 shadow；冒烟检查按固定请求条数断言，先关掉。

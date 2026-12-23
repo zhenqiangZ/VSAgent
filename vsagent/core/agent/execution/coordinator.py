@@ -57,7 +57,7 @@ class Campaign:
         blocked: list[str] = []
         for task_id, outcome in self.schedule.outcomes.items():
             line = f"{role_label(roles.get(task_id, task_id))}：{STATUS_WORDS.get(outcome.status, outcome.status)}"
-            if outcome.status == "done":
+            if outcome.status == "completed":
                 done.append(line)
             else:
                 blocked.append(line)
@@ -68,11 +68,11 @@ class Campaign:
 
 
 STATUS_WORDS: dict[str, str] = {
-    "done": "完成",
-    "partial": "未通过验收",
+    "completed": "完成",
+    "partial": "部分完成",
     "failed": "失败",
     "cancelled": "中断",
-    "blocked": "卡住（上游失败）",
+    "blocked": "受阻",
 }
 
 

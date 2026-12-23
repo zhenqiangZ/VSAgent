@@ -157,24 +157,74 @@ def soft_advance(current: str, target: str) -> tuple[str, str]:
     return target, ""
 
 
+EXECUTION_FINISHED = "finished"
+EXECUTION_FAILED = "failed"
+EXECUTION_CANCELLED = "cancelled"
+EXECUTION_INTERRUPTED = "interrupted"
+EXECUTION_STATUSES: tuple[str, ...] = (
+    EXECUTION_FINISHED,
+    EXECUTION_FAILED,
+    EXECUTION_CANCELLED,
+    EXECUTION_INTERRUPTED,
+)
+
+TASK_COMPLETED = "completed"
+TASK_PARTIAL = "partial"
+TASK_BLOCKED = "blocked"
+TASK_FAILED = "failed"
+TASK_CANCELLED = "cancelled"
+TASK_STATUSES: tuple[str, ...] = (
+    TASK_COMPLETED,
+    TASK_PARTIAL,
+    TASK_BLOCKED,
+    TASK_FAILED,
+    TASK_CANCELLED,
+)
+
+# 这些停因说明「这一轮被提前收住了」，不是请求本身出错。
+_INTERRUPTED_REASONS = frozenset(
+    {"exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle", "awaiting_approval"}
+)
+
+
+def execution_status_for(*, exit_reason: str = "", cancelled: bool = False) -> str:
+    """运行是怎么结束的。只看过程事实，不看交付是否够用。"""
+    reason = str(exit_reason or "")
+    if cancelled or reason == "cancelled":
+        return EXECUTION_CANCELLED
+    if reason == "error":
+        return EXECUTION_FAILED
+    if reason in _INTERRUPTED_REASONS:
+        return EXECUTION_INTERRUPTED
+    return EXECUTION_FINISHED
+
+
 @dataclass(frozen=True)
 class Outcome:
-    """一次执行的分层结果。
+    """一次执行的分层结果：运行状态与任务状态分开。
 
-    执行是否完成只看过程是否正常结束，用户要求是否满足看最终答复有没有交出，
-    科研判断原文单独保存。否定结论是有效的科研判断，不影响前两项。
+    运行状态回答「这一轮怎么结束的」，任务状态回答「用户要求做到哪一步」。
+    否定结论是有效的科研判断，不影响两者。
     """
 
-    execution_completed: bool = False
-    requirements_met: bool = False
-    scientific_judgment: str = ""
+    execution_status: str = EXECUTION_FINISHED
+    task_status: str = TASK_COMPLETED
     reasons: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.execution_status not in EXECUTION_STATUSES:
+            raise ValueError(f"不认识的运行状态：{self.execution_status}")
+        if self.task_status not in TASK_STATUSES:
+            raise ValueError(f"不认识的任务状态：{self.task_status}")
+
+    @property
+    def completed(self) -> bool:
+        return self.task_status == TASK_COMPLETED
 
     def to_dict(self) -> dict:
         return {
-            "execution_completed": bool(self.execution_completed),
-            "requirements_met": bool(self.requirements_met),
-            "scientific_judgment": self.scientific_judgment,
+            "execution_status": self.execution_status,
+            "task_status": self.task_status,
             "reasons": list(self.reasons),
         }
 
@@ -184,37 +234,77 @@ class Outcome:
             return cls()
         reasons = data.get("reasons")
         return cls(
-            execution_completed=bool(data.get("execution_completed", False)),
-            requirements_met=bool(data.get("requirements_met", False)),
-            scientific_judgment=str(data.get("scientific_judgment") or ""),
+            execution_status=str(data.get("execution_status") or EXECUTION_FINISHED),
+            task_status=str(data.get("task_status") or TASK_COMPLETED),
             reasons=tuple(str(item) for item in reasons) if isinstance(reasons, list) else (),
         )
 
 
 def classify_outcome(
     *,
-    status: str,
     exit_reason: str = "",
-    failed_tools: tuple[str, ...] | list[str] = (),
+    cancelled: bool = False,
     has_answer: bool = False,
+    produced_refs: tuple[str, ...] | list[str] = (),
+    deliverables: tuple[dict, ...] | list[dict] = (),
+    missing_required: tuple[str, ...] | list[str] = (),
+    declared_status: str = "",
+    declared_gaps: tuple[str, ...] | list[str] = (),
+    unresolved_failures: tuple[str, ...] | list[str] = (),
 ) -> Outcome:
-    """把运行状态与答复分成完成、满足和科研判断三件事。"""
+    """按显式交付条件定任务状态。
+
+    - 取消优先，直接 cancelled；
+    - 子任务的结构化声明是主依据；框架只做降级复核，不会把受阻或失败升成完成；
+    - 既没有正式回答、也没有可核对交付：正常退出按 blocked，运行出错按 failed；
+    - 点名要的产物没回来、或自述有缺口：partial；
+    - 已恢复的错误只进审计（`reasons`），不挡 completed。
+    """
+    execution = execution_status_for(exit_reason=exit_reason, cancelled=cancelled)
     reasons: list[str] = []
-    reason = str(exit_reason or "")
-    if reason == "cancelled":
-        reasons.append("本轮被取消")
-    elif reason == "error":
-        reasons.append("本轮以错误结束")
-    elif reason in ("exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle"):
-        reasons.append(f"本轮以 {reason} 结束")
-    if failed_tools:
-        reasons.append(f"存在失败的工具调用：{'、'.join(str(item) for item in failed_tools)}")
-    if status != "completed":
-        reasons.append(f"报告状态为 {status}")
-    execution_completed = not reasons
-    requirements_met = execution_completed and bool(has_answer)
-    return Outcome(
-        execution_completed=execution_completed,
-        requirements_met=requirements_met,
-        reasons=tuple(reasons),
-    )
+    answer = bool(has_answer)
+    refs = tuple(str(item) for item in produced_refs if str(item))
+    readable = any(bool(item.get("readable")) for item in deliverables if isinstance(item, dict))
+    delivered = bool(refs or readable)
+
+    if execution == EXECUTION_INTERRUPTED and exit_reason:
+        reasons.append(f"本轮以 {exit_reason} 收住")
+    if unresolved_failures:
+        reasons.append("未恢复的工具失败：" + "、".join(str(item) for item in unresolved_failures))
+
+    if execution == EXECUTION_CANCELLED:
+        return Outcome(execution_status=execution, task_status=TASK_CANCELLED, reasons=tuple(reasons))
+
+    gaps = tuple(str(item) for item in declared_gaps if str(item))
+    missing = tuple(str(item) for item in missing_required if str(item))
+    declared = str(declared_status or "")
+
+    if declared == TASK_BLOCKED:
+        return Outcome(execution_status=execution, task_status=TASK_BLOCKED, reasons=tuple(reasons))
+    if declared == TASK_FAILED:
+        return Outcome(execution_status=execution, task_status=TASK_FAILED, reasons=tuple(reasons))
+    if not answer and not delivered:
+        reasons.append("没有正式回答，也没有可核对的交付")
+        # 请求本身出错 => failed；正常结束却什么都没交出 => blocked。
+        task = TASK_FAILED if execution == EXECUTION_FAILED else TASK_BLOCKED
+        return Outcome(execution_status=execution, task_status=task, reasons=tuple(reasons))
+    if missing:
+        reasons.append("未交付要求的产物：" + "、".join(missing))
+        return Outcome(execution_status=execution, task_status=TASK_PARTIAL, reasons=tuple(reasons))
+    if declared == TASK_PARTIAL or gaps:
+        reasons.extend(gaps)
+        return Outcome(execution_status=execution, task_status=TASK_PARTIAL, reasons=tuple(reasons))
+    if not answer:
+        # 有文件但没有给用户看的正文：不能算完成，交给父会话补交说明。
+        reasons.append("有交付物但没有正式回答")
+        return Outcome(execution_status=execution, task_status=TASK_PARTIAL, reasons=tuple(reasons))
+    if execution == EXECUTION_FAILED:
+        # 请求本身出错：只有已确认的正文与交付都在、且子任务自己说完成了，
+        # 才按完成收下；否则按「有部分结果 / 失败」区分。
+        if declared == TASK_COMPLETED and answer and not missing:
+            # 子任务自己确认完成、正文与产物都在：收尾失败只进审计。
+            return Outcome(execution_status=execution, task_status=TASK_COMPLETED, reasons=tuple(reasons))
+        if answer or delivered:
+            return Outcome(execution_status=execution, task_status=TASK_PARTIAL, reasons=tuple(reasons))
+        return Outcome(execution_status=execution, task_status=TASK_FAILED, reasons=tuple(reasons))
+    return Outcome(execution_status=execution, task_status=TASK_COMPLETED, reasons=tuple(reasons))

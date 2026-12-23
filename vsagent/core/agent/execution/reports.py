@@ -1,48 +1,44 @@
 """从跑完的子会话生成 `AgentReport`。
 
-**不调用模型。** 报告的内容来自三处可以机械读到的东西：
+**不调用模型。** 报告的内容来自可以机械读到的东西：
 
-- 最后一条回答的文字（拆成结论），见 `answer_text`；
-- 工具调用留下的句柄（受体、配体集、产物）与链接（证据）；
-- 退出原因与失败的工具（局限）。
+- 本轮确认的正式回答（`answer`，只读最后一条助手消息里标成 `final_answer` 的段）；
+- 工具调用留下的句柄：本次产出的（`produced_refs`）与只用到/提到的（`used_refs`）；
+- 子任务自己登记的完成程度（`finish_task` 写入 `Session.finish_declaration`）；
+- 退出原因、未恢复的失败工具与交付物可读性。
 
-为什么不用模型总结：子会话的原文一旦搬进父上下文，多开几个子 agent 就会线性膨胀，
-这正是报告要解决的问题。机械抽取会漏掉措辞上的润色，但漏掉的那部分本来也不该由
-父会话承担——父会话要的是结论、引用和局限。
+抽不出证据时**不编**：字段有就带上，没有不补。报告是否合格只看有没有
+可判断的正文或缺口，不强制普通回答套固定模板。
 
-抽不出证据时**不编**：`evidence_refs` 就是空的。字段有就带上，没有不补；
-报告是否合格只看结论是否说得清，这条与 Phase 8 的"`manual` 不假装通过"一致。
+正式回答只有一个读取入口 `answer`：它限定本会话的 invocation / attempt 与
+最后一条助手消息。没有标记就返回空——**不**回退到上一轮，也不取最后一段 TEXT。
 """
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from vsagent.core.agent.execution.campaign_state import classify_outcome
+from vsagent.core.agent.execution.campaign_state import Outcome, classify_outcome
 from vsagent.core.agent.roles.contracts import AgentReport
 from vsagent.core.agent.state.ledger import LedgerError
 from vsagent.core.agent.tools import FailureKind
-from vsagent.core.models import PartType, Session, ToolStatus
+from vsagent.core.models import Part, PartRole, PartType, Session, ToolStatus
 from vsagent.core.agent.roles.profiles import AgentProfile
+from vsagent.core.agent.roles.prompt import estimate_tokens
 from vsagent.core.paths import project_root
 
 HANDLE_RE = re.compile(r"\b(receptor|ligandset|artifact)#(\d+)\b")
 URL_RE = re.compile(r"https?://[^\s，。；、）)]+")
-MAX_CONCLUSIONS = 20
 MAX_REFS = 12
 MAX_EVIDENCE = 30
-DIGEST_LIMIT = 1200
+DIGEST_LIMIT = 6000
+# 派发结果还要放头部与返回提示；单份摘要按 token 再收一次，避免外层截断
+# 把省略标识与全文位置一起丢掉。这里只做本地估算，不发起模型请求。
+DIGEST_TOKENS = 1800
 REPORT_DIRECTORY = "reports"
-"""完整报告放在 `runs/reports/` 下，派发结果只带回结论预览与绝对路径。
-
-父会话没有按 session_id 读别的会话的工具，能读的只有文件。报告被 800 字或
-1500 token 的预算截掉之后，磁盘上这份是唯一的全文入口。
-
-路径写成绝对路径：`read` 的相对路径按应用启动目录解释，源码运行与打包运行
-不是同一个根，拼相对路径在另一种启动方式下会指到不存在的文件。
-"""
 
 
 def report_root() -> Path:
@@ -102,144 +98,106 @@ def _free_report_path(parent: Session, child: Session) -> Path:
     raise RuntimeError(f"报告路径后缀用尽：{path}")
 
 
-def returned_refs_for(child: Session, built: object = None, ledger: object = None) -> list[str]:
-    """只把真实登记且可用的句柄当作明确返回引用；纯文字答复允许为空。"""
-    if ledger is None:
-        return []
-    from vsagent.core.agent.validators import inputs as input_checks
-
-    candidates: list[str] = []
-    report = getattr(built, "report", None)
-    for value in getattr(report, "artifact_refs", ()) or ():
-        if str(value) not in candidates:
-            candidates.append(str(value))
-    for value in _handles(child)[0]:
-        if value not in candidates:
-            candidates.append(value)
-    tokens: list[str] = []
-    for value in candidates:
-        for token in input_checks.handle_tokens(value):
-            if token not in tokens:
-                tokens.append(token)
-    if not tokens:
-        return []
-    unowned = _published_elsewhere(child, tokens, ledger)
-    bad = {handle for handle, _ in input_checks.unusable(tokens, ledger)}
-    return [token for token in tokens if token not in bad and token not in unowned]
-
-
-def _published_elsewhere(child: Session, tokens: list[str], ledger: object) -> set[str]:
-    """挑出由别的任务登记的文件：引用可以复用，冒领成交付不行。
-
-    只有 `register_artifact` 会写 `published_by`，其余领域对象没有归属标记，
-    这一层不替它们猜。没有标记的按可复用引用处理。
-    """
-    own = {
-        str(getattr(child, "id", "") or ""),
-        str(getattr(child, "task_id", "") or ""),
-        str(getattr(child, "logical_task_id", "") or ""),
-    }
-    own.discard("")
-    out: set[str] = set()
-    for token in tokens:
-        try:
-            entry = ledger.get(token)  # type: ignore[attr-defined]
-        except LedgerError:
-            # 不在登记表里的交给 unusable 那一层报失效，这里只判归属。
-            continue
-        owner = str(getattr(entry, "published_by", "") or "")
-        if owner and owner not in own:
-            out.add(token)
-    return out
-
-
-def save_report(
-    parent: Session,
-    child: Session,
-    text: str,
-    *,
-    ledger: object = None,
-    built: object = None,
-) -> str:
-    """写一份完整报告，作者冲突时另起文件，返回给模型看的绝对路径。"""
-    path = _free_report_path(parent, child)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    child.report_ref = str(path)
-    if ledger is not None:
-        child.returned_refs = returned_refs_for(child, built, ledger)
-    child.touch()
-    return str(path)
-
-
-def save_index(parent: Session, text: str, key: str = "") -> str:
-    path = index_path(parent, key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return str(path)
-
-
 @dataclass(frozen=True)
-class Built:
-    """报告与它的判据结果。判据不通过时调用方应当退回重做，而不是照样收下。"""
+class Answer:
+    """一次交付的正式回答。`text` 为空表示这一轮没有可交付正文。"""
 
-    report: AgentReport
-    problems: tuple[str, ...] = ()
+    text: str = ""
+    message_id: str = ""
+    parts: tuple[str, ...] = ()
 
     @property
-    def acceptable(self) -> bool:
-        return not self.problems
+    def present(self) -> bool:
+        return bool(self.text.strip())
 
 
-def answer_text(session: Session) -> str:
-    """子 agent 交回来的那一段话：最后一段正文。
+def _answer_of(message: Any) -> Answer:
+    texts = [
+        part.text.strip()
+        for part in message.parts
+        if part.type is PartType.TEXT
+        and part.role is PartRole.FINAL_ANSWER
+        and part.text.strip()
+    ]
+    return Answer("\n\n".join(texts), message.id, tuple(texts))
 
-    非正常结束（步数用满、工具连续失败、被中断）时，收尾答复按普通
-    `TEXT` 发布，最后一段正文就是最终答复。
+
+def answer(session: Session, *, invocation_id: str = "", attempt: int = 0) -> Answer:
+    """唯一正式回答读取入口。
+
+    - 只读**最后一条助手消息**：这一轮没给出正文时返回空，绝不回退到上一轮；
+    - 只认标成 `final_answer` 的段，按出现顺序拼接；过程草稿、文件通知与统计不进来；
+    - 传了 `invocation_id` / `attempt` 时要求与会话一致，避免重试或恢复时串到别的运行。
     """
+    if invocation_id and str(getattr(session, "invocation_id", "") or "") != invocation_id:
+        return Answer()
+    if attempt and int(getattr(session, "task_attempt", 0) or 0) != int(attempt):
+        return Answer()
     for message in reversed(session.messages):
         if message.role != "assistant":
             continue
-        texts = [
-            part.text.strip()
-            for part in message.parts
-            if part.type is PartType.TEXT and part.text.strip()
-        ]
-        if texts:
-            return texts[-1]
-    return ""
+        return _answer_of(message)
+    return Answer()
 
 
-def answer_blocks(session: Session) -> str:
-    """最后一条助手消息里的正文按出现顺序拼起来。"""
-    for message in reversed(session.messages):
+def previous_answer(
+    session: Session,
+    before: Any = None,
+    *,
+    invocation_id: str = "",
+    attempt: int = 0,
+) -> Answer:
+    """目标消息之前那一轮的正式回答。
+
+    只看**紧邻的上一条助手消息**：它没有 `final_answer`（上一轮中断、只有过程
+    或还在写）就返回空，不继续往前借更早的答案。`before` 给当前轮的消息；
+    不给时跳过最后一条助手消息，取再往前那一条。
+    """
+    if invocation_id and str(getattr(session, "invocation_id", "") or "") != invocation_id:
+        return Answer()
+    if attempt and int(getattr(session, "task_attempt", 0) or 0) != int(attempt):
+        return Answer()
+    messages = list(session.messages)
+    if before is not None:
+        index = next((i for i, item in enumerate(messages) if item is before), len(messages))
+    else:
+        index = len(messages)
+    skipped_last = before is not None
+    for message in reversed(messages[:index]):
         if message.role != "assistant":
             continue
-        texts = [
-            part.text.strip()
-            for part in message.parts
-            if part.type is PartType.TEXT and part.text.strip()
-        ]
-        return "\n\n".join(texts)
-    return ""
+        if not skipped_last:
+            skipped_last = True
+            continue
+        return _answer_of(message)
+    return Answer()
 
 
-def _lines(text: str) -> list[str]:
+def declaration(session: Session) -> dict:
+    """子任务登记的完成程度；不属于本次 invocation / attempt 的声明不认。"""
+    raw = getattr(session, "finish_declaration", None)
+    if not isinstance(raw, dict) or not raw:
+        return {}
+    declared_invocation = str(raw.get("invocation_id") or "")
+    if declared_invocation and declared_invocation != str(session.invocation_id or ""):
+        return {}
+    declared_attempt = int(raw.get("attempt") or 0)
+    if declared_attempt and declared_attempt != int(session.task_attempt or 0):
+        return {}
+    return raw
+
+
+def _declared_texts(session: Session, key: str) -> tuple[str, ...]:
     out: list[str] = []
-    for raw in text.splitlines():
-        line = raw.strip().lstrip("-*").strip()
-        line = re.sub(r"^\d+[.、]\s*", "", line)
-        if not line:
-            continue
-        out.append(line)
-        if len(out) >= MAX_CONCLUSIONS:
-            break
-    return out
+    for item in declaration(session).get(key) or ():
+        text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return tuple(out)
 
 
 # 这些工具只读不产出，输出里的句柄是「提到」而不是「交出」。与循环层
-# `READ_ONLY_TOOLS` 同一口径：那边判空转，这边判冒领。两处都改才生效，
-# 所以测试会核对两个集合相等。
+# `READ_ONLY_TOOLS` 同一口径：那边判空转，这边判冒领。两处都改才生效。
 MENTION_ONLY_TOOLS = frozenset(
     {
         "read",
@@ -253,8 +211,21 @@ MENTION_ONLY_TOOLS = frozenset(
 )
 
 
+def _meta_handle(part: Part) -> str:
+    meta = part.tool_meta or {}
+    for key in ("handle", "ref", "artifact"):
+        value = str(meta.get(key) or "").strip()
+        if HANDLE_RE.fullmatch(value):
+            return value
+    return ""
+
+
 def _handles(session: Session) -> tuple[list[str], list[str]]:
-    """返回（产物引用, 由工具产出的发现）。同一个句柄只记一次。"""
+    """本次产出的（引用, 发现）。同一个句柄只记一次。
+
+    只认成功调用、且不是只读工具；句柄优先取工具登记的 `meta.handle`，
+    没有再按输出文本识别。正文（TEXT）不参与：正文里提到不等于交出。
+    """
     refs: list[str] = []
     findings: list[str] = []
     for message in session.messages:
@@ -263,8 +234,15 @@ def _handles(session: Session) -> tuple[list[str], list[str]]:
                 continue
             if part.tool_name in MENTION_ONLY_TOOLS:
                 continue
+            found: list[str] = []
+            meta_handle = _meta_handle(part)
+            if meta_handle:
+                found.append(meta_handle)
             for match in HANDLE_RE.finditer(part.tool_output or ""):
                 handle = f"{match.group(1)}#{match.group(2)}"
+                if handle not in found:
+                    found.append(handle)
+            for handle in found:
                 if handle in refs:
                     continue
                 refs.append(handle)
@@ -274,26 +252,226 @@ def _handles(session: Session) -> tuple[list[str], list[str]]:
     return refs, findings
 
 
-def _urls(session: Session) -> list[str]:
+def _input_handles(session: Session) -> list[str]:
+    out: list[str] = []
+    for value in (getattr(session, "input_refs", {}) or {}).values():
+        for token in _tokens(value):
+            if token not in out:
+                out.append(token)
+    return out
+
+
+def _tokens(value: object) -> list[str]:
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    return [str(item) for item in input_checks.handle_tokens(value)]
+
+
+def _mentioned(session: Session) -> list[str]:
+    """只读调用里提到过的句柄：它们是「用过」，不是「产出」。"""
     out: list[str] = []
     for message in session.messages:
         for part in message.parts:
-            text = part.tool_output or part.text or ""
-            for match in URL_RE.finditer(text):
+            if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
+                continue
+            if part.tool_name not in MENTION_ONLY_TOOLS:
+                continue
+            for match in HANDLE_RE.finditer(part.tool_output or ""):
+                token = f"{match.group(1)}#{match.group(2)}"
+                if token not in out:
+                    out.append(token)
+    return out
+
+
+def produced_refs_for(session: Session) -> list[str]:
+    """本次真正产出的引用：扣掉作为输入给出的那些。"""
+    inputs = set(_input_handles(session))
+    return [ref for ref in _handles(session)[0] if ref not in inputs]
+
+
+def used_refs_for(session: Session) -> list[str]:
+    """本次用到的引用：输入与只读查询里提到的；与产出不重叠。"""
+    produced = set(produced_refs_for(session))
+    out: list[str] = []
+    for ref in (*_input_handles(session), *_mentioned(session)):
+        if ref not in produced and ref not in out:
+            out.append(ref)
+    return out
+
+
+def _published_elsewhere(child: Session, tokens: list[str], ledger: object) -> set[str]:
+    """挑出由别的任务登记的文件：引用可以复用，冒领成交付不行。"""
+    own = {
+        str(getattr(child, "id", "") or ""),
+        str(getattr(child, "task_id", "") or ""),
+        str(getattr(child, "logical_task_id", "") or ""),
+    }
+    own.discard("")
+    out: set[str] = set()
+    for token in tokens:
+        try:
+            entry = ledger.get(token)  # type: ignore[attr-defined]
+        except LedgerError:
+            continue
+        owner = str(getattr(entry, "published_by", "") or "")
+        if owner and owner not in own:
+            out.add(token)
+    return out
+
+
+def _readable(path: str) -> bool:
+    """文件能打开、目录能列出。登记对象可以是一条目录（口袋集合等）。"""
+    if not path:
+        return False
+    try:
+        if os.path.isdir(path):
+            if not os.access(path, os.R_OK | os.X_OK):
+                return False
+            os.listdir(path)
+            return True
+        if not os.path.isfile(path) or not os.access(path, os.R_OK):
+            return False
+        with open(path, "rb") as handle:
+            handle.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def _unreadable(tokens: list[str], ledger: object) -> set[str]:
+    """登记条目有路径但读不出来：不能当作已交付。"""
+    out: set[str] = set()
+    for token in tokens:
+        try:
+            entry = ledger.get(token)  # type: ignore[attr-defined]
+        except LedgerError:
+            continue
+        path = str(getattr(entry, "path", "") or "")
+        if path and not _readable(path):
+            out.add(token)
+    return out
+
+
+def _usable_refs(child: Session, tokens: list[str], ledger: object) -> list[str]:
+    if ledger is None:
+        return list(tokens)
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    normalized: list[str] = []
+    for value in tokens:
+        for token in input_checks.handle_tokens(value):
+            if token not in normalized:
+                normalized.append(token)
+    bad = {handle for handle, _ in input_checks.unusable(normalized, ledger)}
+    bad |= _unreadable(normalized, ledger)
+    bad |= _published_elsewhere(child, normalized, ledger)
+    return [token for token in normalized if token not in bad]
+
+
+def returned_refs_for(child: Session, built: object = None, ledger: object = None) -> list[str]:
+    """本次真正交出、且可用可读、归属本任务的引用。纯文字答复允许为空。"""
+    if ledger is None:
+        return []
+    # 只按本次会话里真实发布过的句柄算产出。报告字段可以被人改写，
+    # 不能凭它把输入、同级产物或重试前的旧产物认领成这次交出的东西。
+    return _usable_refs(child, produced_refs_for(child), ledger)
+
+
+MAX_FAILURE_ITEMS = 10
+FAILURE_REASON_LIMIT = 160
+
+
+def failed_calls(
+    session: Session, *, limit: int = MAX_FAILURE_ITEMS
+) -> list[dict[str, str]]:
+    """按出现顺序列出失败的工具调用，并标明后来是否已经恢复。"""
+    parts = [
+        part
+        for message in session.messages
+        for part in message.parts
+        if part.type is PartType.TOOL
+    ]
+    out: list[dict[str, str]] = []
+    for index, part in enumerate(parts):
+        if part.tool_status is not ToolStatus.FAILED:
+            continue
+        recovered = any(
+            later.tool_name == part.tool_name
+            and later.tool_status is ToolStatus.COMPLETED
+            for later in parts[index + 1 :]
+        )
+        reason = (part.tool_output or "").strip().splitlines()
+        out.append(
+            {
+                "tool": part.tool_name or "?",
+                "failure_kind": part.tool_failure or FailureKind.TOOL.value,
+                "reason": (reason[0] if reason else "")[:FAILURE_REASON_LIMIT],
+                "resolved": "yes" if recovered else "",
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
+def unresolved_failures(session: Session) -> list[str]:
+    """仍未恢复的失败工具名。已恢复的只进审计，不影响交付判断。"""
+    names: list[str] = []
+    for item in failed_calls(session, limit=MAX_REFS):
+        if item.get("resolved"):
+            continue
+        if item["tool"] not in names:
+            names.append(item["tool"])
+    return names
+
+
+def _evidence(session: Session) -> list[dict]:
+    """把子会话里查回来的结果转成证据对象；适配层不认识时保留来源链接。"""
+    from vsagent.core.agent.search_reasoning.adapters import adapter_for
+
+    out: list[dict] = []
+    seen: set[str] = set()
+    urls: list[str] = []
+    for message in session.messages:
+        for part in message.parts:
+            if part.type is PartType.TOOL and part.tool_status is ToolStatus.COMPLETED:
+                adapter = adapter_for(part.tool_name or "")
+                if adapter is not None:
+                    for item in adapter.convert(part):
+                        if item.id in seen:
+                            continue
+                        seen.add(item.id)
+                        out.append(item.to_dict())
+                        if len(out) >= MAX_EVIDENCE:
+                            return out
+            # 正文里给的来源链接也是证据；这里只读取链接，不把正文当产出。
+            text = part.tool_output if part.type is PartType.TOOL else part.text
+            for match in URL_RE.finditer(text or ""):
                 url = match.group(0).rstrip(".,;")
-                if url not in out:
-                    out.append(url)
-                if len(out) >= MAX_REFS:
-                    return out
+                if url not in urls:
+                    urls.append(url)
+    for url in urls:
+        if len(out) >= MAX_EVIDENCE:
+            break
+        item_id = f"url:{url}"
+        if item_id in seen:
+            continue
+        seen.add(item_id)
+        out.append(
+            {
+                "id": item_id,
+                "content": url,
+                "source": url,
+                "source_type": "web",
+                "title": "",
+                "url": url,
+            }
+        )
     return out
 
 
 def _dossier(session: Session) -> tuple[list[str], list[str]]:
-    """调研档案里的局限与未决问题。
-
-    这两项由模型写在档案里，不在收尾答复里；报告要求研究角色交齐它们，
-    只能从 `submit_dossier` 的元数据取。
-    """
+    """调研档案里的局限与未决问题（由 `submit_dossier` 的元数据带入）。"""
     limitations: list[str] = []
     unresolved: list[str] = []
     for message in session.messages:
@@ -314,84 +492,58 @@ def _dossier(session: Session) -> tuple[list[str], list[str]]:
     return limitations, unresolved
 
 
-MAX_FAILURE_ITEMS = 10
-FAILURE_REASON_LIMIT = 160
-
-
-def failed_calls(
-    session: Session, *, limit: int = MAX_FAILURE_ITEMS
-) -> list[dict[str, str]]:
-    """按出现顺序列出失败的工具调用。
-
-    只取名称、类别与首行原因：子报告与下一次派发的任务书都用这一份，
-    不必各自去翻 Part。原因截断到一行，避免把整段校验错误搬进上下文。
-    """
-    out: list[dict[str, str]] = []
-    for message in session.messages:
-        for part in message.parts:
-            if (
-                part.type is not PartType.TOOL
-                or part.tool_status is not ToolStatus.FAILED
-            ):
-                continue
-            reason = (part.tool_output or "").strip().splitlines()
-            out.append(
-                {
-                    "tool": part.tool_name or "?",
-                    "failure_kind": part.tool_failure or FailureKind.TOOL.value,
-                    "reason": (reason[0] if reason else "")[:FAILURE_REASON_LIMIT],
-                }
-            )
-            if len(out) >= limit:
-                return out
-    return out
-
-
-def _failures(session: Session) -> list[str]:
-    names: list[str] = []
-    for item in failed_calls(session, limit=MAX_REFS):
-        name = item["tool"]
-        if name not in names:
-            names.append(name)
-    return names
-
-
-def _evidence(session: Session) -> list[dict]:
-    """把子会话里查回来的结果转成证据对象。
-
-    只处理适配层认得的查询工具；计算产物另成一类。同一条证据只留一次，
-    最多 `MAX_EVIDENCE` 条：报告进父会话的上下文，证据太多会把结论挤掉。
-    """
-    from vsagent.core.agent.search_reasoning.adapters import adapter_for
-
+def _deliverables(session: Session, refs: list[str], ledger: object) -> list[dict]:
+    """交付物清单：引用对应的登记路径与正文里出现的文件，逐项核对可读。"""
     out: list[dict] = []
-    seen: set[str] = set()
+    seen_paths: set[str] = set()
+    for ref in refs:
+        entry = None
+        if ledger is not None:
+            try:
+                entry = ledger.get(ref)  # type: ignore[attr-defined]
+            except LedgerError:
+                entry = None
+        path = str(getattr(entry, "path", "") or "") if entry is not None else ""
+        handle = getattr(entry, "handle", None) if entry is not None else None
+        kind = str(getattr(handle, "kind", "") or "")
+        out.append({"ref": ref, "path": path, "kind": kind, "readable": _readable(path)})
+        if path:
+            seen_paths.add(path)
     for message in session.messages:
         for part in message.parts:
-            if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
+            path = ""
+            if part.type is PartType.FILE and part.file_path:
+                path = part.file_path
+            elif part.type is PartType.PATCH and part.text:
+                path = part.text
+            if not path or path in seen_paths:
                 continue
-            adapter = adapter_for(part.tool_name or "")
-            if adapter is None:
-                continue
-            for item in adapter.convert(part):
-                if item.id in seen:
-                    continue
-                seen.add(item.id)
-                out.append(item.to_dict())
-                if len(out) >= MAX_EVIDENCE:
-                    return out
+            seen_paths.add(path)
+            out.append({"ref": "", "path": path, "kind": "file", "readable": _readable(path)})
     return out
 
 
-def _status(session: Session) -> str:
-    reason = session.last_exit_reason or ""
-    if reason == "cancelled":
-        return "cancelled"
-    if reason == "error":
-        return "failed"
-    if reason in ("exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle"):
-        return "partial"
-    return "completed"
+@dataclass(frozen=True)
+class Built:
+    """报告与它的判据结果。判据不通过时调用方应当退回重做，而不是照样收下。"""
+
+    report: AgentReport
+    problems: tuple[str, ...] = ()
+
+    @property
+    def acceptable(self) -> bool:
+        return not self.problems
+
+
+def _missing_required(session: Session, produced: list[str]) -> list[str]:
+    """任务点名要回的句柄里，这次没有交出的。"""
+    out: list[str] = []
+    produced_set = set(produced)
+    for value in getattr(session, "required_outputs", []) or []:
+        for token in _tokens(value):
+            if token not in produced_set and token not in out:
+                out.append(token)
+    return out
 
 
 def build(
@@ -400,76 +552,223 @@ def build(
     *,
     task_id: str = "",
     campaign_id: str = "",
+    ledger: object = None,
 ) -> Built:
     """把一份跑完的子会话转成报告，并按角色说明书判一遍。"""
-    answer = answer_text(session)
-    conclusions = [{"text": line} for line in _lines(answer)]
-    refs, findings = _handles(session)
-    urls = _urls(session)
-    evidence = _evidence(session)
-    failures = _failures(session)
+    ans = answer(session)
+    produced, findings = _handles(session)
+    inputs = set(_input_handles(session))
+    produced = [ref for ref in produced if ref not in inputs]
+    if ledger is not None:
+        produced = _usable_refs(session, produced, ledger)
+    deliverables = _deliverables(session, produced, ledger)
+    missing = _missing_required(session, produced)
+    decl = declaration(session)
+    unresolved = unresolved_failures(session)
 
-    status = _status(session)
-    if status == "completed" and not conclusions:
-        # 没有回答却标完成，交付方什么也没说：降成 partial，避免父会话收下一份空报告。
-        status = "partial"
+    outcome: Outcome = classify_outcome(
+        exit_reason=session.last_exit_reason or "",
+        cancelled=str(getattr(session, "status", "")) == "cancelled",
+        has_answer=ans.present,
+        produced_refs=tuple(produced),
+        deliverables=tuple(deliverables),
+        missing_required=tuple(missing),
+        declared_status=str(decl.get("status") or ""),
+        declared_gaps=tuple(decl.get("gaps") or ()),
+        unresolved_failures=tuple(unresolved),
+    )
 
     limitations: list[str] = []
-    if failures:
-        limitations.append(f"这些工具调用失败过：{'、'.join(failures)}")
-    reason = session.last_exit_reason or ""
-    if reason and reason != "":
-        limitations.append(f"本轮以 {reason} 结束")
-    dossier_limitations, unresolved = _dossier(session)
+    if unresolved:
+        limitations.append(f"这些工具调用失败后没有恢复：{'、'.join(unresolved)}")
+    dossier_limitations, dossier_unresolved = _dossier(session)
     for item in dossier_limitations:
         if item not in limitations:
             limitations.append(item)
+    unresolved_questions: list[str] = list(_declared_texts(session, "gaps"))
+    for item in dossier_unresolved:
+        if item not in unresolved_questions:
+            unresolved_questions.append(item)
 
-    outcome = classify_outcome(
-        status=status,
-        exit_reason=reason,
-        failed_tools=tuple(failures),
-        has_answer=bool(answer.strip()),
-    )
+    key_findings = [
+        item for item in findings
+        if any(ref in item for ref in produced)
+    ]
+    for item in _declared_texts(session, "completed"):
+        if item not in key_findings:
+            key_findings.append(item)
+
+    blocked_reason = str(decl.get("blocked_reason") or "").strip()
+    if not blocked_reason and outcome.task_status == "blocked":
+        blocked_reason = "；".join(outcome.reasons) or "没有正式回答，也没有可核对的交付"
+
     report = AgentReport(
-        task_id=task_id or session.id,
-        campaign_id=campaign_id,
+        task_id=task_id or session.task_id or session.id,
+        campaign_id=campaign_id or session.campaign_id,
         agent_role=profile.role,
-        status=status,
-        execution_completed=outcome.execution_completed,
-        requirements_met=outcome.requirements_met,
-        scientific_judgment=answer,
-        findings=[{"text": item} for item in findings],
-        evidence_refs=tuple(urls),
-        evidence=evidence,
-        artifact_refs=tuple(refs),
-        conclusions=conclusions,
+        session_id=session.id,
+        report_ref=str(getattr(session, "report_ref", "") or ""),
+        execution_status=outcome.execution_status,
+        task_status=outcome.task_status,
+        answer=ans.text,
+        summary=str(decl.get("summary") or ""),
+        key_findings=key_findings,
+        evidence=_evidence(session),
+        used_refs=tuple(used_refs_for(session)),
+        produced_refs=tuple(produced),
+        deliverables=deliverables,
         limitations=tuple(limitations),
-        unresolved_questions=tuple(unresolved),
-        suggested_followups=[{"action": f"重试 {name}"} for name in failures],
+        unresolved_questions=tuple(unresolved_questions),
+        blocked_reason=blocked_reason,
+        next_action=str(decl.get("next_action") or ""),
     )
     return Built(report=report, problems=tuple(profile.check_report(report)))
 
 
+def _trim_answer(text: str, budget: int, report: AgentReport) -> str:
+    """按整行裁剪；切到表格中间就整段回落，并写明省略范围。"""
+    if budget <= 0:
+        return ""
+    lines = text.splitlines()
+    kept: list[str] = []
+    used = 0
+    for index, line in enumerate(lines):
+        cost = len(line) + 1
+        if used + cost > budget:
+            break
+        kept.append(line)
+        used += cost
+    stop = len(kept)
+    # 切在表格中间：整张表都不留半截，回落到最后一张完整表之前。
+    if stop and stop < len(lines) and lines[stop].strip().startswith("|"):
+        first_table = next(
+            (i for i, line in enumerate(kept) if line.strip().startswith("|")), stop
+        )
+        kept = kept[:first_table]
+        stop = first_table
+    if not kept:
+        ref = f"（全文见报告：{report.report_ref}）" if report.report_ref else "（全文见子任务报告）"
+        return f"…（正文已省略，原回答 {len(text)} 字；{ref}）"
+    ref = f"（全文见报告：{report.report_ref}）" if report.report_ref else "（全文见子任务报告）"
+    note = (
+        f"\n…（第 {stop + 1}–{len(lines)} 行省略，原回答 {len(text)} 字；{ref}）"
+    )
+    if len("\n".join(kept)) + len(note) > budget:
+        note = "…（已省略）"
+    return "\n".join(kept).rstrip() + note
+
+
 def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
-    """父会话读的那一段：结论、引用、局限，不搬原文。"""
-    lines = [f"角色：{report.agent_role}　状态：{report.status}"]
-    if report.conclusions:
-        lines.append("结论：")
-        lines.extend(f"- {row['text']}" for row in report.conclusions[:5])
-    if report.artifact_refs:
-        lines.append(f"产物：{'、'.join(report.artifact_refs[:6])}")
-    if report.evidence_refs:
-        lines.append(f"证据：{'、'.join(report.evidence_refs[:6])}")
-    if report.evidence:
-        lines.append(f"证据对象：{len(report.evidence)} 条（按编号在答案状态里查）")
+    """父会话读的那一段：正式回答完整优先，其次子任务给的概要。
+
+    不固定取前五行；只按实际剩余预算裁剪正文，产物、证据、缺口与全文位置
+    先留出位置。裁剪按整行，表格不切半。正文超预算时先换概要，再按行省略。
+    """
+    text = _compose_digest(report, limit)
+    if estimate_tokens(text) <= DIGEST_TOKENS:
+        return text
+    # 按字符预算二分，找到能放进 token 上限的最大正文；尾部信息始终保留。
+    low, high = 0, limit
+    best = _compose_digest(report, 0)
+    for _ in range(10):
+        mid = (low + high) // 2
+        candidate = _compose_digest(report, mid)
+        if estimate_tokens(candidate) <= DIGEST_TOKENS:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
+
+
+def _compose_digest(report: AgentReport, limit: int) -> str:
+    head = f"角色：{report.agent_role}　任务：{report.task_status}　运行：{report.execution_status}"
+    tail: list[str] = []
+    if report.produced_refs:
+        tail.append(f"产物：{'、'.join(report.produced_refs[:6])}")
+    readable = [
+        item.get("path") or item.get("ref") or ""
+        for item in report.deliverables
+        if item.get("readable")
+    ]
+    readable = [item for item in readable if item]
+    if readable:
+        tail.append(f"交付物：{'、'.join(readable[:4])}")
+    urls = [
+        str(item.get("url") or "").strip()
+        for item in report.evidence
+        if str(item.get("url") or "").strip()
+    ]
+    if urls:
+        tail.append(f"证据：{'、'.join(urls[:3])}")
+    elif report.evidence:
+        tail.append(f"证据对象：{len(report.evidence)} 条")
     if report.limitations:
-        lines.append(f"局限：{'；'.join(report.limitations[:3])}")
+        tail.append(f"局限：{'；'.join(report.limitations[:3])}")
     if report.unresolved_questions:
-        lines.append(f"未决：{'；'.join(report.unresolved_questions[:3])}")
-    lines.append("交付提示：结论说清就直接交付；有引用与产物一并带上，不必展开原始文件。")
-    text = "\n".join(lines)
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+        tail.append(f"未完成：{'；'.join(report.unresolved_questions[:4])}")
+    if report.blocked_reason:
+        tail.append(f"阻塞：{report.blocked_reason}")
+    if report.next_action:
+        tail.append(f"下一步：{report.next_action}")
+    if report.report_ref:
+        tail.append(f"报告：{report.report_ref}")
+
+    if limit < 800:
+        # 预算很紧时先保住正文的省略说明与全文位置，别把额度花在逐项清单上。
+        tail = [f"报告：{report.report_ref}"] if report.report_ref else []
+    tail_text = "\n".join(tail)
+    body_budget = limit - len(head) - len(tail_text) - 2
+    body = report.answer.strip()
+    if len(body) > max(0, body_budget):
+        summary = report.summary.strip()
+        if summary and len(summary) <= max(0, body_budget):
+            omitted = len(report.answer) - len(summary)
+            body = summary
+            if omitted > 0:
+                body += f"\n（完整回答 {len(report.answer)} 字，见报告全文）"
+        else:
+            body = _trim_answer(body, max(0, body_budget), report)
+    chunks = [head]
+    if body:
+        chunks.append(body)
+    if tail_text:
+        chunks.append(tail_text)
+    text = "\n".join(chunks)
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
+def save_report(
+    parent: Session,
+    child: Session,
+    text: str,
+    *,
+    ledger: object = None,
+    built: object = None,
+) -> str:
+    """写一份完整报告，作者冲突时另起文件，返回给模型看的绝对路径。"""
+    path = _free_report_path(parent, child)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    child.report_ref = str(path)
+    report = getattr(built, "report", None)
+    if report is not None:
+        report.report_ref = str(path)
+    if ledger is not None:
+        child.returned_refs = returned_refs_for(child, built, ledger)
+        if report is not None:
+            report.produced_refs = tuple(child.returned_refs)
+    child.touch()
+    return str(path)
+
+
+def save_index(parent: Session, text: str, key: str = "") -> str:
+    path = index_path(parent, key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return str(path)
 
 
 def section_lines(text: str) -> list[tuple[str, int, int]]:

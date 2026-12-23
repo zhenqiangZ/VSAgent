@@ -225,6 +225,8 @@ class AgentHost:
         invocation_id: str = "",
         task_attempt: int = 0,
         input_fingerprint: str = "",
+        input_refs: dict[str, str] | None = None,
+        required_outputs: Iterable[str] | None = None,
     ) -> Session:
         """从父会话 fork 一个子 agent，可选立刻开跑。
 
@@ -274,6 +276,15 @@ class AgentHost:
         child.task_attempt = int(task_attempt or 0)
         child.input_fingerprint = input_fingerprint
         child.campaign_id = campaign_id
+        # 子任务默认使用任务工作区；主控要隔离时显式设 task。
+        if not child.workspace_mode:
+            child.workspace_mode = "task"
+        # 输入与交付要求随会话写盘：报告据此区分「用过的」与「本次产出的」，
+        # 重启恢复后仍能核对点名要回的产物。
+        child.input_refs = {
+            str(key): str(value) for key, value in (input_refs or {}).items()
+        }
+        child.required_outputs = [str(item) for item in (required_outputs or ()) if str(item)]
 
         loop = self.loop_for(parent.id)
         # 按**子会话自己的清单**算：子会话的角色决定它发多少工具定义，
@@ -310,7 +321,12 @@ class AgentHost:
         # 记在 fork 之后，所以这条标记不会跟着被复制进子会话。
         if origin == "user":
             self._record_dispatch(parent, child)
-        if prompt:
+        # 初次运行前把任务工作区建好：工具第一次调用前目录与输入就已存在。
+        from vsagent.core.agent.execution.workspace import workspace_for as task_workspace_for
+
+        if not prompt:
+            task_workspace_for(child)
+        else:
             # 没复制历史时把工作区索引一起交过去：fresh 子会话没有别的途径知道
             # 父会话手上有哪些 handle，而它要接着用那些东西。
             digest = getattr(loop.ledger, "digest", None)
@@ -325,6 +341,8 @@ class AgentHost:
                     digest() if callable(digest) else "",
                 ),
             )
+            # 初次运行前建好任务工作区：任务书里的输入先于后台任务落到磁盘。
+            task_workspace_for(child)
             # 仅创建：任务书已经写成子会话的第一条用户消息，只是先不发。
             # 用户在子 agent 界面里按开始（`start_pending`）再跑这一轮。
             if run:
@@ -577,6 +595,23 @@ class AgentHost:
         finally:
             self._tasks.pop(session.id, None)
             self._set_status(session, status, note)
+            # 任务授权只活在这次执行里；完成、失败或取消后立即失效。暂停等
+            # 用户批准时保留，恢复后仍由 _validate_task_grant 重新核对条件。
+            loop = self._loops.get(session.id)
+            if loop is not None and status != "awaiting_approval":
+                try:
+                    loop.remove_task_grants("task-ended")
+                except Exception:  # noqa: BLE001 - 清理不影响本轮状态
+                    pass
+            # 任务结束、异常或取消：只清本次自建的临时副本，工作与交付保留。
+            try:
+                from vsagent.core.agent.execution.workspace import workspace_for as task_workspace_for
+
+                task = task_workspace_for(session)
+                if task is not None:
+                    task.cleanup_tmp()
+            except Exception:  # noqa: BLE001 - 清理失败不遮住本轮状态
+                pass
             try:
                 await self._persist_state()
             finally:

@@ -137,6 +137,27 @@ class PartType(Enum):
     SAR = "sar"
 
 
+class PartRole(Enum):
+    """一段文字在本次交付里的身份。
+
+    `TEXT` 只说明它是文字，没说明它是不是给用户的正式回答。收尾通知、过程
+    草稿与运行统计都长成 TEXT，按位置取最后一段就会把通知当成答案。身份写进
+    数据之后，读取方不必再猜：
+
+    - `FINAL_ANSWER`：本轮确认交付的正文，可以有多段，按出现顺序拼；
+    - `PROGRESS`：工具调用之间的草稿与过程说明；
+    - `NOTICE`：系统补的提示（模型没有返回内容等）；
+    - `FILE_NOTICE`：收尾补的「本轮写入」；
+    - `RUNTIME`：步数、耗时、token 这类运行统计。
+    """
+
+    FINAL_ANSWER = "final_answer"
+    PROGRESS = "progress"
+    NOTICE = "notice"
+    FILE_NOTICE = "file_notice"
+    RUNTIME = "runtime"
+
+
 class ToolStatus(Enum):
     """工具执行状态。"""
 
@@ -152,6 +173,7 @@ class ToolStatus(Enum):
 # 全部会话。写进去的一侧永远是本版本认识的取值，这里只服务降级运行与
 # 手工改过的文件。
 PART_TYPES_BY_VALUE = {item.value: item for item in PartType}
+PART_ROLES_BY_VALUE = {item.value: item for item in PartRole}
 TOOL_STATUSES_BY_VALUE = {item.value: item for item in ToolStatus}
 
 
@@ -176,6 +198,9 @@ class Part:
     id: str = field(default_factory=new_part_id)
     message_id: str = ""
     type: PartType = PartType.TEXT
+    # 文字的交付身份；工具、文件等 Part 留空。空值表示「没有标记」，
+    # 读取正式回答时不按位置回退，避免把过程草稿或通知当答案。
+    role: PartRole | None = None
     text: str = ""
     tool_name: str = ""
     tool_status: ToolStatus | None = None
@@ -205,6 +230,7 @@ class Part:
             "id": self.id,
             "message_id": self.message_id,
             "type": self.type.value,
+            "role": self.role.value if self.role else "",
             "text": self.text,
             "tool_name": self.tool_name,
             "tool_status": self.tool_status.value if self.tool_status else "",
@@ -249,6 +275,7 @@ class Part:
             id=data.get("id") or new_part_id(),
             message_id=data.get("message_id", ""),
             type=PART_TYPES_BY_VALUE.get(raw_type, PartType.TEXT),
+            role=PART_ROLES_BY_VALUE.get(str(data.get("role") or "")),
             text=data.get("text", ""),
             tool_name=data.get("tool_name", ""),
             tool_status=TOOL_STATUSES_BY_VALUE.get(status) if status else None,
@@ -1541,6 +1568,19 @@ class Session:
     input_fingerprint: str = ""
     returned_refs: list[str] = field(default_factory=list)
     report_ref: str = ""
+    # 本次委派的输入与交付要求：父会话给的引用/事实，以及点名要回的产物。
+    # 只用于判定「用过的引用」与「本次应交付的引用」，不进入模型上下文。
+    input_refs: dict[str, str] = field(default_factory=dict)
+    required_outputs: list[str] = field(default_factory=list)
+    # 子任务结束时的结构化声明（`finish_task`）：完成程度、缺口与阻塞原因。
+    # 报告只读这一份，不从中文字句里猜。
+    finish_declaration: dict[str, Any] = field(default_factory=dict)
+    # 交付层的两个状态：运行怎么结束、任务做到哪。与 `status`（在不在跑）分开。
+    execution_status: str = ""
+    task_status: str = ""
+    # 文件范围：空=按身份（子会话任务工作区、根会话项目目录）；task=任务工作区；
+    # project=项目目录。科研主控要隔离时显式设 task。
+    workspace_mode: str = ""
     # 家族共享额度账本：上限、已用、预留与逐条预占记录分开保存。
     resource_budget: dict[str, Any] = field(default_factory=dict)
     # 派生这次子任务的工具调用标识。同一调用恢复时不变，两次独立调用不同。
@@ -1694,6 +1734,12 @@ class Session:
             "input_fingerprint": self.input_fingerprint,
             "returned_refs": list(self.returned_refs),
             "report_ref": self.report_ref,
+            "input_refs": dict(self.input_refs),
+            "required_outputs": list(self.required_outputs),
+            "finish_declaration": _clean_meta(dict(self.finish_declaration)) if self.finish_declaration else {},
+            "execution_status": self.execution_status,
+            "task_status": self.task_status,
+            "workspace_mode": self.workspace_mode,
             "campaign_id": self.campaign_id,
             "campaign_state": self.campaign_state,
             "campaign_revision": self.campaign_revision,
@@ -1749,6 +1795,22 @@ class Session:
                 str(item) for item in (data.get("returned_refs") or []) if str(item)
             ],
             report_ref=str(data.get("report_ref") or ""),
+            input_refs={
+                str(key): str(value)
+                for key, value in (data.get("input_refs") or {}).items()
+                if isinstance(key, str)
+            } if isinstance(data.get("input_refs"), dict) else {},
+            required_outputs=[
+                str(item) for item in (data.get("required_outputs") or []) if str(item)
+            ],
+            finish_declaration=(
+                dict(data.get("finish_declaration"))
+                if isinstance(data.get("finish_declaration"), dict)
+                else {}
+            ),
+            execution_status=str(data.get("execution_status") or ""),
+            task_status=str(data.get("task_status") or ""),
+            workspace_mode=str(data.get("workspace_mode") or ""),
             campaign_id=str(data.get("campaign_id") or ""),
             campaign_state=str(data.get("campaign_state") or ""),
             campaign_revision=int(data.get("campaign_revision") or 0),

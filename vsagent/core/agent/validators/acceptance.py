@@ -156,7 +156,7 @@ def _evidence(label: str, report: AgentReport | None) -> Finding | None:
             message=f"{label} 要验证据，但这一轮没有报告可读",
             severity="warn",
         )
-    if report.evidence_refs or report.evidence:
+    if report.evidence:
         return None
     return Finding(
         validator=NAME,

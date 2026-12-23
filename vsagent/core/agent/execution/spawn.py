@@ -530,21 +530,42 @@ def _delegation_result(
 ) -> ToolResult:
     """把一次调用的执行记录收成工具结果；不新建子会话、不改任务编号。"""
     items = list(children)
+    # 调度器结算时已经建过报告：摘要、归档与父级结果共用这一份，不重复判。
+    schedule = getattr(campaign, "schedule", None) if campaign is not None else None
+    shared: dict[str, Any] = {}
+    for key, item in (getattr(schedule, "reports", {}) or {}).items() if schedule is not None else ():
+        shared[str(key)] = item
+        session_id = str(getattr(getattr(item, "report", None), "session_id", "") or "")
+        if session_id:
+            shared[session_id] = item
     paths, built, index = _write_reports(
-        session, items, task.campaign_id or task.task_id, ledger=ledger
+        session,
+        items,
+        task.campaign_id or task.task_id,
+        ledger=ledger,
+        shared=shared,
     )
-    outcomes = _dispatch_outcomes(campaign, items)
+    outcomes = _dispatch_outcomes(campaign, items, built)
     first = items[0] if items else None
     run_id = first.task_id if first is not None else task.task_id
-    status = (
-        str(outcomes[0].get("status") or "")
-        if outcomes
-        else ("cancelled" if cancelled else ("failed" if error else "done"))
-    )
-    if first is not None and status == "done" and campaign is None:
+    if campaign is not None and outcomes:
+        status = str(outcomes[0].get("status") or "")
+    elif cancelled:
+        status = "cancelled"
+    elif error:
+        status = "failed"
+    elif first is not None and built.get(first.id) is not None:
+        # 恢复已有运行时没有调度结果：报告里的任务状态就是这次返回的状态。
+        status = built[first.id].report.task_status
+    else:
+        status = "completed"
+    if first is not None and status == "completed" and campaign is None:
         report = built.get(first.id)
         if report is not None and not getattr(report, "acceptable", False):
             status = "partial"
+    if not items:
+        # 一个子会话都没建出来：不是完成，交给父会话按受阻处理。
+        status = "blocked"
     if first is not None and first.status == "cancelled":
         cancelled = True
         status = "cancelled"
@@ -579,7 +600,7 @@ def _delegation_result(
             if reason is not None:
                 missing_requested.append(handle)
                 missing_reasons.append(f"{handle}（{reason}）")
-        if missing_requested and status == "done":
+        if missing_requested and status == "completed":
             status = "partial"
 
     lines: list[str] = []
@@ -621,13 +642,18 @@ def _delegation_result(
         lines.append("返回引用：" + "、".join(returned_refs))
     if missing_requested:
         lines.append("未交付要求的产物：" + "；".join(missing_reasons))
-    if not missing_requested:
-        for child in items:
-            item = built.get(child.id)
-            if item is not None:
-                lines.append(digest(item.report))
+    for child in items:
+        item = built.get(child.id)
+        if item is not None:
+            # 缺产物也把正式回答、证据与缺口带回去：父会话要判断还能不能用。
+            lines.append(digest(item.report))
     body = _cap_report("\n".join(lines), index=index)
-    failed = bool(cancelled or error or status not in ("done",))
+    from vsagent.core.agent.roles.prompt import return_prompt
+
+    guidance = return_prompt(status)
+    if guidance:
+        body = f"{body}\n\n{guidance}"
+    failed = bool(cancelled or error or status != "completed")
     meta = {
         "delegation": "light",
         "agent": role,
@@ -665,7 +691,9 @@ def _campaign_children(
 
 
 def _dispatch_outcomes(
-    campaign: Any, children: Iterable[Session]
+    campaign: Any,
+    children: Iterable[Session],
+    built: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """这一场每个子任务的结局；没有战役对象时按子会话状态退回。"""
     schedule = getattr(campaign, "schedule", None) if campaign is not None else None
@@ -681,7 +709,7 @@ def _dispatch_outcomes(
                 # 调度器记的是报告缺了什么，真正让子会话失败的那句在状态说明里；
                 # 两处都带上，父 agent 才知道是接口断了还是结论没写清。
                 # 报告已交付、只是收尾失败时放提示，不混进「没做完」的原因。
-                target = advisories if outcome.status == "done" else problems
+                target = advisories if outcome.status == "completed" else problems
                 if child.status_note not in target:
                     target.append(child.status_note)
             rows.append(
@@ -697,13 +725,17 @@ def _dispatch_outcomes(
         return rows
     rows = []
     for child in children:
-        status = (
-            child.status
-            if child.status in ("done", "failed", "cancelled")
-            else "failed"
-        )
+        item = (built or {}).get(child.id)
+        if item is not None:
+            status = str(item.report.task_status or "blocked")
+        else:
+            status = {
+                "done": "completed",
+                "failed": "failed",
+                "cancelled": "cancelled",
+            }.get(str(child.status or ""), "blocked")
         problems = [child.status_note] if child.status_note else []
-        if status == "failed" and not problems:
+        if status in ("failed", "blocked") and not problems:
             problems = [f"子会话停在 {child.status or '未知状态'}"]
         rows.append(
             {
@@ -718,13 +750,7 @@ def _dispatch_outcomes(
     return rows
 
 
-def _pending_roles(tasks: Iterable[Any], children: Iterable[Session]) -> list[str]:
-    """这一场没有派出子会话的任务角色。"""
-    dispatched = {child.task_id for child in children if child.task_id}
-    return [task.role for task in tasks if task.task_id not in dispatched]
-
-
-def _built_report(child: Session) -> Any:
+def _built_report(child: Session, ledger: Any = None) -> Any:
     """给一个子会话建报告。自由文本派发或角色不认识时返回 None。"""
     from vsagent.core.agent.roles.profiles import profile
     from vsagent.core.agent.execution.reports import build
@@ -736,7 +762,11 @@ def _built_report(child: Session) -> Any:
     except KeyError:
         return None
     return build(
-        child, spec, task_id=child.task_id, campaign_id=child.campaign_id
+        child,
+        spec,
+        task_id=child.task_id,
+        campaign_id=child.campaign_id,
+        ledger=ledger,
     )
 
 
@@ -746,6 +776,7 @@ def _write_reports(
     key: str,
     *,
     ledger: Any = None,
+    shared: dict[str, Any] | None = None,
 ) -> tuple[dict[str, str], dict[str, Any], str]:
     """每个子会话写一份完整报告，再写这一场的索引。
 
@@ -761,44 +792,34 @@ def _write_reports(
     paths: dict[str, str] = {}
     built: dict[str, Any] = {}
     for child in children:
-        report = _built_report(child)
+        report = None
+        if shared:
+            report = shared.get(child.task_id) or shared.get(child.id)
+        if report is None:
+            report = _built_report(child, ledger)
         built[child.id] = report
         if ledger is not None:
             child.returned_refs = returned_refs_for(child, report, ledger)
             if report is not None:
-                report.report.artifact_refs = tuple(
-                    ref for ref in report.report.artifact_refs if ref in child.returned_refs
-                )
+                report.report.produced_refs = tuple(child.returned_refs)
         saved = str(getattr(child, "report_ref", "") or "")
         if saved and Path(saved).is_file():
             # 同一调用恢复时复用同一份报告，不再另写一份。
             paths[child.id] = saved
             continue
         paths[child.id] = save_report(
-            session, child, _report_markdown(session, child, report)
+            session,
+            child,
+            _report_markdown(session, child, report),
+            ledger=ledger,
+            built=report,
         )
     index = save_index(session, _report_index(session, children, paths), key)
     return paths, built, index
 
 
-def _saved_lines(
-    children: Iterable[Session], paths: dict[str, str], index: str
-) -> str:
-    """中断或出错时附在结果后面：报告已经收下，在哪读。"""
-    if not paths:
-        return ""
-    lines = [f"\n子 agent 的报告已经写好，全文索引：{index}"]
-    for child in children:
-        path = paths.get(child.id, "")
-        if path:
-            lines.append(f"- {child.id}（{_status_text(child.status)}）：{path}")
-    return "\n".join(lines)
-
-
 # 一次报告里最多写几个子 agent、每个写多长。取小值：这份报告进的是父会话
 # 的上下文；每个子 agent 的全文另写到报告目录下，索引里的路径可以直接读取。
-MAX_REPORTS = 8
-REPORT_LIMIT = 800
 REPORT_TOKENS = 2400
 
 
@@ -811,20 +832,6 @@ def _status_text(status: str) -> str:
         "failed": "失败",
         "cancelled": "已中断",
     }.get(status, status)
-
-
-def _last_result(session: Session) -> str:
-    """子 agent 最后交回来的那一段正文。
-
-    预览只留 800 字。全文的入口在报告开头那条索引里，这里不再重复写一遍
-    路径：每行一句路径会把 1500 token 的预算吃掉一大块。
-    """
-    from vsagent.core.agent.execution.reports import answer_text
-
-    text = answer_text(session)
-    if len(text) > REPORT_LIMIT:
-        text = text[:REPORT_LIMIT] + "…（预览已截断；结论与限制见摘要，完整原文按章节目录补读）"
-    return text
 
 
 def _output_files(session: Session) -> list[str]:
@@ -851,19 +858,6 @@ def _inline_text(value: Any) -> str:
     return " ".join(str(value).split())
 
 
-def _report_directory_line(path: str) -> str:
-    from vsagent.core.agent.execution.reports import section_lines
-
-    sections = section_lines(Path(path).read_text(encoding="utf-8"))
-    if not sections:
-        return ""
-    parts = []
-    for title, start, end in sections:
-        span = f"{start}-{end}" if end > start else str(start)
-        parts.append(f"{title} 第 {span} 行")
-    return "章节目录：" + "；".join(parts)
-
-
 def _report_lines(child: Session, built: Any = None) -> list[str]:
     """结构化派发的子 agent：补一段按角色判过的报告摘要。
 
@@ -883,10 +877,18 @@ def _report_lines(child: Session, built: Any = None) -> list[str]:
         head = f"  报告：不合格（{child.agent_role}）—— " + "；".join(built.problems)
     lines = [head]
     report = built.report
-    if report.artifact_refs:
-        lines.append(f"  产物句柄：{'、'.join(report.artifact_refs[:5])}")
-    if report.evidence_refs:
-        lines.append(f"  证据：{'、'.join(report.evidence_refs[:3])}")
+    lines.append(f"  交付：任务 {report.task_status}，运行 {report.execution_status}")
+    if report.produced_refs:
+        lines.append(f"  产物句柄：{'、'.join(report.produced_refs[:5])}")
+    urls = [
+        str(item.get("url") or "").strip()
+        for item in report.evidence
+        if str(item.get("url") or "").strip()
+    ]
+    if urls:
+        lines.append(f"  证据：{'、'.join(urls[:3])}")
+    if report.blocked_reason:
+        lines.append(f"  阻塞：{_inline_text(report.blocked_reason)}")
     limits = [
         _inline_text(item)
         for item in getattr(report, "limitations", ())[:3]
@@ -918,8 +920,9 @@ def _report_markdown(
     parent: Session, child: Session, built: Any = None
 ) -> str:
     """写进磁盘的那一份：交付正文全文，不受上下文预算限制。"""
-    from vsagent.core.agent.execution.reports import answer_blocks, failed_calls
+    from vsagent.core.agent.execution.reports import answer, failed_calls
 
+    report = getattr(built, "report", None)
     header = [
         f"# {child.title or child.id}",
         "",
@@ -928,6 +931,9 @@ def _report_markdown(
         f"角色：{child.agent_role or '自由文本'}",
         f"状态：{_status_text(child.status)}",
     ]
+    if report is not None:
+        header.append(f"任务状态：{report.task_status}")
+        header.append(f"运行状态：{report.execution_status}")
     if child.parent_task_id:
         header.append(f"父任务：{child.parent_task_id}")
     if child.logical_task_id:
@@ -939,12 +945,16 @@ def _report_markdown(
     if child.status_note:
         header.append(f"说明：{child.status_note}")
     sections: list[tuple[str, list[str]]] = []
-    text = answer_blocks(child)
-    sections.append(("结论", text.splitlines() if text else ["（还没有回复）"]))
+    text = answer(child).text
+    sections.append(("正式回答", text.splitlines() if text else ["（本轮没有正式回答）"]))
     if child.agent_role and child.status in ("done", "failed", "cancelled"):
         report_lines = [line.strip() for line in _report_lines(child, built)]
         if report_lines:
             sections.append(("报告摘要", report_lines))
+    if report is not None and report.unresolved_questions:
+        sections.append(
+            ("未完成", [f"- {_inline_text(item)}" for item in report.unresolved_questions])
+        )
     if child.returned_refs:
         sections.append(("返回引用", [f"- {ref}" for ref in child.returned_refs]))
     failures = failed_calls(child)
@@ -953,7 +963,8 @@ def _report_markdown(
             (
                 "失败的工具调用",
                 [
-                    f"- {item['tool']}（{item['failure_kind']}）：{item['reason']}"
+                    f"- {item['tool']}（{item['failure_kind']}）"
+                    f"{'（已恢复）' if item.get('resolved') else ''}：{item['reason']}"
                     for item in failures
                 ],
             )

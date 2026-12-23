@@ -33,6 +33,7 @@ from vsagent.core.agent.execution.projection import (
     split_task_attempt,
 )
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
+from vsagent.core.agent.roles.templates import delegation_prompt
 from vsagent.core.agent.execution.reports import Built, build, failed_calls
 from vsagent.core.agent.validators import inputs as input_checks
 
@@ -110,37 +111,33 @@ def _prior_failures(
 def _task_book(
     task: AgentTask, spec: AgentProfile, *, prior: Iterable[str] = ()
 ) -> str:
-    """把任务写成子 agent 读得懂的一段话。
+    """Render the current delegation template; blank optional sections disappear.
 
-    写成用户消息而不是系统提示：它只该在这个子会话里出现一次，进稳定前缀会
-    跟着每一次请求，而任务书是这**一个**任务的东西。
-
-    任务书只给目标、背景、输入引用与限制。交付物与验收条件由主控核对，不再
-    下发：子 agent 看不到的条目，不能拿来当它的停止条件或扣分依据。
+    The task book carries the goal, user request/context, input references and
+    constraints.  Internal required outputs and acceptance criteria stay with
+    the principal: a worker cannot be asked to stop on fields it never sees.
     """
-    lines = ["[结构化任务]", task.objective, f"角色：{spec.title}（{task.role}）"]
-    if spec.note:
-        lines.append(f"边界：{spec.note}")
-    if task.background:
-        lines.append(f"背景（父任务，只作上下文，不要重复完成）：{task.background}")
-    if task.input_refs:
-        lines.append("输入引用（已给出的对象与事实，直接用，不要重新建）：")
-        lines.extend(f"- {key}：{value}" for key, value in task.input_refs.items())
-    if task.constraints:
-        lines.append("限制：")
-        lines.extend(f"- {item}" for item in task.constraints)
-    if prior:
-        lines.append("同角色此前的失败（当作约束，先避开同样的调用方式）：")
-        lines.extend(prior)
-    lines.extend(
-        [
-            "按任务与限制直接作答。需要工具时使用当前角色已有的工具；"
-            "已有结果足够就停止，不要为了补全流程继续调用。",
-            "完成后给出结论；有来源就写来源；没做到的部分如实说明。",
-            "剩余步数是上限，不是必须用完的额度。",
-        ]
+    inputs = "\n".join(
+        f"- {key}：{value}" for key, value in task.input_refs.items()
     )
-    return "\n".join(lines)
+    constraints = list(task.constraints)
+    if prior:
+        constraints.append("同角色此前的失败（当作约束，先避开同样的调用方式）：")
+        constraints.extend(prior)
+    book = delegation_prompt(
+        goal=task.objective,
+        user_request=task.background,
+        confirmed_context=inputs,
+        constraints="\n".join(constraints),
+        deliverables="",
+    )
+    return (
+        book
+        + "\n按任务与限制直接作答。需要工具时使用当前角色已有的工具；"
+        "已有结果足够就停止，不要为了补全流程继续调用。\n"
+        "完成后给出结论；有来源就写来源；没做到的部分如实说明。\n"
+        "剩余步数是上限，不是必须用完的额度。"
+    )
 
 
 class AgentDispatcher:
@@ -177,11 +174,10 @@ class AgentDispatcher:
                 generation = child_attempt or child.task_attempt or 1
             elif child.task_id.startswith(prefix) and child.task_id[len(prefix):].isdigit():
                 generation = int(child.task_id[len(prefix):])
-            elif requested_attempt == 0:
-                if child.logical_task_id and child.logical_task_id == requested_base:
-                    generation = child.task_attempt or child_attempt or 1
-                elif child_base == requested_base:
-                    generation = child_attempt or child.task_attempt or 1
+            elif requested_attempt == 0 and child_base == requested_base:
+                # 只认同一条运行号（含 #N 代）。逻辑编号相同但调用标识不同的
+                # 子会话属于另一份派发，不能拿来当作本次的执行恢复。
+                generation = child_attempt or child.task_attempt or 1
             if generation <= 0:
                 continue
             if generation > newest_generation or (
@@ -199,7 +195,7 @@ class AgentDispatcher:
         return None
 
     def _can_reuse_completed(
-        self, existing: Session, task: AgentTask, fingerprint: str
+        self, existing: Session, task: AgentTask, fingerprint: str, *, ledger: Any = None
     ) -> bool:
         """已完成旧运行只有内容与输入版本一致且报告合格时才复用。"""
         if existing.status != "done":
@@ -207,7 +203,7 @@ class AgentDispatcher:
         # 旧会话没有指纹，无法证明输入、交付与约束未变，一律不复用。
         if not existing.input_fingerprint or existing.input_fingerprint != fingerprint:
             return False
-        built = self.collect(existing)
+        built = self.collect(existing, ledger=ledger)
         return built is not None and built.acceptable
 
     def dispatch(
@@ -256,7 +252,9 @@ class AgentDispatcher:
                 and existing.status_note != INTERRUPTED_STATUS_NOTE
             ):
                 return Dispatch(task=task, session=existing, created=False)
-            if reuse_completed and self._can_reuse_completed(existing, task, fingerprint):
+            if reuse_completed and self._can_reuse_completed(
+                existing, task, fingerprint, ledger=ledger
+            ):
                 return Dispatch(task=task, session=existing, created=False, reused=True)
             run_task_id = _next_task_id(
                 base_task_id or task.task_id, self.host.children_of(parent.id)
@@ -303,10 +301,12 @@ class AgentDispatcher:
             # 父会话的任务状态。任务书与状态两层看到的是同一份东西。
             constraints=task.constraints,
             goal=task.objective,
+            input_refs=dict(task.input_refs),
+            required_outputs=task.required_outputs,
         )
         return Dispatch(task=task, session=child, created=True)
 
-    def collect(self, session: Session) -> Built | None:
+    def collect(self, session: Session, *, ledger: Any = None) -> Built | None:
         """把跑完的子会话转成报告，按它的角色判一遍。
 
         没有角色（自由文本派发）时返回 None：那种子会话没有说明书可依，
@@ -323,4 +323,5 @@ class AgentDispatcher:
             spec,
             task_id=session.task_id,
             campaign_id=session.campaign_id,
+            ledger=ledger,
         )

@@ -290,6 +290,7 @@ def part_json(part) -> dict:
     return {
         "id": part.id,
         "type": part.type.value,
+        "role": part.role.value if part.role else "",
         "text": part.text,
         "toolName": part.tool_name,
         "toolStatus": part.tool_status.value if part.tool_status else "",
@@ -361,6 +362,8 @@ def session_summary(
         "depth": session.depth,
         "origin": session.origin,
         "status": session.status,
+        "taskStatus": session.task_status,
+        "executionStatus": session.execution_status,
         "statusNote": session.status_note,
         "seedStart": session.seed_start,
         "seedEnd": session.seed_end,

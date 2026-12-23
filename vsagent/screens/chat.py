@@ -36,6 +36,16 @@ from ..widgets.status_bar import (
     format_tokens,
 )
 from ..widgets.topic_card import ArtifactChip
+
+# 子任务的交付状态。会话的 status 只说在不在跑；受阻与部分完成要单独显示，
+# 否则右栏会把一个 blocked 的子 agent 写成「完成」。
+TASK_STATUS_TEXT: dict[str, str] = {
+    "completed": "已交付",
+    "partial": "部分完成",
+    "blocked": "受阻",
+    "failed": "失败",
+    "cancelled": "已取消",
+}
 from ..widgets.topic_list import TopicList, TopicRow
 from .context_usage import ContextUsageScreen
 from .forward_guard import ForwardGuard
@@ -435,8 +445,11 @@ class SidePanel(Vertical):
                 if child.has_pending_prompt
                 else SESSION_STATUS_TEXT.get(child.status, child.status)
             )
+            task = TASK_STATUS_TEXT.get(child.task_status, "")
             if note:
                 detail += f" · {_short(note, max(6, width - 18))}"
+            elif task and child.task_status != "completed":
+                detail += f" · {task}"
             else:
                 detail += f" · {len(child.messages)} 条"
             rows.append((child.id, f"{marker} {_short(child.title, max(8, width - 16))}{now} · {stamp}\n  {detail}"))

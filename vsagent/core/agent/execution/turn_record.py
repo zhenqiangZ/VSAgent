@@ -62,6 +62,18 @@ class ArtifactRecord:
 
 
 @dataclass(frozen=True)
+class ReadRecord:
+    """一次历史回读：来源、范围、命中与失效原因。正文不抄。"""
+
+    tool: str
+    scope: str
+    version: str = ""
+    outcome: str = ""
+    replay: str = ""
+    reason: str = ""
+
+
+@dataclass(frozen=True)
 class ConfirmationRecord:
     """用户真正做出的确认；模型传入的 `confirm=true` 不算。"""
 
@@ -90,6 +102,7 @@ class TurnRecord:
     pending_roles: list[str] = field(default_factory=list)
     artifacts: list[ArtifactRecord] = field(default_factory=list)
     confirmations: list[ConfirmationRecord] = field(default_factory=list)
+    reads: list[ReadRecord] = field(default_factory=list)
     exit_reason: str = ""
     finished_at: float = 0.0
 
@@ -179,6 +192,13 @@ class TurnRecord:
         else:
             lines.append("本轮产物：无")
 
+        if self.reads:
+            hits = sum(1 for item in self.reads if item.outcome == "hit")
+            replays = sum(1 for item in self.reads if item.replay == "locator")
+            lines.append(
+                f"回读：{len(self.reads)} 次，命中 {hits} 次，定位 {replays} 次"
+            )
+
         if self.confirmations:
             lines.append("用户确认：")
             for item in self.confirmations[:FACTS_CONFIRMATION_LIMIT]:
@@ -220,3 +240,7 @@ class TurnRecord:
 
     def add_confirmation(self, record: ConfirmationRecord) -> None:
         self.confirmations.append(record)
+
+    def add_read(self, record: ReadRecord) -> None:
+        if len(self.reads) < 32:
+            self.reads.append(record)

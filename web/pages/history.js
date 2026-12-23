@@ -63,6 +63,14 @@
     cancelled: "已中断",
   };
 
+  const TASK_STATUS = {
+    completed: "已交付",
+    partial: "部分完成",
+    blocked: "受阻",
+    failed: "失败",
+    cancelled: "已取消",
+  };
+
   const AGENT_DOT = {
     idle: "dot-idle",
     running: "dot-running",
@@ -422,10 +430,12 @@
       if (isChild) {
         const label = AGENT_STATUS[node.status] || node.status || "空闲";
         const note = (node.statusNote || "").trim();
+        const task = TASK_STATUS[node.taskStatus] || "";
+        const head = task && node.taskStatus !== "completed" ? `${label} · ${task}` : label;
         bits.push(
           note
-            ? `${label}（${note.length > 20 ? `${note.slice(0, 20)}…` : note}）`
-            : label
+            ? `${head}（${note.length > 20 ? `${note.slice(0, 20)}…` : note}）`
+            : head
         );
       }
       if (node.eventCount) bits.push(`${node.eventCount} 个主题`);

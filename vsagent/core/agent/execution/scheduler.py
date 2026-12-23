@@ -36,14 +36,15 @@ from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherE
 from vsagent.core.agent.execution.reports import Built
 from vsagent.core.agent.validators import acceptance
 
-# 调度结果里的状态。`partial` 表示任务跑完了、报告也交了，但验收没通过：
-# 它既不进完成集合，也不能让下游照常开跑——下游拿到的是没验收的输入。
+# 调度结果里的状态就是任务状态（`AgentReport.task_status`）。`partial` 表示
+# 任务跑完了、报告也交了，但验收没通过：它既不进完成集合，也不能让下游照常
+# 开跑——下游拿到的是没验收的输入。
 SCHEDULE_STATUSES: tuple[str, ...] = (
-    "done",
+    "completed",
     "partial",
+    "blocked",
     "failed",
     "cancelled",
-    "blocked",
 )
 
 
@@ -82,7 +83,7 @@ class Schedule:
         return [
             key
             for key, item in self.outcomes.items()
-            if item.status == "done"
+            if item.status == "completed"
         ]
 
     def partial(self) -> list[str]:
@@ -91,7 +92,7 @@ class Schedule:
     def unfinished(self) -> list[str]:
         """没有通过验收的任务，含 `partial`。"""
         return [
-            key for key, item in self.outcomes.items() if item.status != "done"
+            key for key, item in self.outcomes.items() if item.status != "completed"
         ]
 
 
@@ -107,10 +108,15 @@ def _feed(task: AgentTask, reports: Mapping[str, Built]) -> AgentTask:
         if built is None:
             continue
         report = built.report
-        if report.artifact_refs:
-            extra[f"上游产物 {dep}"] = "、".join(report.artifact_refs)
-        if report.evidence_refs:
-            extra[f"上游证据 {dep}"] = "、".join(report.evidence_refs[:5])
+        if report.produced_refs:
+            extra[f"上游产物 {dep}"] = "、".join(report.produced_refs)
+        urls = [
+            str(item.get("url") or "").strip()
+            for item in report.evidence
+            if str(item.get("url") or "").strip()
+        ]
+        if urls:
+            extra[f"上游证据 {dep}"] = "、".join(urls[:5])
     if not extra:
         return task
     refs = dict(task.input_refs)
@@ -429,13 +435,33 @@ class AgentScheduler:
         problems: list[str] = []
         codes: list[str] = []
         try:
-            built = self.dispatcher.collect(session)
+            built = self.dispatcher.collect(session, ledger=ledger)
         except DispatcherError as error:
             built = None
             problems.append(str(error))
         if built is not None:
             reports[task_id] = built
             problems.extend(built.problems)
+            # 两个交付状态随会话写盘：重启恢复与界面右栏读同一份。
+            session.execution_status = built.report.execution_status
+            session.task_status = built.report.task_status
+            if (
+                built.report.task_status in ("blocked", "partial")
+                and not str(getattr(session, "status_note", "") or "").strip()
+            ):
+                note = built.report.blocked_reason or "部分完成"
+                session.status_note = note
+                bus = getattr(self.dispatcher.host, "bus", None)
+                if bus is not None:
+                    bus.publish(
+                        "agent.status",
+                        {
+                            "session_id": session.id,
+                            "status": session.status,
+                            "note": note,
+                        },
+                    )
+            session.touch()
             if on_report is not None:
                 on_report(task, built)
 
@@ -460,19 +486,20 @@ class AgentScheduler:
             codes.extend(item.code for item in blocking)
             advisories.extend(checked.advisory_problems())
 
-        status = str(session.status or "")
+        session_status = str(session.status or "")
         report_ok = built is not None and bool(getattr(built, "acceptable", False))
-        if status == "cancelled":
+        if session_status == "cancelled":
             outcome = "cancelled"
-        elif status == "failed" and not report_ok:
-            outcome = "failed"
-        elif problems:
-            # 跑完了但验收没通过：算 partial，不进完成集合，下游也标 blocked。
-            # 下游要的是能用的上游产物；没验收的输入直接喂下去只会把问题放大。
-            outcome = "partial"
+        elif built is not None:
+            # 子任务自己的结构化状态优先；报告判据不过只降不升。
+            outcome = str(built.report.task_status or "blocked")
+            if problems and outcome == "completed":
+                outcome = "partial"
+        elif session_status in ("failed", "cancelled"):
+            outcome = session_status
         else:
-            outcome = "done"
-        if status == "failed" and report_ok:
+            outcome = "blocked"
+        if session_status == "failed" and report_ok and outcome == "completed":
             # 报告已经过验收，失败只发生在收尾请求上。整段工作可以复用，
             # 不该按「没做完」算，否则下一轮会把同样的活重派一次。
             advisories.append("会话收尾请求失败，报告已经交付")
@@ -488,13 +515,13 @@ class AgentScheduler:
         if budget is not None and task_reservations is not None:
             reservation_id = task_reservations.pop(task_id, None)
             if reservation_id:
-                committed = outcome in ("done", "partial", "failed")
+                committed = outcome in ("completed", "partial", "blocked", "failed")
                 budget.settle(
                     reservation_id,
                     "commit" if committed else "release",
                     reason=f"任务 {task_id} 结束于 {outcome}",
                 )
-        if outcome == "done":
+        if outcome == "completed":
             done.add(task_id)
         else:
             failed.add(task_id)

@@ -22,6 +22,8 @@ STEP_WEIGHT = 1.0
 TITLE_CHARS = 40
 SUMMARY_CHARS = 120
 LINE_CHARS = 60
+# 检索结果只留一次取回说明；每条命中各写一遍会把同一句提示刷满上下文。
+RECALL_HINT = "（原文用 recall_event event=<编号> 取回；跨会话时带上命中行首的 session_id）"
 
 
 def _segments(event: Event) -> list[tuple[str, float]]:
@@ -73,11 +75,7 @@ def render_hit(event: Event, session_id: str = "") -> str:
         lines.append(f"  产物：{shown}")
     if event.issues:
         lines.append(f"  未决：{_short('；'.join(event.issues[:3]), LINE_CHARS)}")
-    if session_id:
-        where = f"原文用 recall_event session_id={session_id} event={event.id} 取回"
-    else:
-        where = f"原文用 recall_event {event.id} 取回"
-    lines.append(f"  位置：止于第 {event.cut_message + 1} 条消息，{span}；{where}")
+    lines.append(f"  位置：止于第 {event.cut_message + 1} 条消息，{span}")
     return "\n".join(lines)
 
 
@@ -96,7 +94,7 @@ class SearchHistoryTool(Tool):
         name="search_history",
         description=(
             "按关键词检索已封存的历史主题，返回主题编号、结论、产物与原文位置。"
-            "用户提到「上次」「之前」「刚才讨论过的」而你说不出是哪一段时用它；"
+            "先看当前对话与任务状态；只有关键细节确实缺失、判断不出所指时用它；"
             "默认只查本会话；scope=all 查这台机器上的全部会话（不含子 agent），"
             "命中行带会话编号，原文用 recall_event session_id=… event=… 取回。"
         ),
@@ -166,7 +164,7 @@ class SearchHistoryTool(Tool):
         ranked.sort(key=lambda pair: (-pair[0], -pair[1].topic_index))
         chosen = [event for _, event in ranked[:limit]]
         return ToolResult(
-            output="\n".join(render_hit(event) for event in chosen),
+            output="\n".join([*(render_hit(event) for event in chosen), RECALL_HINT]),
             meta={"events": [event.id for event in chosen], "query": query, "scope": scope},
         )
 
@@ -212,7 +210,7 @@ class SearchHistoryTool(Tool):
             per_session[item.id] = used + 1
             chosen.append((item, event))
         return ToolResult(
-            output="\n".join(render_hit(event, item.id) for item, event in chosen),
+            output="\n".join([*(render_hit(event, item.id) for item, event in chosen), RECALL_HINT]),
             meta={
                 "hits": [{"session": item.id, "event": event.id} for item, event in chosen],
                 "query": query,

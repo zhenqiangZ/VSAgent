@@ -37,6 +37,7 @@ from vsagent.core.knowledge.evidence import (
 from vsagent.core.agent.roles.prompt import (
     EMPTY_REASONING,
     EVENT_NOTICE,
+    EVENT_TAIL,
     MEMORY_NOTICE,
     OMISSION_MARK,
     OMITTED_NOTICE,
@@ -373,6 +374,9 @@ class ContextBundle:
     # 被移出的内容覆盖到第几条会话消息（不含），供摘要定位用；没移出时为 0
     dropped_upto: int = 0
     degraded: list[str] = field(default_factory=list)       # 这一轮触发的降级步骤
+    # 这一步真正发给模型的原文 Part。读取缓存据此判断「内容还在上下文里」，
+    # 还在时只给定位，不在时恢复正文。
+    visible_parts: frozenset[str] = frozenset()
     # 这一步的装配度量，给 `/context` 与 trace 用。
     #
     # 全是可 JSON 序列化的标量/字典：它要进事件总线、进 trace 日志，
@@ -1165,6 +1169,17 @@ class ContextAssembler:
         dropped_now = len(moved)
         dropped_upto = max((turn.message_index for turn in out), default=-1) + 1
         levels = ordered_degraded(degraded)
+        visible_parts = frozenset(
+            part.id
+            for turn in recent
+            if 0 <= turn.message_index < len(session.messages)
+            for part in session.messages[turn.message_index].parts[
+                turn.part_start : turn.part_end
+            ]
+            # 工具结果被归档成占位后，这条 Part 还在 RECENT，但正文已经不在；
+            # 回读缓存不能据此说「内容仍然可见」。
+            if part.type is not PartType.TOOL or part.id in turn.visible_tool_ids()
+        )
         return ContextBundle(
             messages=messages,
             usage=usage,
@@ -1172,6 +1187,7 @@ class ContextAssembler:
             dropped=dropped_now,
             dropped_upto=dropped_upto,
             degraded=levels,
+            visible_parts=visible_parts,
             metrics={
                 "window": self.context_window,
                 "ratio": self.ratio,
@@ -1660,10 +1676,10 @@ class ContextAssembler:
                 lines.extend(render_step_line(step) for step in steps)
             else:
                 hidden = len(steps) - STEPS_HEAD - STEPS_TAIL
+                first = steps[STEPS_HEAD].seq
+                last = steps[-STEPS_TAIL - 1].seq
                 lines.extend(render_step_line(step) for step in steps[:STEPS_HEAD])
-                lines.append(
-                    f"  … 中间省略 {hidden} 步（recall_event {event.id} step=<步号> 取回）"
-                )
+                lines.append(f"  … 中间省略第 {first}–{last} 步（共 {hidden} 步）")
                 lines.extend(render_step_line(step) for step in steps[-STEPS_TAIL:])
         if event.summary:
             lines.append("  结论：" + one_line(event.summary, summary_limit))
@@ -1674,8 +1690,6 @@ class ContextAssembler:
         )
         if event.handoff:
             lines.append("  交接：" + one_line(event.handoff, summary_limit))
-        if refs_only:
-            lines.append(f"  （细节见 recall_event {event.id}）")
         return lines
 
     def _event_lines(
@@ -1759,9 +1773,9 @@ class ContextAssembler:
         if visible == 0 and not dropped:
             return ""
         if dropped:
-            lines.append(
-                f"（更早还有 {dropped} 个主题没放下；recall_event 不带参数可以列清单）"
-            )
+            lines.append(f"（更早还有 {dropped} 个主题没放下）")
+        if len(lines) > 1:
+            lines.append(EVENT_TAIL)
         return "\n".join(lines)
 
     def _cap_events(

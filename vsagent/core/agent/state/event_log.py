@@ -1135,6 +1135,41 @@ class CloseTopicTool(Tool):
         )
 
 
+def _recall_scope(session: Any, tool_name: str) -> tuple[str, ...]:
+    """有效读取权限：工具是否还在这张角色名单里。与读取缓存共用同一口径。"""
+    from vsagent.core.agent.execution.read_cache import tool_scope
+
+    return tool_scope(session, tool_name)
+
+
+def _recall_allowed(session: Any, tool_name: str) -> bool:
+    from vsagent.core.agent.execution.read_cache import tool_allowed
+
+    return tool_allowed(session, tool_name)
+
+
+def _detail_version(session: Any, event: Event, step: int) -> str:
+    """事件/步骤的版本：记录元数据 + 原文区间里的 Part 身份。"""
+    from vsagent.core.agent.execution.read_cache import (
+        digest,
+        event_start,
+        event_version,
+        range_part_ids,
+        step_version,
+    )
+
+    if step:
+        found = next((item for item in event.steps if item.seq == step), None)
+        if found is None:
+            return event_version(event) + ":missing"
+        return event_version(event) + ":" + step_version(
+            session, found.message_index, found.part_start, found.part_end
+        )
+    start = event_start(session, event)
+    parts = sorted(range_part_ids(session, start, event.cut))
+    return event_version(event) + ":" + digest(parts)
+
+
 class RecallEventTool(Tool):
     """按编号取回一个主题：流水、结论，以及原文或某一步的原文。"""
 
@@ -1148,6 +1183,7 @@ class RecallEventTool(Tool):
             "默认不含思考过程，要当时的推演传 reasoning=true。"
             "原文按 offset / limit 分页，默认 120 行，每次最多 4000 token。"
             "query 按 handle、路径或关键词检索主题；不知道编号时先用它。"
+            "用户明确要求刷新时传 refresh=true，重新从会话取数。"
             "文件内容用 `read`。"
         ),
         parameters={
@@ -1175,12 +1211,18 @@ class RecallEventTool(Tool):
                     "type": "boolean",
                     "description": "带当时思考过程，默认 false",
                 },
+                "refresh": {
+                    "type": "boolean",
+                    "description": "用户明确要求刷新时重新取数，默认 false",
+                },
             },
             "required": [],
             "additionalProperties": False,
         },
     )
     session_argument = "session"
+    cache_argument = "cache"
+    invocation_argument = "invocation"
 
     def __init__(self, sessions: Any = None) -> None:
         # 跨会话取回要按编号找会话，读的是 SessionManager 的内存表。
@@ -1189,7 +1231,8 @@ class RecallEventTool(Tool):
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         """列清单、读一个主题，或读某一步。"""
-        session = arguments.get("session")
+        caller = arguments.get("session")
+        session = caller
         wanted_session = str(arguments.get("session_id") or "").strip()
         if wanted_session:
             if self.sessions is None:
@@ -1199,9 +1242,7 @@ class RecallEventTool(Tool):
                 )
             target = self.sessions.get_session(wanted_session)
             if target is None:
-                return ToolResult(
-                    output=f"没有 {wanted_session} 这个会话。", failed=True
-                )
+                return ToolResult(output=f"没有 {wanted_session} 这个会话。", failed=True)
             session = target
         events: list[Event] = list(session.events)
         if not events:
@@ -1245,17 +1286,129 @@ class RecallEventTool(Tool):
             return ToolResult(output="参数 offset 应当是非负整数", failed=True)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             return ToolResult(output="参数 limit 应当是正整数", failed=True)
-        detail = render_event_detail(
-            session,
-            event,
-            offset=offset,
-            limit=min(limit, 400),
-            step=step,
-            with_reasoning=arguments.get("reasoning") is True,
+        limit = min(limit, 400)
+        reasoning = arguments.get("reasoning") is True
+        refresh = arguments.get("refresh") is True
+        cache = arguments.get("cache")
+        invocation = str(arguments.get("invocation") or "")
+        if cache is None:
+            detail = render_event_detail(
+                session,
+                event,
+                offset=offset,
+                limit=limit,
+                step=step,
+                with_reasoning=reasoning,
+            )
+            return ToolResult(
+                output=detail,
+                meta={"event": event.id, "session": session.id, "cut": list(event.cut)},
+            )
+
+        from vsagent.core.agent.execution.read_cache import (
+            event_start,
+            range_part_ids,
+            request_key,
         )
+
+        found = next((item for item in event.steps if item.seq == step), None)
+        if step and found is None:
+            available = "、".join(str(item.seq) for item in event.steps) or "（没有流水）"
+            return ToolResult(
+                output=f"{event.id} 没有第 {step} 步。可用的步号：{available}",
+                failed=True,
+            )
+        if step:
+            source = range_part_ids(
+                session, (found.message_index, found.part_start), (found.message_index, found.part_end)
+            )
+            where = f"recall_event {event.id} 第 {step} 步（第 {offset} 行起）"
+            summary = _short(f"{found.intent} · {found.result}", 120)
+        else:
+            source = range_part_ids(session, event_start(session, event), event.cut)
+            where = f"recall_event {event.id}（第 {offset} 行起）"
+            summary = _short(f"{event.title}：{event.summary}", 120)
+        version = _detail_version(session, event, step)
+        key = request_key(
+            caller_id=str(getattr(caller, "id", "") or ""),
+            target_id=str(getattr(session, "id", "") or ""),
+            task_id=str(getattr(caller, "task_id", "") or ""),
+            attempt=int(getattr(caller, "task_attempt", 0) or 0),
+            auth=_recall_scope(caller, "recall_event"),
+            tool="recall_event",
+            params={
+                "event": event.id,
+                "step": step,
+                "offset": offset,
+                "limit": limit,
+                "reasoning": reasoning,
+            },
+        )
+
+        def valid() -> bool:
+            if not _recall_allowed(caller, "recall_event"):
+                return False
+            if wanted_session and self.sessions is not None:
+                return self.sessions.get_session(wanted_session) is session
+            return True
+
+        def version_now() -> str:
+            current = session
+            if wanted_session and self.sessions is not None:
+                current = self.sessions.get_session(wanted_session)
+            if current is None:
+                return "missing"
+            current_event = next(
+                (item for item in current.events if item.id == event.id), None
+            )
+            if current_event is None:
+                return "missing"
+            return _detail_version(current, current_event, step)
+
+        async def loader() -> str:
+            return render_event_detail(
+                session,
+                event,
+                offset=offset,
+                limit=limit,
+                step=step,
+                with_reasoning=reasoning,
+            )
+
+        try:
+            answer = await cache.fetch(
+                key,
+                version=version,
+                loader=loader,
+                valid=valid,
+                version_now=version_now,
+                where=where,
+                summary=summary,
+                source_parts=source,
+                invocation=invocation,
+                refresh=refresh,
+            )
+        except Exception as error:  # noqa: BLE001 - 回读失败要给模型可读原因
+            return ToolResult(output=f"读取历史失败：{error}", failed=True)
+        if answer.denied:
+            return ToolResult(
+                output="权限已撤回或目标会话已不可用，不能读取这段历史。",
+                failed=True,
+            )
+        if answer.stale:
+            return ToolResult(
+                output="读取期间历史内容发生变化，这次结果没有采用；请重新读取。",
+                failed=True,
+            )
         return ToolResult(
-            output=detail,
-            meta={"event": event.id, "session": session.id, "cut": list(event.cut)},
+            output=answer.output,
+            meta={
+                "event": event.id,
+                "session": session.id,
+                "cut": list(event.cut),
+                "cache": "hit" if answer.hit else "miss",
+                "replay": answer.replay or "full",
+            },
         )
 
 

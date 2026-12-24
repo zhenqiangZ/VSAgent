@@ -5,7 +5,7 @@
 #
 # `core` 内置两档：orchestrator / worker；full 是调试档，等于全部工具。其他名字
 # 直接在 `[core.<名字>]` 里定义，加一档只改这份配置，不动代码。`tools` 里可以写领域
-# 工具，也可以写常驻工具（`hypothesis`、`open_viewer`、`survey_structures`）或共享设施
+# 工具，也可以写常驻工具（`hypothesis`、`open_viewer`、`write_run`）或共享设施
 # （`registry`、`add_evidence`、`workspace`、`job`），装配时并进这一档的名单。
 
 [core.orchestrator]
@@ -13,7 +13,9 @@ tools = ["read", "write", "patch", "grep", "remember", "recall",
          "task", "hypothesis", "adopt_hypothesis", "read_turn",
          "search_history", "close_topic", "recall_event", "registry",
          "read_report", "dispatch_campaign", "record_screening_plan",
-         "open_viewer", "record_research_decision", "switch_receptor"]
+         "open_viewer", "record_research_decision", "switch_receptor",
+         "invalidate_artifact", "supersede_artifact", "archive_artifact",
+         "revalidate_artifact"]
 
 [core.worker]
 tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
@@ -24,9 +26,8 @@ tools = ["bash", "read", "write", "patch", "grep", "recall", "task",
 tools = ["registry", "job",
          "add_evidence", "workspace"]
 
-[core.scientific_worker]
-tools = ["read", "grep", "write", "patch", "bash",
-         "registry", "job", "add_evidence", "workspace"]
+[core.python_worker]
+tools = ["read", "write", "patch", "bash", "registry"]
 
 # 调试与回滚用：全部工具。
 [core.full]
@@ -43,24 +44,21 @@ prerequisites = []
 limits = ["literature_evidence_only"]
 
 [agents.pocket]
-core = "scientific_worker"
+core = "python_worker"
 tools = ["search_pdb", "load_structure", "define_pocket",
-         "switch_receptor", "register_artifact"]
+         "register_artifact"]
 inputs = []
 outputs = ["pocket"]
 prerequisites = []
 limits = ["structure_and_pocket_only"]
 
 [agents.prepare]
-core = "worker_ro"
-tools = ["prepare_receptor", "prepare_ligands", "curate_ligands",
-         "import_ligandset", "ingest_ligand_directory", "build_reference_set",
-         "invalidate_artifact", "supersede_artifact", "archive_artifact",
-         "revalidate_artifact"]
-inputs = ["pocket", "ligand_set"]
+core = "python_worker"
+tools = ["grep", "job", "register_product"]
+inputs = []
 outputs = ["prepared_receptor", "prepared_ligand_set"]
-prerequisites = ["pocket"]
-limits = ["ligand_pdb_required_for_cocrystal_tasks"]
+prerequisites = []
+limits = []
 
 [agents.docking]
 core = "worker_ro"

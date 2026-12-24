@@ -21,7 +21,7 @@
 - 不出现内部词（缓存键名、文件名、内部函数名这类）；
 - 同一句话不在两个工具里重复出现——分工只写一处。
 
-只管 54 个领域工具。常驻工具（读写、命令、派发这类）不套这四段：它们回答的是
+只管当前注册的全部领域工具。常驻工具（读写、命令、派发这类）不套这四段：它们回答的是
 通用操作，没有「产物登记成什么」这一段；它们的额度由 `check_toolset.py` 管。
 
 默认拦截；`--report` 只报数、退出码为零，供改写途中看进度。
@@ -72,6 +72,19 @@ INTERNAL_WORDS: tuple[str, ...] = (
 SENTENCE = re.compile(r"[^。！？；\n]+[。！？；]?")
 # 去掉加粗标记与空白之后比较，避免同一句话因为排版不同而漏判。
 NOISE = re.compile(r"[\s*`]")
+
+# 已退场工具名不得重新出现在领域注册表里。
+RETIRED_TOOLS = frozenset({
+    "prepare_receptor",
+    "prepare_ligands",
+    "curate_ligands",
+    "import_ligandset",
+    "ingest_ligand_directory",
+    "build_reference_set",
+})
+REQUIRED_TOOLS = frozenset({"register_product"})
+# 正式登记的说明保留产品原文（03A 固定契约）；仍检查长度、内部词与重复句。
+FOUR_PART_EXEMPT = frozenset({"register_product"})
 
 
 class Row(NamedTuple):
@@ -148,20 +161,26 @@ def check(rows: list[Row]) -> list[Finding]:
     findings: list[Finding] = []
     holders: dict[str, list[str]] = {}
 
+    names = {row.name for row in rows}
+    for retired in sorted(RETIRED_TOOLS & names):
+        findings.append(Finding("旧入口", retired, "已退场的专用入口仍在领域注册表"))
+    for required in sorted(REQUIRED_TOOLS - names):
+        findings.append(Finding("必备工具", required, "新登记工具未注册"))
+
     for row in rows:
         question, sections = split_sections(row.description)
+        if row.name not in FOUR_PART_EXEMPT:
+            missing = [label for label in LABELS if not sections[label]]
+            if not question:
+                missing.insert(0, QUESTION)
+            if missing:
+                findings.append(Finding("四段齐全", row.name, "缺 " + "、".join(missing)))
 
-        missing = [label for label in LABELS if not sections[label]]
-        if not question:
-            missing.insert(0, QUESTION)
-        if missing:
-            findings.append(Finding("四段齐全", row.name, "缺 " + "、".join(missing)))
-
-        if question:
-            if not question.endswith("？"):
-                findings.append(Finding("第一段问句", row.name, "结尾不是问号"))
-            elif "。" in question.rstrip("？"):
-                findings.append(Finding("第一段问句", row.name, "问句里出现了句号"))
+            if question:
+                if not question.endswith("？"):
+                    findings.append(Finding("第一段问句", row.name, "结尾不是问号"))
+                elif "。" in question.rstrip("？"):
+                    findings.append(Finding("第一段问句", row.name, "问句里出现了句号"))
 
         size = len(row.description)
         if size > MAX_DESCRIPTION:
@@ -212,13 +231,24 @@ def main() -> int:
         f"其中说明本身 {described:,}"
     )
 
-    categories = ("四段齐全", "第一段问句", "单条长度", "参数说明", "内部词", "重复句")
+    categories = (
+        "四段齐全", "第一段问句", "单条长度", "参数说明", "内部词", "重复句",
+        "旧入口", "必备工具",
+    )
     failed_by: dict[str, set[str]] = {name: set() for name in categories}
     for item in findings:
         failed_by[item.category].add(item.tool)
     for name in categories:
-        passed = len(rows) - len(failed_by[name])
-        print(f"  {name:8s}{passed:4d} / {len(rows)}")
+        if name in ("四段齐全", "第一段问句"):
+            total = len([row for row in rows if row.name not in FOUR_PART_EXEMPT])
+        elif name == "旧入口":
+            total = len(RETIRED_TOOLS)
+        elif name == "必备工具":
+            total = len(REQUIRED_TOOLS)
+        else:
+            total = len(rows)
+        passed = total - len(failed_by[name])
+        print(f"  {name:8s}{passed:4d} / {total}")
 
     if findings:
         print()

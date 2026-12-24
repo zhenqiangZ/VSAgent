@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **80 个**：常驻 22 个，领域 58 个（31 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **70 个**：常驻 21 个，领域 49 个（30 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -16,15 +16,15 @@
 
 **参数表的读法。** 「必填」指请求里必须带这个键，缺了工具直接报错；「选填」指可以不带，不带时按说明里的默认值处理。类型取自工具声明的 JSON Schema，`array` 表示字符串数组。
 
-**引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里只有 `load_structure`（source=file）、`import_ligandset`、`corpus`（action=import）、`record_assay` 收本机路径，因为这几样的来源在磁盘上，模型编不出来。其余领域工具收路径一律视为错误用法。
+**引用一律用编号。** 登记表里的产物用 `receptor#1`、`ligandset#3`、`artifact#4` 这样的编号引用。领域工具里收本机路径的入口包括 `load_structure`（source=file）、`register_product`、`corpus`（action=import）、`record_assay`，以及读写与检索类文件工具；其余领域工具收路径一律视为错误用法。
 
-**写盘类工具有预演。** `prepare_receptor`、`prepare_ligands`、`fit_affinity`、`switch_receptor` 默认只报告会发生什么，带 `confirm=true` 才真正执行；`dispatch_campaign` 不接受 `confirm` 或 `preview`，按 `agent`、`task` 与可选的 `inputs`、`requested_outputs` 提交。第一次调用不带 `confirm`，看过影响范围再决定。
+**写盘类工具有预演。** 带 `confirm` 的工具（例如 `fit_affinity`、`switch_receptor`）默认只报告会发生什么，带 `confirm=true` 才真正执行；`register_product` 与四个产物状态工具由权限层单独确认。`dispatch_campaign` 不接受 `confirm` 或 `preview`，按 `agent`、`task` 与可选的 `inputs`、`requested_outputs` 提交。第一次调用不带 `confirm`，看过影响范围再决定。
 
 **需要本机依赖的工具。** 化学相关的工具（准备受体、准备配体、相似度、形状、对接、类药性、构效关系、药效团）需要 RDKit、Meeko、Vina 等依赖；亲和力那两件需要独立的 DTA 环境；`pose(action=contacts)` 的相互作用指纹需要 PLIP。缺依赖时工具返回安装指引，不抛异常。
 
 ---
 
-## 1. 常驻工具（22 个）
+## 1. 常驻工具（21 个）
 
 常驻工具的顺序就是请求体里的顺序。子会话看不到 `dispatch_campaign`。
 
@@ -32,7 +32,7 @@
 
 #### bash
 
-当没有专用工具可用时（要查环境、跑项目自带脚本），执行一条 shell 命令，返回合并后的标准输出与标准错误。读文件、搜文本、改文件不要用它——`read` / `grep` / `write` / `patch` 会留下可核查的记录。每调用一次都是一个全新的解释器，换目录要写在同一句里（`cd 目录 && 命令`）；默认 600 秒超时，超时会杀掉整棵进程树。命令会改动磁盘，执行前先确认；非零退出码不算异常，按输出判断。
+执行当前任务需要的命令、Python 脚本或专业计算程序。可按任务直接选择获准的方法，无需先尝试专用工具。每次调用使用独立进程，工作目录和环境变量不会自动延续。执行前核对输入、输出位置及授权范围。文件读取、搜索、编写和修改可使用对应文件工具。返回程序输出与执行状态，必要时检查实际产物。不得借命令访问未授权目录、绕过审批或修改共享登记表。默认 600 秒超时，超时会杀掉整棵进程树；非零退出码不算异常，按输出判断。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
@@ -225,32 +225,13 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `reasoning` | boolean | 否 | 带当时思考过程，默认 false |
 | `refresh` | boolean | 否 | 用户明确要求刷新时重新取数，默认 false |
 
-### 1.4 开工盘点
-
-#### survey_structures
-
-把一个靶点的**全部实验结构**铺开：命中多少套、每一套里有什么，按配体分组，每组给套数、最佳分辨率与代表条目。**这是全景，不是挑几套。**
-
-用户没有指定具体结构（只说了靶点名、或「看看这个靶点」）时先调它；用户已经点名某个编号时不必调。
-
-一套结构可能出现在多组：小分子配体按 `chem_comp` 代号分组，结晶添加剂、离子、糖与不属于本靶点的聚合物链各自单列，组内计数之和会大于结构总数。
-
-不下载坐标、不算口袋、不核对序列、不判哪个配体算「真配体」。产物是一份 `kind=survey` 的 artifact，全表在页面里（用 `open_viewer` 取地址）。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `accession` | string | 是 | 靶点的 UniProt 编号，例如 Q15858 |
-| `method` | string | 否 | 只看某种实验方法，例如 ELECTRON MICROSCOPY、X-RAY DIFFRACTION；不给就全部 |
-| `ligand_class` | string | 否 | 可选值：`any` / `small_molecule` / `other_polymer` / `apo`。只看某一类结构：any 全部（默认）；small_molecule 含小分子配体（已排除离子、缓冲液、糖）；other_polymer 含不属于本靶点的聚合物链；apo 两者都没有 |
-| `limit` | integer | 否 | 最多取回多少套的明细，默认 400，上限 1000 |
-
-### 1.5 呈现与交付
+### 1.4 呈现与交付
 
 #### write_run
 
 把一个受体（可选的对接产物）写成**运行目录**（`meta.json` / `receptor.pdb` / `ligands/`），登记成 artifact，网页端据此渲染结构页；两个 view 都会先做预处理。
 
-口袋来源三选一：给了 `pockets` 直接用那份口袋集（`detect_pockets` 的产物）；给了 `candidates` 就走先验（核对编号与链序列，按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物。三路都拿不到就写空口袋并说明原因。
+口袋来源：给了 `pockets` 直接用已登记的正式口袋集或单个口袋（`define_pocket` 的产物）；给了 `candidates` 就走先验（核对编号与链序列，按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；显式给 `uniprot` 才搜该蛋白的带配体复合物。缺少有效数据时直接报错，不隐式跑完整分析。
 
 `uniprot` 是蛋白编号（如 P00519），**不是** PDB 编号；只给 `pdb_id` 会让主来源只剩手上这一份结构。center / score / min_distance 一律现算，不要自己编。
 
@@ -266,7 +247,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `pdb_id` | string | 否 | PDB 条目号（如 1IEP），用于命名运行目录与标参考配体；缺省时沿受体血缘找 |
 | `name` | string | 否 | 运行显示名 |
 | `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY,4HJO"）。给了它就不再按 UniProt 检索复合物 |
-| `pockets` | string | 否 | 口袋集 handle（detect_pockets 的产物）。给了就直接用它，不再自己算口袋——多路叠合的结果原样上网页 |
+| `pockets` | string | 否 | 正式口袋集或单个口袋 handle（define_pocket 的产物）。给了就直接用它，不再自己算口袋——已登记的结果原样上网页 |
 | `affinity` | string | 否 | 亲和力产物 handle（kind=affinity，score_affinity 的产物）。与 docking 一起给；按分子 id 把 pK 写进 molecules[].affinity_pk |
 | `comparison` | string | 否 | 可选：pose_comparison 产物 handle，把叠合信息写入 provenance.overlay |
 | `interactions` | string | 否 | 可选值：`none` / `top` / `all`。接触与作用：top（默认）所有位姿算几何接触与几何氢键、前 8 个再算 PLIP；all 给全部位姿加 PLIP；none 不算 |
@@ -274,7 +255,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 
 #### open_viewer
 
-给一个已写出的产物返回它在**本地网页**上的地址。运行目录形如 `http://127.0.0.1:<port>/#/structure/<run_id>`；`survey_structures` 写的结构全景形如 `#/survey/<survey_id>`。
+给一个已写出的产物返回它在**本地网页**上的地址。运行目录形如 `http://127.0.0.1:<port>/#/structure/<run_id>`；结构全景产物形如 `#/survey/<survey_id>`。
 
 消息里出现具体的结构、口袋、位姿或相互作用时，必须用这个工具取地址；不要自己拼接。默认只返回地址，需要打开浏览器时传 open_browser=true。
 
@@ -303,7 +284,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `molecule` | string | 否 | 分子 id，例如 mol-7；与 pocket 最多给一个 |
 | `view` | string | 否 | 可选值：`local` / `whole`。口袋取景，默认 local（局部）；whole 是整份结构 |
 
-### 1.6 派发与假设采纳
+### 1.5 派发与假设采纳
 
 #### dispatch_campaign
 
@@ -313,7 +294,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 |---|---|---|---|
 | `agent` | string | 是 | 可选值：`research` / `pocket` / `prepare` / `docking` / `affinity` / `analysis` / `mechanism` / `visualization`。专业角色名 |
 | `task` | string | 是 | 非空自然语言工作说明 |
-| `inputs` | object | 否 | 输入引用：用途→已登记句柄或事实 |
+| `inputs` | array[object] | 否 | 输入槽位：每项含 slot（用途）、ref（仅纯句柄，如 receptor#6）、description（说明）、assets（受控逻辑资源名，如 source）、required（是否必需）；也接受槽位到纯句柄的对象映射。带说明或路径的机器字段会被拒绝。 |
 | `requested_outputs` | array[string] | 否 | 交付要求；已登记句柄按必须返回的产物核对，其他文字作为期望说明；留空为纯文字咨询 |
 
 #### record_screening_plan
@@ -370,7 +351,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 
 ---
 
-## 2. 领域工具（31 个模块，58 个）
+## 2. 领域工具（30 个模块，49 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -479,7 +460,22 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `basis` | string | 是 | 恢复依据，必须写清检查了什么 |
 | `by` | string | 否 | 操作者或角色名，可选 |
 
-### 2.3 `uniprot` 靶点信息（1 个）
+### 2.3 `registration` 正式产物登记（1 个）
+
+#### register_product
+
+将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `path` | string | 是 | 当前任务工作区里已经生成的文件或目录路径 |
+| `kind` | string | 是 | 可选值：`receptor` / `ligandset` / `artifact`。对象类型：receptor / ligandset / artifact |
+| `summary` | string | 是 | 非空的内容摘要 |
+| `parents` | array[string] | 否 | 实际使用的科研来源 handle；有科研来源时必填 |
+| `purpose` | string | 否 | 下游用途；正式产物必须提供（如 prepared_receptor、prepared_ligand_set、file） |
+| `metadata` | object | 否 | 可选描述项白名单：label / title / description / notes / note / tags；不能指定 stage、状态、授权根、指纹或当前对象 |
+
+### 2.4 `uniprot` 靶点信息（1 个）
 
 #### target_lookup
 
@@ -500,7 +496,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `limit` | integer | 否 | 最多返回多少条候选，上限 50（再多就该细化检索式，而不是翻页） |
 | `refresh` | boolean | 否 | 按编号查时忽略本地缓存强制重新下载（认为远端注解已更新时才用） |
 
-### 2.4 `rsearch` 实验结构检索（1 个）
+### 2.5 `rsearch` 实验结构检索（1 个）
 
 #### search_pdb
 
@@ -521,7 +517,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `limit` | integer | 否 | 最多列多少条，上限 100；命中更多时会在末尾写明 |
 | `detail` | string | 否 | 可选值：`full` / `ids`。ids 仅列编号，不取配体等详情；默认 full |
 
-### 2.5 `structure` 实验结构与预测结构（3 个）
+### 2.6 `structure` 实验结构与预测结构（1 个）
 
 #### load_structure
 
@@ -541,59 +537,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `path` | string | 否 | source=file 时必填：本机坐标文件路径，建议给绝对路径 |
 | `refresh` | boolean | 否 | source=pdb / alphafold 时有效：忽略本地缓存重新下载 |
 
-#### assess_structure
-
-这套结构的质量够不够用来对接，缺了哪几段？
-
-**输入：** structure 填结构或受体的 handle。
-
-**输出：** 实验方法、分辨率、模型套数、每条链声明与观测的残基范围、缺口、金属离子、共晶配体与交替构象。
-
-**边界：** 没有 SEQRES 时缺口写「无法判断」，不报 0；NMR 的多套模型只统计第一套；只读，不登记。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `structure` | string | 是 | 受体 handle（raw 或 prepared 都收） |
-
-#### align_structures
-
-两套结构叠得上不上，哪个残基的位置差得最多？
-
-**输入：** fixed 是参考结构，moving 是要搬过去的那一套；mode 选 chain（默认，整条链配对）或 residue（只按 residues 里列出的残基配对）。
-
-**输出：** 整体 RMSD、差值最大的几个残基、把 moving 搬到 fixed 的 4×4 变换矩阵；不输出坐标。
-
-**边界：** 只按 CA 原子算，不做侧链叠合；两套结构的链序列对不上时明说，不勉强给一个数。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `fixed` | string | 是 | 参考结构或受体的 handle |
-| `moving` | string | 是 | 要叠到参考上的结构或受体的 handle |
-| `mode` | string | 否 | 可选值：`chain` / `residue`。chain 用整条链的 CA（默认）；residue 只用 residues 列的残基 |
-| `residues` | string | 否 | mode=residue 时用：残基号，逗号分隔，例如 745,788,790 |
-| `top` | integer | 否 | 偏差最大的残基列几个，默认 10，上限 50 |
-
-### 2.6 `pockets` 结合口袋（2 个）
-
-#### detect_pockets
-
-这个受体上有哪些结合口袋，各自长什么样？
-
-**输入：** receptor 必填；sources 选来源。auto（默认）按共晶配体、先验编号、复合物的顺序取第一个非空的；all 叠加全部可用来源；也可写 ligand,complex 指定。
-
-**输出：** 口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。
-
-**边界：** 不接受模型传的坐标；脂质、磷脂与去垢剂先剔掉并报数；空集不是失败，会分清「确实没有」与「没查成」；画像里没有分数。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `receptor` | string | 是 | 受体 handle（raw 或 prepared 都收），例如 receptor#1 |
-| `radius` | number | 否 | 口袋残基判据（埃），默认 5，范围 3–8 |
-| `padding` | number | 否 | 由中心算盒子时四周留多少埃，默认 8，上限 20 |
-| `sources` | string | 否 | 来源，逗号分隔：auto / all / ligand / complex / prior。auto 只取第一个非空的来源；all 叠加全部可用来源 |
-| `uniprot` | string | 否 | 蛋白编号（如 P00519），复合物来源要用；不给就只能看手上这份结构 |
-| `candidates` | string | 否 | 先验清单：PDB 编号，逗号或空格分隔（如 "1M17,2ITY"） |
-| `limit` | integer | 否 | 最多列几处，默认 5，上限 20 |
+### 2.7 `pockets` 结合口袋（1 个）
 
 #### define_pocket
 
@@ -621,7 +565,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `replaces` | string | 否 | 被本口袋替代的旧口袋 handle；给了才建立替代关系 |
 | `collection_file` | string | 否 | 已生成的候选集合 JSON；与单对象输入互斥 |
 
-### 2.7 `script_artifact` 普通文件交付（1 个）
+### 2.8 `script_artifact` 普通文件交付（1 个）
 
 #### register_artifact
 
@@ -640,7 +584,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `parents` | array[string] | 否 | 实际用到的登记来源 handle |
 | `label` | string | 否 | 可选的简短文件标签 |
 
-### 2.8 `pocket_intel` 口袋情报（1 个）
+### 2.9 `pocket_intel` 口袋情报（1 个）
 
 #### search_pocket_information
 
@@ -655,31 +599,6 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `target` | string | 是 | UniProt 编号，例如 P00533；来自 target_lookup |
-
-### 2.9 `pocketcmp` 口袋比较（1 个）
-
-#### compare_pockets
-
-两个口袋差在哪几个残基，或者本靶没有配体时哪个邻近受体的口袋最像？
-
-**输入：** mode=anti 填 target 与 anti（受体 handle），pocket 给 define_pocket 的产物，或用 residues 写残基（A:745,A:788），可选 radius；mode=similar 填 accession（UniProt 编号）与 candidates（至多 8 个，逗号分隔），residues 或 pocket 定窗口，可选 window、actives。
-
-**输出：** anti 只报口袋中心 8 埃以内的残基，逐条写明抗靶那边更大还是更小、性质变了没有；similar 按口袋窗口的局部序列相似度排序，各带活性条数并给一个推荐。
-
-**边界：** 两个靶点的对接分数不能互相比较，蛋白不同、没有共同零点；相似度高不等于活性多，借来的配体排序误差更大。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `mode` | string | 是 | 可选值：`anti` / `similar`。anti 比同靶与抗靶的口袋；similar 找局部序列相似的口袋 |
-| `target` | string | 否 | mode=anti 时必填：本靶的受体 handle |
-| `anti` | string | 否 | mode=anti 时必填：抗靶的受体 handle |
-| `pocket` | string | 否 | 口袋 handle；与 residues 二选一 |
-| `residues` | string | 否 | mode=anti 填本靶残基（A:745,A:788）；mode=similar 填 UniProt 编号（741,745,788） |
-| `radius` | number | 否 | mode=anti：只比口袋中心这么远以内的残基（默认 8） |
-| `accession` | string | 否 | mode=similar 时必填：本靶的 UniProt 编号 |
-| `candidates` | string | 否 | mode=similar 时必填：候选受体的 UniProt 编号，逗号分隔，至多 8 个 |
-| `window` | integer | 否 | mode=similar：窗口在两端各多取几个残基（默认 4） |
-| `actives` | boolean | 否 | mode=similar：是否查每个候选的活性条数（默认查） |
 
 ### 2.10 `chembl` 已知活性（1 个）
 
@@ -813,133 +732,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `max_chars` | integer | 否 | action=fetch：这次返回多少字，默认 3000，夹取到 500～8000 |
 | `refresh` | boolean | 否 | true 时忽略本地档案重新联网，会再付一次费 |
 
-### 2.16 `receptor` 准备受体（1 个）
-
-#### prepare_receptor
-
-这套原始结构要怎么准备，才能直接交给对接？
-
-**输入：** structure 填状态 raw 的受体；chain 选链；pocket 给口袋；altloc 必须显式选；confirm=true 才写盘。
-
-**输出：** 一个受体目录（结构、参数、盒子、体检报告），登记成状态 prepared 的受体。
-
-**边界：** 默认只预演，列出会删掉的水与杂原子、盒子位置与匹配不上的残基；只出刚性受体，不生成 3D 坐标、不指派质子化态。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `structure` | string | 是 | raw 状态的受体 handle，例如 receptor#1 |
-| `chain` | string | 否 | 留哪条链：单字母 / 逗号分隔 / all；单链结构可留空 |
-| `ligand` | string | 否 | 共晶配体：残基名、残基名:链、残基名:链:序号，或 残基名:链:序号:插入码；只有这里选中的配体会写成 ligand.pdb；whole 盲对接；none 不取 |
-| `pocket` | string | 否 | 口袋 handle（define_pocket 的产物）；给了就用它的盒子，与 box_center / box_size 互斥。ligand 仍可用来抽走共晶配体 |
-| `box_center` | string | 否 | 盒子中心，例如 "21.7, 0.3, 52.1"，与 box_size 成对给 |
-| `box_size` | string | 否 | 盒子边长（埃），例如 "24, 13, 15" |
-| `padding` | number | 否 | 由配体算盒子时四周留多少埃，默认 4，上限 20 |
-| `altloc` | string | 否 | 交替构象取哪个（通常是 A）；留空时遇到交替构象会拒绝 |
-| `keep_hetero` | string | 否 | 要保留在 receptor.pdb 里的杂原子残基名，逗号分隔（金属离子、糖基化位点）；不会生成 ligand.pdb |
-| `relax` | boolean | 否 | true 时允许丢掉模板匹配不上的残基，默认 false（拒绝并报告） |
-| `confirm` | boolean | 否 | true 才真正写盘与登记，默认 false 只做预演 |
-
-### 2.17 `ligand` 配体库（6 个）
-
-#### import_ligandset
-
-本机这份配体文件里有多少个可用分子？
-
-**输入：** path 填 .sdf、.sd、.smi 或 .csv；CSV 至少要有 smiles 列，也认 canonical_smiles。path 也可以填一个装着 .pdbqt 的目录或单个 .pdbqt 文件，直接登记成已准备配体集，不必再跑 prepare_ligands。
-
-**输出：** 原始配体集；每条去盐、按规范 SMILES 去重，无效的跳过并逐条报原因。导入 PDBQT 时输出已准备配体集，可直接给 dock。
-
-**边界：** 同一份内容与同参数重复导入不会重复登记；单条 SMILES 写成 .smi 的一行，不收 SMILES 字符串本身；目录里没有 .pdbqt 时失败。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `path` | string | 是 | 本机配体文件或目录的路径，建议给绝对路径；支持 .sdf / .sd / .smi / .csv，或装着 .pdbqt 的目录 |
-| `name` | string | 否 | 配体集显示名；留空用文件名 |
-| `smiles_column` | string | 否 | CSV 里 SMILES 的列名；留空依次尝试 smiles / canonical_smiles |
-| `limit` | integer | 否 | 最多保留多少个有效分子，默认 20000，上限 50000 |
-
-#### ingest_ligand_directory
-
-这个装着 PDB 的目录能不能直接变成可对接的配体集？
-
-**输入：** source 填装着 .pdb 的目录；limit 与 offset 分批；confirm=true 才转换并写盘。
-
-**输出：** 状态 prepared 的配体集（PDBQT），登记成 ligandset；每条记录转换路线与质量；background=true 时立即返回作业编号。
-
-**边界：** 单条失败不中断，整批全失败不登记；主路线失败后直转的分子标 degraded；不指派质子化态；后台作业要 confirm=true，用 job 查看、取消或续跑。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `source` | string | 是 | 装着配体 PDB 的目录，建议给绝对路径；只收 .pdb，跳过子目录与符号链接 |
-| `name` | string | 否 | 配体集显示名；留空用目录名 |
-| `limit` | integer | 否 | 本批最多转换多少个，默认 500，上限 5000 |
-| `offset` | integer | 否 | 从第几个文件开始，用于分批；默认 0，两批不重叠 |
-| `confirm` | boolean | 否 | true 才转换并写盘；缺省或 false 只扫描预演 |
-| `background` | boolean | 否 | true 时立即返回作业编号，转换在后台继续；要同时给 confirm=true |
-
-#### prepare_ligands
-
-这批原始配体能不能生成可对接的 3D 构象？
-
-**输入：** ligands 填原始配体集；limit 与 offset 分批；confirm=true 才生成坐标。
-
-**输出：** 状态 prepared 的配体集（PDBQT），同一组参数按内容指纹复用，不覆盖旧产物。
-
-**边界：** 默认只预演，不写盘；单条失败不中断整批，整批一个都没成功时不登记；大库按 offset 分批，两批不重叠。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `ligands` | string | 是 | 原始配体集 handle，例如 ligandset#2。**不要传文件路径** |
-| `limit` | integer | 否 | 这一批最多准备多少个（去重后按源顺序取），默认 200，上限 2000 |
-| `offset` | integer | 否 | 从第几条开始取（去重后的序号），默认 0；大库分批用 |
-| `seed` | integer | 否 | ETKDGv3 的随机种子，默认 42；0 表示随机。换 seed 会生成另一组构象 |
-| `confirm` | boolean | 否 | true 才真正写盘与登记；默认 false 只预演 |
-| `include_oversized` | boolean | 否 | 是否处理重原子超过 200 的超大分子。默认 false，先处理其余分子；传 true 会把整批重新算一遍，包括已经成功的普通分子 |
-| `jobs` | integer | 否 | 并行的工作进程数，默认 4；不得超过 VSA_COMPUTE_CPU_BUDGET（默认 8） |
-
-#### curate_ligands
-
-待筛库该先去掉哪些分子？
-
-**输入：** ligands 填配体集；理化窗口都是闭区间，不给就不设限；mode 选 drop（默认，真删）或 flag（只标注）。
-
-**输出：** 筛过的配体集，命中的规则写进 flags 列，可直接交给 prepare_ligands。
-
-**边界：** 判据由代码算（PAINS、Brenk、描述符），没有让模型自己判的开关；mode=flag 时一行都不删。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `ligands` | string | 是 | 原始配体集的 handle（已经 prepare 过的不能筛） |
-| `min_mw` | number | 否 | 分子量下限，0–2000；不给则不设下限 |
-| `max_mw` | number | 否 | 分子量上限，0–2000，常用 500；不给则不设上限 |
-| `max_logp` | number | 否 | logP 上限，−20–40；不给则不设上限 |
-| `max_tpsa` | number | 否 | TPSA 上限（Å²），0–1000；不给则不设上限 |
-| `max_hbd` | integer | 否 | 氢键供体数上限，0–50；不给则不设上限 |
-| `max_hba` | integer | 否 | 氢键受体数上限，0–50；不给则不设上限 |
-| `max_rotb` | integer | 否 | 可旋转键数上限，0–100；不给则不设上限 |
-| `pains` | boolean | 否 | 是否查 PAINS_A/B/C，默认 true |
-| `brenk` | boolean | 否 | 是否查 Brenk 不稳定/反应性片段，默认 true |
-| `dedupe` | string | 否 | 去重键：none / canonical / inchikey（默认）/ scaffold（InChIKey 前 14 位） |
-| `mode` | string | 否 | drop（默认，真删）/ flag（只标注，保留全集） |
-| `name` | string | 否 | 显示名，只影响产物目录名 |
-
-#### build_reference_set
-
-哪些已知活性分子能当筛选的参考集？
-
-**输入：** actives 填 chembl(action=actives) 的产物；min_pchembl 是下限；max 控制条数。
-
-**输出：** 状态 reference、label=active 的配体集，按活性排序，可直接当 screen(action=rank) 的查询集。
-
-**边界：** 同一分子只取最强的那条；PAINS 命中只标不删；少于 10 条会标 too_small，分档之前先看一眼。
-
-| 参数 | 类型 | 必填 | 说明 |
-|---|---|---|---|
-| `actives` | string | 是 | chembl(action=actives) 的产物 handle（也接受 import_ligandset 的目录） |
-| `min_pchembl` | number | 否 | 活性下限，默认 6（≈1 μM）；越大越严 |
-| `max` | integer | 否 | 最多保留多少条，默认 500，上限 5000 |
-| `pains` | boolean | 否 | 是否标注 PAINS，默认 true（只标不删） |
-| `name` | string | 否 | 显示名，只影响产物目录名 |
+### 2.16 `ligand` 配体库（1 个）
 
 #### align_ligands
 
@@ -959,7 +752,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `min_atoms` | integer | 否 | 公共骨架至少多少个原子，默认 6 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
-### 2.18 `screen` 不看靶点的粗筛（1 个）
+### 2.17 `screen` 不看靶点的粗筛（1 个）
 
 #### screen
 
@@ -991,7 +784,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `previous` | string | 否 | action=pick：上一轮的候选表或挑选结果；给了才算重合与新增骨架 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
-### 2.19 `docking` 对接（1 个）
+### 2.18 `docking` 对接（1 个）
 
 #### dock
 
@@ -1026,7 +819,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `timeout` | number | 否 | 单条超时秒数，默认 900，范围 10–3600；只跳过该配体 |
 | `background` | boolean | 否 | true 时立即返回作业编号，进度用 job 查看 |
 
-### 2.20 `jobs` 后台作业（1 个）
+### 2.19 `jobs` 后台作业（1 个）
 
 #### job
 
@@ -1044,7 +837,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `job_id` | string | 是 | 提交时返回的作业编号 |
 | `wait` | number | 否 | status 等待秒数（默认 30，0 立即返回，上限 600） |
 
-### 2.21 `finetune` 微调亲和力模型（1 个）
+### 2.20 `finetune` 微调亲和力模型（1 个）
 
 #### fit_affinity
 
@@ -1060,7 +853,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|---|
 | `receptor` | string | 是 | 已准备的受体 handle（receptor#2）；没给 pocket 时要留了共晶配体 |
 | `pocket` | string | 否 | 定义好的口袋 handle（pocket#4）；给了就按它的中心与盒子边长截受体，受体可以没有共晶配体 |
-| `ligands` | string | 是 | 带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；需要 pchembl_value、standard_type=Ki、standard_units=nM、assay_type=B |
+| `ligands` | string | 是 | 带实测活性的配体集 handle（ligandset#3，含 pchembl_value 列）；需要 pchembl_value、standard_type=Ki、standard_units=nM、assay_type=B |
 | `mode` | string | 否 | 可选值：`full` / `head`。full=训全部参数（默认，能恢复排序）；head=只训最后一层（只修绝对尺度，排序不变好） |
 | `epochs` | integer | 否 | 训练轮数，默认 20；600 个化合物约 20 轮收敛 |
 | `lr` | number | 否 | 学习率，默认 1e-05；再大一点就会把预训练权重冲掉 |
@@ -1072,7 +865,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `gpu_id` | integer | 否 | cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务 |
 | `confirm` | boolean | 否 | false（默认）只预演并报告将训练多少条；true 才真跑 |
 
-### 2.22 `affinity` 亲和力预测（1 个）
+### 2.21 `affinity` 亲和力预测（1 个）
 
 #### score_affinity
 
@@ -1097,7 +890,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `gpu_id` | integer | 否 | cuda 时用哪张卡，默认 0；同一张卡同一时刻只跑一个 GPU 任务 |
 | `model` | string | 是 | 必填：fit_affinity 产出的模型 artifact（kind=model）。用它自己的权重与口袋打分。先微调再推理，零样本不进入流程 |
 
-### 2.23 `analysis` 结果分析（10 个）
+### 2.22 `analysis` 结果分析（10 个）
 
 #### rank_candidates
 
@@ -1210,7 +1003,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `docking` | string | 是 | 对接产物的 handle，如 artifact#3 |
-| `actives` | string | 否 | 可选：带 pchembl_value 的配体集 handle（chembl(action=actives) → build_reference_set，或自己导入的活性表）。给了才算 LLE |
+| `actives` | string | 否 | 可选：带 pchembl_value 的配体集 handle（如 chembl(action=actives) 产物、已登记的活性参考集，或带实测活性列的配体表）。给了才算 LLE |
 | `sort` | string | 否 | 可选值：`lelp` / `le` / `score`。排序依据，默认 lelp（LELP 升序，越低越好）；le 是降序、score 是升序 |
 | `top` | integer | 否 | 显示前多少条，默认 20，上限 200 |
 
@@ -1235,20 +1028,16 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 同一个受体里，两个位姿差在哪？
 
-**输入：** 旧写法 docking_a / molecule_a 与 docking_b / molecule_b 各一组；新写法 reference 与 candidate 各给来源对象（source / ligand_id / molecule / pose_index，受体、对接产物或 pose:对象）；批量写法 references 与 candidates（candidates 可给 molecules 展开）。可加 alignment（auto/chain/pocket）、pocket 口袋 handle、metrics 选 shape/mapping/interaction/pharmacophore/quality，省略时全部计算；三种写法互斥。
+**输入：** reference 与 candidate 各给来源对象（source / ligand_id / molecule / pose_index，受体、对接产物或 pose:对象）；批量写法 references 与 candidates（candidates 可给 molecules 展开）。可加 alignment（auto/chain/pocket）、pocket 口袋 handle、metrics 选 shape/mapping/interaction/pharmacophore/quality，省略时全部计算；两种写法互斥。
 
-**输出：** 旧写法给配体 RMSD、接触残基与氢键差异；单对给可比性、叠合方式、空间重叠、原子映射、相互作用差异、药效特征匹配、质量限制与 pose_comparison 产物 handle；批量给逐对汇总表与 pose_comparison_batch 产物 handle；不同骨架不给整体 RMSD。
+**输出：** 单对给可比性、叠合方式、空间重叠、原子映射、相互作用差异、药效特征匹配、质量限制与 pose_comparison 产物 handle；批量给逐对汇总表与 pose_comparison_batch 产物 handle；不同骨架不给整体 RMSD。
 
 **边界：** 比较的是蛋白坐标系里的空间关系，不做配体自由叠合；只给比较证据，不给综合分数。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `docking_a` | string | 否 | 旧写法：第一份对接产物的 handle |
-| `molecule_a` | string | 否 | 旧写法：第一份里的分子 id |
-| `docking_b` | string | 否 | 旧写法：第二份对接产物的 handle |
-| `molecule_b` | string | 否 | 旧写法：第二份里的分子 id |
-| `reference` | object | 否 | 新写法：参考位姿来源对象，字段 source / ligand_id / molecule / pose_index |
-| `candidate` | object | 否 | 新写法：候选位姿来源对象，字段同 reference |
+| `reference` | object | 否 | 参考位姿来源对象，字段 source / ligand_id / molecule / pose_index |
+| `candidate` | object | 否 | 候选位姿来源对象，字段同 reference |
 | `alignment` | string | 否 | 可选值：`auto` / `chain` / `pocket`。叠合方式：auto 自动选择，chain 整链 CA，pocket 局部口袋；默认 auto |
 | `pocket` | string | 否 | 口袋产物 handle，用于局部口袋叠合与占据变化；可省略 |
 | `metrics` | array[string] | 否 | 要算的模块，省略时全部计算 |
@@ -1291,7 +1080,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `top` | integer | 否 | 文本最多列几条，默认 30，上限 100 |
 | `name` | string | 否 | 可选显示名，不影响产物复用 |
 
-### 2.24 `admet` 类药性（1 个）
+### 2.23 `admet` 类药性（1 个）
 
 #### predict_admet
 
@@ -1309,7 +1098,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `endpoints` | string | 否 | 算哪些端点，逗号分隔，默认 solubility,veber,bbb；可选 solubility, veber, bbb, cyp |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
-### 2.25 `sar` 构效关系（2 个）
+### 2.24 `sar` 构效关系（2 个）
 
 #### sar
 
@@ -1317,7 +1106,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 
 **输入：** action=groups 填 source（候选表或配体集），可选 level、min_size；action=mcs 填 source，可选 min_atoms、timeout；action=pairs 填 source（带分数的候选表），可选 max_cut、min_delta；action=enumerate 填 scaffold（groups 的产物）与 group，可选 max、max_mw、max_logp。
 
-**输出：** groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因；pairs 给匹配分子对与两侧分数差；enumerate 给新配体集，可直接进 prepare_ligands。
+**输出：** groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因；pairs 给匹配分子对与两侧分数差；enumerate 给新配体集（可直接交给制备入口）。
 
 **边界：** 这是二维骨架，三维形状用 pose；pairs 只做单侧切分；只有用户要新分子时才用 enumerate，枚举结果没有算过活性，只是结构上成立。
 
@@ -1357,7 +1146,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `hypothesis` | string | 否 | 要结案的假设编号（hyp#1）。给了就按它的 expected 与这批实测比，自动改状态；不给只记数据 |
 | `batch` | string | 否 | 这一批候选的 handle（pick_diverse 的产物，或候选表）。给了就算本批的账：实测几个、未测哪几个、达标几个、产出率多少 |
 
-### 2.26 `pharmacophore` 药效团（1 个）
+### 2.25 `pharmacophore` 药效团（1 个）
 
 #### build_pharmacophore
 
@@ -1378,7 +1167,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `tolerance` | number | 否 | 同类型特征聚类的距离上限（埃），默认 1.5 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
-### 2.27 `research` 研究对象与证据（3 个）
+### 2.26 `research` 研究对象与证据（3 个）
 
 #### workspace
 
@@ -1436,7 +1225,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `hypothesis` | string | 是 | 假设编号，例如 hyp#1 或 hypothesis:selectivity-hinge |
 | `apply` | boolean | 否 | 是否把意见写回任务状态里的假设，默认 false（只看不改） |
 
-### 2.28 `dossier` 调研档案（1 个）
+### 2.27 `dossier` 调研档案（1 个）
 
 #### submit_dossier
 
@@ -1465,7 +1254,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `limitations` | array[string] | 是 | 这次调研的局限 |
 | `unresolved_questions` | array[string] | 是 | 还没解决的问题 |
 
-### 2.29 `mechanism_report` 机制报告（2 个）
+### 2.28 `mechanism_report` 机制报告（2 个）
 
 #### submit_mechanism_report
 
@@ -1510,7 +1299,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|---|
 | `report` | object | 是 | 与 submit_mechanism_report 相同的报告对象，字段名与结构不要改 |
 
-### 2.30 `candidate_evaluation` 候选决策报告（1 个）
+### 2.29 `candidate_evaluation` 候选决策报告（1 个）
 
 #### submit_candidate_evaluation
 
@@ -1533,7 +1322,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `limitations` | array[string] | 否 | 方法与数据局限 |
 | `name` | string | 否 | 显示名，只影响产物目录名 |
 
-### 2.31 `reporting` 自由研究报告（3 个）
+### 2.30 `reporting` 自由研究报告（3 个）
 
 #### save_report
 
@@ -1594,21 +1383,20 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|
 | `listing` | 2 | `registry`、`switch_receptor` |
 | `artifacts` | 4 | `invalidate_artifact`、`supersede_artifact`、`archive_artifact`、`revalidate_artifact` |
+| `registration` | 1 | `register_product` |
 | `uniprot` | 1 | `target_lookup` |
 | `rsearch` | 1 | `search_pdb` |
-| `structure` | 3 | `load_structure`、`assess_structure`、`align_structures` |
-| `pockets` | 2 | `detect_pockets`、`define_pocket` |
+| `structure` | 1 | `load_structure` |
+| `pockets` | 1 | `define_pocket` |
 | `script_artifact` | 1 | `register_artifact` |
 | `pocket_intel` | 1 | `search_pocket_information` |
-| `pocketcmp` | 1 | `compare_pockets` |
 | `chembl` | 1 | `chembl` |
 | `pubchem` | 1 | `pubchem` |
 | `opentargets` | 1 | `target_profile` |
 | `literature` | 1 | `literature` |
 | `corpus` | 1 | `corpus` |
 | `websearch` | 1 | `web` |
-| `receptor` | 1 | `prepare_receptor` |
-| `ligand` | 6 | `import_ligandset`、`ingest_ligand_directory`、`prepare_ligands`、`curate_ligands`、`build_reference_set`、`align_ligands` |
+| `ligand` | 1 | `align_ligands` |
 | `screen` | 1 | `screen` |
 | `docking` | 1 | `dock` |
 | `jobs` | 1 | `job` |
@@ -1624,16 +1412,16 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `candidate_evaluation` | 1 | `submit_candidate_evaluation` |
 | `reporting` | 3 | `save_report`、`read_report`、`search_reports` |
 
-常驻 22 个，领域 58 个，合计 80 个。
+常驻 21 个，领域 49 个，合计 70 个。
 
 ### 3.2 按任务找工具
 
 | 你要做什么 | 先看这几个 |
 |---|---|
-| 查靶点是谁、有哪些结构 | `target_lookup`、`target_profile`、`search_pdb`、`survey_structures`、`literature` |
-| 找口袋、比两个口袋 | `detect_pockets`、`define_pocket`、`compare_pockets` |
-| 准备受体与配体 | `prepare_receptor`、`import_ligandset`、`prepare_ligands`、`curate_ligands` |
-| 从库里挑一批候选 | `chembl`、`pubchem`、`screen`、`build_reference_set` |
+| 查靶点是谁、有哪些结构 | `target_lookup`、`target_profile`、`search_pdb`、`literature` |
+| 定义口袋 | `define_pocket` |
+| 处理结构、配体与数据并登记产物 | Prepare 角色使用工作区命令/脚本处理，必要时用 `register_product` 登记 |
+| 从库里挑一批候选 | `chembl`、`pubchem`、`screen` |
 | 对接与打分 | `dock`、`validate_docking`、`rank_candidates`、`rank_candidates(with_controls=true)` |
 | 比较两路计算 | `compare_computations` |
 | 候选用途与非支配筛选 | `annotate_candidates`、`pareto_front` |

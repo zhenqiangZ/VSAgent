@@ -540,17 +540,21 @@ POCKET_REFERENCE_TOPICS: tuple[tuple[str, str], ...] = (
 )
 
 
-def pocket_reference_directory(
+PREPARE_GUIDANCE = """从本次授权的输入和接口说明开始。需要已有计算能力时，先确认当前环境可用的 Python API 或 --prepare 命令帮助。无需例行探测环境或预先浏览项目。可用接口只覆盖部分需求时，只编写缺少的部分。工作文件和正式交付分开保存。若输入、方法、权限或预算不足，先完成可独立验证的部分，再说明缺口及其影响。"""
+
+
+def reference_directory(
     session: Session,
     workspace_root: Path,
     tools: list[dict[str, Any]],
     registry: Any,
     policy: Any,
 ) -> str:
-    """只向能用现有读取入口的 Pocket 展示当前可选主题。"""
+    """按角色与当前可读权限展示参考目录：只列主题名，不注入正文。"""
     from vsagent.core.agent.permission import Verdict
 
-    if _session_role(session) != "pocket":
+    role = _session_role(session)
+    if role not in {"pocket", "prepare"}:
         return ""
     if not any(item.get("function", {}).get("name") == "read" for item in tools):
         return ""
@@ -561,6 +565,7 @@ def pocket_reference_directory(
     if reader.cwd.resolve() != workspace:
         return ""
     from vsagent.core.agent.execution.pocket_scope import scope_for
+    from vsagent.core.agent.permission import reference_topics as role_reference_topics
 
     scope = scope_for(session, workspace)
     if policy.workspace_root is not None and policy.workspace_root.resolve() != workspace:
@@ -571,7 +576,7 @@ def pocket_reference_directory(
     if (rules_directory(workspace) / RULES_SUBDIR).is_symlink() or (rules_home(workspace) / REFERENCE_RULE_DIR).is_symlink():
         return ""
     topics: list[str] = []
-    for name, description in POCKET_REFERENCE_TOPICS:
+    for name, description in role_reference_topics(role, workspace):
         path = home / name
         if path.is_symlink() or not path.is_file():
             continue
@@ -587,13 +592,58 @@ def pocket_reference_directory(
         topics.append(f"- {name}：{description}")
     if not topics:
         return ""
-    reference_root = "references/"
     return (
-        f"可选专业资料位于 {reference_root}。已有依据能回答时直接作答。"
+        "可选专业资料位于 references/。已有依据能回答时直接作答。"
         "有疑点时可直接选择最相关的资料，无需先读概览。方法示例仅供选择，用户明确要求优先。"
         "参考资料可解释概念，具体结论仍须引用本次可核查的数据。\n"
         + "\n".join(topics)
     )
+
+
+def pocket_reference_directory(
+    session: Session,
+    workspace_root: Path,
+    tools: list[dict[str, Any]],
+    registry: Any,
+    policy: Any,
+) -> str:
+    """兼容旧调用名：仅 Pocket 展示；Prepare 走 reference_directory。"""
+    if _session_role(session) != "pocket":
+        return ""
+    return reference_directory(session, workspace_root, tools, registry, policy)
+
+
+def prepare_guidance(
+    session: Session,
+    tools: list[dict[str, Any]],
+    *,
+    api_available: bool = False,
+) -> str:
+    """Prepare 的按需动态提示，仅在对应能力实际可见时返回原文。"""
+    if _session_role(session) != "prepare":
+        return ""
+    names = {str(item.get("function", {}).get("name") or "") for item in tools}
+    # Python API 必须由调用方给出已核验能力；Bash 可见本身不证明 Python 可运行。
+    api_visible = bool(api_available)
+    command_visible = "bash" in names
+    if not (api_visible or command_visible):
+        return ""
+    text = PREPARE_GUIDANCE
+    if not api_visible:
+        text = text.replace("Python API 或", "")
+    if not command_visible:
+        text = text.replace("或 --prepare 命令帮助", "帮助")
+    return text
+
+
+PREPARE_REFERENCE_TOPICS = (
+    ("preparation_methods.md", "按任务选择受体、配体、数据及下游输入的处理方法"),
+)
+
+
+def all_reference_topics() -> tuple[tuple[str, str], ...]:
+    """所有声明过的参考主题，不含正文；文件是否真实可用由权限层核对。"""
+    return POCKET_REFERENCE_TOPICS + PREPARE_REFERENCE_TOPICS
 
 
 def rule_inventory(root: Path) -> dict[str, list[str]]:
@@ -619,11 +669,9 @@ FILE_ACCESS_DISCIPLINE = """优先使用用户已经提供的内容、任务参�
 
 文件更新后，以重新核验的内容为准。遇到访问拒绝时，说明受限步骤和仍能完成的部分，不通过其他工具绕过。命令需要审批时说明用途、涉及的输入和预期写入。交付前核对结果是否可读、已登记且属于本次任务，区分已交付成果和仍待确认的内容。"""
 
-TASK_GRANT_ACTIVE_PROMPT = """你可以在本次任务已经授权的范围内连续工作。使用实际提供的输入、工作目录和执行能力。需要程序时，在工作目录中编写、运行、检查和修订。无需在对话中反复请求已经生效的权限。
+TASK_GRANT_ACTIVE_PROMPT = """当前任务授权已覆盖本次操作。你可以在已批准的范围内继续工作。新增目标、扩大写入范围、联网、安装、费用或共享状态变化需要框架重新判定。授权撤销或任务结束后立即停止使用。"""
 
-遇到超出范围的操作，由运行框架发起必要审批。不得自行扩大目录、安装依赖、改变系统设置或外发数据。操作被拒绝后，若它并非必需，跳过并继续。确实缺少必要权限时说明具体影响，不反复尝试同一请求。"""
-
-TASK_GRANT_UNAVAILABLE_PROMPT = """当前执行环境或授权范围不足以自动运行所请求的命令。优先使用已有结果和受范围控制的文件工具。必要命令须遵守运行框架的实际审批要求。不得通过拆分操作、改写命令或更换工具规避限制。不能执行时如实说明缺少的条件。"""
+TASK_GRANT_UNAVAILABLE_PROMPT = """当前请求尚未获得可复用的任务授权。必要操作交由框架判断并请求确认。仅本次批准只适用于当前请求。被拒绝后不要改写命令反复申请，也不要绕过限制。用户取消时停止任务。"""
 
 
 # 共享工作区：引用已有对象，写入不越权。
@@ -704,6 +752,51 @@ def return_prompt(task_status: str) -> str:
     return RETURN_PROMPTS.get(str(task_status or ""), "")
 
 
+
+
+# RT5-04 产品原文：Pocket 专属工具描述副本。只在 Pocket 会话装配时替换，
+# 其他角色继续使用 tools.py 里的原说明；参数、风险与审批约束保持原样。
+POCKET_TOOL_DESCRIPTIONS: dict[str, str] = {'bash': '在当前授权工作区执行命令、Python 程序和已验证的命令行软件。可直接运行自编脚本进行批量处理。每次执行使用独立进程环境。核对退出状态、诊断和实际输出。遵守文件、网络和审批限制。', 'write': '在获准目录创建或写入工作脚本、配置和结果。原始输入只读，需修改时创建工作副本。脚本放在工作目录，交付结果放在输出目录。', 'patch': '定向修改本次任务可编辑的工作文件。根据具体诊断修正程序或参数，修改后验证受影响的部分。', 'read': '按需查看本任务允许读取的输入、程序、结果和参考资料。大型文件优先由程序解析和汇总，只把判断所需的部分送入上下文。'}
+
+# RT5-04 产品原文：四段程序执行纪律，按框架已知能力选择，不用问题关键词匹配。
+PROGRAM_EXECUTION_DISCIPLINE: tuple[str, str, str, str] = ('在开始执行前，先理解用户要求的最终结果，并判断哪些工作可以\n由一个程序连续完成。\n\n当任务包含多个可预见的处理步骤、批量对象、重复操作、\n数据转换、统计汇总或多项相互关联的检查时，优先将这些工作\n组织为一个可执行脚本，在当前获准工作空间内运行。\n\n将能够由程序判断的条件、循环、文件处理、异常收集、\n中间计算和结果汇总放入程序内部完成。\n\n避免将一个能够由程序连续完成的任务拆分成多轮 Bash 调用，\n也不要为了观察每一个中间结果而反复返回模型。\n\n编写程序前确认必要输入与输出要求。程序执行后优先检查\n关键结果、异常摘要和用户要求的交付物。\n\n只有当中间结果会实质改变后续处理方法、需要新的授权、\n需要用户决定，或出现无法预见的错误时，才返回模型重新判断。\n\n简单问题直接回答。单条命令能够完整可靠解决的问题，\n无需为了使用脚本而额外创建程序。\n', '任务环境提供的输入清单、有效对象引用和授权范围，\n是当前任务可用资源的主要依据。\n\n先确认核心任务需要的输入是否已经可用。\n\n当必要对象已经登记，但对应文件未被提供到当前任务环境时，\n明确区分对象存在、文件存在和当前任务可访问三个状态。\n\n若已确认必要文件不可访问，停止重复寻找同一资源。\n不得扩大目录范围、扫描其他任务工作区、检查系统挂载、\n查找历史副本或自行尝试未经授权的替代来源。\n\n向主控返回缺失对象、所需资源及其对任务的影响。\n已有输入可以独立完成的部分继续处理。\n\n只有输入、权限或环境发生有效变化后，才重新尝试受阻操作。\n', 'Bash 是执行当前任务程序和必要系统操作的能力。\n\n调用 Bash 前，判断本次操作能否与后续已经明确的操作合并。\n\n避免例行执行 pwd、ls、find、环境变量检查、依赖枚举、\n源码搜索和安装目录探索。\n\n已有任务环境说明时直接使用其中的有效信息。\n\n需要连续处理多个文件时，优先使用脚本统一处理。\n需要执行多项确定性检查时，在同一程序中完成并返回检查摘要。\n\n控制终端输出规模，只返回支持判断所需的信息。\n大段中间数据保存在工作空间，不重复注入模型上下文。\n\n程序出现错误时，依据实际诊断修正相关代码。\n不要重新执行已经成功且不受当前错误影响的工作。\n\n所有操作遵守现有工作空间、文件权限、网络及审批限制。\n', '程序应围绕用户最终需要的结果组织输出。\n\n执行结束后，应能够明确判断哪些工作已经完成、\n哪些对象处理失败、哪些输入缺失，以及结果是否可用。\n\n优先返回简洁、可验证的结果摘要。\n必要时同时保存详细结果文件。\n\n避免将完整日志、中间变量、重复数据和调试信息交给模型重新整理。\n\n程序运行成功仅表示程序正常结束。\n最终仍需核对处理范围、结果内容和交付物是否满足要求。\n')
+
+
+def pocket_tool_description(role: str, name: str) -> str | None:
+    """Pocket 专属工具说明副本；其他角色或未列出的工具返回 None。"""
+    if str(role or "").strip() != "pocket":
+        return None
+    return POCKET_TOOL_DESCRIPTIONS.get(str(name or ""))
+
+
+def program_execution_discipline(
+    role: str,
+    *,
+    bash_available: bool,
+    python_available: bool = False,
+    file_inputs: bool = False,
+    program_delivery: bool = False,
+) -> str:
+    """按真实能力选择程序执行纪律的段落；不读问题文字。
+
+    - 第 1 段：具备编程能力（已验证 Python 且 Bash 可用）的 Pocket；
+    - 第 2 段：任务依赖文件/输入清单；
+    - 第 3 段：Bash 可用；
+    - 第 4 段：任务包含程序结果交付。
+    四段分别维护，命中哪些拼哪些，未命中的段落不出现。
+    """
+    sections: list[str] = []
+    if str(role or "").strip() == "pocket" and bash_available and python_available:
+        sections.append(PROGRAM_EXECUTION_DISCIPLINE[0])
+    if file_inputs:
+        sections.append(PROGRAM_EXECUTION_DISCIPLINE[1])
+    if bash_available:
+        sections.append(PROGRAM_EXECUTION_DISCIPLINE[2])
+    if program_delivery:
+        sections.append(PROGRAM_EXECUTION_DISCIPLINE[3])
+    return "\n\n".join(sections)
+
+
 def stable_prefix(workspace: Workspace, session: Session) -> str:
     """稳定前缀：身份、角色说明、通用纪律与分层规则。
 
@@ -741,6 +834,15 @@ def stable_prefix(workspace: Workspace, session: Session) -> str:
     mine = agent_rules(base, role) if role else ""
     if mine:
         blocks.append(f"以下是当前角色 {role} 的专属规则，必须遵守：\n\n{mine}")
+    # Prepare 新正文规定按目标选择项目函数、第三方软件或自编程序。
+    # 只列能由实际读取入口取得的静态入口；动态能力与权限结论由运行时给。
+    # 若当前工具集只有领域专用工具，不能假定可自行编程；不注入能力承诺。
+    if role == "prepare":
+        from vsagent.core.agent.roles import agents as _agents
+        available = _agents.allowed_tools(session, base)
+        visible = set(available) if available is not None else {"*"}
+        if "*" in visible or visible & {"read", "bash", "write", "patch"}:
+            blocks.append("按当前任务可用的读取、执行或写入能力完成工作；未装配的能力不宣称可用。")
 
     # 项目规则不再进前缀：主控行为以 `principal.md` 为准，`AGENTS.md` 只留给
     # `/init` 与人工查阅。`project_rules` 仍然保留，给判据核对文件本身。
@@ -783,11 +885,11 @@ def _identity(agent_name: str, role: str = "principal") -> str:
         mode_text = (
             "当前运行模式为 Plan：**只读检索与读取可用**"
             "（查库、取结构、查文献、读语料、看登记表）。\n"
-            "**任何会写盘或跑引擎的动作都会被拒绝**：准备受体与配体、检测与定义口袋、"
+            "**任何会写盘、改状态或跑引擎的动作都会被拒绝**：定义口袋、"
             "查口袋情报、对接、重对接验证与参照集、打分与微调、写运行目录、登记视图页、"
-            "批量筛选与排序、"
-            "药效团构建与筛选、结构叠合、性质预测、骨架、配对与枚举分析、"
-            "记录实验数据、提交调研档案、登记普通文件，以及 bash、写文件、改文件。\n"
+            "批量筛选与排序、药效团构建与筛选、结构叠合、性质预测、骨架、配对与枚举分析、"
+            "记录实验数据、提交调研档案、登记普通文件、登记正式科研产物、"
+            "变更产物状态，以及 bash、写文件、改文件。\n"
             "需要这些动作时给出方案与参数，交给用户在 Build 方式下执行。"
         )
     else:
@@ -925,6 +1027,47 @@ def model_tool_output(part: Part) -> str:
     if meta.get("sar_suppressed"):
         return str(meta.get("sar_model_output") or "（检索结果已整理为证据）")
     return part.tool_output
+
+
+def tool_output_observation(part: Part, *, step_no: int = 0) -> dict[str, Any]:
+    """非敏感工具输出观测：截断前可观测量、给模型文本估算、截断原因、是否可定位。
+
+    只读 Part 的结构化元数据与长度，不返回正文；未知量保留 None，不写成 0。
+    生成端已经把原始输出截掉的工具（Bash）从 ``observed_chars`` 与
+    ``original_locatable`` 标记原始量是否仍可定位；上下文层的压缩另记。
+    """
+    meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    raw = part.tool_output if isinstance(part.tool_output, str) else None
+    model_base = model_tool_output(part) if raw is not None else None
+    model_text = None
+    if model_base is not None:
+        model_text = truncate_for_model(
+            model_base,
+            tool_name=part.tool_name,
+            tool_input=part.tool_input,
+            step_no=step_no,
+        )
+    observed_chars = meta.get("observed_chars")
+    if isinstance(observed_chars, bool) or not isinstance(observed_chars, int):
+        observed_chars = len(raw) if raw is not None else None
+    reasons: list[str] = []
+    source_reason = str(meta.get("truncation_reason") or meta.get("truncation") or "").strip()
+    if source_reason:
+        reasons.append(source_reason)
+    if model_base is not None and model_text is not None and len(model_text) < len(model_base):
+        if "model_output_limit" not in reasons:
+            reasons.append("model_output_limit")
+    locatable = meta.get("original_locatable")
+    if not isinstance(locatable, bool):
+        locatable = raw is not None
+    return {
+        "observed_chars": observed_chars,
+        "model_chars": len(model_text) if model_text is not None else None,
+        "model_tokens": estimate_tokens(model_text) if model_text is not None else None,
+        "truncation_reason": ",".join(reasons),
+        "locatable": locatable if raw is not None or meta else None,
+        "source": str(part.tool_name or ""),
+    }
 
 
 def translate_parts(role: str, parts: list[Part]) -> list[dict[str, Any]]:

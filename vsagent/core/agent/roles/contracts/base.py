@@ -12,12 +12,13 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 """当前协议版本。
 
 11：`AgentTask` 增加可选的 `logical_task_id` 与 `invocation_id`。运行编号由持久化的
 工具调用标识生成；逻辑编号按内容稳定，便于对照两次独立请求。
 12：移除任务规格、意图与角色计划对象后，协议层只保留 `AgentTask` 与 `AgentReport`。
+14：输入槽位保留纯句柄映射与结构化元数据（说明、资源需求、必要性）分开保存。
 
 `check_version` 拒绝比当前支持版本更新的数据，避免按旧字段解释新数据。"""
 

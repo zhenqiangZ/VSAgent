@@ -64,8 +64,8 @@ ROLE_STAGES: dict[str, tuple[str, ...]] = {
 TITLES: dict[str, str] = {
     "principal": "主控：拆解目标、派发与汇总",
     "research": "调研：靶点、受体与配体情报",
-    "pocket": "结构与口袋自主分析",
-    "prepare": "准备：受体与配体",
+    "pocket": "计算结构生物学研究员",
+    "prepare": "分子与科研输入制备",
     "docking": "对接：位姿与构象搜索",
     "affinity": "亲和力：预测与模型微调",
     "analysis": "分析：结果整合与候选评价",
@@ -76,8 +76,8 @@ TITLES: dict[str, str] = {
 NOTES: dict[str, str] = {
     "principal": "根据当前问题决定是否委派；只使用获准的角色与工具。",
     "research": "只做检索、证据分级与档案撰写；可提配体空间建议，不决定策略与口袋受体，不生成分子，模型先验不当事实。",
-    "pocket": "围绕用户问题分析结构、口袋和局部环境。根据实际授权选择资料、方法和脚本。推荐与正式状态变更分别处理。",
-    "prepare": "把原始结构准备成可对接产物；按当前任务确认的范围与输入建库，不改研究范围；先预演再确认。",
+    "pocket": "根据用户问题自主设计结构与口袋分析。需要计算时优先使用可用的 Python 环境、成熟库和项目公开接口。建议与正式变更分开处理。",
+    "prepare": "根据科研任务和下游计算要求处理分子、结构与数据。自主选择专业软件、项目函数或自编程序，检查处理结果并交付可复用的计算输入。",
     "docking": "执行对接并检查位姿质量；不替用户改参数。",
     "affinity": "训练模型与预测亲和力是两件事，按当前任务只做要的那件；样本不足时直说做不了。",
     "analysis": "把多路结果合成候选表并做效率体检；不重新对接；不把不同物理意义的分数合成单一排序。",
@@ -97,14 +97,18 @@ DUTIES: dict[str, tuple[str, ...]] = {
         "文献、本机语料与网页证据",
     ),
     "pocket": (
-        "按需检索、核对和比较已有结构资料",
-        "围绕用户指定的局部区域或口袋问题解释证据",
-        "按任务编写和修订分析程序，核对计算结果",
-        "按要求交付可复核的结论、数据或正式对象",
+        "获取、核实和整理本次授权的结构资料",
+        "按任务范围处理结构、口袋和局部环境的分析与比较",
+        "自主设计可复核的程序，核对必要的假设和结果",
+        "交付可以直接引用的结论、必要数据与获准登记的成果",
     ),
     "prepare": (
-        "受体准备",
-        "配体清理与准备",
+        "蛋白质、核酸、配体及复合物结构处理",
+        "分子数据清洗、转换与标准化",
+        "配体库整理与数据集构建",
+        "面向下游计算的输入制备",
+        "自主编写与执行数据处理程序",
+        "计算输入验证与必要的产物登记",
     ),
     "docking": (
         "分子对接与构象搜索",
@@ -134,13 +138,12 @@ DUTIES: dict[str, tuple[str, ...]] = {
 
 WHEN: dict[str, str] = {
     "principal": "",
-    "research": "用户问靶点身份、功能、疾病、可成药性、口袋情报、已知活性配体或文献证据，或者筛选前需要先查清这些信息。没有给出 uniprot、pdb id 或者具体的结构、任务时，只能调用这个角色。",
+    "research": "需要核实对象身份、功能、疾病、文献或其他背景证据时使用 Research。存在会改变结论的身份歧义时，可先核实身份。对象已明确且需求主要为结构检索或计算时，可直接由 Pocket 处理。",
     "pocket": (
-        "用户询问结构、结合口袋、局部环境、结构差异或定制统计时。"
-        "已有结构或口袋可以继续分析。对象明确时无需用户预先提供数据库编号。"
-        "只有身份歧义会实质影响判断且上下文无法消除时才补充询问。"
+        "研究对象明确且问题涉及结构、口袋或相关数据的处理与解释时，可直接交给 Pocket。"
+        "缺少数据库编号或同名专用工具不单独构成阻塞。"
     ),
-    "prepare": "已有结构和配体，要整理成可以直接对接的输入。",
+    "prepare": "用户需要处理已有分子、结构或数据文件，或者需要为后续计算生成符合要求的输入。",
     "docking": "用户要对接、要位姿、要对接打分。",
     "affinity": "用户要预测亲和力或训练该靶点的模型。",
     "analysis": "用户要比较结果、整合候选表或评价可靠性。",
@@ -188,40 +191,13 @@ TIMEOUT_MINUTES: dict[str, float | None] = {
 }
 """单个角色的安全网（分钟）。"""
 
-PREPARE_SCOPES: tuple[str, ...] = ("receptor", "ligands", "both")
-"""Prepare 的范围。不写按 `both` 处理。"""
-
-PREPARE_SCOPE_INPUTS: dict[str, tuple[str, ...]] = {
-    "receptor": ("pocket",),
-    "ligands": ("ligand_set",),
-    "both": ("pocket", "ligand_set"),
-}
-"""每种 Prepare 范围开工前需要的输入键。"""
-
-PREPARE_DEFAULT_SCOPE = "both"
-"""任务没写范围时的默认值：受体与配体都准备。"""
-
-PREPARE_SCOPE_PRODUCES: dict[str, tuple[str, ...]] = {
-    "receptor": ("prepared_receptor",),
-    "ligands": ("prepared_ligand_set",),
-    "both": ("prepared_receptor", "prepared_ligand_set"),
-}
-"""每种 Prepare 范围能产出哪些输入键；范围之外的产物不算已有着落。
-
-`ligand_set` 是未准备的候选集，由调研或用户提供；准备只消费它，产出
-`prepared_ligand_set`。两段都让 `prepare` 产出同名键，会让调研与准备互为上游。
-"""
-
 ROLE_REQUIRED_INPUTS: dict[str, tuple[str, ...]] = {
-    "prepare": ("pocket", "ligand_set"),
     "docking": ("prepared_receptor", "prepared_ligand_set"),
     "affinity": ("prepared_receptor", "prepared_ligand_set"),
 }
 """角色开工前需要的输入键。缺了这些、又没有前置角色能产出时，计划记一条未决输入。
 
-`prepare` 这一行是默认范围 `both` 的写法；具体任务按子目标的 `scope` 取
-`PREPARE_SCOPE_INPUTS`，按准备范围取输入。
-
+`prepare` 不在这里：它不再有固定范围与固定输入，按任务声明和实际缺少的依赖决定。
 `affinity` 的训练与预测要的键不同（训练用 `ligand_set`，预测用
 `prepared_ligand_set`），子目标应显式写 `inputs`；这里的两项是没有声明时的
 保守默认。"""
@@ -286,10 +262,10 @@ ROLE_CAPABILITIES: dict[str, dict[str, tuple[str, ...]]] = {
         "limits": ("structure_and_pocket_only",),
     },
     "prepare": {
-        "inputs": ("pocket", "ligand_set"),
+        "inputs": (),
         "outputs": ("prepared_receptor", "prepared_ligand_set"),
-        "prerequisites": ("pocket",),
-        "limits": ("ligand_pdb_required_for_cocrystal_tasks",),
+        "prerequisites": (),
+        "limits": (),
     },
     "docking": {
         "inputs": ("prepared_receptor", "prepared_ligand_set"),
@@ -386,25 +362,6 @@ def validate() -> list[str]:
         for key in keys:
             if key not in INPUT_PRODUCERS:
                 problems.append(f"{role} 需要的 {key} 没有生产者")
-    if PREPARE_DEFAULT_SCOPE not in PREPARE_SCOPES:
-        problems.append(f"Prepare 的默认范围不在取值里：{PREPARE_DEFAULT_SCOPE}")
-    for scope in PREPARE_SCOPES:
-        keys = PREPARE_SCOPE_INPUTS.get(scope, ())
-        if not keys:
-            problems.append(f"Prepare 范围 {scope} 没有输入")
-        for key in keys:
-            if key not in INPUT_PRODUCERS:
-                problems.append(f"Prepare 范围 {scope} 需要的 {key} 没有生产者")
-    for scope in sorted(set(PREPARE_SCOPE_INPUTS) - set(PREPARE_SCOPES)):
-        problems.append(f"Prepare 输入表里有不认识的范围：{scope}")
-    for scope in PREPARE_SCOPES:
-        if scope not in PREPARE_SCOPE_PRODUCES:
-            problems.append(f"Prepare 范围 {scope} 没有产出表")
-        for key in PREPARE_SCOPE_PRODUCES.get(scope, ()):
-            if key not in INPUT_PRODUCERS:
-                problems.append(f"Prepare 范围 {scope} 产出的 {key} 不在生产者表里")
-    for scope in sorted(set(PREPARE_SCOPE_PRODUCES) - set(PREPARE_SCOPES)):
-        problems.append(f"Prepare 产出表里有不认识的范围：{scope}")
     for role in AGENTS:
         if role not in ROLE_STAGES:
             problems.append(f"{role} 没有阶段条目：不挂阶段也要写一行")

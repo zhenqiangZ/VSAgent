@@ -76,7 +76,9 @@ class AgentTask:
     # 工具调用 Part 生成，同一调用恢复不变，两次独立请求一定不同。
     logical_task_id: str = ""
     invocation_id: str = ""
-    input_refs: dict[str, Any] = field(default_factory=dict)
+    input_refs: dict[str, str] = field(default_factory=dict)
+    # 槽位到结构化元数据的映射：说明、逻辑资源需求与必要性；不进入授权键。
+    input_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     constraints: tuple[str, ...] = ()
     required_outputs: tuple[str, ...] = ()
     acceptance_criteria: list[dict[str, Any]] = field(default_factory=list)
@@ -106,7 +108,8 @@ class AgentTask:
         if self.parent_task_id and self.parent_task_id == self.task_id:
             raise ContractError("AgentTask.parent_task_id 不能指向自己")
         self.status = choice(self.status, AGENT_TASK_STATUSES, "AgentTask.status")
-        self.input_refs = mapping(self.input_refs, "AgentTask.input_refs")
+        self.input_refs = self._input_refs(self.input_refs)
+        self.input_specs = self._input_specs(self.input_specs)
         self.constraints = texts(self.constraints, "AgentTask.constraints")
         self.required_outputs = texts(self.required_outputs, "AgentTask.required_outputs")
         self.dependencies = texts(self.dependencies, "AgentTask.dependencies")
@@ -114,6 +117,66 @@ class AgentTask:
             raise ContractError("AgentTask.dependencies 不能包含自己")
         self.permissions = texts(self.permissions, "AgentTask.permissions")
         self.acceptance_criteria = _acceptance(self.acceptance_criteria)
+
+    @staticmethod
+    def _input_refs(value: Any) -> dict[str, str]:
+        raw = mapping(value, "AgentTask.input_refs")
+        out: dict[str, str] = {}
+        for slot, ref in raw.items():
+            name = text(slot, "AgentTask.input_refs 的槽位")
+            if not isinstance(ref, str):
+                raise ContractError(
+                    f"AgentTask.input_refs[{name}] 应当是字符串句柄，"
+                    f"收到 {type(ref).__name__}；不要把对象或字典当引用"
+                )
+            out[name] = text(ref, f"AgentTask.input_refs[{name}]")
+        return out
+
+    @staticmethod
+    def _input_specs(value: Any) -> dict[str, dict[str, Any]]:
+        raw = mapping(value, "AgentTask.input_specs")
+        out: dict[str, dict[str, Any]] = {}
+        for slot, item in raw.items():
+            name = text(slot, "AgentTask.input_specs 的槽位")
+            row = mapping(item, f"AgentTask.input_specs[{name}]")
+            reject_unknown(
+                row,
+                {"description", "assets", "required", "source"},
+                name=f"AgentTask.input_specs[{name}]",
+            )
+            clean: dict[str, Any] = {}
+            if "description" in row:
+                clean["description"] = text(
+                    row.get("description") or "",
+                    f"AgentTask.input_specs[{name}].description",
+                    allow_empty=True,
+                )
+            if "assets" in row:
+                raw_assets = row.get("assets")
+                if raw_assets is None:
+                    clean["assets"] = None
+                elif not isinstance(raw_assets, (list, tuple)) or not all(
+                    isinstance(asset, str) and asset.strip() for asset in raw_assets
+                ):
+                    raise ContractError(
+                        f"AgentTask.input_specs[{name}].assets 应当是受控资源名数组"
+                    )
+                else:
+                    clean["assets"] = [str(asset).strip() for asset in raw_assets]
+            if "required" in row:
+                required = row.get("required")
+                if not isinstance(required, bool):
+                    raise ContractError(
+                        f"AgentTask.input_specs[{name}].required 应当是布尔值"
+                    )
+                clean["required"] = required
+            if "source" in row:
+                clean["source"] = text(
+                    row.get("source") or "delegation",
+                    f"AgentTask.input_specs[{name}].source",
+                )
+            out[name] = clean
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +190,9 @@ class AgentTask:
             "objective": self.objective,
             "background": self.background,
             "input_refs": dict(self.input_refs),
+            "input_specs": {
+                str(key): dict(value) for key, value in self.input_specs.items()
+            },
             "constraints": list(self.constraints),
             "required_outputs": list(self.required_outputs),
             "acceptance_criteria": [dict(row) for row in self.acceptance_criteria],
@@ -150,6 +216,7 @@ class AgentTask:
                 "objective",
                 "background",
                 "input_refs",
+                "input_specs",
                 "constraints",
                 "required_outputs",
                 "acceptance_criteria",
@@ -169,6 +236,7 @@ class AgentTask:
             logical_task_id=data.get("logical_task_id", ""),
             invocation_id=data.get("invocation_id", ""),
             input_refs=data.get("input_refs") or {},
+            input_specs=data.get("input_specs") or {},
             constraints=tuple(data.get("constraints") or ()),
             required_outputs=tuple(data.get("required_outputs") or ()),
             acceptance_criteria=data.get("acceptance_criteria") or [],

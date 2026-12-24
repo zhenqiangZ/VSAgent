@@ -539,7 +539,7 @@ agent 的引用必须存在（用户写入可以不存在，标 `unverified` 排
 
 每处口袋带一份画像（`pockets.build_profile`）：配体的元素组成与伸展尺寸、壁按芳香 / 疏水 /
 极性 / 带电四类计数、最近残基与 3.5 埃内的个数、一句判断。画像不给分，与「实验定位没有打分」
-同一口径；`detect_pockets`、`write_run`、网页端读的是同一份。
+同一口径；已有的口袋画像由 `write_run` 与网页端原样读取。
 
 ### 5.5 配体与对接
 
@@ -598,16 +598,10 @@ GPU 可用时在 GPU 租约下训练，否则 CPU），主仓一行 torch
 
 ### 5.8 开工盘点与结构全景
 
-`survey_structures` 常驻。宽泛的问题发生在第一轮，那时还没有派发任何角色，所以它不能挂在某个
-角色的名单里。
-
-它把一个靶点全部实验结构按共晶配体分组，每组给套数、最佳分辨率与代表条目；产物写
-`~/.vsagent/surveys/`，聊天里给摘要，全表在 `#/survey/<id>`。标题里点过名的配体排在最前：
-膜蛋白结构里胆固醇与磷脂按套数永远最多（Nav1.7 的 44 套里胆固醇 26 套），按套数排会把
-河豚毒素（9SR，3 套）挤进折叠行。它不下载坐标、不算口袋、不核对序列。
+结构全景工具已退役；已有 `~/.vsagent/surveys/` 下的当前格式产物仍由网页 `#/survey/<id>` 读取。
 
 「这一轮从哪条路起手」由 `research` 与 `pocket` 两个角色判断，各自在报告里写清适用条件与
-成本，不再由一个常驻工具代答。
+成本。
 
 ### 5.9 网络出口
 
@@ -1258,11 +1252,10 @@ ResolvedPose
 `vsagent/core/agent/domain/align.py` 是叠合与残基映射的唯一实现位置：
 
 - 把 `structure.py` 的 `_kabsch` 移入 `align.py`，提供 `kabsch`、`apply_transform`、
-  `transform_atoms`；`superpose` 与 `AlignStructuresTool` 都调用这一份，删除重复实现。
+  `transform_atoms`；`superpose` 等调用者共用这一份，删除重复实现。
 - 新增 `residue_correspondence(fixed_text, moving_text, fixed_chain, moving_chain)`：用
   gemmi 或 biopython 的序列比对（函数体内延迟导入）建立残基对应，键包含链、残基号、插入码、
-  残基名，支持链编号变化与插入码。现有 `align_structures` 的 `mode=residue` 只按残基号
-  相交（`structure.py` 的 `_ca_by_residue`），不能处理链编号变化，新函数补上这一能力。
+  残基名，支持链编号变化与插入码。
 - 新增 `pocket_residues_of(entry, ledger)`，从口袋产物的 `meta` 或口袋文件读取 `residues[]`
   与 `center`。新增局部口袋叠合辅助：取共同带 CA 的口袋残基，至少 3 个才做 Kabsch，返回
   变换、口袋 CA RMSD、配对数量与残基映射；不足 3 个时返回原因，交给比较内核决定是否退回
@@ -1320,17 +1313,16 @@ RMSD，比较的是它们在蛋白口袋中的真实空间关系。
   handle。
 - `primary_argument` 保持 `docking`；`profile` 结果带 `handle` 后证据引用走产物 handle，
   只读 `contacts` 走 `source` 时证据引用回退到工具名。
-- 不把 `pose_geometry` 或 `align_structures` 加入 mechanism 角色名单。
+- 不把 `pose_geometry` 加入 mechanism 角色名单。
 
 `compare_poses`（`analysis.py:6463`）：
 
 - 增加 `reference`、`candidate` 来源对象参数，增加 `alignment`（`auto / chain / pocket`，
   默认 `auto`）、`pocket`（可选口袋 handle）、`metrics`（可选数组，取值 `shape / mapping /
   interaction / pharmacophore / quality`，省略时全部计算）。
-- 保留旧四参数 `docking_a / molecule_a / docking_b / molecule_b` 与 `cutoff / top`；
-  `required` 置空，由 `run()` 校验两套参数二选一，同时出现时报错。旧四参数路径保持原有
-  文本与 `meta` 键。
-- 批量接口增加 `references` 与 `candidates`（对象：`source` 为对接产物 handle，`molecules`
+- 现行参数仅保留 `reference / candidate` 来源对象、批量 `references / candidates`、
+  `alignment / pocket / metrics / cutoff / top`；旧四参数入口已删除（RT5-06 删除证明）。
+- 批量接口 `references` 与 `candidates`（对象：`source` 为对接产物 handle，`molecules`
   为分子 id 数组），与单对接口二选一；默认最多 12 个参考与 24 个候选组合，文本只输出按
   候选汇总的表格，完整矩阵写 `pose_comparison_batch` 产物；参考侧只算一次，候选侧逐对
   计算；单个候选的指标失败记入产物，不中断其他候选，输入参数错误则整批失败。

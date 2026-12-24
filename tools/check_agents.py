@@ -40,12 +40,14 @@ from vsagent.core.agent.roles.profiles import (  # noqa: E402
 WARN = 10_000
 LIMIT = 12_000
 FORBIDDEN_IN_WORKER = frozenset({"dispatch_campaign"})
-# Pocket 第四阶段仅从默认名单隐藏高层入口，实现仍登记供现有调用方使用。
-HIDDEN_POCKET_TOOLS = frozenset({"align_structures", "assess_structure", "compare_pockets", "detect_pockets"})
-"""退出 Pocket 默认名单的高层入口。实现保留，全档与对照测试仍要用。"""
-
-HIDDEN_CORE_TOOL = "survey_structures"
-"""第五个入口在常驻工具层（coretools），不在领域清单里，需要单独核对。"""
+# 第五阶段已全局退役的五个旧入口：不得出现在任何注册表或角色名单里。
+RETIRED_TOOLS = frozenset({
+    "survey_structures",
+    "assess_structure",
+    "align_structures",
+    "detect_pockets",
+    "compare_pockets",
+})
 
 
 def _costs() -> dict[str, int]:
@@ -97,6 +99,8 @@ def main() -> int:
     costs = _costs()
     known = set(costs)
     listed: set[str] = set()
+    for tier_names in agents.all_core(ROOT).values():
+        listed.update(name for name in tier_names if name != "*")
     disabled, _source = load_disabled(ROOT)
 
     print(f"角色 {len(catalog.AGENTS)} 个，操作 {len(catalog.OPERATIONS)} 项")
@@ -140,24 +144,19 @@ def main() -> int:
                 f"{role} 的报告要求 evidence_refs，但名单里没有 {'、'.join(lack)}"
             )
 
-    unwrapped = sorted(set(all_names()) - listed - HIDDEN_POCKET_TOOLS)
+    unwrapped = sorted(set(all_names()) - listed)
     if unwrapped:
         problems.append(f"这些领域工具不在任何角色名单里：{'、'.join(unwrapped)}")
-    if HIDDEN_POCKET_TOOLS & listed:
-        problems.append("Pocket 已隐藏的高层入口仍在默认角色名单里")
-    if HIDDEN_POCKET_TOOLS - set(all_names()):
-        problems.append("已隐藏入口的实现缺失，现有调用方可能失效")
-
-    # 第五个入口在常驻工具层，不走领域名单；单独核对「装得出来」与「没派给任何角色」，
-    # 否则它悄悄回到 Pocket 也不会被上面两条看见。
     core_names = {
         tool.spec.name
         for tool in build_core_tools(root=ROOT, memory=None, sessions=None, bash_timeout=120)
     }
-    if HIDDEN_CORE_TOOL not in core_names:
-        problems.append(f"常驻工具 {HIDDEN_CORE_TOOL} 的实现缺失，对照与回滚入口已失效")
-    if HIDDEN_CORE_TOOL in listed:
-        problems.append(f"已隐藏的常驻入口 {HIDDEN_CORE_TOOL} 仍在默认角色名单里")
+    if RETIRED_TOOLS & listed:
+        problems.append(f"已退役入口仍在角色名单里：{'、'.join(sorted(RETIRED_TOOLS & listed))}")
+    if RETIRED_TOOLS & set(all_names()):
+        problems.append(f"已退役入口仍在领域注册表里：{'、'.join(sorted(RETIRED_TOOLS & set(all_names())))}")
+    if RETIRED_TOOLS & core_names:
+        problems.append(f"已退役入口仍在常驻注册表里：{'、'.join(sorted(RETIRED_TOOLS & core_names))}")
 
     builtin = set(agents.core_tools("orchestrator", ROOT)) | set(
         agents.core_tools("worker", ROOT)

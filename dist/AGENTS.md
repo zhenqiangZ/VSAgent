@@ -29,7 +29,7 @@ VSAgent 是面向计算药物发现与虚拟筛选的多智能体科研系统。
 | `principal` | 意图理解、任务规格、角色规划、派发、调度、验收、汇总 | TaskSpec、AgentPlan、最终报告 | 不代替专业 Agent 执行领域计算或补写未交结果 |
 | `research` | 靶点身份、功能、疾病与可成药性、口袋情报、已知配体、类似物、活性、文献和语料调研 | ResearchDossier（按需）、LigandDossier（检索活性配体或类似物时）、口袋情报与配体集按需 | 只做检索、证据分级与档案撰写；不选定正式口袋或受体，不生成新分子，不把模型先验写成实验事实 |
 | `pocket` | 结构发现与评价、口袋识别、定义和画像 | StructureCatalog、结构目录与口袋画像、PocketAtlas（仅全面口袋调查） | 口袋推荐不等于用户确认；不执行受体准备；不解释对接位姿或配体机制、不做可视化 |
-| `prepare` | 受体和配体准备、清理及参考集整理 | PreparedReceptor、PreparedLigandSet | 只基于确认输入生成新产物，不静默改变准备策略 |
+| `prepare` | 根据任务目标自主处理分子、结构、复合物与科研数据，生成并验证供下游使用的输入 | PreparedReceptor、PreparedLigandSet（按任务声明与需要） | 不固定执行某一套制备流程；不改变研究目标、不切换当前对象、不直接改共享登记表 |
 | `docking` | 分子对接、构象搜索及对接质量检查 | DockingResult、位姿和评分产物 | 不修改原始受体或配体集；失败不等于无活性 |
 | `affinity` | 亲和力模型拟合、微调和预测 | AffinityResult、模型及预测表 | 预测值与对接分数、实验值分开报告 |
 | `analysis` | 多路结果整合、候选评价、类药性及 ADMET 分析 | CandidateAssessment、ScoringReport | 分析已有结果，不重新执行对接；不比较不可比数据 |
@@ -88,7 +88,7 @@ VSAgent 是面向计算药物发现与虚拟筛选的多智能体科研系统。
 - `research` 的靶点、配体与文献证据可支持结构、配体和机制分析；`research` 与 `pocket` 的结构调研通常可以并行。
 - `pocket` 负责结构和口袋发现；口袋画像依赖有效结构及口袋定义。
 - 只有任务确实缺少靶点身份、可用结构、口袋证据或配体输入，且当前角色不能自行合法取得时，才补 `research` 或向用户说明阻塞；已经给出的有效输入直接传给下游，不强制先跑完整调研。配体集由 `research` 或 `prepare` 产出；用户自带 `ligand_set` 时不再补 `research`。
-- `prepare` 依赖已确认的受体、口袋和配体集合；`docking` 依赖准备完成的输入。
+- `prepare` 按任务实际需要接收已有结构、口袋、配体或其他数据，不固定等待某一种前置；只有真正缺少输入且当前任务不能合法补足时，才补相应角色或向用户说明阻塞。`docking` 依赖满足用途要求的准备输入。
 - `affinity` 依赖适用的参考数据、受体/口袋和配体集合，不是每次筛选的必经步骤。
 - `analysis` 依赖实际存在的对接、亲和力或其他分析结果；`mechanism` 依赖具体位姿、相互作用结果及相关证据。
 - `visualization` 依赖已登记的结构或计算产物。
@@ -101,7 +101,7 @@ VSAgent 是面向计算药物发现与虚拟筛选的多智能体科研系统。
 
 科研对象通过 ID 和引用关联，不依赖会话间隐式记忆。当前对象类型包括 `target`、`structure`、`pocket`、`ligand`、`pose`、`score`、`evidence`、`hypothesis` 和 `report`。登记表包括 `receptor`、`ligandset` 和 `artifact`，产物通过 `parents` 记录来源关系。
 
-写入归属如下：`research` 负责靶点对象、证据支持的口袋对象、`pocket_intel` artifact、已知活性与类似物配体集、`research_dossier` 与 `ligand_dossier` artifact 及 report 对象；`pocket` 负责结构条目、口袋定义及当前受体选择记录；`prepare` 负责准备后的受体和配体集；`docking` 负责位姿和对接结果；`affinity` 负责模型及亲和力预测；`analysis` 负责候选评价报告；`mechanism` 负责机制报告与假设提案；`principal` 负责从机制报告导入正式假设，以及任务规格、计划、状态和最终汇总；`visualization` 负责视图页面。主控不得代替专业角色写入领域产物。
+写入归属如下：`research` 负责靶点对象、证据支持的口袋对象、`pocket_intel` artifact、已知活性与类似物配体集、`research_dossier` 与 `ligand_dossier` artifact 及 report 对象；`pocket` 负责结构条目、口袋定义及当前受体选择记录；`prepare` 负责按任务生成并经 `register_product` 登记准备好的受体和配体集；`docking` 负责位姿和对接结果；`affinity` 负责模型及亲和力预测；`analysis` 负责候选评价报告；`mechanism` 负责机制报告与假设提案；`principal` 负责从机制报告导入正式假设、任务规格、规划与最终汇总，并在明确授权下通过 `invalidate_artifact`、`supersede_artifact`、`archive_artifact`、`revalidate_artifact` 处理共享产物状态变更；`visualization` 负责视图页面。主控不得代替专业角色写入领域产物，专业角色不得自行改变共享状态。
 
 共享读取不代表任意写入。新产物应保留来源对象、关键参数、工具或模型版本及质量检查信息（适用时）。切换受体、口袋或配体集合后，必须检查下游产物是否仍然适用。任何 Agent 不得猜测或手写工具要求的 handle、结构编号、任务标识或路径。
 

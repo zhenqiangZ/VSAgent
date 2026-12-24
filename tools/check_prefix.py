@@ -27,7 +27,6 @@ sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.roles.catalog import ROLES
 from vsagent.core.agent.domain.all_tools import all_names, domain_tools  # noqa: E402
-from vsagent.core.agent.domain.survey import SurveyStructuresTool  # noqa: E402
 from vsagent.core.agent.domain.export import OpenViewerTool, WriteRunTool  # noqa: E402
 from vsagent.core.agent.permission import PATH_ARGUMENTS, PLAN_DENY  # noqa: E402
 from vsagent.core.agent.roles.prompt import (  # noqa: E402
@@ -81,22 +80,21 @@ PLAN_ACTIONS: dict[str, str] = {
     "patch": "改文件",
     "bash": "bash",
     "register_artifact": "登记普通文件",
-    "prepare_receptor": "准备受体与配体",
-    "prepare_ligands": "准备受体与配体",
-    "ingest_ligand_directory": "准备受体与配体",
-    "detect_pockets": "检测与定义口袋",
-    "define_pocket": "检测与定义口袋",
+    "register_product": "登记正式科研产物",
+    "invalidate_artifact": "变更产物状态",
+    "supersede_artifact": "变更产物状态",
+    "archive_artifact": "变更产物状态",
+    "revalidate_artifact": "变更产物状态",
+    "define_pocket": "定义口袋",
     "search_pocket_information": "查口袋情报",
     "dock": "对接",
     "validate_docking": "重对接验证与参照集",
-    "build_reference_set": "重对接验证与参照集",
     "score_affinity": "打分与微调",
     "fit_affinity": "打分与微调",
     "write_run": "写运行目录",
     "record_view_page": "登记视图页",
     "rank_candidates": "批量筛选与排序",
     "screen": "批量筛选与排序",
-    "curate_ligands": "批量筛选与排序",
     "build_pharmacophore": "药效团构建与筛选",
     "align_ligands": "结构叠合",
     "predict_admet": "性质预测",
@@ -146,7 +144,6 @@ def tool_specs() -> dict[str, dict]:
         WriteTool(cwd=ROOT),
         PatchTool(cwd=ROOT),
         GrepTool(cwd=ROOT),
-        SurveyStructuresTool(),
         WriteRunTool(),
         OpenViewerTool(),
     ):

@@ -52,8 +52,8 @@ def seed(state: Path) -> str:
     manager.load_from_toml()
     session = manager.create_session("三态演示")
     now = time.time()
-    turn(session, "先查结构", "fetch_structure", "取到 4HJO，1.8 Å", False, now - 300)
-    turn(session, "准备受体", "prepare_receptor", "缺少 meeko，无法准备受体", True, now - 200)
+    turn(session, "先查结构", "load_structure", "取到 4HJO，1.8 Å", False, now - 300)
+    turn(session, "准备受体", "register_product", "登记失败：缺少有效产物文件", True, now - 200)
     turn(session, "定口袋", "define_pocket", "口袋 P1：12 个残基", False, now - 100)
 
     seal_range(session, kind="manual", upto=2, title="取结构", summary="4HJO 可用。")

@@ -435,7 +435,7 @@ graph TD
 - 每个登记工具的模块暴露一个模块级 `domain_tools() -> list[Tool]`，文件末尾带
   `if __name__ == "__main__": from debug_tools import main` 块。
 - `all_tools.py:domain_tools()` 按**浏览 → 检索 → 改动**的顺序拼装
-  （listing, uniprot, rsearch, structure, pockets, pocketcmp, chembl, pubchem,
+  （listing, uniprot, rsearch, structure, pockets, chembl, pubchem,
   opentargets, literature, corpus, websearch, receptor, ligand, screen, docking,
   finetune, affinity, analysis, admet, sar, pharmacophore, research）。这个顺序同时
   决定了工具在请求体里的先后，靠前的更容易被模型选中——**顺序影响模型的选择**。
@@ -485,19 +485,6 @@ graph TD
   `cluster_by_similarity`，两处各写一套的话同一对位姿在两边会被判成不同簇。
   `analyze_hydrophobic` 与 `efficiency_profile` 的口径里都写明「没有计算熵与脱水代价」：
   输出不能让读者以为算过。
-- `pocketcmp.py` 是「口袋定下来之后」的两个问法：`compare_pockets`（同家族两个受体
-  逐残基比 8 Å 内的差异，先做全局序列对齐再按对齐结果配对）、`similar_pockets`
-  （按口袋窗口的局部序列同一性给候选受体排序，并给出各自的 ChEMBL 活性条数）。
-  两者共用同一套 Needleman–Wunsch；选链按「同一性 × 覆盖」，只看同一性时一条 30 个
-  残基的短链会以 70% 压过真同源链。窗口按 UniProt 编号取，给 `pocket` 时先对齐换算。
-- `survey.py` 是结构全景 `survey_structures`（**常驻**——宽泛问题发生在第一轮，
-  那时还没派发任何角色）。它把这个靶点的**全部**实验结构取回来，按 `chem_comp`
-  代号分组，每组给套数、最佳分辨率与代表条目；产物写 `~/.vsagent/surveys/`，
-  聊天里只给摘要，全表在 `#/survey/<id>`。**标题里点过名的配体排在最前**：膜蛋白
-  结构里胆固醇与磷脂按套数永远最多（Nav1.7 的 44 套里胆固醇 26 套），按套数排序
-  会把河豚毒素（9SR，3 套）挤到折叠行里。配体常用名来自 REST 的
-  `rcsb_chem_comp_synonyms`——`chem_comp.name` 常常是一长串系统命名，
-  「Tetrodotoxin」不在里面。它不下载坐标、不算口袋、不核对序列。
 - 不登记工具的模块（`complexes` / `align` / `chemistry` / `pdbtext` / `http` / `products` / `preprocess`）
   是库层，被 `WriteRunTool` 之类调用。口袋来源因此是三层叠合：共晶配体 → 复合物 → 先验叠合。
   各层在聚簇之前都先剔掉脂质与去垢剂（`preprocess.screen_lipids`）：碳数 ≥ 8、极性原子
@@ -505,9 +492,7 @@ graph TD
   类固醇药物与膜成分的分界（睾酮、地塞米松四个并环只有 11–13 埃）。它**不进
   `screen_ligands`**——那个函数同时决定 `clean_structure` 留哪些杂原子，准备后的受体
   丢掉膜成分是另一回事，`prepare_receptor` 的 `keep_hetero` 管那一头。
-  每处口袋带一份画像（`pockets.build_profile`）：配体的元素组成与伸展尺寸、壁按
-  芳香/疏水/极性/带电分四类计数、最近残基与 3.5 埃内的个数、一句判断。**画像不给分**，
-  与「实验定位没有打分」同一口径；`detect_pockets`、`write_run` 与网页端读的是同一份。
+  已有口袋集里的画像由 `write_run` 与网页端原样读取；画像不给分，与「实验定位没有打分」同一口径。
 - `http.py` 是**全仓唯一的网络出口**，测试整体替换的就是它。4xx → `ToolError`，
   429/5xx/网络 → `RetryableToolError`。
 - `chemistry.py` 是不许在顶层 import 可选依赖的守门人，测试用 AST 断言这一条

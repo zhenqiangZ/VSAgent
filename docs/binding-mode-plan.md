@@ -74,8 +74,8 @@
 - [x] 1.2 重构 `compare_poses`
   - 修改 `analysis.py:6463` 起 `ComparePosesTool`。
   - 增加 `reference`、`candidate` 来源对象参数，字段与 `pose.source` 相同；增加 `alignment`（`auto / chain / pocket`，默认 `auto`）、`pocket`（可选口袋 handle）、`metrics`（可选数组，取值 `shape / mapping / interaction / pharmacophore / quality`，省略时全部计算）。
-  - 保留旧四参数 `docking_a / molecule_a / docking_b / molecule_b` 与 `cutoff / top`；`required` 置空，由 `run()` 校验两套参数二选一，同时出现时报错。
-  - 旧四参数路径保持原有文本与 `meta` 键；新路径调用 `PoseResolver` 与 `pose_compare.compare`，写出 `pose_comparison` 产物并返回摘要与 handle。
+  - 后续验收删除旧四参数入口；现行仅保留 `reference / candidate` 与批量接口，参数在 schema 中校验（见 RT5-06 删除清单）。
+  - 新路径调用 `PoseResolver` 与 `pose_compare.compare`，写出 `pose_comparison` 产物并返回摘要与 handle。
   - 输出文本包含可比性判断与原因、叠合方式与 RMSD/同一性/覆盖度、空间重叠三项系数、原子映射状态与 RMSD/覆盖率、IFP 指标与四类差异条数及前几条、药效特征匹配数与容差、质量与限制、产物 handle。
   - 描述压缩到 900 字符内，说明新旧两种调用形式、比较的是口袋中的空间关系、不同骨架不给整体 RMSD、结果只是比较证据；参数说明逐条不超过 160 字符。
   - 新增测试组 `compare-poses`：新旧接口、共晶与对接比较、跨结构口袋叠合、不可比场景、指标选择、产物登记与 `meta`。
@@ -183,4 +183,4 @@
 - 新增产物类型与报告字段都要有数量上限、文本截断与剩余条数说明。
 - 每次改动工具 schema 后立即运行 `tools/check_tool_descriptions.py`、`tools/check_agents.py`、`tools/check_toolset.py`；每次改动工具或角色配置后重新生成 `docs/tools.md`。
 - 新增测试组必须登记到 `tests/test_agent.py` 末尾 `GROUPS`。
-- 旧接口保持兼容：`pose(docking=...)`、`compare_poses(docking_a=...)`、`interaction_knowledge(docking/cocrystal=...)`、机制报告 v1 与旧候选评价产物在对应阶段完成前不得失效。
+- 当前接口：`pose(docking=... / source=...)`、`interaction_knowledge(docking/cocrystal=...)` 与机制报告 v1 等仍为现役；`compare_poses` 旧四参数入口已由 RT5-06 删除。

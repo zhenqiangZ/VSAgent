@@ -40,10 +40,12 @@ class Entry:
 
     core: str = "worker"
     tools: tuple[str, ...] = ()
-    inputs: tuple[str, ...] = ()
-    outputs: tuple[str, ...] = ()
-    prerequisites: tuple[str, ...] = ()
-    limits: tuple[str, ...] = ()
+    # 四字段只有 `None` 表示「没写、继承角色目录」；显式空列表是「不要」，
+    # 不能回退到默认。`tools` 仍是元组。
+    inputs: tuple[str, ...] | None = None
+    outputs: tuple[str, ...] | None = None
+    prerequisites: tuple[str, ...] | None = None
+    limits: tuple[str, ...] | None = None
 
 
 class ConfigError(ValueError):
@@ -96,10 +98,16 @@ def _names(section: object, where: str) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _text_list(section: object, key: str, where: str) -> tuple[str, ...]:
+CAPABILITY_FIELDS: tuple[str, ...] = ("inputs", "outputs", "prerequisites", "limits")
+
+
+def _text_list(section: object, key: str, where: str) -> tuple[str, ...] | None:
+    """读一个能力字段：没写返回 `None`（继承）；写了必须是字符串数组。"""
     if not isinstance(section, dict):
         raise ConfigError(f"{where} 应当是一张表")
-    raw = section.get(key, [])
+    if key not in section:
+        return None
+    raw = section[key]
     if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
         raise ConfigError(f"{where}.{key} 应当是字符串数组")
     return tuple(dict.fromkeys(item.strip() for item in raw if item.strip()))
@@ -127,7 +135,13 @@ def _table(root: str) -> tuple[dict[str, tuple[str, ...]], dict[str, Entry]]:
     for role, section in merged["agents"].items():
         if not isinstance(section, dict):
             raise ConfigError(f"agents.{role} 应当是一张表")
-        tier = str(section.get("core") or "worker").strip()
+        raw_core = section.get("core")
+        if raw_core is None:
+            tier = "worker"
+        elif not isinstance(raw_core, str) or not raw_core.strip():
+            raise ConfigError(f"agents.{role}.core 应当是非空字符串")
+        else:
+            tier = raw_core.strip()
         if tier not in core:
             raise ConfigError(
                 f"agents.{role}.core 写的是 {tier!r}，[core] 里没有这一档；"
@@ -181,17 +195,21 @@ def entry(role: str, root: Path | None = None) -> Entry:
 
 
 def capability(role: str, root: Path | None = None) -> dict[str, tuple[str, ...]]:
-    """角色的能力声明；配置里没写时退回角色目录。"""
+    """角色的能力声明；只有配置里没写（`None`）才退回角色目录。
+
+    显式空列表表示「取消」，结果就是空元组，不再回退到默认。
+    """
     from vsagent.core.agent.roles import catalog
 
     item = entry(role, root)
     fallback = catalog.ROLE_CAPABILITIES.get(role, {})
     return {
-        "inputs": item.inputs or tuple(fallback.get("inputs", ())),
-        "outputs": item.outputs or tuple(fallback.get("outputs", ())),
-        "prerequisites": item.prerequisites
-        or tuple(fallback.get("prerequisites", ())),
-        "limits": item.limits or tuple(fallback.get("limits", ())),
+        key: (
+            tuple(fallback.get(key, ()))
+            if getattr(item, key) is None
+            else tuple(getattr(item, key) or ())
+        )
+        for key in CAPABILITY_FIELDS
     }
 
 

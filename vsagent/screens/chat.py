@@ -770,10 +770,6 @@ class ChatScreen(ForwardGuard, Screen):
         """底部状态栏右端的侧栏开关。"""
         return self.query_one(SidebarToggle)
 
-    def rebuild(self) -> None:
-        """兼容旧调用：重建当前会话消息区。"""
-        self.rebuild_session()
-
     def rebuild_session(self) -> None:
         """切换会话或外部历史整体变化时重建消息区。"""
         session = self.session
@@ -1052,15 +1048,14 @@ class ChatScreen(ForwardGuard, Screen):
     def _belongs(self, data: dict[str, object]) -> bool:
         """这条事件是不是这一屏该管的。
 
-        没有 `session_id` 的事件照旧处理（老事件与测试里的手工发布），
-        有的话必须与当前会话一致：后台子 agent 的流不能写进父会话的消息区。
+        只接受带当前会话编号的事件；缺少编号的事件不再按当前会话猜测。
         """
         session_id = str(data.get("session_id", ""))
-        return not session_id or session_id == self.session.id
+        return bool(session_id) and session_id == self.session.id
 
     def _event_session_id(self, data: dict[str, object]) -> str:
-        """事件的会话编号；手工发布缺少编号时按当前会话处理。"""
-        return str(data.get("session_id", "")) or self.session.id
+        """事件的会话编号。"""
+        return str(data.get("session_id", ""))
 
     def _find_message(self, message_id: str) -> Message | None:
         """在当前会话里按 ID 找消息。"""

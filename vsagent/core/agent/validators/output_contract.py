@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -283,8 +285,20 @@ def verify_handle(
     exact: str = "",
     site: str = "",
     frame: str = "",
+    purpose: str = "",
+    stage: str = "",
+    source: str = "",
+    require_active: bool = False,
+    require_frame: bool = False,
+    content_sha256: str = "",
+    declared: Any = None,
 ) -> Finding | None:
-    """验登记表里有没有这一类条目，或有没有指定的那一条。"""
+    """验登记表里有没有这一类条目，或有没有指定的那一条。
+
+    正式 Prepare 输出应给 ``exact``（或 ``declared`` 限定本次声明集合）并同时
+    核对对象类型、状态、用途、来源、文件版本与坐标参照；不再用 ``hit[-1]``
+    从全表同类条目里猜。
+    """
     if ledger is None:
         return Finding(
             validator=NAME,
@@ -292,6 +306,12 @@ def verify_handle(
             message=f"{output} 要验登记表，但这次没有登记表可用",
             severity="warn",
         )
+    reconcile = getattr(ledger, "reconcile", None)
+    if callable(reconcile):
+        try:
+            reconcile()
+        except Exception:
+            pass
     try:
         entries = ledger.entries()
     except Exception as error:
@@ -301,30 +321,63 @@ def verify_handle(
             message=f"{output} 读登记表失败：{error}",
             severity="warn",
         )
-    # `entries()` 默认只给可用条目；失效、待重新验证的也要读一眼，
-    # 才能把「状态不对」说清楚，而不是报成「一条也没有」。
     selector = getattr(ledger, "find", None)
     if callable(selector):
         merged = {str(getattr(entry, "handle", "")): entry for entry in entries}
-        for entry in selector(include_inactive=True):
+        try:
+            extra = selector(include_inactive=True, include_archived=True)
+        except TypeError:
+            try:
+                extra = selector(include_inactive=True)
+            except TypeError:
+                extra = ()
+        for entry in extra or ():
             merged.setdefault(str(getattr(entry, "handle", "")), entry)
         entries = list(merged.values())
+    if declared is not None:
+        allowed = {str(item) for item in declared if str(item).strip()}
+        entries = [
+            entry for entry in entries
+            if str(getattr(entry, "handle", "")) in allowed
+        ]
     if exact:
         hit = [
-            entry
-            for entry in entries
+            entry for entry in entries
             if str(getattr(entry, "handle", "")) == exact
         ]
-        if hit:
-            return _usable_finding(output, hit[-1], ledger, site=site, frame=frame)
-        return Finding(
-            validator=NAME,
-            code="missing_handle",
-            message=(
-                f"{output} 要求登记表里有 {exact}，实际没有。"
-                f"现有：{_available(entries) or '一条也没有'}"
-            ),
-            severity="warn",
+        if not hit:
+            if declared is not None:
+                return Finding(
+                    validator=NAME,
+                    code="missing_handle",
+                    message=f"{output} 声明的 {exact} 不在本次任务可核实的登记引用中",
+                    severity="warn",
+                )
+            return Finding(
+                validator=NAME,
+                code="missing_handle",
+                message=(
+                    f"{output} 要求登记表里有 {exact}，实际没有。"
+                    f"现有：{_available(entries) or '一条也没有'}"
+                ),
+                severity="warn",
+            )
+        entry = hit[-1]
+        actual_kind = getattr(getattr(entry, "handle", None), "kind", "")
+        if kind and actual_kind != kind:
+            return Finding(
+                validator=NAME,
+                code="handle_kind_mismatch",
+                message=(
+                    f"{output} 要求 {kind} 类型，但 {exact} 是 {actual_kind or '未知类型'}"
+                ),
+                severity="warn",
+            )
+        return _usable_finding(
+            output, entry, ledger, site=site, frame=frame,
+            meta_kind=meta_kind, purpose=purpose, stage=stage, source=source,
+            require_active=require_active, require_frame=require_frame,
+            content_sha256=content_sha256,
         )
     matched = [
         entry
@@ -333,19 +386,31 @@ def verify_handle(
     ]
     if meta_kind:
         matched = [
-            entry
-            for entry in matched
+            entry for entry in matched
             if str((getattr(entry, "meta", None) or {}).get("kind") or "") == meta_kind
         ]
     hit = [
-        entry
-        for entry in matched
+        entry for entry in matched
         if str(getattr(entry, "status", "active") or "active") in USABLE_STATUSES
     ]
     if hit:
-        return _usable_finding(output, hit[-1], ledger, site=site, frame=frame)
+        if len(hit) > 1:
+            return Finding(
+                validator=NAME,
+                code="ambiguous_handle",
+                message=(
+                    f"{output} 命中多条同类型条目（{_available(hit)}），"
+                    "需要本次声明的精确 handle，不能沿用全表最后一条"
+                ),
+                severity="warn",
+            )
+        return _usable_finding(
+            output, hit[0], ledger, site=site, frame=frame,
+            meta_kind=meta_kind, purpose=purpose, stage=stage, source=source,
+            require_active=require_active, require_frame=require_frame,
+            content_sha256=content_sha256,
+        )
     if matched:
-        # 条目还在、只是退出了可用状态：直接说状态，不报成「一条也没有」。
         return _status_finding(output, matched[-1])
     wanted = kind or "条目"
     if meta_kind:
@@ -418,6 +483,70 @@ def _site_attribution_finding(output: str, entry: Any) -> Finding | None:
     return None
 
 
+def _path_finding(output: str, entry: Any) -> Finding | None:
+    raw = getattr(entry, "path", None)
+    if raw is None or str(raw).strip() == "":
+        return None
+    path = Path(raw)
+    try:
+        if path.is_symlink():
+            return Finding(NAME, "artifact_path_invalid", f"{output} 的 {getattr(entry, 'handle', '')} 指向符号链接，不能作为交付", "warn")
+        if not path.exists():
+            return Finding(NAME, "artifact_missing", f"{output} 的 {getattr(entry, 'handle', '')} 文件不在了：{path}", "warn")
+        if path.is_dir():
+            if not os.access(path, os.R_OK | os.X_OK):
+                return Finding(NAME, "artifact_unreadable", f"{output} 的 {getattr(entry, 'handle', '')} 目录不可读", "warn")
+            try:
+                next(path.iterdir(), None)
+            except OSError:
+                return Finding(NAME, "artifact_unreadable", f"{output} 的 {getattr(entry, 'handle', '')} 目录无法列出", "warn")
+            return None
+        if not path.is_file() or path.stat().st_size == 0:
+            return Finding(NAME, "artifact_empty", f"{output} 的 {getattr(entry, 'handle', '')} 文件为空或不是普通文件", "warn")
+        with path.open("rb") as handle:
+            handle.read(1)
+    except OSError as error:
+        return Finding(NAME, "artifact_unreadable", f"{output} 的 {getattr(entry, 'handle', '')} 文件不可读（{error}）", "warn")
+    return None
+
+
+def _purpose_matches(meta: dict[str, Any], purpose: str) -> bool:
+    actual = str(meta.get("purpose") or "").strip()
+    if actual:
+        return actual == purpose
+    stage = str(meta.get("stage") or "").strip()
+    if purpose == "prepared_receptor":
+        return stage == "prepared" and (bool(meta.get("prepared_from")) or bool(meta.get("pdbqt_file")))
+    if purpose == "prepared_ligand_set":
+        return stage == "prepared" and bool(meta.get("kind") == "ligandset" or meta.get("file") == "manifest.json")
+    return False
+
+
+def _content_finding(entry: Any, expected: str) -> Finding | None:
+    if not expected:
+        return None
+    meta = getattr(entry, "meta", None) or {}
+    validation = meta.get("validation") if isinstance(meta.get("validation"), dict) else {}
+    actual = str(validation.get("content_sha256") or meta.get("content_sha256") or "").strip()
+    if actual:
+        return None if actual == expected else Finding(
+            NAME, "file_version_mismatch",
+            f"{getattr(entry, 'handle', '')} 的文件版本与本次声明不一致", "warn",
+        )
+    raw = getattr(entry, "path", None)
+    if raw and Path(raw).is_file():
+        try:
+            digest = hashlib.sha256(Path(raw).read_bytes()).hexdigest()
+        except OSError:
+            digest = ""
+        if digest and digest != expected:
+            return Finding(
+                NAME, "file_version_mismatch",
+                f"{getattr(entry, 'handle', '')} 的文件版本与本次声明不一致", "warn",
+            )
+    return None
+
+
 def _usable_finding(
     output: str,
     entry: Any,
@@ -425,44 +554,90 @@ def _usable_finding(
     *,
     site: str = "",
     frame: str = "",
+    meta_kind: str = "",
+    purpose: str = "",
+    stage: str = "",
+    source: str = "",
+    require_active: bool = False,
+    require_frame: bool = False,
+    content_sha256: str = "",
 ) -> Finding | None:
-    """可用条目的细检查：文件、位点、坐标参照、位点归属与血缘。"""
+    """可用条目的细检查：状态、文件、位点、用途、来源、版本与血缘。"""
+    status = str(getattr(entry, "status", "active") or "active")
+    if require_active and status != "active":
+        return Finding(
+            NAME, "artifact_invalidated",
+            f"{output} 对应的 {getattr(entry, 'handle', '')} 状态为 {status}，不能作为本次正式交付",
+            "warn",
+        )
+    if status not in USABLE_STATUSES:
+        return _status_finding(output, entry)
+    meta = getattr(entry, "meta", None) or {}
+    if meta_kind and str(meta.get("kind") or "") != meta_kind:
+        return Finding(
+            NAME, "meta_kind_mismatch",
+            f"{output} 要求 {meta_kind}，但 {getattr(entry, 'handle', '')} 的对象类别是 {meta.get('kind') or '空'}",
+            "warn",
+        )
+    if purpose and not _purpose_matches(meta, purpose):
+        return Finding(
+            NAME, "purpose_mismatch",
+            f"{output} 要求用途 {purpose}，但 {getattr(entry, 'handle', '')} 的用途是 {meta.get('purpose') or '空'}",
+            "warn",
+        )
+    if stage and str(meta.get("stage") or "") != stage:
+        return Finding(
+            NAME, "stage_mismatch",
+            f"{output} 要求阶段 {stage}，但 {getattr(entry, 'handle', '')} 的阶段是 {meta.get('stage') or '空'}",
+            "warn",
+        )
+    if source:
+        parents = {str(item) for item in (getattr(entry, "parents", ()) or ())}
+        meta_source = str(meta.get("source_handle") or meta.get("prepared_from") or "")
+        if source not in parents and meta_source != source:
+            return Finding(
+                NAME, "source_mismatch",
+                f"{output} 要求来源 {source}，但 {getattr(entry, 'handle', '')} 的血缘中没有它",
+                "warn",
+            )
     file_state = str(getattr(entry, "file_state", "ok") or "ok")
     if file_state != "ok":
         return Finding(
-            validator=NAME,
-            code="artifact_invalidated",
-            message=(
-                f"{output} 对应的 {getattr(entry, 'handle', '')} 文件状态为 {file_state}"
-            ),
+            validator=NAME, code="artifact_invalidated",
+            message=f"{output} 对应的 {getattr(entry, 'handle', '')} 文件状态为 {file_state}",
             severity="warn",
         )
+    path_problem = _path_finding(output, entry)
+    if path_problem is not None:
+        return path_problem
+    version_problem = _content_finding(entry, content_sha256)
+    if version_problem is not None:
+        return version_problem
     actual_site = str(getattr(entry, "site", "") or "").strip()
     if site and actual_site and actual_site != site:
         return Finding(
-            validator=NAME,
-            code="site_mismatch",
-            message=(
-                f"{output} 属于位点 {actual_site}，这次任务要的是 {site}"
-            ),
+            validator=NAME, code="site_mismatch",
+            message=f"{output} 属于位点 {actual_site}，这次任务要的是 {site}",
             severity="warn",
         )
     actual_frame = str(getattr(entry, "frame", "") or "").strip()
-    if frame and actual_frame and actual_frame != frame:
+    if require_frame and frame:
+        if actual_frame != frame:
+            return Finding(
+                NAME, "frame_mismatch",
+                f"{output} 的坐标参照是 {actual_frame or '空'}，这次任务用的是 {frame}；先叠合到同一参照",
+                "warn",
+            )
+    elif frame and actual_frame and actual_frame != frame:
         return Finding(
-            validator=NAME,
-            code="frame_mismatch",
-            message=(
-                f"{output} 的坐标参照是 {actual_frame}，这次任务用的是 {frame}；"
-                "先叠合到同一参照"
-            ),
+            validator=NAME, code="frame_mismatch",
+            message=f"{output} 的坐标参照是 {actual_frame}，这次任务用的是 {frame}；先叠合到同一参照",
             severity="warn",
         )
     attribution = _site_attribution_finding(output, entry)
     if attribution is not None:
         return attribution
     return _lineage_finding(output, entry, ledger)
-
 
 def verify_path(
     output: str,
@@ -482,6 +657,16 @@ def verify_path(
     if not candidate.is_absolute():
         candidate = Path(workspace) / candidate
     if candidate.exists():
+        try:
+            if candidate.is_file() and candidate.stat().st_size == 0:
+                return Finding(
+                    validator=NAME,
+                    code="empty_path",
+                    message=f"{output} 要求 {path} 有可核验内容，实际是空文件",
+                    severity="warn",
+                )
+        except OSError:
+            pass
         return None
     return Finding(
         validator=NAME,

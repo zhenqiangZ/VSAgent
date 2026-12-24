@@ -5,17 +5,12 @@ from dataclasses import dataclass
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Static
+from textual.widgets import Button, Static
 
 from ..core.agent.permission import Verdict
 from .click_dismiss import BODY_CLASS, ClickDismissModal
 
-# 参数预览的上限。比旧版的 200 放宽很多：询问弹窗的价值就在于让用户看清
-# 将要执行什么，截得太早会把危险的后半段藏起来。再长就交给预览框自己滚动。
 ARGUMENT_LIMIT = 2000
-
-# 不同工具的主参数含义不同，标签跟着变。写死「参数」的话，
-# bash 里那一长串命令与 write 里的一个路径看起来像同一种东西。
 ARGUMENT_LABELS = {
     "bash": "命令",
     "read": "路径",
@@ -23,15 +18,13 @@ ARGUMENT_LABELS = {
     "patch": "路径",
     "grep": "模式",
 }
-
-# 标题里的动作。每个工具要用户确认的事不一样：bash 是运行命令，
-# write 是把内容写到某个位置，一律写成「执行这次调用」等于什么都没说。
 TITLE_ACTIONS = {
     "bash": "运行这条命令",
     "read": "读取这个路径",
     "grep": "在这个路径里检索",
     "write": "写入这个路径",
     "patch": "修改这个路径",
+    "register_artifact": "登记这份交付物",
 }
 
 
@@ -42,11 +35,7 @@ def argument_label_for(tool_name: str) -> str:
 
 @dataclass(frozen=True)
 class PermissionAnswer:
-    """用户在弹窗上给出的答复。
-
-    `family` 表示放行范围是同一任务家族（带工具名单、预算与有效期），
-    `hold` 表示这次先扣住、等用户回来再决定。
-    """
+    """用户在弹窗上给出的答复。"""
 
     verdict: Verdict
     remember: bool
@@ -58,19 +47,8 @@ class PermissionAnswer:
 class PermissionDialog(ClickDismissModal[PermissionAnswer]):
     """工具调用前的询问弹窗。
 
-    版式照 macOS 的授权面板：一行小标题说明这是什么窗口，一行问题说明
-    要放行什么，下面按「命令 / 原因」分组，最后是右对齐的按钮行。
-    层级靠亮度区分（标题亮、说明中灰、辅助说明更暗），只有警示图标用橙色；
-    整块边框与标题都不着色，否则每一张询问都像一条错误。
-
-    参数单独放进一个可滚动的预览块：命令、路径、正则长得完全不一样，
-    混在原因那一行里时，用户很难一眼看出这次到底要跑什么。
-    预览块超过八行就自己滚动，弹窗本身不会被一条长命令撑破。
-
-    用户按 a 之后**本会话的所有工具调用**都不再问，包括工作目录之外的访问、
-    Plan 方式下原本被拦下的工具与联网计费。只有用户中断仍然优先。
-    范围写得比实现窄，用户按下去之后以为只放行了一条，实际整个会话的询问都关了；
-    写得比实现宽，用户会在不知情的情况下放开更多东西。这一版按实现如实写。
+    任务模式按 RT5-02 的两套原文展示；按钮与快捷键都返回真实
+    Verdict/task 字段。非任务维护模式保留原有家族/会话弹窗。
     """
 
     BINDINGS = [
@@ -84,7 +62,6 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
         Binding("escape", "deny", "拒绝", priority=True),
     ]
 
-    # 点击弹窗之外的空白处等同于拒绝，不能把工具调用误放行。
     CANCEL_RESULT = PermissionAnswer(Verdict.DENY, False)
 
     def __init__(
@@ -96,6 +73,10 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
         *,
         task_mode: bool = False,
         task_scope: dict[str, object] | None = None,
+        role: str = "",
+        operation: str = "",
+        target: str = "",
+        impact: str = "",
     ) -> None:
         super().__init__()
         self._tool_name = tool_name
@@ -104,9 +85,16 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
         self._reason = reason
         self._task_mode = task_mode
         self._task_scope = dict(task_scope or {})
+        self._role = role
+        self._operation = operation
+        self._target = target
+        self._impact = impact
         self._argument_label = argument_label_for(tool_name)
 
     def compose(self) -> ComposeResult:
+        if self._task_mode:
+            yield from self._compose_task()
+            return
         with Vertical(id="permission-dialog", classes=BODY_CLASS):
             yield Static("VSAgent　请求执行权限", id="permission-eyebrow", markup=False)
             yield Static(self.title_text(), id="permission-title", markup=False)
@@ -115,63 +103,108 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
                 id="permission-detail",
                 markup=False,
             )
-            if self._task_mode:
-                yield Static(self.task_scope_text(), id="permission-task-scope", markup=False)
             yield Static(self._argument_label, id="permission-label", markup=False)
-            # 用可滚动容器而不是 Static：Static 的 max-height 只截断、滚不动，
-            # 长命令的后半段就永远看不到了。
             with VerticalScroll(id="permission-argument"):
                 yield Static(self.argument_text(), id="permission-argument-text", markup=False)
             if self._reason:
-                # 图标与正文分成两个部件：原因里可能出现越界路径，路径里带方括号时
-                # 走 markup 会被当成样式标签吞掉，所以这里一律关闭 markup。
                 with Horizontal(id="permission-reason-row"):
                     yield Static("⚠", id="permission-reason-icon", markup=False)
                     yield Static(f"原因　{self._reason}", id="permission-reason", markup=False)
             yield Static("─" * 200, id="permission-divider", markup=False)
             with Horizontal(id="permission-actions"):
                 yield Static("拒绝  N", id="permission-deny", markup=False)
-                if self._task_mode:
-                    yield Static("仅允许本次  Y", id="permission-allow-once", markup=False)
-                    if self._task_scope:
-                        yield Static("允许当前任务  T", id="permission-allow-task", markup=False)
-                else:
-                    yield Static("先扣住  H", id="permission-hold", markup=False)
-                    yield Static("全部允许  A", id="permission-all", markup=False)
-                    yield Static("家族允许  F", id="permission-family", markup=False)
-                    yield Static("允许一次  Y", id="permission-allow", markup=False)
+                yield Static("先扣住  H", id="permission-hold", markup=False)
+                yield Static("全部允许  A", id="permission-all", markup=False)
+                yield Static("家族允许  F", id="permission-family", markup=False)
+                yield Static("允许一次  Y", id="permission-allow", markup=False)
             yield Static(self.hint_text(), id="permission-hint")
 
+    def _compose_task(self) -> ComposeResult:
+        with Vertical(id="permission-dialog", classes=BODY_CLASS):
+            yield Static("VSAgent　请求执行权限", id="permission-eyebrow", markup=False)
+            yield Static(self.title_text(), id="permission-title", markup=False)
+            if self._task_scope:
+                yield Static(self.task_scope_text(), id="permission-task-scope", markup=False)
+                yield Static(self._argument_label, id="permission-label", markup=False)
+                with VerticalScroll(id="permission-argument"):
+                    yield Static(
+                        self.argument_text(), id="permission-argument-text", markup=False
+                    )
+                with Horizontal(id="permission-actions"):
+                    yield Button("允许当前任务", id="permission-allow-task")
+                    yield Button("仅允许本次", id="permission-allow-once")
+                    yield Button("拒绝", id="permission-deny")
+            else:
+                yield Static(self.single_scope_text(), id="permission-single-scope", markup=False)
+                with Horizontal(id="permission-actions"):
+                    yield Button("仅允许本次", id="permission-allow-once")
+                    yield Button("拒绝", id="permission-deny")
+
     def title_text(self) -> str:
-        """标题：这个工具接下来要做什么。"""
+        """任务模板标题或旧维护弹窗标题。"""
         if self._task_mode and self._task_scope:
-            role = str(self._task_scope.get("role") or "当前角色")
-            return f"允许 {role} 在当前任务中执行以下操作吗？"
+            role = str(self._task_scope.get("role") or self._role or "当前角色")
+            return f"是否允许{role}在本次任务中执行以下操作？"
+        if self._task_mode:
+            role = self._role or self._agent_name
+            operation = (
+                self._operation
+                or TITLE_ACTIONS.get(self._tool_name, f"执行 {self._tool_name}")
+            )
+            return f"{role} 请求{operation}"
         action = TITLE_ACTIONS.get(self._tool_name, "执行这次调用")
         return f"允许 {self._tool_name} {action}？"
 
     def task_scope_text(self) -> str:
-        """任务授权范围；只显示服务端给出的真实值。"""
-        if not self._task_scope:
-            return "当前任务没有可用的持久授权范围；只能仅允许本次或拒绝。"
+        """任务授权原文：只显示服务端给出的真实字段，没有值时写无。"""
+        scope = self._task_scope
+        goal = str(scope.get("goal") or "").strip() or "无"
+        operations = str(
+            scope.get("operations")
+            or (
+                f"{scope.get('operation_text') or scope.get('operation') or self._operation}"
+                f"（{scope.get('tool') or self._tool_name}）"
+            )
+        ).strip() or "无"
+        raw_inputs = scope.get("readonly_inputs") or scope.get("inputs") or []
+        inputs = "、".join(str(item) for item in raw_inputs) or "无"
+        raw_roots = scope.get("writable_roots") or []
+        roots = "、".join(str(item) for item in raw_roots) or "无"
+        verified = str(
+            scope.get("capability_text")
+            or scope.get("verified_capabilities")
+            or "未验证"
+        )
         return "\n".join(
             (
-                f"任务目标　{self._task_scope.get('goal', '')}",
-                f"本次申请　{self._task_scope.get('operation', '')} / {self._task_scope.get('tool', '')}",
-                f"只读输入　{', '.join(self._task_scope.get('readonly_inputs', [])) or '无'}",
-                f"可写范围　{', '.join(self._task_scope.get('writable_roots', [])) or '无'}",
-                f"执行环境　{self._task_scope.get('capability_text', '未验证')}",
-                f"网络/费用　{'包含' if self._task_scope.get('network') or self._task_scope.get('cost') else '不包含'}",
-                "授权仅限以上范围，任务结束或撤销后失效。未列出的原件修改、其他会话访问、软件安装、网络外发、费用和共享状态变更不包含在内。",
+                f"任务目标　{goal}",
+                f"操作范围　{operations}",
+                f"只读输入　{inputs}",
+                f"可写目录　{roots}",
+                f"执行环境及限制　{verified}",
+                "授权在任务结束或撤销时失效。未列出的操作需要重新判断。",
+            )
+        )
+
+    def single_scope_text(self) -> str:
+        """单次决策原文：无可用任务范围时只展示本次确认所需信息。"""
+        target = (self._target or self._argument or "无").strip() or "无"
+        reason = (self._reason or "需要确认").strip()
+        impact = self._impact or "本次操作只影响当前请求，不会自动获得后续审批权限。"
+        return "\n".join(
+            (
+                f"涉及对象　{target}",
+                f"需要确认的原因　{reason}",
+                f"可能影响　{impact}",
             )
         )
 
     def hint_text(self) -> str:
-        """底部一行小字，写清三种放行范围与恢复方式。"""
+        """底部一行小字：写出键盘动作的真实范围。"""
         if self._task_mode:
             if self._task_scope:
-                return "回车/Y 仅允许本次　·　T 允许当前任务（只在本次执行期间有效，可撤销）　·　点空白处拒绝"
-            return "回车/Y 仅允许本次　·　当前没有可靠隔离后端，不提供任务授权　·　点空白处拒绝"
+                return "回车/Y 仅允许本次　·　T 允许当前任务（任务结束或撤销后失效）　·　N 拒绝"
+            return "回车/Y 仅允许本次　·　没有可用任务范围，不展示任务授权　·　N 拒绝"
         return (
             "回车允许一次　·　F 同一任务同类调用放行（有工具名单、预算与有效期）　·　"
             "A 之后本会话不再询问（含越界与计费），切换会话恢复。　·　"
@@ -188,8 +221,18 @@ class PermissionDialog(ClickDismissModal[PermissionAnswer]):
             )
         return argument
 
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """任务模式的真实按钮与对应 action 共用同一个返回值。"""
+        event.stop()
+        if event.button.id == "permission-allow-task":
+            self.action_allow_task()
+        elif event.button.id == "permission-allow-once":
+            self.action_allow()
+        elif event.button.id == "permission-deny":
+            self.action_deny()
+
     def action_allow(self) -> None:
-        """允许这一次。"""
+        """允许这一次；永不把 task 置真。"""
         self.dismiss(PermissionAnswer(Verdict.ALLOW, False))
 
     def action_allow_task(self) -> None:

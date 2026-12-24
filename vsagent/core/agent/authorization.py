@@ -20,7 +20,6 @@ from pathlib import Path
 from typing import Any
 
 from .budget import FamilyBudget
-from .permission import DEFAULT_ASK
 
 DEFAULT_HOURS = 24
 DEFAULT_MAX_RETRIES = 2
@@ -30,7 +29,8 @@ STATUS_EXPIRED = "expired"
 COUNT_KEYS = ("count", "max_molecules", "max_count", "num_molecules", "n", "limit")
 
 # 工具名里会写盘、且没有总量参数的那些。覆盖开关只对它们有意义；
-# 别的工具没有「覆盖已有产物」这一说。
+# 别的工具没有「覆盖已有产物」这一说。维护模式的家族授权只覆盖这一次
+# 被批准的单个工具（见 `family_tools`），登记类工具不在覆盖范围内。
 OVERWRITE_TOOLS = frozenset({"write", "patch"})
 
 
@@ -93,19 +93,12 @@ def family_tools(
 ) -> tuple[str, ...]:
     """这份任务里可能触发授权询问的工具。
 
-    取当前工具，加上任务规格里各角色名单中属于默认询问的那些。主控自己的
-    `bash` / `write` / `patch` 不在角色名单里，不会因为按过一次家族授权
-    就把命令执行也一并放开。
+    只有这一次实际被批准的那个工具。家族授权（维护模式）不再按角色名单
+    扩展：一次登记不会因为角色里还有默认询问的工具就顺带授予 Bash、
+    `write` 或 `patch`。需要别的工具时，由下一次调用重新判定与询问。
     """
-    from vsagent.core.agent.roles.agents import role_tools
-
-    names = {current}
-    role = str(getattr(session, "agent_role", "") or "").strip()
-    if role:
-        for name in role_tools(role, root):
-            if name in DEFAULT_ASK:
-                names.add(name)
-    return tuple(sorted(name for name in names if name))
+    name = str(current or "").strip()
+    return (name,) if name else ()
 
 
 def default_scope(
@@ -165,6 +158,7 @@ def create(
         "created_at": _stamp(now),
         "expires_at": _stamp(now + timedelta(hours=hours)),
     }
+
 
 
 def grant(session: Any, record: dict[str, Any]) -> dict[str, Any]:

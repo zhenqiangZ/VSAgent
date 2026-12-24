@@ -15,13 +15,14 @@ persistent grant for arbitrary Bash commands.
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from dataclasses import dataclass
 from typing import Any
 
 from vsagent.core.agent.execution.pocket_scope import scope_for
 from vsagent.core.agent.execution.sandbox import SandboxCapabilities, probe
-from vsagent.core.agent.execution.workspace import is_task_workspace
+from vsagent.core.agent.execution.workspace import is_task_workspace, workspace_for
 from vsagent.core.agent.permission import TASK_GRANT_TOOLS
 from vsagent.core.agent.tools import ToolError
 from vsagent.core.models import Session
@@ -29,6 +30,13 @@ from vsagent.core.paths import project_root
 
 TASK_GRANT_HOURS = 8.0
 STATUS_ACTIVE = "active"
+OPERATION_LABELS = {
+    "bash": "运行命令",
+    "write": "写入文件",
+    "patch": "修改文件",
+    "register_artifact": "登记交付物",
+    "register_product": "登记科研产物",
+}
 
 
 def _role(session: Session) -> str:
@@ -46,11 +54,18 @@ def _attempt(session: Session) -> int:
     return max(1, int(getattr(session, "task_attempt", 0) or 1))
 
 
+def operation_label(tool: str) -> str:
+    return OPERATION_LABELS.get(tool, "执行操作")
+
+
 def _operation(tool: str) -> str:
     if tool == "bash":
         return "execute"
     if tool == "register_artifact":
         return "publish"
+    if tool == "register_product":
+        # 正式对象登记与普通文件发布分开记操作：目标核验与审计要能区分。
+        return "register_product"
     return "write"
 
 
@@ -67,9 +82,34 @@ def key(session: Session, tool: str) -> str:
     )
 
 
-def _capabilities(tool: str) -> dict[str, Any]:
+def _runtime_fields(session: Session | None) -> dict[str, Any]:
+    if session is None:
+        return {}
+    workspace = workspace_for(session)
+    if workspace is None:
+        return {}
+    from vsagent.core.agent.execution import scientific_runtime
+
+    state = scientific_runtime.runtime_state(workspace)
+    return {
+        "runtime_code": state.code,
+        "runtime_verified": bool(
+            state.interpreter_ready
+            and state.code in {scientific_runtime.OK, scientific_runtime.LIBRARY_UNAVAILABLE}
+        ),
+        "python": state.interpreter if state.interpreter_ready else "",
+        "python_version": state.python_version,
+        "verified_packages": sorted(state.verified_packages),
+        "runtime_build_id": state.manifest.build_id if state.manifest else "",
+    }
+
+
+def _capabilities(tool: str, session: Session | None = None) -> dict[str, Any]:
     if tool == "bash":
-        return probe().as_dict()
+        caps = probe().as_dict()
+        if caps.get("directory") and caps.get("network") and caps.get("process"):
+            caps.update(_runtime_fields(session))
+        return caps
     return SandboxCapabilities(
         backend="task-scope",
         directory=True,
@@ -83,19 +123,26 @@ def _capabilities(tool: str) -> dict[str, Any]:
 def capability_text(capabilities: dict[str, Any]) -> str:
     """Human-readable capability summary for the authorization dialog."""
     backend = str(capabilities.get("backend") or "none")
+    if backend == "task-scope":
+        return "task-scope（仅文件工具范围；网络/进程/资源隔离未提供）"
     flags = [
         label
         for key, label in (
             ("directory", "目录"),
             ("network", "网络"),
             ("process", "进程"),
-            ("resources", "资源"),
         )
         if capabilities.get(key)
     ]
-    if not flags:
-        return f"{backend}（未验证隔离能力）"
-    return f"{backend}（{'/'.join(flags)}；资源限制未实施）"
+    notes: list[str] = []
+    if not capabilities.get("resources"):
+        notes.append("资源限制未实施")
+    if backend == "bwrap" and capabilities.get("runtime_verified"):
+        notes.append("Python 运行时已验证")
+    elif backend == "bwrap" and capabilities.get("runtime_code"):
+        notes.append(f"Python 不可用（{capabilities.get('runtime_code')}）")
+    core = "、".join(flags) if flags else "未验证隔离能力"
+    return f"{backend}（{core}" + (f"；{'；'.join(notes)}" if notes else "") + "）"
 
 
 def _supported(session: Session, tool: str) -> bool:
@@ -107,9 +154,18 @@ def _supported(session: Session, tool: str) -> bool:
         return False
     if tool == "bash":
         caps = probe()
-        # A task-wide arbitrary-command grant needs a real directory and
-        # network namespace.  A cwd-only fallback is not isolation.
-        return bool(caps.directory and caps.network and caps.process)
+        if not (caps.directory and caps.network and caps.process):
+            return False
+        workspace = workspace_for(session)
+        if workspace is None:
+            return False
+        from vsagent.core.agent.execution import scientific_runtime
+
+        state = scientific_runtime.runtime_state(workspace)
+        return bool(
+            state.interpreter_ready
+            and state.code in {scientific_runtime.OK, scientific_runtime.LIBRARY_UNAVAILABLE}
+        )
     return True
 
 
@@ -125,14 +181,15 @@ def request_for(session: Session, tool: str, arguments: dict[str, Any]) -> dict[
         scope = scope_for(session, project_root())
     except (ToolError, OSError, ValueError):
         return None
-    capabilities = _capabilities(tool)
+    capabilities = _capabilities(tool, session)
     if tool == "bash" and not (
         capabilities.get("directory")
         and capabilities.get("network")
         and capabilities.get("process")
+        and capabilities.get("runtime_verified")
     ):
         return None
-    if tool in {"write", "patch", "register_artifact"} and not _path_allowed(
+    if tool in {"write", "patch", "register_artifact", "register_product"} and not _path_allowed(
         session, tool, arguments
     ):
         return None
@@ -144,6 +201,31 @@ def request_for(session: Session, tool: str, arguments: dict[str, Any]) -> dict[
             "utf-8"
         )
     ).hexdigest()[:16]
+    operation = _operation(tool)
+    label = OPERATION_LABELS.get(tool, "执行操作")
+    scope_seed = json.dumps(
+        {
+            "session": session.id,
+            "root": session.family_id,
+            "task": _task_id(session),
+            "attempt": _attempt(session),
+            "role": _role(session),
+            "tool": tool,
+            "operation": operation,
+            "readonly_inputs": list(inputs),
+            "writable_roots": list(roots),
+            "inputs_revision": _inputs_revision(session),
+            "capabilities": {
+                key: capabilities.get(key)
+                for key in ("backend", "directory", "network", "process", "resources",
+                            "runtime_verified", "runtime_build_id", "python")
+            },
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    scope_digest = hashlib.sha256(scope_seed.encode("utf-8")).hexdigest()[:12]
     return {
         "request_id": request_id,
         "session_id": session.id,
@@ -152,15 +234,25 @@ def request_for(session: Session, tool: str, arguments: dict[str, Any]) -> dict[
         "attempt": _attempt(session),
         "role": _role(session),
         "tool": tool,
-        "operation": _operation(tool),
+        "operation": operation,
+        "operation_text": label,
+        "operations": f"{label}（{tool}/{operation}）",
+        "scope_digest": scope_digest,
         "goal": (session.task_state.goal.strip() or session.title),
         "readonly_inputs": list(inputs),
         "writable_roots": list(roots),
+        "inputs": list(inputs),
         "verified_capabilities": capabilities,
         "capability_text": capability_text(capabilities),
         "network": False,
         "cost": False,
         "arguments": dict(arguments),
+        # 登记类请求的核验值：只有框架实际核验过的真实值才填入；
+        # 未核验时为空，界面按空值展示，不从模型参数推断。
+        "validated_target": _validated_target(session, tool, arguments),
+        "purpose": _validated_purpose(tool, arguments),
+        "kind": _validated_kind(tool, arguments),
+        "verified_parents": _verified_parents(session, arguments),
     }
 
 
@@ -185,6 +277,7 @@ class TaskGrant:
     created_at: float
     expires_at: float
     status: str = STATUS_ACTIVE
+    scope_digest: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -205,6 +298,7 @@ class TaskGrant:
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "status": self.status,
+            "scope_digest": self.scope_digest,
         }
 
 
@@ -227,6 +321,7 @@ def create(request: dict[str, Any], *, hours: float = TASK_GRANT_HOURS) -> TaskG
         cost=bool(request.get("cost", False)),
         created_at=now,
         expires_at=now + hours * 3600,
+        scope_digest=str(request.get("scope_digest") or ""),
     )
 
 
@@ -237,22 +332,123 @@ def license_text(grant: TaskGrant) -> str:
     )
 
 
-def _current_capabilities(tool: str) -> dict[str, Any]:
-    return _capabilities(tool)
+def _current_capabilities(tool: str, session: Session | None = None) -> dict[str, Any]:
+    return _capabilities(tool, session)
+
+
+def _inputs_revision(session: Session) -> int:
+    """当前任务输入清单的修订号：来源版本变化后旧授权不再沿用。"""
+    workspace = workspace_for(session)
+    if workspace is None:
+        return 0
+    try:
+        return int(workspace.manifest_revision())
+    except (ToolError, OSError, ValueError):
+        return 0
+
+
+def _validated_target(session: Session, tool: str, arguments: dict[str, Any]) -> str:
+    """经路径校验后的登记对象范围；未通过校验时为空串。"""
+    if tool not in {"register_artifact", "register_product"}:
+        return ""
+    raw = arguments.get("path")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    if not _path_allowed(session, tool, arguments):
+        return ""
+    try:
+        scope = scope_for(session, project_root())
+        target = scope.write_path(raw)
+        return target.relative_to(scope.workspace).as_posix()
+    except (ToolError, OSError, ValueError):
+        return ""
+
+
+def _validated_purpose(tool: str, arguments: dict[str, Any]) -> str:
+    if tool not in {"register_artifact", "register_product"}:
+        return ""
+    for key in ("purpose", "summary"):
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:400]
+    return ""
+
+
+def _validated_kind(tool: str, arguments: dict[str, Any]) -> str:
+    if tool not in {"register_artifact", "register_product"}:
+        return ""
+    raw = arguments.get("kind")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()[:80]
+    if tool == "register_artifact":
+        return "artifact"
+    return ""
+
+
+def _verified_parents(session: Session, arguments: dict[str, Any]) -> list[str]:
+    raw = arguments.get("parents")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    ledger = getattr(session, "ledger", None)
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if ledger is not None and hasattr(ledger, "get"):
+            try:
+                entry = ledger.get(item)
+            except Exception:
+                entry = None
+            if entry is None:
+                continue
+        out.append(item)
+    return out[:20]
 
 
 def _path_allowed(session: Session, tool: str, arguments: dict[str, Any]) -> bool:
+    """目标是否在本次任务范围内，并按操作区分文件 / 目录。
+
+    写与修改只接受普通文件目标；`register_artifact` 只接受单个文件；
+    `register_product` 允许文件或目录（目录登记逐项核验由 03A 的登记服务
+    负责，这里只判它在当前任务的可写范围里、不是链接、不是整个工作区根）。
+    """
     raw = arguments.get("path")
     if not isinstance(raw, str) or not raw.strip():
         return False
+    if tool == "register_product":
+        try:
+            from vsagent.core.agent.domain import registration
+
+            checker = getattr(registration, "check_registration_path", None)
+        except Exception:
+            checker = None
+        if callable(checker):
+            allowed, _reason = checker(
+                session, arguments, root=project_root(),
+                ledger=getattr(session, "ledger", None),
+            )
+            if not allowed:
+                return False
+            return True
     try:
         scope = scope_for(session, project_root())
         target = scope.write_path(raw)
         permitted, _reason = scope.permitted("write", {"path": str(target)})
         if not permitted or target == scope.workspace:
             return False
-        if tool == "register_artifact" and not target.is_file():
+        if target.is_symlink():
             return False
+        roots = [scope.writable, scope.outputs, scope.tmp]
+        inside = any(
+            root is not None and target.is_relative_to(root.resolve())
+            for root in roots
+        )
+        if not inside:
+            return False
+        if tool == "register_artifact":
+            return target.is_file()
+        if tool == "register_product":
+            return target.is_file() or target.is_dir()
         return True
     except (ToolError, OSError, ValueError):
         return False
@@ -289,9 +485,12 @@ def current(
     if tool is not None and grant.tool != tool:
         return False, f"{tool} 不在任务授权范围内"
     check_tool = tool or grant.tool
-    live = _current_capabilities(check_tool)
+    live = _current_capabilities(check_tool, session)
     if grant.capabilities.get("backend") != live.get("backend"):
         return False, "执行后端已经变化"
+    for flag in ("directory", "network", "process", "resources"):
+        if bool(grant.capabilities.get(flag)) != bool(live.get(flag)):
+            return False, "执行能力已经变化"
     if check_tool == "bash":
         if not (
             live.get("directory")
@@ -299,7 +498,28 @@ def current(
             and live.get("process")
         ):
             return False, "当前后端没有可靠的目录/网络/进程隔离"
+        if not live.get("runtime_verified"):
+            return False, "当前后端没有已验证的 Python 运行时"
+    for field in ("python", "runtime_build_id"):
+        if grant.capabilities.get(field) != live.get(field):
+            return False, "执行环境已经变化"
     return True, license_text(grant)
+
+
+def miss_category(reason: str) -> str:
+    """归类任务授权未命中的可复核原因。"""
+    text = str(reason or "")
+    if "撤销" in text:
+        return "revoked"
+    if "过期" in text:
+        return "expired"
+    if any(word in text for word in ("会话", "根会话", "另一个任务", "尝试", "角色")):
+        return "identity_changed"
+    if any(word in text for word in ("后端", "隔离", "运行时", "环境")):
+        return "backend_changed"
+    if any(word in text for word in ("目标", "范围", "不在", "允许")):
+        return "scope_expanded"
+    return "scope_changed"
 
 
 def allows(
@@ -310,11 +530,21 @@ def allows(
     *,
     now: float | None = None,
 ) -> tuple[bool, str]:
-    """Re-check a grant at the moment the tool is about to execute."""
+    """Re-check a grant at the moment the tool is about to execute.
+
+    授权建立时记下的范围摘要在每次执行前重算一次：任务身份、可写根
+    或真实隔离能力变了，旧授权就不再生效，避免沿用过期范围。
+    """
     ok, reason = current(grant, session, tool, now=now)
     if not ok:
         return False, reason
-    if tool in {"write", "patch", "register_artifact"}:
+    if grant.scope_digest:
+        request = request_for(session, tool, arguments)
+        if request is None:
+            return False, "当前任务范围已经变化，需要重新确认"
+        if str(request.get("scope_digest") or "") != grant.scope_digest:
+            return False, "授权范围已经变化，需要重新确认"
+    if tool in {"write", "patch", "register_artifact", "register_product"}:
         if not _path_allowed(session, tool, arguments):
             return False, "目标不在本次任务可写范围"
     return True, license_text(grant)
@@ -330,5 +560,7 @@ __all__ = [
     "create",
     "key",
     "license_text",
+    "miss_category",
+    "operation_label",
     "request_for",
 ]

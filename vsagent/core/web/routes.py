@@ -1812,7 +1812,7 @@ SURVEY_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
 def _survey(request: "WebHandler", rest: str) -> dict:
     """`/api/survey/<id>`：一份结构全景的完整产物。
 
-    只读。id 是 `survey_structures` 写产物时的目录名（安全 stem + 参数指纹），
+    只读。id 是结构全景产物的目录名（安全 stem + 参数指纹），
     这里只认这个形状——**只认 id，不认路径**，于是没有逃逸的可能。
     产物不存在时回 404，不返回空表：空表会被读成「这个靶点没有结构」。
     """

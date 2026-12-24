@@ -1239,6 +1239,12 @@ class VSAgentApp(App[None]):
             task_scope = data.get("task_scope")
             if not isinstance(task_scope, dict):
                 task_scope = None
+            role = str(
+                data.get("role")
+                or (task_scope.get("role") if task_scope else "")
+                or session.agent_role
+                or ""
+            )
             self.push_screen(
                 PermissionDialog(
                     part.tool_name,
@@ -1247,6 +1253,14 @@ class VSAgentApp(App[None]):
                     part.permission,
                     task_mode=bool(data.get("task_mode")),
                     task_scope=task_scope,
+                    role=role,
+                    operation=str(
+                        data.get("operation_text")
+                        or data.get("operation")
+                        or ""
+                    ),
+                    target=str(data.get("target") or argument),
+                    impact=str(data.get("impact") or ""),
                 ),
                 lambda answer, sid=session_id, pid=part_id: self._answer_permission(
                     sid, pid, answer
@@ -1263,6 +1277,13 @@ class VSAgentApp(App[None]):
                     "part_id": part_id,
                     "request_id": str(data.get("request_id") or ""),
                     "task_mode": bool(data.get("task_mode")),
+                    "task_id": str(
+                        getattr(session, "logical_task_id", "")
+                        or getattr(session, "task_id", "")
+                        or "task"
+                    ),
+                    "attempt": max(1, int(getattr(session, "task_attempt", 0) or 1)),
+                    "role": str(getattr(session, "agent_role", "") or ""),
                 },
             )
             return

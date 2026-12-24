@@ -22,14 +22,28 @@ PERMISSIONS_FILE = "permissions.toml"
 # 工具开关所在的文件。与权限规则分开放：权限管「调用时放不放行」，
 # 开关管「装配时装不装进来」——后者决定工具在不在请求体的 tools 数组里。
 TOOLS_FILE = "tools.toml"
-# 默认策略下要问一次的工具：会改动文件或运行命令的那些
+# 默认策略下要问一次的工具：会改动文件、共享状态或运行命令的那些。
 #
-# `prepare_receptor` / `prepare_ligands` 也在这里：它们写的是需要用户确认的产物
-#（`AGENTS.md` §5.3 的第三个确认点）。2026-11-13 之前这两个动作对子 agent 是
-# 一律 DENY，结果是「主 agent 纯编排之后，没有任何会话能准备受体」；现在改成
-# 交给承担该能力的角色做，但每次仍要用户点一次头——拦的从「谁」换成「有没有确认」。
+# `register_product` 是正式科研对象的登记入口：把已经核验过的文件发布成
+# 可复用对象，不执行脚本、不改写原件、不改变其他对象的状态；它与其他工具
+# 分开记操作名（publish / register_product），不因为登记获得 Bash 或普通写授权。
+# 四个状态工具只由主控在明确授权下调用，变更的是整个研究任务的共享产物状态。
 # 任务级授权只覆盖受控的文件/执行操作；网络、费用、安装和共享状态不在里面。
-TASK_GRANT_TOOLS = frozenset({"write", "patch", "bash", "register_artifact"})
+TASK_GRANT_TOOLS = frozenset({"write", "patch", "bash", "register_artifact", "register_product"})
+
+# 正式科研对象登记工具名与共享状态工具名；它们都必须在权限层显式询问。
+PRODUCT_TOOLS = frozenset({"register_product"})
+STATE_TOOLS = frozenset({
+    "invalidate_artifact",
+    "supersede_artifact",
+    "archive_artifact",
+    "revalidate_artifact",
+})
+
+# 文件发布与普通文件写入是两类操作；只有这两类工具会落到当前任务的可写
+# 目录，登记类工具另按目标核验，不共享前者的路径判定。
+WRITE_TOOLS = frozenset({"write", "patch"})
+REGISTER_TOOLS = frozenset({"register_artifact", "register_product"})
 
 DEFAULT_ASK = frozenset(
     {
@@ -37,12 +51,14 @@ DEFAULT_ASK = frozenset(
         "patch",
         "bash",
         "register_artifact",
+        "register_product",
         "dock",
         "score_affinity",
         "fit_affinity",
-        "prepare_receptor",
-        "prepare_ligands",
-        "ingest_ligand_directory",
+        "invalidate_artifact",
+        "supersede_artifact",
+        "archive_artifact",
+        "revalidate_artifact",
         # 切换当前受体改的是整个会话家族共享的状态，2026-11-12 的事故就是它。
         # 交给 `pocket` 执行不等于不用问：选哪套结构它说了算，
         # 但「把当前受体换掉」要用户点头（P-83）。
@@ -51,19 +67,20 @@ DEFAULT_ASK = frozenset(
 )
 # Plan 方式下一律拒绝的工具。一条命令会不会改动看不出来，所以 bash 也算在里面
 #
-# 领域工具里进这一档的是「会落一份新产物并登记成新条目」的那些：准备受体 / 配体、
-# 对接、打分、写运行目录，以及口袋集与候选表。Plan 方式是「只看不改」，
+# 领域工具里进这一档的是「会落新产物、改共享状态或登记条目」的那些：
+# 对接、打分、写运行目录、口袋集与候选表、正式登记与状态变更。Plan 方式是「只看不改」，
 # 这些不该在它下面跑。**纯读的不进**——`analyze_pose` 要沿血缘取受体坐标，
 # 但它一个字节都不写，挡掉它等于让 Plan 方式连「这条为什么排第一」都问不了。
 # 其余领域工具都不进：浏览登记表、查 UniProt / ChEMBL、取结构、搜索、开结构页
 # 都是读或取；取结构固然会写盘，但那是**把远端的东西拿回来**（下载缓存），
 # 与「改动用户的工程」不是一回事；把它们一并挡掉会让 Plan 方式连查资料都做不到。
 PLAN_DENY = frozenset(
-    {"write", "patch", "bash", "register_artifact", "prepare_receptor", "prepare_ligands",
-     "ingest_ligand_directory", "dock",
-     "score_affinity", "fit_affinity", "write_run", "detect_pockets", "define_pocket",
-     "rank_candidates", "curate_ligands", "screen",
-     "validate_docking", "build_reference_set", "predict_admet", "sar",
+    {"write", "patch", "bash", "register_artifact", "register_product",
+     "invalidate_artifact", "supersede_artifact", "archive_artifact",
+     "revalidate_artifact", "dock",
+     "score_affinity", "fit_affinity", "write_run", "define_pocket",
+     "rank_candidates", "screen",
+     "validate_docking", "predict_admet", "sar",
      "record_assay",
      "build_pharmacophore", "align_ligands", "search_pocket_information",
      "submit_dossier", "record_view_page"}
@@ -71,17 +88,9 @@ PLAN_DENY = frozenset(
 
 # 子 agent 与主 agent 的权限差别，现在只剩工具名单与 `PLAN_DENY`。
 #
-# 2026-11-12 曾经在这里禁掉 `switch_receptor` / `prepare_receptor` /
-# `prepare_ligands`：一个 worker 在「登记一个结构」的任务里自己走到准备受体、
-# 切换受体，把父会话的当前受体换掉。2026-11-13 P-79 之后主 agent 不再持有领域工具，
-# 这三条禁令等于让这几个动作**没有任何会话能做**；于是改成按角色开放：
-#
-# - `prepare_receptor` / `prepare_ligands` 在 `prepare` 角色的名单里，
-#   调用时按 `DEFAULT_ASK` 问一次用户；
-# - `switch_receptor` 在 `pocket` 角色的名单里——选哪套结构是它的职责；但
-#   「换掉当前受体」是改共享状态，2026-11-13 P-83 起也进 `DEFAULT_ASK`，问一次再换。
-#
-# 共享状态本身没变（子会话与父会话仍共用同一份登记表），变的是「谁有权改」有据可依。
+# 共享状态由主控在明确授权下变更：四个状态工具只在 orchestrator 档位里，
+# 调用时按 `DEFAULT_ASK` 询问；`switch_receptor` 在 pocket 角色的名单里，
+# 同样按默认询问确认。共享登记表仍是会话家族共享的，变的是「谁有权改」有据可依。
 
 # 按次计费的联网工具：5 元 / 1000 次成功请求（`docs/reference.md` 第三节）。
 # 单次约 0.005 元，为这个价钱每一步都弹一次窗只会把人逼成条件反射按 y，
@@ -96,10 +105,10 @@ PATH_ARGUMENTS: dict[str, tuple[str, ...]] = {
     "read": ("path",),
     "write": ("path",),
     "patch": ("path",),
+    "register_artifact": ("path",),
+    "register_product": ("path",),
     "grep": ("path", "pattern"),
     "load_structure": ("path",),
-    "import_ligandset": ("path",),
-    "ingest_ligand_directory": ("source",),
     "corpus": ("path",),
 }
 
@@ -257,6 +266,61 @@ def paths_outside(command_or_path: str, root: Path) -> list[str]:
             continue
         found.append(raw)
     return found
+
+
+def reference_topics(
+    role: str = "",
+    root: Path | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """按角色选择的只读参考主题映射，是实际文件、工具权限与展示的唯一来源。
+
+    - 角色名取会话的真实 `agent_role`；空串不发布任何参考；
+    - 只返回磁盘上真实存在、非符号链接、正文非空的主题；
+    - 返回的是（文件名，说明）对，不含路径；实际文件由
+      `execution.workspace.reference_files_for` 按同一映射解析。
+    """
+    from .roles.prompt import all_reference_topics, read_rule, rules_home
+    from .. import paths as _paths
+
+    allowed = set(role_reference_map().get(str(role or "").strip(), ()))
+    if not allowed:
+        return ()
+    try:
+        base = rules_home(root if root is not None else _paths.project_root())
+    except (AttributeError, OSError, ValueError):
+        return ()
+    home = base / "references"
+    if not home.is_dir():
+        return ()
+    out: list[tuple[str, str]] = []
+    for name, description in all_reference_topics():
+        if name not in allowed:
+            continue
+        path = home / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        resolved = path.resolve()
+        if not resolved.is_relative_to(home.resolve()):
+            continue
+        if not read_rule(resolved):
+            continue
+        out.append((name, description))
+    return tuple(out)
+
+
+def role_reference_map() -> dict[str, tuple[str, ...]]:
+    """按角色选择的只读参考映射：角色 -> 主题名。没有列出的角色不发布参考。"""
+    from .roles.prompt import POCKET_REFERENCE_TOPICS, PREPARE_REFERENCE_TOPICS
+
+    return {
+        "pocket": tuple(name for name, _description in POCKET_REFERENCE_TOPICS),
+        "prepare": tuple(name for name, _description in PREPARE_REFERENCE_TOPICS),
+    }
+
+
+def role_reference_names(role: str, root: Path | None = None) -> tuple[str, ...]:
+    """本角色获准的参考主题名（按映射顺序），只保留真实存在且正文非空的文件。"""
+    return tuple(name for name, _description in reference_topics(role, root))
 
 
 class Verdict(Enum):

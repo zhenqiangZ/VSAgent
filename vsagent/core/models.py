@@ -1568,9 +1568,10 @@ class Session:
     input_fingerprint: str = ""
     returned_refs: list[str] = field(default_factory=list)
     report_ref: str = ""
-    # 本次委派的输入与交付要求：父会话给的引用/事实，以及点名要回的产物。
+    # 本次委派的输入与交付要求：槽位到纯句柄的映射、结构化元数据与点名要回的产物。
     # 只用于判定「用过的引用」与「本次应交付的引用」，不进入模型上下文。
     input_refs: dict[str, str] = field(default_factory=dict)
+    input_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     required_outputs: list[str] = field(default_factory=list)
     # 子任务结束时的结构化声明（`finish_task`）：完成程度、缺口与阻塞原因。
     # 报告只读这一份，不从中文字句里猜。
@@ -1735,6 +1736,11 @@ class Session:
             "returned_refs": list(self.returned_refs),
             "report_ref": self.report_ref,
             "input_refs": dict(self.input_refs),
+            "input_specs": {
+                str(key): _clean_meta(dict(value))
+                for key, value in self.input_specs.items()
+                if isinstance(key, str) and isinstance(value, dict)
+            },
             "required_outputs": list(self.required_outputs),
             "finish_declaration": _clean_meta(dict(self.finish_declaration)) if self.finish_declaration else {},
             "execution_status": self.execution_status,
@@ -1796,10 +1802,15 @@ class Session:
             ],
             report_ref=str(data.get("report_ref") or ""),
             input_refs={
-                str(key): str(value)
+                str(key): value
                 for key, value in (data.get("input_refs") or {}).items()
                 if isinstance(key, str)
             } if isinstance(data.get("input_refs"), dict) else {},
+            input_specs={
+                str(key): dict(value)
+                for key, value in (data.get("input_specs") or {}).items()
+                if isinstance(key, str) and isinstance(value, dict)
+            } if isinstance(data.get("input_specs"), dict) else {},
             required_outputs=[
                 str(item) for item in (data.get("required_outputs") or []) if str(item)
             ],

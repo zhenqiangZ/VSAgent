@@ -56,6 +56,12 @@ datas.append(
     )
 )
 
+# 部署运行时清单：只记录已核验环境的身份、库与批准程序。冻结后优先读取
+# 可执行文件旁边那一份；包内的副本只作兜底，工作目录里的同名文件不生效。
+_runtime_manifest = root / "runtime" / "python" / "runtime-manifest.json"
+if _runtime_manifest.is_file():
+    datas.append((str(_runtime_manifest), "runtime/python"))
+
 # 规则文件也要进包：`AGENTS.md` 是许可与四个确认点，`rules/` 下是全局不变式、
 # 角色规则、阶段规则与参考材料四档。规则的唯一一份在 `dist/`（与打包产物同一个目录，
 # 仓根不保留副本），这里从 `dist/` 取，冻结后由 `datas` 放进 `_MEIPASS` 兜底。
@@ -125,6 +131,19 @@ a = Analysis(
         "vsagent.core.agent.compute.worker",
         "vsagent.core.agent.compute.jobs.prepare",
         "vsagent.core.agent.compute.jobs.conformers",
+        # 动态导入的 CLI 业务模块与结构读取后端，不依赖源码树兜底。
+        "vsagent.core.preparation.cli",
+        "vsagent.core.preparation.io",
+        "vsagent.core.preparation.curation",
+        "vsagent.core.preparation.ligand",
+        "vsagent.core.preparation.reference",
+        "vsagent.core.preparation.conversion",
+        "vsagent.core.preparation.receptor",
+        "vsagent.core.preparation.products",
+        "vsagent.core.preparation.validation",
+        "vsagent.core.preparation.batch",
+        "vsagent.core.preparation.types",
+        "vsagent.science.structure",
     ],
     hookspath=[],
     runtime_hooks=[],
@@ -218,9 +237,10 @@ if _rules_source.resolve() != _rules_target.resolve():
         ignore=_skip_excluded,
     )
 
-# `.env` 只维护仓库根的一份：带一份到产物目录，exe 离开仓库之后才有配置可读。
-# 冻结版在仓库里启动读仓库根那一份（见 `env.env_file()`），所以这里复制出去不会
-# 影响在仓库里的运行；省略这一步时，把 exe 单独拷走的部署只能靠环境变量。
-_env_source = root / ".env"
-if _env_source.is_file():
-    shutil.copy2(_env_source, _rules_target / ".env")
+# `.env` 由部署环境提供，不随包复制，避免将凭据打进产物。
+
+# 运行时清单放到可执行文件旁边的固定部署位置，不读取启动工作目录里的同名文件。
+_runtime_manifest_target = _rules_target / "runtime" / "python"
+_runtime_manifest_target.mkdir(parents=True, exist_ok=True)
+if _runtime_manifest.is_file():
+    shutil.copy2(_runtime_manifest, _runtime_manifest_target / "runtime-manifest.json")

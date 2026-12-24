@@ -1,0 +1,131 @@
+{
+  "schema_version": 1,
+  "runtime_id": "python-3.12.11-linux-x86_64-adebb1c0",
+  "build_id": "7a25adff2f858b38",
+  "platform": "linux-x86_64",
+  "python_version": "3.12.11",
+  "environment_root": "/data2/work/zzq/project/VSAgent/.venv",
+  "python": "bin/python",
+  "base_prefix": "/home/ubuntu/.local/share/uv/python/cpython-3.12.11-linux-x86_64-gnu",
+  "api_version": 1,
+  "packages": [
+    {
+      "name": "numpy",
+      "module": "numpy",
+      "version": "1.26.4"
+    },
+    {
+      "name": "pandas",
+      "module": "pandas",
+      "version": "2.2.3"
+    },
+    {
+      "name": "scipy",
+      "module": "scipy",
+      "version": "1.14.1"
+    },
+    {
+      "name": "scikit-learn",
+      "module": "sklearn",
+      "version": "1.10.0"
+    },
+    {
+      "name": "matplotlib",
+      "module": "matplotlib",
+      "version": "3.11.2"
+    },
+    {
+      "name": "rdkit",
+      "module": "rdkit",
+      "version": "2026.9.3"
+    },
+    {
+      "name": "pillow",
+      "module": "PIL",
+      "version": "12.3.0"
+    },
+    {
+      "name": "pypdf",
+      "module": "pypdf",
+      "version": "6.21.2"
+    }
+  ],
+  "executable_dirs": [
+    "/usr/bin"
+  ],
+  "approved_executables": [
+    "bash",
+    "sh",
+    "cat",
+    "pwd",
+    "ls",
+    "sleep",
+    "head",
+    "tail",
+    "true",
+    "false",
+    "test",
+    "grep",
+    "sed",
+    "cut",
+    "sort",
+    "wc",
+    "mkdir",
+    "rm",
+    "cp",
+    "mv",
+    "touch",
+    "env",
+    "dirname",
+    "basename",
+    "find",
+    "xargs",
+    "tr",
+    "printf",
+    "readlink"
+  ],
+  "system_libraries": [
+    "/usr/lib64/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/libacl.so.1",
+    "/usr/lib/x86_64-linux-gnu/libattr.so.1",
+    "/usr/lib/x86_64-linux-gnu/libbz2.so.1.0",
+    "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/usr/lib/x86_64-linux-gnu/libcrypt.so.1",
+    "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+    "/usr/lib/x86_64-linux-gnu/libdl.so.2",
+    "/usr/lib/x86_64-linux-gnu/libexpat.so.1",
+    "/usr/lib/x86_64-linux-gnu/libffi.so.8",
+    "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/usr/lib/x86_64-linux-gnu/liblzma.so.5",
+    "/usr/lib/x86_64-linux-gnu/libm.so.6",
+    "/usr/lib/x86_64-linux-gnu/libpcre.so.3",
+    "/usr/lib/x86_64-linux-gnu/libpcre2-8.so.0",
+    "/usr/lib/x86_64-linux-gnu/libpthread.so.0",
+    "/usr/lib/x86_64-linux-gnu/libreadline.so.8",
+    "/usr/lib/x86_64-linux-gnu/librt.so.1",
+    "/usr/lib/x86_64-linux-gnu/libselinux.so.1",
+    "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0",
+    "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+    "/usr/lib/x86_64-linux-gnu/libstdc++.so.6",
+    "/usr/lib/x86_64-linux-gnu/libtcl8.6.so",
+    "/usr/lib/x86_64-linux-gnu/libtinfo.so.6",
+    "/usr/lib/x86_64-linux-gnu/libutil.so.1",
+    "/usr/lib/x86_64-linux-gnu/libz.so.1"
+  ],
+  "capabilities": {
+    "directory": true,
+    "network": true,
+    "process": true,
+    "resources": false
+  },
+  "limits": {
+    "cpu": "unknown",
+    "memory": "unknown",
+    "pids": "unknown",
+    "disk_quota": "unknown",
+    "runtime_timeout_seconds": 600
+  },
+  "lock_file": "requirements.txt",
+  "lock_sha256": "adebb1c09c22fa8338972cf68757836bf603cfd9a9b4ffb77261247af5863b51"
+}

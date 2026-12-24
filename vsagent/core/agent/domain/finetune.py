@@ -55,7 +55,7 @@ from ..compute import manager as compute_manager
 from ..compute import protocol as compute_protocol
 from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
 from .affinity_checks import validate_binding_ki
-from . import affinity, ligand, pdbtext, products
+from . import affinity, downstream, ligand, pdbtext, products
 from .compatibility import box_of, check_pocket_receptor, frame_of
 from .docking import read_box
 
@@ -289,42 +289,38 @@ def _smiles_id(smiles: str) -> str:
 
 
 def read_actives(path: Path) -> list[dict[str, Any]]:
-    """从配体集里取 (id, SMILES, pChEMBL)。
+    """从配体集里取 (id, SMILES, pChEMBL)，保留单位/关系符与来源列。
 
-    两种布局都收：`chembl(action=actives)` 写的是单个 CSV，`import_ligandset` 写的是产物
-    目录（表在目录里的 `ligands.csv`）。只认有 `pchembl_value` 列的表。
-    `chembl(action=analogs)` 与 `import_ligandset` 的产物即使带这一列也是空的，训不了——
-    这里如实返回空表，由调用方给出一句能照着做的话。
+    两种布局都收：单个 CSV（如 ChEMBL actives），或产物目录（表在目录里的
+    `ligands.csv`）。只认有 `pchembl_value` 列的表；缺列返回空表，由调用方给提示。
+    读取走 `downstream.read_activity_table`（PR-02B 读取契约），不再手开 CSV。
     """
-    if path.is_dir():
-        path = path / ligand.CSV_FILE
-    if not path.is_file():
-        raise ToolError(f"配体表读不出来：{path} 不是文件")
+    class _CsvEntry:
+        def __init__(self, p: Path) -> None:
+            self.path = p
+            self.handle = p.name
+            self.meta: dict[str, Any] = {}
+
+    try:
+        table, _columns = downstream.read_activity_table(_CsvEntry(Path(path)))
+    except downstream.ReadProblem as problem:
+        raise ToolError(f"配体表读不出来：{problem.message}") from problem
     rows: list[dict[str, Any]] = []
-    with path.open(newline="", encoding="utf-8-sig") as handle:
-        reader = csv.DictReader(handle)
-        if not reader.fieldnames or "pchembl_value" not in reader.fieldnames:
-            return []
-        for line, row in enumerate(reader, 2):
-            smiles = str(row.get("smiles") or "").strip()
-            raw = row.get("pchembl_value")
-            try:
-                pk = float(raw)  # type: ignore[arg-type]
-            except (TypeError, ValueError):
-                continue
-            if not smiles:
-                continue
-            validate_binding_ki(row, pk, line)
-            identifier = str(row.get("parent_molecule_chembl_id")
-                             or row.get("molecule_chembl_id") or "").strip()
-            # 没有 ChEMBL 号时给一个按结构算出的安全编号，不把 SMILES 当
-            # 文件名用：斜杠会切出多层路径，镜像写法会撞同一个名字。
-            rows.append({
-                "id": identifier or _smiles_id(smiles),
-                "chembl_id": identifier,
-                "smiles": smiles,
-                "pchembl": pk,
-            })
+    for index, item in enumerate(table, start=1):
+        pk = item["pchembl"]
+        validate_binding_ki(item["row"], pk, item["source_index"] or index)
+        identifier = item["chembl_id"]
+        rows.append({
+            "id": identifier or _smiles_id(item["smiles"]),
+            "chembl_id": identifier,
+            "smiles": item["smiles"],
+            "pchembl": pk,
+            "unit": item["unit"],
+            "relation": item["relation"],
+            "source_id": item["source_id"],
+            "source_index": item["source_index"],
+            "row": dict(item["row"]),
+        })
     return rows
 
 
@@ -518,7 +514,7 @@ class FitAffinityTool(Tool):
                 "ligands": {
                     "type": "string",
                     "description": (
-                        "带实测活性的配体集 handle（ligandset#3），来自 chembl(action=actives)；"
+                        "带实测活性的配体集 handle（ligandset#3，含 pchembl_value 列）；"
                         "需要 pchembl_value、standard_type=Ki、standard_units=nM、assay_type=B"
                     ),
                 },
@@ -598,7 +594,7 @@ class FitAffinityTool(Tool):
         if not raw_receptor or not raw_ligands:
             return ToolResult(
                 output="缺少参数：receptor 与 ligands 都要给。"
-                       "先 registry 看清手上有什么。",
+                       "先查看会话里已有的受体与配体集，再填它们的编号。",
                 failed=True,
             )
 
@@ -774,6 +770,23 @@ class FitAffinityTool(Tool):
             ligand.require_chem()
         except ToolError as error:
             return error.as_result()
+        for module_name, purpose in (
+            ("torch", "微调训练（模型与优化器）"),
+            ("dgl", "微调训练（图网络消息传递）"),
+            ("rdkit",
+             "构象生成、骨架切分与训练数据写盘"),
+        ):
+            try:
+                __import__(module_name)
+            except ImportError as error:
+                return ToolResult(
+                    output=(
+                        f"微调缺少依赖 {module_name}（用于{purpose}）：{error}。"
+                        "主环境需要 torch、dgl 与 rdkit 才能训练；装好后重试。"
+                    ),
+                    failed=True,
+                    failure_kind=FailureKind.DEPENDENCY,
+                )
         try:
             python = affinity.dta_python()
             dta = affinity.dta_root()
@@ -1231,7 +1244,8 @@ def _preflight(
         try:
             raw_actives = read_actives(Path(ligands.path))
         except (ToolError, OSError, ValueError) as error:
-            problems.append(PreflightIssue("ligandset_read", f"配体集读数：{error}"))
+            code = "label_invalid" if "不能确认为结合 Ki" in str(error) else "ligandset_read"
+            problems.append(PreflightIssue(code, f"配体集读数：{error}"))
             raw_actives = []
         raw_count = len(raw_actives)
         actives = dedupe_actives(raw_actives)
@@ -1244,8 +1258,8 @@ def _preflight(
                     "ligandset_empty",
                     f"{ligands.handle} 里没有可用的实测活性"
                     "（pchembl_value 列缺失，或整列为空）。"
-                    "用 chembl(action=actives) 取已知活性；chembl(action=analogs) 与 "
-                    "import_ligandset 的产物只有结构、没有活性值，训不了。",
+                    "训练需要带实测活性（pChEMBL 标签）的配体表；只有结构的配体集没有活性值，"
+                    "请提供含 pchembl_value 列的活性表。",
                 )
             )
         elif raw_actives and not actives:
@@ -1277,28 +1291,33 @@ def _preflight(
 
 
 def _prepared_dir(entry: Any, meta: dict[str, Any]) -> Path:
-    if str(meta.get("stage") or "") != "prepared":
-        raise ToolError(
-            "受体还不处于 prepared 状态。先用 prepare_receptor 的 confirm=true 写盘。"
-        )
-    directory = Path(entry.path) if entry.path is not None else None
-    if directory is None or not directory.is_dir():
-        raise ToolError("prepared 受体的产物目录不在了；重新跑 prepare_receptor。")
-    return directory
+    """旧私有入口保留为薄封装：交给 downstream 的受体契约。"""
+    try:
+        return downstream.read_receptor_inputs(entry).root
+    except downstream.ReadProblem as problem:
+        if problem.code == downstream.NOT_PREPARED:
+            raise ToolError(
+                "受体尚未满足训练输入要求：stage 不是 prepared。"
+                "训练需要已制备的受体 PDB 与口袋来源；必要时交由 Prepare 补充制备。"
+            ) from problem
+        raise ToolError(problem.message) from problem
 
 
 def _prepared_inputs(entry: Any) -> _PreparedInputs:
-    meta = dict(entry.meta or {})
-    directory = _prepared_dir(entry, meta)
-
-    name = str(meta.get("pdb_file") or "receptor.pdb")
-    if Path(name).name != name:
-        raise ToolError(f"受体 meta 里的 pdb_file 不是文件名：{name}")
-    pdb = directory / name
-    if not pdb.is_file():
-        raise ToolError(f"受体的 PDB 不在：{pdb}；重新跑 prepare_receptor。")
+    """prepared 受体的读取契约（downstream）：pdb_file 相对产物根解析。"""
+    try:
+        files = downstream.read_receptor_inputs(entry)
+    except downstream.ReadProblem as problem:
+        if problem.code == downstream.NOT_PREPARED:
+            raise ToolError(
+                f"受体 {getattr(entry, 'handle', '')} 尚未满足训练输入要求（stage 不是 prepared）。"
+                "训练需要已制备的受体 PDB 与口袋来源；必要时交由 Prepare 补充制备。"
+            ) from problem
+        raise ToolError(problem.message) from problem
+    if files.pdb is None:
+        raise ToolError(f"受体缺少 PDB 文件：{files.root}")
     return _PreparedInputs(
-        pdb=pdb, directory=directory, meta=meta, frame=frame_of(entry)
+        pdb=files.pdb, directory=files.root, meta=dict(files.meta), frame=frame_of(entry)
     )
 
 
@@ -1315,17 +1334,17 @@ def _with_pocket(prepared: _PreparedInputs, pocket: Any) -> ReceptorInputs:
 
 
 def _with_ligand(prepared: _PreparedInputs, entry: Any) -> ReceptorInputs:
+    """共晶参考路线：受体产物里的 ligand.pdb 提供重原子坐标，按盒心截取。"""
     meta = prepared.meta
     ligand_name = str(meta.get("ligand_file") or "")
     if not ligand_name or Path(ligand_name).name != ligand_name:
         raise ToolError(
             "这份准备受体没有留下共晶配体（ligand.pdb），截不出与训练一致的口袋。"
-            "重新跑 prepare_receptor，它在有共晶配体时会一并写出 ligand.pdb；"
-            "或者先用 define_pocket 定义口袋，再把 pocket 传进来。"
+            "需要受体的共晶配体坐标，或在口袋列表里指定一个已定义的口袋。"
         )
     ligand_pdb = prepared.directory / ligand_name
     if not ligand_pdb.is_file():
-        raise ToolError(f"受体目录里的 {ligand_name} 不见了；重新跑 prepare_receptor。")
+        raise ToolError(f"受体目录里的 {ligand_name} 不见了；请检查共晶配体参考文件。")
 
     doc = pdbtext.parse(ligand_pdb.read_text(encoding="utf-8", errors="replace"))
     coords = tuple(
@@ -1353,7 +1372,7 @@ def _receptor_inputs(
 ) -> ReceptorInputs:
     """从 prepared 受体取 PDB，并决定按口袋盒子还是共晶配体截。
 
-    给了口袋就用口袋自己的中心与边长；没给时 `prepare_receptor` 必须留下了
+    给了口袋就用口袋自己的中心与边长；没给时已制备受体必须留下了
     `ligand.pdb`——以盒子中心为球心那种截法与训练分布对不上，不退回那条路。
     """
     prepared = _prepared_inputs(entry)

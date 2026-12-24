@@ -13,6 +13,7 @@ from vsagent.core.agent.tools import Tool, ToolResult, ToolSpec
 from vsagent.core.agent.validators.inputs import handle_like, unusable
 from vsagent.core.paths import config_home
 from . import products
+from .registration import RegistrationError, SourceChanged, publish_file_copy
 
 _LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
 
@@ -112,30 +113,34 @@ class RegisterArtifactTool(Tool):
 
     @staticmethod
     def _write_copy(source: Path, parents: list[str], session: Any) -> tuple[Path, str] | ToolResult:
-        """把源文件写成内容寻址副本；返回保存路径与实际写入的摘要。"""
+        """把源文件写成内容寻址副本；共用 publish_file_copy，不另立发布策略。"""
         try:
             data = source.read_bytes()
         except OSError:
             return ToolResult(output="文件未登记：读取当前文件失败，请核对它是否还在。", failed=True)
         if not data:
             return ToolResult(output="文件未登记：当前文件为空。", failed=True)
-        digest = hashlib.sha256(data).hexdigest()
-        params = {"version": 1, "sha256": digest, "name": source.name, "parents": parents, "task": session.task_id or session.id}
+        params = {"version": 1, "sha256": hashlib.sha256(data).hexdigest(), "name": source.name, "parents": parents, "task": session.task_id or session.id}
         try:
-            target, reused = products.content_dir(artifact_root(), source.stem, params, (source.name, products.PARAMS_FILE))
-            if not reused:
-                target.mkdir(parents=True, exist_ok=True)
-                atomic.write_bytes(target / source.name, data)
-                products.write_json_atomic(target / products.PARAMS_FILE, params)
-            saved = target / source.name
-            saved_digest = hashlib.sha256(saved.read_bytes()).hexdigest()
+            saved, digest, _reused = publish_file_copy(
+                source,
+                dest_root=artifact_root(),
+                stem=source.stem,
+                params=params,
+                filename=source.name,
+                expected_sha256=params["sha256"],
+            )
+        except SourceChanged:
+            return ToolResult(output="文件未登记：复制期间工作文件发生变化，请核对当前版本。", failed=True)
+        except RegistrationError as error:
+            if error.code == "empty_source":
+                return ToolResult(output="文件未登记：当前文件为空。", failed=True)
+            if error.code == "verify_failed":
+                return ToolResult(output="文件未登记：持久副本校验不一致。", failed=True)
+            return ToolResult(output="文件未登记：持久化失败，交付目录写入没有完成。", failed=True)
         except OSError:
             # 落盘失败时不能留下半个引用：没写进交付目录就等于没登记。
             return ToolResult(output="文件未登记：持久化失败，交付目录写入没有完成。", failed=True)
-        if saved_digest != digest:
-            return ToolResult(output="文件未登记：持久副本校验不一致。", failed=True)
-        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
-            return ToolResult(output="文件未登记：复制期间工作文件发生变化，请核对当前版本。", failed=True)
         return saved, digest
 
 

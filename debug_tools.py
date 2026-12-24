@@ -28,7 +28,7 @@
 
 - **调用顺序写在 `CALLS` 里，不按模块排。** 先空手看一眼登记表，再依次取靶点、取结构、
   准备受体、写运行目录，最后回来看表里攒下了什么。开跑前把登记表清空，所以
-  `load_structure` 登记下的那条受体正好能被后面的 `prepare_receptor` 用上，整条链
+  `load_structure` 登记下的那条受体正好能被后面的 结构处理 用上，整条链
   在一份登记表里串起来——单跑某个模块时没有这个保证，前置没做过的工具会照实报
   「依赖不存在」。
 - **注入物必须是真的。** `Tool.execute` 对「声明了某个通道却收到 None」直接返回
@@ -72,8 +72,7 @@ from vsagent.env import load_env
 
 # 全跑时依次调用的每一个工具：**顺序与参数都写在这里，一次一行**。
 #
-# 顺序就是依赖顺序，不按模块排（`domain/__init__.py` 的 `__all__` 是字母序，拿它当
-# 顺序会让 `prepare_receptor` 跑在 `fetch_structure` 前面）。开跑前登记表会清空，
+# 顺序就是依赖顺序，不按模块排；新 Prepare 自主处理不依赖固定工具链。。开跑前登记表会清空，
 # 所以一条链从头串到尾：取结构 → 准备受体 → 写运行目录 → 回来看表。
 #
 # 参数**不是工具的默认值**，是调试用的样例：真实的检索词、真实的编号、仓内真有的
@@ -139,9 +138,6 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     # 靶点：按名称检索 → 按编号取详情（同一件工具的两条路）
     ("target_lookup", {"query": "EGFR", "limit": 5}),
     ("target_lookup", {"accession": "P00533"}),
-    # 全部实验结构的全景：按配体分组，每组套数与最佳分辨率。用 Q15858（Nav1.7，
-    # 44 套）是因为它同时有小分子配体、肽类毒素与大量脂质——分组口径在这里最容易露馅。
-    ("survey_structures", {"accession": "Q15858"}),
     # 靶点值不值得做：可成药性 / 安全性 / 临床候选 / 疾病关联（纯查询，不登记产物）。
     # 用的是基因名而不是 Ensembl 编号——解析那一步本身也要跑通。
     ("target_profile", {"target": "EGFR", "disease_limit": 3, "drug_limit": 3}),
@@ -169,23 +165,12 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("submit_mechanism_report", MECHANISM_REPORT),
     # 取一份远端结构（1M17，EGFR 激酶域），登记成 raw 的受体
     ("load_structure", {"source": "pdb", "pdb_id": "1M17"}),
-    # 先看一眼这套结构能不能用：方法、分辨率、缺口、交替构象
-    ("assess_structure", {"structure": "{receptor:raw}"}),
-    # 口袋：先看这份结构自带的口袋（离线，不联网），再选一处。
-    # 1M17 带 AQ4，所以 sources=auto 走 ligand 那一层就够。
-    ("detect_pockets", {"receptor": "{receptor:raw}"}),
-    ("define_pocket", {"pockets": "{artifact:pockets}", "index": 1}),
+    # 定义一处正式口袋（显式中心与盒子），后面准备受体用它的盒子。
+    ("define_pocket", {"receptor": "{receptor:raw}", "center": "10,20,30", "size": "26,26,26"}),
     # 把它准备成可以直接对接的受体，再设为当前受体。1M17 是单链但带交替构象，
     # 所以只给 altloc；盒子来自上一步的口袋，不再由共晶配体现算。
     # **`ligand=AQ4` 是必须的**：不给就只留盒子、`ligand_file` 为空，后面
     # `validate_docking` 与 `screen_shape` 全都拿不到参照（实测两条都红）。
-    ("prepare_receptor", {
-        "structure": "{receptor:raw}",
-        "pocket": "{artifact:pocket}",
-        "ligand": "AQ4",
-        "confirm": True,
-        "altloc": "A",
-    }),
     ("switch_receptor", {"receptor": "{receptor:prepared}"}),
     # 导一份本机坐标（全库唯一收路径的动作）。**排在这里是为了让 `{receptor:raw}`
     # 仍指向 1M17**：它也会登记一条 raw 受体，排在准备受体之前就会被换掉。
@@ -194,18 +179,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("load_structure", {"source": "file", "path": "tests/fixtures/1iep.pdb"}),
     # 导入一份本机配体文件（第二个收路径的动作）：.smi 每行 `SMILES 名字`。
     # 里面的盐会被去掉、无效 SMILES 会被跳过并逐条报出来。
-    ("import_ligandset", {"path": "tests/fixtures/ligands.smi"}),
-    # PDB 目录接入（第三个收路径的动作）：两个小配体，走 obabel 与 Meeko 的
-    # 两段路线；本机没有 obabel 时这一步会照实失败，不静默跳过。
-    ("ingest_ligand_directory", {
-        "source": "tests/fixtures/pdb_ligands",
-        "confirm": True,
-        "limit": 10,
-    }),
     # 过第一道闸：PAINS / Brenk / 去重 / 性质窗口。夹具 6 条（5 条可用），能筛掉几条。
-    ("curate_ligands", {"ligands": "{ligandset:raw}", "max_mw": 500}),
-    # 把它准备成 PDBQT：真跑 ETKDGv3 + Meeko，5 个分子通常几秒
-    ("prepare_ligands", {"ligands": "{ligandset:raw}", "confirm": True, "limit": 10}),
     # 真跑 Vina：需要 PATH 里有 vina 或设置 VSA_VINA_BIN；没有时这一步会照实失败。
     # 参数调小是为了调试快，不是推荐值。
     ("dock", {
@@ -268,12 +242,10 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
         "docking": "{artifact:docking}",
         "molecule": "aspirin",
     }),
-    # 两个位姿的差别：同一受体、同一坐标系里直接量 RMSD，再比接触与氢键。只读。
+    # 两个位姿的差别：同一受体、同一坐标系里比较空间重叠、原子映射与相互作用。只读。
     ("compare_poses", {
-        "docking_a": "{artifact:docking}",
-        "molecule_a": "aspirin",
-        "docking_b": "{artifact:docking}",
-        "molecule_b": "aspirin",
+        "reference": {"source": "{artifact:docking}", "molecule": "aspirin"},
+        "candidate": {"source": "{artifact:docking}", "molecule": "aspirin"},
     }),
     # 同一个位姿换个问法：分数是疏水堆出来的，还是极性原子白埋了。纯几何，不需要 plip。
     ("pose", {
@@ -315,17 +287,6 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("efficiency_profile", {"docking": "{artifact:docking}", "top": 5}),
     # 参考活性集：导一份带 pChEMBL 的 CSV（第三个收路径的动作），按活性下限筛一遍。
     # 4 条里 1 条低于 6、1 条命中 PAINS（只标不删），所以参考集只有 3 条 → too_small。
-    ("import_ligandset", {"path": "tests/fixtures/actives.csv"}),
-    ("build_reference_set", {"actives": "{ligandset:raw}", "min_pchembl": 6}),
-    # 两条不看靶点的通道：2D 指纹（毫秒级）与 3D 形状（读已备的 PDBQT）。
-    # 库用筛过的那一份；`{ligandset:raw}` 现在指向刚导入的活性集，别用错了。
-    ("screen", {
-        "action": "rank",
-        "method": "similarity",
-        "query": "{ligandset:reference}",
-        "source": "{ligandset:curated}",
-        "top": 5,
-    }),
     ("screen", {
         "action": "rank",
         "method": "shape",
@@ -353,16 +314,8 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("sar", {"action": "enumerate", "scaffold": "{artifact:scaffolds}", "group": 1, "max": 10}),
     # 药效团：一份同系列 6 个分子（前一节的参考集只有 3 条，凑不出共识）。
     # 这一步要 MCS 叠合，所以用同一个系列的夹具，而不是化学型五花八门的那批。
-    ("import_ligandset", {"path": "tests/fixtures/series.csv"}),
-    ("align_ligands", {"ligands": "{ligandset:raw}"}),
+    ("align_ligands", {"ligands": "{ligandset:curated}"}),
     ("build_pharmacophore", {"actives": "{ligandset:aligned}", "min_support": 0.5}),
-    ("screen", {
-        "action": "rank",
-        "method": "pharmacophore",
-        "pharmacophore": "{artifact:pharmacophore}",
-        "source": "{ligandset:raw}",
-        "top": 5,
-    }),
     # 实验回填（第四个收路径的动作）：夹具里 3 条可解析、1 条写成 n/a。
     # `batch` 给的是这一批的配体集：给了就顺手报「本批几个、实测几个、未测清单」。
     # 用筛过的那份库（erlotinib / imatinib / aspirin / caffeine），夹具里只有
@@ -423,26 +376,6 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     }),
     ("open_viewer", {"run": "{artifact}"}),
     ("record_view_page", {"run": "{artifact}"}),
-    # 口袋之间的比较（1）：同一蛋白的两份结构。先取一份 4HJO（也是 EGFR 激酶域），
-    # 与准备好的 1M17 逐残基比——两条序列几乎相同，差异应当接近 0。
-    ("load_structure", {"source": "pdb", "pdb_id": "4HJO"}),
-    ("compare_pockets", {
-        "mode": "anti",
-        "target": "{receptor:prepared}",
-        "anti": "{receptor:raw}",
-        "residues": "A:745,A:788,A:790",
-    }),
-    # 口袋之间的比较（2）：按口袋窗口的局部序列相似性找可借配体的邻近受体。
-    # ERBB2（P04626）与 EGFR 同家族，窗口同一性应当很高；这一步会联网取 UniProt
-    # 条目与 ChEMBL 计数，两个候选约十几秒。
-    ("compare_pockets", {
-        "mode": "similar",
-        "accession": "P00533",
-        "candidates": "P04626",
-        "residues": "745,788,790",
-    }),
-    # 结构叠合：原始结构当参考、准备后的当待叠（同一套坐标，RMSD 应当接近 0）。只读。
-    ("align_structures", {"fixed": "{receptor:raw}", "moving": "{receptor:prepared}"}),
     # 最后回来看准备后的受体那一条
     ("registry", {"handles": ["{receptor:prepared}"]}),
     # 微调：**这里只跑预演**（confirm=false）。真训一次要 5–10 分钟、还要 DTA 的
@@ -472,6 +405,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("invalidate_artifact", {"handle": "{artifact}", "reason": "调试失效", "cascade": False}),
     # 普通文件登记：这一条用的是仓库原件，会照实被拒——原始输入不能冒充本任务交付。
     # 成功那一半要有任务目录里的文件，放在 tests/test_pk4_delivery.py 里跑。
+    ("register_product", {"path": "tests/fixtures/1iep.pdb", "kind": "receptor", "summary": "调试：原始输入不得冒充正式产物"}),
     ("register_artifact", {"path": "tests/fixtures/1iep.pdb", "summary": "调试：原始输入不得冒充交付"}),
     ("save_report", {
         "title": "调试研究报告",
@@ -486,8 +420,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
 DEFAULTS: dict[str, dict[str, Any]] = {name: arguments for name, arguments in CALLS}
 
 # 参数里的占位：`{receptor}` = 最新的受体，`{receptor:raw}` = 最新的、阶段是 raw 的受体。
-# 阶段读条目的 `meta["stage"]`（`structure` 登记 raw、`prepare_receptor` 登记 prepared、
-# `chembl(action=actives)` 登记 actives）。
+# 阶段读条目的 `meta["stage"]`（例如 `structure` 登记 raw、`chembl(action=actives)` 登记 actives）。
 # 占位可以整段是一个，也可以夹在一串里（`rank_candidates` 的 sources 要两三个 handle）。
 INLINE = re.compile(r"\{([a-z]+)(?::([a-z]+))?\}")
 
@@ -741,7 +674,7 @@ def _run_plan(plan: list[tuple[str, Tool, dict[str, Any] | None]], head: str) ->
 def _plan(groups: list[tuple[str, list[Tool]]]) -> list[tuple[str, Tool, dict[str, Any] | None]]:
     """按 `CALLS` 的顺序排出这一轮要跑的 (标签, 工具, 参数)。
 
-    **一条 `CALLS` 就是一次调用**，同名工具可以出现多次（三次 `import_ligandset`
+    **一条 `CALLS` 就是一次调用**，同名工具可以出现多次（如 `screen` 的不同 action
     各导入一份不同的夹具，供后面三步各取所需）。原先按工具名查参数、并把工具从池子里
     `pop` 掉，于是这三条被合成一条、用的是**最后那条**的参数——链看起来跑满 42 个，
     实际 `ligands.smi` 与 `actives.csv` 一次都没导入，参考集与指纹筛选全建在错的库上。

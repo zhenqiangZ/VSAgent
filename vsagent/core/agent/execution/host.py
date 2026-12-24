@@ -226,6 +226,7 @@ class AgentHost:
         task_attempt: int = 0,
         input_fingerprint: str = "",
         input_refs: dict[str, str] | None = None,
+        input_specs: dict[str, dict[str, Any]] | None = None,
         required_outputs: Iterable[str] | None = None,
     ) -> Session:
         """从父会话 fork 一个子 agent，可选立刻开跑。
@@ -282,7 +283,13 @@ class AgentHost:
         # 输入与交付要求随会话写盘：报告据此区分「用过的」与「本次产出的」，
         # 重启恢复后仍能核对点名要回的产物。
         child.input_refs = {
-            str(key): str(value) for key, value in (input_refs or {}).items()
+            str(key): value if isinstance(value, str) else value
+            for key, value in (input_refs or {}).items()
+        }
+        child.input_specs = {
+            str(key): dict(value)
+            for key, value in (input_specs or {}).items()
+            if isinstance(value, dict)
         }
         child.required_outputs = [str(item) for item in (required_outputs or ()) if str(item)]
 
@@ -325,7 +332,7 @@ class AgentHost:
         from vsagent.core.agent.execution.workspace import workspace_for as task_workspace_for
 
         if not prompt:
-            task_workspace_for(child)
+            task_workspace_for(child, ledger=self.ledger_for(child))
         else:
             # 没复制历史时把工作区索引一起交过去：fresh 子会话没有别的途径知道
             # 父会话手上有哪些 handle，而它要接着用那些东西。
@@ -340,9 +347,10 @@ class AgentHost:
                     dropped,
                     digest() if callable(digest) else "",
                 ),
+                extra_parts=type(self)._parent_file_parts(parent),
             )
             # 初次运行前建好任务工作区：任务书里的输入先于后台任务落到磁盘。
-            task_workspace_for(child)
+            task_workspace_for(child, ledger=self.ledger_for(child))
             # 仅创建：任务书已经写成子会话的第一条用户消息，只是先不发。
             # 用户在子 agent 界面里按开始（`start_pending`）再跑这一轮。
             if run:
@@ -407,8 +415,25 @@ class AgentHost:
         self._start(session, self.loop_for(session.id).stream_reply(session, body))
         return True
 
+    @staticmethod
+    def _parent_file_parts(parent: Session) -> tuple[Part, ...]:
+        """父会话当前用户消息里的普通附件；只复制文件引用，不带聊天历史。"""
+        for message in reversed(parent.messages):
+            if message.role != "user":
+                continue
+            return tuple(
+                part for part in message.parts
+                if part.type is PartType.FILE and part.file_path
+            )
+        return ()
+
     def _append_user_message(
-        self, session: Session, text: str, preamble: str = ""
+        self,
+        session: Session,
+        text: str,
+        preamble: str = "",
+        *,
+        extra_parts: Iterable[Part] = (),
     ) -> tuple[Message, str]:
         """写一条用户消息并广播，返回 (消息, 正文)。
 
@@ -426,6 +451,10 @@ class AgentHost:
         message.add_part(Part(type=PartType.TEXT, text=body))
         for part in file_parts:
             message.add_part(part)
+        for part in extra_parts:
+            if part.type is not PartType.FILE or not part.file_path:
+                continue
+            message.add_part(Part(type=PartType.FILE, file_path=part.file_path, text=part.text))
         session.add_message(message)
         self.bus.publish(
             "message.add",
@@ -607,7 +636,7 @@ class AgentHost:
             try:
                 from vsagent.core.agent.execution.workspace import workspace_for as task_workspace_for
 
-                task = task_workspace_for(session)
+                task = task_workspace_for(session, prepare=False)
                 if task is not None:
                     task.cleanup_tmp()
             except Exception:  # noqa: BLE001 - 清理失败不遮住本轮状态

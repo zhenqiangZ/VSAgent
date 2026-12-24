@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from vsagent.core.agent.execution.campaign_state import Outcome, classify_outcome
@@ -220,6 +220,34 @@ def _meta_handle(part: Part) -> str:
     return ""
 
 
+def _tool_reused(part: Part) -> bool:
+    meta = part.tool_meta or {}
+    return bool(meta.get("reused") is True or meta.get("used") is True)
+
+
+def _reused_handles(session: Session) -> list[str]:
+    """本次明确复用（不是新发布）的句柄；归入 used_refs。"""
+    out: list[str] = []
+    for message in session.messages:
+        for part in message.parts:
+            if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
+                continue
+            if part.tool_name in MENTION_ONLY_TOOLS or not _tool_reused(part):
+                continue
+            found: list[str] = []
+            meta_handle = _meta_handle(part)
+            if meta_handle:
+                found.append(meta_handle)
+            for match in HANDLE_RE.finditer(part.tool_output or ""):
+                handle = f"{match.group(1)}#{match.group(2)}"
+                if handle not in found:
+                    found.append(handle)
+            for handle in found:
+                if handle not in out:
+                    out.append(handle)
+    return out
+
+
 def _handles(session: Session) -> tuple[list[str], list[str]]:
     """本次产出的（引用, 发现）。同一个句柄只记一次。
 
@@ -232,7 +260,7 @@ def _handles(session: Session) -> tuple[list[str], list[str]]:
         for part in message.parts:
             if part.type is not PartType.TOOL or part.tool_status is not ToolStatus.COMPLETED:
                 continue
-            if part.tool_name in MENTION_ONLY_TOOLS:
+            if part.tool_name in MENTION_ONLY_TOOLS or _tool_reused(part):
                 continue
             found: list[str] = []
             meta_handle = _meta_handle(part)
@@ -253,18 +281,10 @@ def _handles(session: Session) -> tuple[list[str], list[str]]:
 
 
 def _input_handles(session: Session) -> list[str]:
-    out: list[str] = []
-    for value in (getattr(session, "input_refs", {}) or {}).values():
-        for token in _tokens(value):
-            if token not in out:
-                out.append(token)
-    return out
-
-
-def _tokens(value: object) -> list[str]:
     from vsagent.core.agent.validators import inputs as input_checks
 
-    return [str(item) for item in input_checks.handle_tokens(value)]
+    values = (getattr(session, "input_refs", {}) or {}).values()
+    return list(input_checks.strict_handles(values))
 
 
 def _mentioned(session: Session) -> list[str]:
@@ -293,7 +313,7 @@ def used_refs_for(session: Session) -> list[str]:
     """本次用到的引用：输入与只读查询里提到的；与产出不重叠。"""
     produced = set(produced_refs_for(session))
     out: list[str] = []
-    for ref in (*_input_handles(session), *_mentioned(session)):
+    for ref in (*_input_handles(session), *_mentioned(session), *_reused_handles(session)):
         if ref not in produced and ref not in out:
             out.append(ref)
     return out
@@ -331,6 +351,8 @@ def _readable(path: str) -> bool:
             return True
         if not os.path.isfile(path) or not os.access(path, os.R_OK):
             return False
+        if os.path.getsize(path) == 0:
+            return False
         with open(path, "rb") as handle:
             handle.read(1)
         return True
@@ -359,7 +381,7 @@ def _usable_refs(child: Session, tokens: list[str], ledger: object) -> list[str]
 
     normalized: list[str] = []
     for value in tokens:
-        for token in input_checks.handle_tokens(value):
+        for token in input_checks.strict_handles((value,)):
             if token not in normalized:
                 normalized.append(token)
     bad = {handle for handle, _ in input_checks.unusable(normalized, ledger)}
@@ -394,6 +416,8 @@ def failed_calls(
     out: list[dict[str, str]] = []
     for index, part in enumerate(parts):
         if part.tool_status is not ToolStatus.FAILED:
+            continue
+        if part.tool_failure == FailureKind.PERMISSION.value:
             continue
         recovered = any(
             later.tool_name == part.tool_name
@@ -537,13 +561,30 @@ class Built:
 
 def _missing_required(session: Session, produced: list[str]) -> list[str]:
     """任务点名要回的句柄里，这次没有交出的。"""
+    from vsagent.core.agent.validators import inputs as input_checks
+
     out: list[str] = []
     produced_set = set(produced)
     for value in getattr(session, "required_outputs", []) or []:
-        for token in _tokens(value):
+        for token in input_checks.strict_handles((value,)):
             if token not in produced_set and token not in out:
                 out.append(token)
     return out
+
+
+def _task_input_rows(session: Session) -> list[dict]:
+    try:
+        from vsagent.core.agent.execution.workspace import read_manifest, workspace_path_for
+
+        root = workspace_path_for(session)
+        if root is None:
+            return []
+        manifest = read_manifest(root)
+        if not manifest:
+            return []
+        return [dict(row) for row in manifest.get("inputs") or () if isinstance(row, dict)]
+    except Exception:
+        return []
 
 
 def build(
@@ -578,7 +619,60 @@ def build(
         unresolved_failures=tuple(unresolved),
     )
 
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    input_rows = _task_input_rows(session)
+    missing_rows = [
+        row for row in input_rows
+        if bool(row.get("required", True))
+        and str(row.get("state") or "") not in (
+            input_checks.READY, input_checks.METADATA_ONLY,
+        )
+    ]
+    optional_missing_rows = [
+        row for row in input_rows
+        if not bool(row.get("required", True))
+        and str(row.get("state") or "") not in (
+            input_checks.READY, input_checks.METADATA_ONLY,
+        )
+    ]
+    missing_issues = tuple(
+        input_checks.InputIssue(
+            str(row.get("slot") or ""),
+            str(row.get("ref") or ""),
+            str(row.get("state") or input_checks.MISSING_ASSET),
+            str(row.get("reason") or ""),
+            True,
+            asset=str(row.get("asset") or ""),
+        )
+        for row in missing_rows
+    )
+    has_result = bool(ans.present or produced or any(
+        item.get("readable") for item in deliverables if isinstance(item, dict)
+    ))
+    if missing_rows and str(outcome.task_status) != "cancelled":
+        if outcome.task_status == "completed":
+            outcome = replace(
+                outcome,
+                task_status="partial" if has_result else "blocked",
+            )
+        elif outcome.task_status == "partial" and not has_result:
+            outcome = replace(outcome, task_status="blocked")
+
     limitations: list[str] = []
+    for row in missing_rows:
+        slot = str(row.get("slot") or "")
+        ref = str(row.get("ref") or "")
+        state = str(row.get("state") or "")
+        line = f"缺少输入 {slot}（{ref}）：{state}，影响依赖该输入的工作"
+        if line not in limitations:
+            limitations.append(line)
+    for row in optional_missing_rows:
+        slot = str(row.get("slot") or "")
+        state = str(row.get("state") or "")
+        line = f"可选输入 {slot} 未提供（{state}），仅影响相关步骤"
+        if line not in limitations:
+            limitations.append(line)
     if unresolved:
         limitations.append(f"这些工具调用失败后没有恢复：{'、'.join(unresolved)}")
     dossier_limitations, dossier_unresolved = _dossier(session)
@@ -586,6 +680,10 @@ def build(
         if item not in limitations:
             limitations.append(item)
     unresolved_questions: list[str] = list(_declared_texts(session, "gaps"))
+    for row in missing_rows:
+        item = f"{row.get('slot') or ''}：{row.get('state') or ''}"
+        if item not in unresolved_questions:
+            unresolved_questions.append(item)
     for item in dossier_unresolved:
         if item not in unresolved_questions:
             unresolved_questions.append(item)
@@ -599,6 +697,26 @@ def build(
             key_findings.append(item)
 
     blocked_reason = str(decl.get("blocked_reason") or "").strip()
+    next_action = str(decl.get("next_action") or "").strip()
+    if missing_rows:
+        change = input_checks.required_change(missing_issues)
+        if not next_action or outcome.task_status == "blocked":
+            next_action = change
+        if outcome.task_status == "blocked":
+            goal = str(getattr(session.task_state, "goal", "") or session.title or "").strip()
+            completed_scope = list(_declared_texts(session, "completed"))
+            if not completed_scope:
+                completed_scope = list(produced)
+            blocked_reason = input_checks.blocked_message(
+                affected_goal=goal,
+                issues=missing_issues,
+                completed_scope=completed_scope,
+                required_change_text=change,
+            )
+            if decl.get("blocked_reason"):
+                extra = f"子任务自述：{str(decl.get('blocked_reason')).strip()}"
+                if extra not in limitations:
+                    limitations.append(extra)
     if not blocked_reason and outcome.task_status == "blocked":
         blocked_reason = "；".join(outcome.reasons) or "没有正式回答，也没有可核对的交付"
 
@@ -620,7 +738,7 @@ def build(
         limitations=tuple(limitations),
         unresolved_questions=tuple(unresolved_questions),
         blocked_reason=blocked_reason,
-        next_action=str(decl.get("next_action") or ""),
+        next_action=next_action,
     )
     return Built(report=report, problems=tuple(profile.check_report(report)))
 

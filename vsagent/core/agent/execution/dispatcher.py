@@ -34,12 +34,28 @@ from vsagent.core.agent.execution.projection import (
 )
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
 from vsagent.core.agent.roles.templates import delegation_prompt
+from vsagent.core.agent.execution.dependency import role_gaps
 from vsagent.core.agent.execution.reports import Built, build, failed_calls
 from vsagent.core.agent.validators import inputs as input_checks
 
 
 class DispatcherError(RuntimeError):
     """派发被拒绝：深度、角色、授权或任务号冲突。"""
+
+
+class DispatcherBlocked(DispatcherError):
+    """必要输入资源不可用：该任务在启动子模型前按 blocked 返回。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        issues: tuple[Any, ...] = (),
+        next_action: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.issues = tuple(issues)
+        self.next_action = next_action
 
 
 @dataclass(frozen=True)
@@ -113,23 +129,39 @@ def _task_book(
 ) -> str:
     """Render the current delegation template; blank optional sections disappear.
 
-    The task book carries the goal, user request/context, input references and
-    constraints.  Internal required outputs and acceptance criteria stay with
-    the principal: a worker cannot be asked to stop on fields it never sees.
+    The task book carries the goal, user request/context, input references,
+    constraints and the requested delivery targets.  Acceptance criteria stay
+    with the principal: a worker cannot be asked to stop on fields it never
+    sees.
     """
-    inputs = "\n".join(
-        f"- {key}：{value}" for key, value in task.input_refs.items()
-    )
+    lines: list[str] = []
+    for key, value in task.input_refs.items():
+        row = task.input_specs.get(key) if isinstance(task.input_specs, dict) else None
+        meta = row if isinstance(row, dict) else {}
+        lines.append(f"- {key}：{value}")
+        description = str(meta.get("description") or "").strip()
+        if description:
+            lines.append(f"  说明：{description}")
+        assets = meta.get("assets")
+        if assets is not None:
+            listed = "、".join(str(item) for item in assets) if assets else "仅登记元数据"
+            lines.append(f"  需要资源：{listed}")
+        if "required" in meta:
+            lines.append(f"  必要性：{'必需' if meta.get('required') else '可选'}")
+    inputs = "\n".join(lines)
     constraints = list(task.constraints)
     if prior:
         constraints.append("同角色此前的失败（当作约束，先避开同样的调用方式）：")
         constraints.extend(prior)
+    deliverables = "\n".join(
+        str(item).strip() for item in (task.required_outputs or ()) if str(item).strip()
+    )
     book = delegation_prompt(
         goal=task.objective,
         user_request=task.background,
         confirmed_context=inputs,
         constraints="\n".join(constraints),
-        deliverables="",
+        deliverables=deliverables,
     )
     return (
         book
@@ -227,13 +259,66 @@ class AgentDispatcher:
             raise DispatcherError("主 Agent 不向自己派发：它负责拆解与汇总")
 
         ledger = self._ledger_for(parent)
-        if reuse_completed and ledger is not None:
-            bad = input_checks.unusable(task.input_refs.values(), ledger)
-            if bad:
-                raise DispatcherError("输入引用不可用：" + input_checks.message(bad))
+        declared = input_checks.specs_from_session(task.input_refs, task.input_specs)
+        if declared.issues:
+            invalid = tuple(issue for issue in declared.issues)
+            raise DispatcherError("输入引用无效（invalid_ref）：" + input_checks.issue_message(invalid))
+        bad = input_checks.validate_specs(declared.specs, ledger)
+        fatal = tuple(
+            issue for issue in bad
+            if issue.code != input_checks.MISSING_ASSET
+        )
+        if fatal:
+            raise DispatcherError("输入引用不可用：" + input_checks.issue_message(fatal))
+        from vsagent.core.agent.execution import workspace as workspace_module
+
+        plans = workspace_module.plan_specs(declared.specs, ledger)
+        blocking = [
+            plan for plan in plans
+            if plan.required and plan.state not in (
+                input_checks.READY, input_checks.METADATA_ONLY,
+            )
+        ]
+        available_required = [
+            plan for plan in plans
+            if plan.required and plan.state in (
+                input_checks.READY, input_checks.METADATA_ONLY,
+            )
+        ]
+        gaps = role_gaps(
+            task.role,
+            input_refs=task.input_refs,
+            ledger=ledger,
+        )
+        if (blocking and not available_required) or gaps:
+            issues_block = tuple(
+                input_checks.InputIssue(
+                    plan.slot, plan.ref, plan.state, plan.reason,
+                    plan.required, asset=plan.asset,
+                )
+                for plan in blocking
+            ) + tuple(
+                input_checks.InputIssue(
+                    gap.key, "", input_checks.MISSING_ASSET, gap.reason, True,
+                )
+                for gap in gaps
+            )
+            change = input_checks.required_change(issues_block)
+            message = input_checks.blocked_message(
+                affected_goal=task.objective,
+                issues=issues_block,
+                completed_scope=(),
+                required_change_text=change,
+            )
+            raise DispatcherBlocked(
+                message, issues=issues_block, next_action=change,
+            )
+        from vsagent.core.agent.execution.projection import environment_fingerprint
+
         fingerprint = task_fingerprint_for(
             task,
             input_versions=input_checks.versions(task.input_refs.values(), ledger),
+            environment=environment_fingerprint(),
         )
         base_task_id, _ = split_task_attempt(task.task_id)
         existing = self.find(parent, task.task_id)
@@ -302,6 +387,7 @@ class AgentDispatcher:
             constraints=task.constraints,
             goal=task.objective,
             input_refs=dict(task.input_refs),
+            input_specs={str(k): dict(v) for k, v in (task.input_specs or {}).items()},
             required_outputs=task.required_outputs,
         )
         return Dispatch(task=task, session=child, created=True)

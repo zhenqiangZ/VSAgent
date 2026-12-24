@@ -191,9 +191,28 @@ class DispatchCampaignTool(Tool):
                     "description": "非空自然语言工作说明",
                 },
                 "inputs": {
-                    "type": "object",
-                    "description": "输入引用：用途→已登记句柄或事实",
-                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "输入槽位：每项含 slot（用途）、ref（仅纯句柄，如 receptor#6）、"
+                        "description（说明）、assets（受控逻辑资源名，如 source）、required（是否必需）；"
+                        "也接受槽位到纯句柄的对象映射。带说明或路径的机器字段会被拒绝。"
+                    ),
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "slot": {"type": "string", "description": "用途"},
+                            "ref": {"type": "string", "description": "纯登记句柄"},
+                            "description": {"type": "string", "description": "说明"},
+                            "assets": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "受控逻辑资源名",
+                            },
+                            "required": {"type": "boolean", "description": "是否必需"},
+                        },
+                        "required": ["slot", "ref"],
+                        "additionalProperties": False,
+                    },
                 },
                 "requested_outputs": {
                     "type": "array",
@@ -230,26 +249,15 @@ class DispatchCampaignTool(Tool):
         return await _light_delegation(arguments, session, host, ledger)
 
 
-def _light_inputs(raw: Any) -> dict[str, str]:
-    if raw is None:
-        return {}
-    if isinstance(raw, dict):
-        refs: dict[str, str] = {}
-        for key, value in raw.items():
-            if not isinstance(key, str) or not key.strip():
-                raise ToolError("inputs 的键必须是非空用途说明。")
-            if not isinstance(value, str) or not value.strip():
-                raise ToolError(f"inputs[{key}] 必须是句柄或引用文本。")
-            refs[key.strip()] = value.strip()
-        return refs
-    if isinstance(raw, list):
-        refs = {}
-        for index, item in enumerate(raw, start=1):
-            if not isinstance(item, str) or not item.strip():
-                raise ToolError("inputs 数组里每项必须是非空引用。")
-            refs[f"输入 {index}"] = item.strip()
-        return refs
-    raise ToolError("inputs 应当是对象或字符串数组。")
+def _light_inputs(raw: Any) -> tuple[dict[str, str], dict[str, dict[str, Any]]]:
+    declared = input_checks.parse_declared_inputs(raw)
+    if declared.issues:
+        raise ToolError(
+            "输入引用无效（invalid_ref）：" + input_checks.issue_message(declared.issues)
+        )
+    refs = {spec.slot: spec.ref for spec in declared.specs}
+    metadata = {spec.slot: spec.fields() for spec in declared.specs}
+    return refs, metadata
 
 
 def _light_outputs(raw: Any) -> tuple[str, ...]:
@@ -309,10 +317,19 @@ async def _light_delegation(
             failed=True,
         )
 
-    input_refs = _light_inputs(arguments.get("inputs"))
-    bad = input_checks.unusable(input_refs.values(), ledger)
-    if bad:
-        raise ToolError("输入引用不可用：" + input_checks.message(bad))
+    declared = input_checks.parse_declared_inputs(arguments.get("inputs"))
+    if declared.issues:
+        raise ToolError(
+            "输入引用无效（invalid_ref）：" + input_checks.issue_message(declared.issues)
+        )
+    input_refs = {spec.slot: spec.ref for spec in declared.specs}
+    input_specs = {spec.slot: spec.fields() for spec in declared.specs}
+    bad = input_checks.validate_specs(declared.specs, ledger)
+    fatal = tuple(
+        issue for issue in bad if issue.code != input_checks.MISSING_ASSET
+    )
+    if fatal:
+        raise ToolError("输入引用不可用：" + input_checks.issue_message(fatal))
     outputs = _light_outputs(arguments.get("requested_outputs"))
     # 用户写在父会话任务状态里的要求随这次委派生效。
     constraints = tuple(
@@ -320,27 +337,102 @@ async def _light_delegation(
         for item in (getattr(session.task_state, "constraints", ()) or ())
         if str(item).strip()
     )
+    from vsagent.core.agent.execution import workspace as workspace_module
+    from vsagent.core.agent.execution.projection import environment_fingerprint
+
+    plans = workspace_module.plan_specs(declared.specs, ledger)
+    blocking = [
+        plan for plan in plans
+        if plan.required and plan.state not in (
+            input_checks.READY, input_checks.METADATA_ONLY,
+        )
+    ]
+    available_required = [
+        plan for plan in plans
+        if plan.required and plan.state in (
+            input_checks.READY, input_checks.METADATA_ONLY,
+        )
+    ]
     fingerprint = task_fingerprint(
         role,
         objective,
         input_refs=input_refs,
+        input_specs=input_specs,
         required_outputs=outputs,
         constraints=constraints,
         goals=(objective,),
+        environment=environment_fingerprint(),
     )
     logical = logical_task_id(role, fingerprint)
     task = Delegation(
         role=role,
         objective=objective,
         input_refs=input_refs,
+        input_specs=input_specs,
         required_outputs=outputs,
         constraints=constraints,
         parent_task_id=_light_parent_task_id(session),
         fingerprint=fingerprint,
     ).build(invocation_id=invocation, session_id=session.id)
+    from vsagent.core.agent.execution.dependency import role_gaps
+
+    gaps = role_gaps(
+        role,
+        input_refs=input_refs,
+        ledger=ledger,
+    )
+    if (blocking and not available_required) or gaps:
+        issues_block = tuple(
+            input_checks.InputIssue(
+                plan.slot, plan.ref, plan.state, plan.reason,
+                plan.required, asset=plan.asset,
+            )
+            for plan in blocking
+        ) + tuple(
+            input_checks.InputIssue(
+                gap.key, "", input_checks.MISSING_ASSET, gap.reason, True,
+            )
+            for gap in gaps
+        )
+        change = input_checks.required_change(issues_block)
+        message = input_checks.blocked_message(
+            affected_goal=objective,
+            issues=issues_block,
+            completed_scope=(),
+            required_change_text=change,
+        )
+        unresolved = [
+            {
+                "slot": issue.slot,
+                "reason": issue.code,
+                "required_for": [objective],
+            }
+            for issue in issues_block
+        ]
+        return ToolResult(
+            output=message,
+            failed=True,
+            meta={
+                "delegation": "light",
+                "agent": role,
+                "logical_task_id": logical,
+                "task_id": task.task_id,
+                "invocation_id": task.invocation_id,
+                "status": "blocked",
+                "reused": False,
+                "cancelled": False,
+                "returned_refs": [],
+                "unresolved": unresolved,
+                "manifest_revision": 0,
+                "next_action": change,
+                "blocked_reason": message,
+                "failed": True,
+            },
+        )
     current_fingerprint = task_fingerprint_for(
         task,
         input_versions=input_checks.versions(task.input_refs.values(), ledger),
+        environment=environment_fingerprint(),
     )
 
     dispatcher = AgentDispatcher(host)
@@ -373,6 +465,28 @@ async def _light_delegation(
             role_label=role_label,
             profile=profile,
         )
+
+    if existing is None:
+        for candidate in host.children_of(session.id):
+            if (
+                candidate.logical_task_id != logical
+                or candidate.input_fingerprint != current_fingerprint
+                or candidate.status in ("running", "cancelled")
+            ):
+                continue
+            if _is_blocked_child(candidate, ledger):
+                return await _existing_delegation(
+                    session,
+                    host,
+                    ledger,
+                    task,
+                    candidate,
+                    role=role,
+                    logical=logical,
+                    verbose=digest,
+                    role_label=role_label,
+                    profile=profile,
+                )
 
     if host.campaign_running(session.id):
         raise ToolError("这个会话已经有一场执行在跑：等它结束，不要重复发起。")
@@ -410,6 +524,17 @@ async def _light_delegation(
         role_label=role_label,
         digest=digest,
     )
+
+
+def _is_blocked_child(child: Session, ledger: Any) -> bool:
+    """判断已有子会话是否是同一条件下的受阻结果。"""
+    if str(getattr(child, "task_status", "")) == "blocked":
+        return True
+    declaration = getattr(child, "finish_declaration", None)
+    if isinstance(declaration, dict) and str(declaration.get("status") or "") == "blocked":
+        return True
+    built = _built_report(child, ledger)
+    return built is not None and str(built.report.task_status) == "blocked"
 
 
 def _input_changed_result(
@@ -585,10 +710,9 @@ def _delegation_result(
             if ref not in returned_refs:
                 returned_refs.append(ref)
     requested_handles: list[str] = []
-    for value in getattr(task, "required_outputs", ()) or ():
-        for token in input_checks.handle_tokens(value):
-            if token not in requested_handles:
-                requested_handles.append(token)
+    for token in input_checks.strict_handles(getattr(task, "required_outputs", ()) or ()):
+        if token not in requested_handles:
+            requested_handles.append(token)
     missing_requested: list[str] = []
     missing_reasons: list[str] = []
     if requested_handles:

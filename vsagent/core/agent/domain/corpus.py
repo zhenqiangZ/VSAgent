@@ -7,7 +7,7 @@
 三条纪律（`domain/__init__.py` 那八条里最相关的三条）：
 
 1. **`import_documents` 是第三个收路径的动作。** 全库只有它和 `import_structure` /
-   `import_ligandset` 收路径——用户手上确实有一个文件时，编不出 handle 来指它。
+   `register_product` 等登记入口收路径——用户手上确实有一个文件时，编不出 handle 来指它。
    其余一律收引用号：模型编得出 `D:/data/paper.pdf`，编不出 `doc#ab12cd34ef`。
 2. **纯查询不声明 `context_argument`。** 语料跨会话存在，不属于这一轮的登记表；
    挂上登记表会让模型以为它留下了什么 handle。

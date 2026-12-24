@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.roles.contracts import AgentTask
@@ -46,12 +46,26 @@ def logical_task_id(role: str, fingerprint: str) -> str:
     return f"task_{str(fingerprint)[:12]}:{role}"
 
 
+def environment_fingerprint() -> str:
+    """当前执行后端能力指纹；环境变化时同条件重派的判据随之变化。"""
+    try:
+        from vsagent.core.agent.execution.sandbox import probe
+
+        caps = probe().as_dict()
+    except Exception:
+        caps = {"backend": "unknown"}
+    raw = json.dumps(caps, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
+
+
 def task_fingerprint(
     role: str,
     objective: str,
     *,
     input_refs: Mapping[str, Any] | None = None,
+    input_specs: Mapping[str, Any] | None = None,
     input_versions: Mapping[str, Any] | None = None,
+    environment: str = "",
     required_outputs: Iterable[str] = (),
     constraints: Iterable[str] = (),
     background: str = "",
@@ -67,10 +81,19 @@ def task_fingerprint(
             str(key): str(value)
             for key, value in sorted((input_refs or {}).items())
         },
+        "input_specs": {
+            str(key): {
+                "assets": list(row.get("assets") or []) if row.get("assets") is not None else None,
+                "required": bool(row.get("required", True)),
+            }
+            for key, row in sorted((input_specs or {}).items())
+            if isinstance(row, Mapping)
+        },
         "input_versions": {
             str(key): str(value)
             for key, value in sorted((input_versions or {}).items())
         },
+        "environment": str(environment or ""),
         "required_outputs": [str(item) for item in required_outputs],
         "constraints": [str(item) for item in constraints],
         "background": str(background).strip(),
@@ -107,14 +130,19 @@ def split_task_attempt(task_id: str) -> tuple[str, int]:
 
 
 def task_fingerprint_for(
-    task: Any, *, input_versions: Mapping[str, Any] | None = None
+    task: Any,
+    *,
+    input_versions: Mapping[str, Any] | None = None,
+    environment: str = "",
 ) -> str:
     """从 AgentTask 计算内容指纹。"""
     return task_fingerprint(
         str(getattr(task, "role", "") or ""),
         str(getattr(task, "objective", "") or ""),
         input_refs=getattr(task, "input_refs", None),
+        input_specs=getattr(task, "input_specs", None),
         input_versions=input_versions,
+        environment=environment,
         required_outputs=getattr(task, "required_outputs", ()) or (),
         constraints=getattr(task, "constraints", ()) or (),
         background=str(getattr(task, "background", "") or ""),
@@ -140,6 +168,7 @@ class Delegation:
     role: str
     objective: str
     input_refs: dict[str, str]
+    input_specs: dict[str, dict[str, Any]] = field(default_factory=dict)
     required_outputs: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
     parent_task_id: str = ""
@@ -149,10 +178,21 @@ class Delegation:
     def build(self, *, invocation_id: str, session_id: str) -> AgentTask:
         """生成可调度的任务；编号与调用标识绑定，内容只进逻辑编号。"""
         role = self.role.strip()
+        # 未知交付名在组装任务前就报错，不静默丢掉（roles/templates.py 同口径）。
+        from vsagent.core.agent.roles.templates import supported_outputs_for
+
+        supported = supported_outputs_for(role)
+        unknown = [name for name in self.required_outputs if str(name).strip() not in supported]
+        if unknown:
+            raise ValueError(
+                f"{role} 不支持的交付物：{'、'.join(str(n) for n in unknown)}；"
+                f"它支持的只有：{'、'.join(supported) or '无'}"
+            )
         fingerprint = self.fingerprint or task_fingerprint(
             role,
             self.objective,
             input_refs=self.input_refs,
+            input_specs=self.input_specs,
             required_outputs=self.required_outputs,
             constraints=self.constraints,
             goals=(self.objective,),
@@ -168,6 +208,7 @@ class Delegation:
             background=self.background,
             parent_task_id=self.parent_task_id,
             input_refs=dict(self.input_refs),
+            input_specs={str(key): dict(value) for key, value in self.input_specs.items()},
             constraints=_unique(self.constraints),
             required_outputs=_unique(self.required_outputs),
             # 权限只从角色说明书来，调用参数不能补也不能减。

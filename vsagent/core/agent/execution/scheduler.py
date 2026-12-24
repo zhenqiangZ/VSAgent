@@ -32,7 +32,7 @@ from vsagent.core.agent.budget import (
 )
 from vsagent.core.agent.roles.contracts import AgentTask
 from vsagent.core.agent.execution.dependency import Graph, blocked, build, ready
-from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherError
+from vsagent.core.agent.execution.dispatcher import AgentDispatcher, DispatcherBlocked, DispatcherError
 from vsagent.core.agent.execution.reports import Built
 from vsagent.core.agent.validators import acceptance
 
@@ -102,27 +102,47 @@ def _feed(task: AgentTask, reports: Mapping[str, Built]) -> AgentTask:
     只取**直接**依赖：隔了两层的引用由中间那层负责转交，一次全塞进来会让下游
     分不清哪些是它真正要用的。键名带上游任务号，撞名时不会互相覆盖。
     """
-    extra: dict[str, str] = {}
+    extra_refs: dict[str, str] = {}
+    extra_specs: dict[str, dict[str, Any]] = {}
+    background_lines: list[str] = []
     for dep in task.dependencies:
         built = reports.get(dep)
         if built is None:
             continue
         report = built.report
-        if report.produced_refs:
-            extra[f"上游产物 {dep}"] = "、".join(report.produced_refs)
+        for index, ref in enumerate(report.produced_refs, start=1):
+            if len(report.produced_refs) == 1:
+                slot = f"上游产物 {dep}"
+            else:
+                slot = f"上游产物 {dep} #{index}"
+            if slot in task.input_refs or slot in extra_refs:
+                continue
+            extra_refs[slot] = str(ref)
+            extra_specs[slot] = {
+                "description": f"直接上游 {dep} 的产物",
+                "assets": None,
+                "required": True,
+                "source": "upstream",
+            }
         urls = [
             str(item.get("url") or "").strip()
             for item in report.evidence
             if str(item.get("url") or "").strip()
         ]
         if urls:
-            extra[f"上游证据 {dep}"] = "、".join(urls[:5])
-    if not extra:
+            background_lines.append(f"上游证据 {dep}：" + "、".join(urls[:5]))
+    if not extra_refs and not background_lines:
         return task
     refs = dict(task.input_refs)
-    for key, value in extra.items():
-        refs.setdefault(key, value)
-    return replace(task, input_refs=refs)
+    specs = {str(k): dict(v) for k, v in (task.input_specs or {}).items()}
+    for slot, ref in extra_refs.items():
+        refs.setdefault(slot, ref)
+        specs.setdefault(slot, dict(extra_specs[slot]))
+    background = task.background.strip()
+    additions = [line for line in background_lines if line not in background]
+    if additions:
+        background = (background + "\n" if background else "") + "\n".join(additions)
+    return replace(task, input_refs=refs, input_specs=specs, background=background)
 
 
 class AgentScheduler:
@@ -286,6 +306,23 @@ class AgentScheduler:
                         _feed(task, reports),
                         reuse_completed=reuse_completed,
                     )
+                except DispatcherBlocked as error:
+                    self._release_task_reservation(
+                        budget,
+                        task_reservations,
+                        task.task_id,
+                        "release",
+                        str(error),
+                    )
+                    started.add(task.task_id)
+                    failed.add(task.task_id)
+                    outcomes[task.task_id] = Outcome(
+                        task_id=task.task_id,
+                        status="blocked",
+                        problems=(str(error),),
+                        codes=tuple(dict.fromkeys(item.code for item in error.issues)),
+                    )
+                    continue
                 except DispatcherError as error:
                     self._release_task_reservation(
                         budget,
@@ -466,6 +503,7 @@ class AgentScheduler:
                 on_report(task, built)
 
         advisories: list[str] = []
+        blocking_messages: list[str] = []
         if task.acceptance_criteria:
             host = self.dispatcher.host
             ledger_for = getattr(host, "ledger_for", None)
@@ -482,7 +520,8 @@ class AgentScheduler:
             # 模板补的验收条件属于合同，不满足要拦住这一段；任务书里父 agent
             # 另写的条件仍只作建议——子 agent 没看见的要求不该改它的状态。
             blocking = checked.blocking
-            problems.extend(checked.blocking_problems())
+            blocking_messages = list(checked.blocking_problems())
+            problems.extend(blocking_messages)
             codes.extend(item.code for item in blocking)
             advisories.extend(checked.advisory_problems())
 
@@ -503,6 +542,28 @@ class AgentScheduler:
             # 报告已经过验收，失败只发生在收尾请求上。整段工作可以复用，
             # 不该按「没做完」算，否则下一轮会把同样的活重派一次。
             advisories.append("会话收尾请求失败，报告已经交付")
+
+        if built is not None and outcome != str(built.report.task_status):
+            # 交付核验或取消已经把结论降级：报告与会话持久状态必须同一份，
+            # 不能让父会话或重启后的界面仍看到虚假 completed。
+            built.report.task_status = outcome
+            session.task_status = outcome
+            if blocking_messages:
+                limitations = list(built.report.limitations)
+                unresolved = list(built.report.unresolved_questions)
+                for item in blocking_messages:
+                    if item not in limitations:
+                        limitations.append(item)
+                    if item not in unresolved:
+                        unresolved.append(item)
+                built.report.limitations = tuple(limitations)
+                built.report.unresolved_questions = tuple(unresolved)
+            if (
+                not str(getattr(session, "status_note", "") or "").strip()
+                and blocking_messages
+            ):
+                session.status_note = blocking_messages[0]
+            session.touch()
 
         outcomes[task_id] = Outcome(
             task_id=task_id,

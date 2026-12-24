@@ -45,8 +45,8 @@ from . import align, complexes, export, http, pdbtext, preprocess, products, str
 
 __all__ = [
     "PocketBundle",
-    "DetectPocketsTool",
     "DefinePocketTool",
+    "bundle_from_pocket",
     "bundle_from_set",
     "complex_pockets",
     "domain_tools",
@@ -484,23 +484,11 @@ def _sphere_directions(count: int) -> list[tuple[float, float, float]]:
     return out
 
 
-def cavity_facts(
-    protein: Sequence[Sequence[float]], center: Sequence[float]
-) -> dict[str, Any]:
-    """空腔体积与包埋度。没有蛋白坐标或中心时返回空字典，不编一个数。
-
-    两个量都是**几何量**：体积按 1 埃网格点数，包埋度按射线被挡的比例。它们回答的
-    是「这处口袋撑不撑得起一个药物分子」，不回答「这处口袋好不好」——后者要看壁的
-    组成与配体的形状，那是画像其余几项。
-    """
-    if not protein or len(center) < 3:
-        return {}
-    origin = (float(center[0]), float(center[1]), float(center[2]))
-    solid = _solid_cells(protein)
-    if not solid:
-        return {}
-    reach = int(VOID_RADIUS / VOID_STEP)
+def _volume_in_solid(
+    solid: set[tuple[int, int, int]], origin: tuple[float, float, float]
+) -> int:
     free = 0
+    reach = int(VOID_RADIUS / VOID_STEP)
     for dx in range(-reach, reach + 1):
         for dy in range(-reach, reach + 1):
             for dz in range(-reach, reach + 1):
@@ -513,8 +501,12 @@ def cavity_facts(
                 )
                 if cell not in solid:
                     free += 1
-    volume = free * VOID_STEP**3
+    return int(round(free * VOID_STEP**3))
 
+
+def _enclosure_in_solid(
+    solid: set[tuple[int, int, int]], origin: tuple[float, float, float]
+) -> float:
     blocked = 0
     steps = int(VOID_RADIUS / ENCLOSURE_STEP)
     for direction in _sphere_directions(ENCLOSURE_RAYS):
@@ -529,9 +521,56 @@ def cavity_facts(
             if cell in solid:
                 blocked += 1
                 break
+    return round(blocked / ENCLOSURE_RAYS, 2)
+
+
+def grid_free_volume(
+    protein: Sequence[Sequence[float]], center: Sequence[float]
+) -> int | None:
+    """1 埃网格自由体积（立方埃）；没有蛋白/中心/占位格时返回 None，不编零。"""
+    if not protein or len(center) < 3:
+        return None
+    solid = _solid_cells(protein)
+    if not solid:
+        return None
+    origin = (float(center[0]), float(center[1]), float(center[2]))
+    return _volume_in_solid(solid, origin)
+
+
+def ray_enclosure(
+    protein: Sequence[Sequence[float]], center: Sequence[float]
+) -> float | None:
+    """500 条均匀射线中至少被挡一次的占比（0–1）；不可测时返回 None。"""
+    if not protein or len(center) < 3:
+        return None
+    solid = _solid_cells(protein)
+    if not solid:
+        return None
+    origin = (float(center[0]), float(center[1]), float(center[2]))
+    return _enclosure_in_solid(solid, origin)
+
+
+def cavity_facts(
+    protein: Sequence[Sequence[float]], center: Sequence[float]
+) -> dict[str, Any]:
+    """空腔体积与包埋度。没有蛋白坐标或中心时返回空字典，不编一个数。
+
+    两个量都是**几何量**：体积按 1 埃网格点数，包埋度按射线被挡的比例。它们回答的
+    是「这处口袋撑不撑得起一个药物分子」，不回答「这处口袋好不好」——后者要看壁的
+    组成与配体的形状，那是画像其余几项。
+
+    体积与包埋度共用占位格；需要单项时直接调用 ``grid_free_volume`` 或
+    ``ray_enclosure``，不会触发另一项统计或整份画像。
+    """
+    if not protein or len(center) < 3:
+        return {}
+    origin = (float(center[0]), float(center[1]), float(center[2]))
+    solid = _solid_cells(protein)
+    if not solid:
+        return {}
     return {
-        "volume": int(round(volume)),
-        "enclosure": round(blocked / ENCLOSURE_RAYS, 2),
+        "volume": _volume_in_solid(solid, origin),
+        "enclosure": _enclosure_in_solid(solid, origin),
         "radius": VOID_RADIUS,
     }
 
@@ -936,7 +975,7 @@ def _classify_failure(
 # 工具：口袋集与单个口袋
 #
 # 上面那几段只在 `write_run` 里跑，模型在对接**之前**看不到口袋；而
-# `prepare_receptor` 的盒子只有「共晶配体 / 显式坐标 / whole」三选一。
+# 结构制备层的盒子只有「共晶配体 / 显式坐标 / whole」三选一。
 # 没有可查的口袋对象，就回答不了「这个蛋白有几个口袋、该打哪一个」。
 #
 # 这里不新增 handle 类型：口袋集与单个口袋都登记成 artifact，靠 `meta.kind`
@@ -979,38 +1018,8 @@ def _number_argument(
     return number
 
 
-def _int_argument(
-    arguments: dict[str, Any], name: str, default: int, low: int, high: int
-) -> int:
-    value = arguments.get(name)
-    if value is None:
-        return int(default)
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ToolError(f"参数 {name} 应当是整数")
-    if not low <= value <= high:
-        raise ToolError(f"参数 {name} 要在 {low} 到 {high} 之间（现在是 {value}）")
-    return value
-
-
 def _split_tokens(text: Any) -> list[str]:
     return [token for token in re.split(r"[,\s]+", str(text or "").strip()) if token]
-
-
-def _inherited_meta(ledger: SessionLedger, entry: Any, key: str) -> str:
-    """条目自己没记的字段，沿血缘往上找。
-
-    prepared 受体的 meta 里没有 `pdb_id`（它只记 stage / 链 / 盒子），
-    而它的父项 raw 结构有。不往上找的话，对一份准备后的受体做口袋只能靠
-    调用方重新给一遍编号，那正是「模型凭记忆编编号」的入口。
-    """
-    value = str((getattr(entry, "meta", {}) or {}).get(key) or "").strip()
-    if value:
-        return value
-    for parent in ledger.lineage(entry.handle):
-        value = str((parent.meta or {}).get(key) or "").strip()
-        if value:
-            return value
-    return ""
 
 
 EVIDENCE_CLASSES = ("experimental", "transferred", "predicted", "inferred")
@@ -1062,103 +1071,11 @@ def _coordinate_of(entry: Any) -> Path:
     return path
 
 
-def _ligand_bundle(
-    doc: pdbtext.PdbDocument,
-    *,
-    ligand_text: str,
-    ligand_label: str,
-    chains: tuple[str, ...],
-    radius: float,
-    pdb_id: str,
-) -> PocketBundle:
-    """准备后的受体：共晶配体已被抽到 `ligand.pdb`，拿它圈口袋。
-
-    不这么做的话，对 prepared 受体做口袋永远只能转复合物或预测——而它手上
-    明明留着当初那个配体。圈不到残基时留空，不编中心。
-    """
-    try:
-        ligand_doc = pdbtext.parse(ligand_text)
-    except pdbtext.PdbEditError as error:
-        return PocketBundle(
-            origin="none", reason="failed", note=f"ligand.pdb 读不出来：{error}（没算成）"
-        )
-    coords = tuple(
-        atom.coord for atom in ligand_doc.atoms if pdbtext.is_heavy(atom)
-    )
-    if not coords:
-        return PocketBundle(
-            origin="none", reason="checked", note="ligand.pdb 里没有重原子（查了，确实没有）"
-        )
-    residues = export.pocket_residues(doc, coords, radius, chains=chains)
-    if not residues:
-        return PocketBundle(
-            origin="none",
-            reason="checked",
-            note="共晶配体周围没有受体残基（查了，确实没有）",
-        )
-    pocket = {
-        "center": export.ligand_center(coords),
-        "radius": radius,
-        "source": "ligand",
-        "residues": [item.as_dict() for item in residues],
-        "complexes": [
-            {"pdb_id": pdb_id, "ligand": ligand_label, "resolution": None}
-        ],
-        "profile": build_profile(
-            [item.as_dict() for item in residues],
-            ligand_atoms=tuple(atom for atom in ligand_doc.atoms if pdbtext.is_heavy(atom)),
-            ligand_names=(ligand_label,),
-            protein=_protein_points(doc, chains),
-            center=export.ligand_center(coords),
-        ),
-    }
-    return PocketBundle(
-        pockets=[pocket],
-        origin="complex",
-        note=f"从准备受体留下的共晶配体（{ligand_label or 'ligand.pdb'}）圈出来",
-        total=1,
-        used=1,
-    )
-
-
-def _structure_bundle(
-    text: str,
-    *,
-    chains: tuple[str, ...],
-    radius: float,
-    pdb_id: str,
-) -> PocketBundle:
-    """这份结构自带的杂原子组 → 口袋。离线、不联网。"""
-    clusters = _clusters_from_structures(
-        [(pdb_id, text)], receptor_chains=chains, radius=radius
-    )
-    excluded = clusters.pop("_excluded", {})
-    sources = clusters.pop("_sources", [])
-    if not clusters:
-        return PocketBundle(
-            origin="none",
-            reason="checked",
-            excluded=excluded,
-            sources=sources,
-            note="这份结构里没有可当配体的杂原子组（水、单原子离子、缓冲液都筛掉了）",
-        )
-    return PocketBundle(
-        pockets=_merge(clusters, radius=radius),
-        origin="complex",
-        note="从这份结构的共晶配体圈出来",
-        total=1,
-        used=1,
-        excluded=excluded,
-        sources=sources,
-    )
-
-
 def bundle_from_set(entry: Any) -> PocketBundle:
-    """读一份已经算好的口袋集（`detect_pockets` 的产物），交给 `write_run` 写网页。
+    """读一份已登记的正式口袋集（kind=pockets），交给 `write_run` 写网页。
 
-    `detect_pockets` 能一次叠多路来源，但它不写运行目录；`write_run` 能写网页，原先
-    一次只取一路。这一层把两件事接上：**口袋集的每一条都带着 layer 与画像**，
-    网页那边已经能逐条渲染，缺的只是有人把这份清单递过去。
+    口袋集的每一条都带着 layer 与画像；`write_run` 把这份清单递到网页，
+    不在这里重新计算。
 
     `origin` 按层归并成既有两档（`complex` / `none`）——网页的措辞表
     只认这两档，多一档会让它退回显示原始字符串。
@@ -1173,8 +1090,9 @@ def bundle_from_set(entry: Any) -> PocketBundle:
     pockets = [dict(item) for item in (payload.get("pockets") or []) if isinstance(item, dict)]
     if not pockets:
         raise ToolError(
-            f"{entry.handle} 里一处口袋都没有。重新跑一次 detect_pockets，"
-            "或用 write_run 自己的来源参数（uniprot / candidates）。"
+            f"{entry.handle} 里一处口袋都没有。"
+            "当前资料不足以核实所需对象。请明确缺少的数据范围，并使用获准的数据来源补齐。"
+            "已有材料足够时无需进行全面调查。"
         )
     layers = sorted(
         {str(item.get("layer") or "") for item in pockets if item.get("layer")},
@@ -1196,98 +1114,30 @@ def bundle_from_set(entry: Any) -> PocketBundle:
     )
 
 
-def _as_float(value: Any) -> float | None:
-    """数字可能是字符串，转一手；转不了给 None，不猜。"""
-    if value is None:
-        return None
+
+def bundle_from_pocket(entry: Any) -> PocketBundle:
+    """读一处正式定义的单口袋（kind=pocket），交给 write_run 写网页。"""
+    path = Path(str(getattr(entry, "path", "") or ""))
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _center_of(pocket: dict[str, Any]) -> tuple[float, float, float]:
-    raw = pocket.get("center")
-    if isinstance(raw, (list, tuple)) and len(raw) >= 3:
-        values: list[float] = []
-        for item in raw[:3]:
-            number = _as_float(item)
-            if number is None:
-                return (0.0, 0.0, 0.0)
-            values.append(round(number, 3))
-        return (values[0], values[1], values[2])
-    return (0.0, 0.0, 0.0)
-
-
-def _normalize_pockets(
-    pockets: Sequence[dict[str, Any]], *, layer: str, radius: float, padding: float
-) -> list[dict[str, Any]]:
-    """把三层各自的形状压成同一种。
-
-    三层的字段本来就不同（P0 有 `complexes`、先验有 `rmsd`），这里只统一**下游
-    真正要读的**那几个：中心、半径、残基、支持度、盒子。其余字段原样带上，不丢也不编。
-    """
-    out: list[dict[str, Any]] = []
-    size = round(2.0 * (radius + padding), 3)
-    for item in pockets:
-        if not isinstance(item, dict):
-            continue
-        center = _center_of(item)
-        complexes = [
-            dict(entry)
-            for entry in (item.get("complexes") or [])
-            if isinstance(entry, dict)
-        ]
-        ligands = sorted(
-            {str(entry.get("ligand")) for entry in complexes if entry.get("ligand")}
+        payload = products.read_json(path / POCKET_FILE)
+    except (OSError, ValueError) as error:
+        raise ToolError(f"{entry.handle} 的单口袋读不出来（{path / POCKET_FILE}）：{error}") from error
+    if not isinstance(payload, dict) or not payload.get("center"):
+        raise ToolError(
+            f"{entry.handle} 没有可导出的口袋定义。"
+            "此步骤需要可用且属于当前对象的正式定义，当前仅有临时结果。"
+            "请核对对象归属和必要条件后，通过正式接口登记。"
         )
-        pdb_ids = sorted(
-            {str(entry.get("pdb_id")) for entry in complexes if entry.get("pdb_id")}
-        )
-        pocket: dict[str, Any] = {
-            "center": list(center),
-            "radius": float(item.get("radius") or radius),
-            "source": LAYER_SOURCE[layer],
-            "layer": layer,
-            "residues": [
-                dict(residue)
-                for residue in (item.get("residues") or [])
-                if isinstance(residue, dict)
-            ],
-            "support": {
-                "complexes": len(complexes),
-                "pdb_ids": pdb_ids,
-                "ligands": ligands,
-            },
-            # 盒子只由「中心 + 半径 + padding」算：各层里只有结构那一层的残基
-            # 一定落在受体自己的编号上，其余层的残基编号未必对得上受体，
-            # 拿它们的坐标算包围盒会得到一个看着合理、实际圈错位置的盒子。
-            "box": {
-                "center": list(center),
-                "size": [size, size, size],
-                "source": "radius",
-            },
-        }
-        for key in ("score", "probability", "label", "id", "profile"):
-            if key in item:
-                pocket[key] = item[key]
-        out.append(pocket)
-    _sort_pockets(out)
-    return out
-
-
-def _sort_pockets(pockets: list[dict[str, Any]]) -> None:
-    """层优先级 → 支持复合物数 → 残基数 → 中心。排序稳定，index 重新编号。"""
-    pockets.sort(
-        key=lambda pocket: (
-            LAYER_PRIORITY.get(str(pocket.get("layer") or ""), 9),
-            -int((pocket.get("support") or {}).get("complexes") or 0),
-            -len(pocket.get("residues") or []),
-            pocket.get("center") or [0.0, 0.0, 0.0],
-        )
+    pocket = dict(payload)
+    layer = str(pocket.get("layer") or "")
+    origin = "complex" if layer in {"ligand", "complex", "prior"} else "none"
+    return PocketBundle(
+        pockets=[pocket],
+        origin=origin,
+        note=f"来自口袋 {entry.handle}（来源 {pocket.get('source') or '未知'}）",
+        total=1,
+        used=1,
     )
-    for index, pocket in enumerate(pockets, start=1):
-        pocket["index"] = index
 
 
 def _set_summary(pockets: Sequence[dict[str, Any]]) -> str:
@@ -1335,481 +1185,6 @@ def _register_set(
         },
     )
     return str(entry.handle), False
-
-
-def _render_pockets(
-    *,
-    handle: str,
-    pockets: Sequence[dict[str, Any]],
-    total: int,
-    shown: int,
-    reused: bool,
-    note: str,
-) -> str:
-    lines: list[str] = []
-    if reused:
-        lines.append(f"登记表里已有同一份口袋集：{handle}（未重复计算）。")
-    else:
-        lines.append(f"已算出 {total} 处口袋，登记为 {handle}。")
-    if note:
-        lines.append(note)
-    labels = {"ligand": "共晶配体", "complex": "复合物", "prior": "先验"}
-    counts: dict[str, int] = {}
-    for pocket in pockets:
-        layer = str(pocket.get("layer") or "")
-        counts[layer] = counts.get(layer, 0) + 1
-    if len(counts) > 1:
-        lines.append(
-            "来源分布："
-            + "、".join(
-                f"{labels.get(layer, layer)} {count}"
-                for layer, count in sorted(
-                    counts.items(), key=lambda item: LAYER_PRIORITY.get(item[0], 9)
-                )
-            )
-        )
-    for pocket in pockets[:shown]:
-        center = pocket.get("center") or [0.0, 0.0, 0.0]
-        residues = pocket.get("residues") or []
-        support = pocket.get("support") or {}
-        size = (pocket.get("box") or {}).get("size") or [0.0, 0.0, 0.0]
-        line = (
-            f"  #{pocket.get('index')} 中心 ({center[0]:g}, {center[1]:g}, {center[2]:g})"
-            f" · {len(residues)} 个残基 · 来源 {pocket.get('source')}"
-        )
-        if support.get("complexes"):
-            line += f" · 支持 {support['complexes']} 个复合物"
-        line += f" · 盒子 {size[0]:g}×{size[1]:g}×{size[2]:g}"
-        overlaps = [
-            str(other.get("index"))
-            for other in pockets
-            if other is not pocket
-            and str(other.get("layer") or "") != str(pocket.get("layer") or "")
-            and math.dist(_center_of(other), _center_of(pocket)) <= 4.0
-        ]
-        if overlaps:
-            line += f" · 与 #{'、#'.join(overlaps[:3])} 区域重叠（候选保留）"
-        lines.append(line)
-        lines.extend(profile_lines(pocket.get("profile") or {}))
-    rest = total - min(shown, total)
-    if rest > 0:
-        lines.append(
-            f"另有 {rest} 处未显示（limit={shown}）；调大 limit，或直接按 index 取。"
-        )
-    lines.append(
-        f"下一步：define_pocket(pockets={handle}, index=1) 选一处，"
-        "再 prepare_receptor(pocket=...)。"
-    )
-    return "\n".join(lines)
-
-
-class DetectPocketsTool(Tool):
-    """把一个受体的结合口袋列出来，登记成口袋集。"""
-
-    spec = ToolSpec(
-        name="detect_pockets",
-        description=(
-            "这个受体上有哪些结合口袋，各自长什么样？\n"
-            "输入：receptor 必填；sources 选来源。auto（默认）按共晶配体、先验编号、"
-            "复合物的顺序取第一个非空的；all 叠加全部可用来源；也可写 ligand,complex 指定。\n"
-            "输出：口袋集（中心、半径与盒子现算），每处附画像：配体的元素组成与尺寸、壁按芳香/疏水/极性/带电四类计数、最近残基与 3.5 埃内的残基数。\n"
-            "边界：不接受模型传的坐标；脂质、磷脂与去垢剂先剔掉并报数；空集不是失败，会分清「确实没有」与「没查成」；画像里没有分数。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "receptor": {
-                    "type": "string",
-                    "description": "受体 handle（raw 或 prepared 都收），例如 receptor#1",
-                },
-                "radius": {
-                    "type": "number",
-                    "description": (
-                        f"口袋残基判据（埃），默认 {POCKET_RADIUS:g}，"
-                        f"范围 {MIN_POCKET_RADIUS:g}–{MAX_POCKET_RADIUS:g}"
-                    ),
-                },
-                "padding": {
-                    "type": "number",
-                    "description": (
-                        f"由中心算盒子时四周留多少埃，默认 {DEFAULT_POCKET_PADDING:g}，"
-                        f"上限 {MAX_POCKET_PADDING:g}"
-                    ),
-                },
-                "sources": {
-                    "type": "string",
-                    "description": (
-                        "来源，逗号分隔：auto / all / ligand / complex / prior。"
-                        "auto 只取第一个非空的来源；all 叠加全部可用来源"
-                    ),
-                },
-                "uniprot": {
-                    "type": "string",
-                    "description": "蛋白编号（如 P00519），复合物来源要用；不给就只能看手上这份结构",
-                },
-                "candidates": {
-                    "type": "string",
-                    "description": "先验清单：PDB 编号，逗号或空格分隔（如 \"1M17,2ITY\"）",
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": f"最多列几处，默认 {MAX_POCKETS_SHOWN}，上限 {MAX_POCKETS_LISTED}",
-                },
-            },
-            "required": ["receptor"],
-            "additionalProperties": False,
-        },
-    )
-    primary_argument = "receptor"
-    context_argument = "ledger"
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
-            return ToolResult(
-                output="内核装配问题：detect_pockets 需要一个会话登记表，但这次调用没有拿到。",
-                failed=True,
-            )
-
-        raw = str(arguments.get("receptor") or "").strip()
-        if not raw:
-            return ToolResult(
-                output="缺少参数 receptor。先 registry 看清有哪份受体。",
-                failed=True,
-            )
-        try:
-            entry = ledger.get(raw)
-            expect_handle(entry, ReceptorHandle, "receptor")
-        except Exception as error:
-            return ToolResult(output=str(error), failed=True)
-
-        try:
-            radius = _number_argument(
-                arguments, "radius", POCKET_RADIUS, MIN_POCKET_RADIUS, MAX_POCKET_RADIUS
-            )
-            padding = _number_argument(
-                arguments, "padding", DEFAULT_POCKET_PADDING, 0.0, MAX_POCKET_PADDING
-            )
-            limit = _int_argument(
-                arguments, "limit", MAX_POCKETS_SHOWN, 1, MAX_POCKETS_LISTED
-            )
-        except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-
-        sources_raw = str(arguments.get("sources") or "auto").strip().lower()
-        uniprot = str(arguments.get("uniprot") or "").strip()
-        candidates = _split_tokens(arguments.get("candidates"))
-        pdb_id = _inherited_meta(ledger, entry, "pdb_id")
-        if pdb_id:
-            try:
-                pdb_id = structure.normalize_pdb_id(pdb_id)
-            except ValueError:
-                pdb_id = ""
-
-        if sources_raw in ("auto", "all"):
-            plan = ["ligand"]
-            if candidates:
-                plan.append("prior")
-            if uniprot:
-                plan.append("complex")
-            auto = sources_raw == "auto"
-        else:
-            plan = [token.lower() for token in _split_tokens(sources_raw)]
-            unknown = [token for token in plan if token not in KNOWN_LAYERS]
-            if unknown:
-                return ToolResult(
-                    output=(
-                        f"sources 里有不认识的值：{'、'.join(unknown)}。"
-                        f"只能是 {' / '.join(KNOWN_LAYERS)}，或 auto / all"
-                    ),
-                    failed=True,
-                )
-            if not plan:
-                return ToolResult(output="sources 不能是空的。", failed=True)
-            auto = False
-
-        try:
-            coordinate = _coordinate_of(entry)
-            text = await asyncio.to_thread(
-                coordinate.read_text, encoding="utf-8", errors="replace"
-            )
-            doc = await asyncio.to_thread(pdbtext.parse, text)
-        except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-        except OSError as error:
-            return ToolResult(
-                output=f"读受体文件失败（{type(error).__name__}：{error}）", failed=True
-            )
-        except pdbtext.PdbEditError as error:
-            return ToolResult(
-                output=f"受体坐标无法按标准 PDB 列位解析：{error}", failed=True
-            )
-
-        facts = await asyncio.to_thread(structure.parse_pdb, text, pdb_id=pdb_id)
-        chains = _chains_of(entry, facts)
-
-        collected: list[dict[str, Any]] = []
-        notes: list[str] = []
-        if sources_raw == "all":
-            missing = []
-            if not uniprot:
-                missing.append("复合物（缺 uniprot）")
-            if not candidates:
-                missing.append("先验（缺 candidates）")
-            if missing:
-                notes.append(
-                    f"sources=all 未包含 {'、'.join(missing)}；其余来源按可用情况查询"
-                )
-        excluded_total: dict[str, int] = {}
-        for layer in plan:
-            if auto and collected:
-                break
-            bundle = await self._run_layer(
-                layer,
-                text=text,
-                doc=doc,
-                entry=entry,
-                chains=chains,
-                radius=radius,
-                uniprot=uniprot,
-                candidates=candidates,
-                pdb_id=pdb_id,
-            )
-            if isinstance(bundle, ToolResult):
-                return bundle
-            if bundle.note:
-                notes.append(bundle.note)
-            # 排掉了什么要说出来：用户看不到的就是没发生的。脂质那一类尤其要报，
-            # 否则「这处口袋怎么没了」与「这份结构本来就没有配体」分不开。
-            for reason, count in (bundle.excluded or {}).items():
-                excluded_total[reason] = excluded_total.get(reason, 0) + count
-            if bundle.pockets:
-                collected.extend(
-                    _normalize_pockets(
-                        bundle.pockets, layer=layer, radius=radius, padding=padding
-                    )
-                )
-
-        if excluded_total:
-            detail = "、".join(
-                f"{reason} {count} 个" for reason, count in sorted(excluded_total.items())
-            )
-            notes.append(f"筛掉的杂原子组：{detail}")
-
-        if not collected:
-            return ToolResult(
-                output=(
-                    "没有算出口袋。\n"
-                    + "\n".join(f"  · {note}" for note in notes if note)
-                    + "\n要给复合物来源就补 uniprot，要给先验来源就补 candidates。"
-                ),
-                meta={"count": 0, "layers": plan},
-            )
-
-        _sort_pockets(collected)
-        params = {
-            "receptor": str(entry.fingerprint or entry.path or ""),
-            "radius": radius,
-            "padding": padding,
-            "sources": plan,
-            "uniprot": uniprot,
-            "candidates": candidates,
-            "pdb_id": pdb_id,
-            "format": 1,
-        }
-        stem = f"{entry.handle}-pockets"
-        try:
-            target, reused = await asyncio.to_thread(
-                products.content_dir,
-                pockets_dir(),
-                stem,
-                params,
-                (POCKET_SET_FILE, SET_PARAMS_FILE),
-            )
-        except OSError as error:
-            return ToolResult(
-                output=f"口袋产物目录失败（{type(error).__name__}：{error}）", failed=True
-            )
-
-        if reused:
-            try:
-                payload = await asyncio.to_thread(
-                    products.read_json, target / POCKET_SET_FILE
-                )
-            except (OSError, ValueError) as error:
-                return ToolResult(
-                    output=f"复用旧产物时读 {POCKET_SET_FILE} 失败（{type(error).__name__}：{error}）",
-                    failed=True,
-                )
-            pockets = payload.get("pockets") or []
-            if not pockets:
-                return ToolResult(
-                    output=f"旧产物 {target} 里没有口袋，无法复用；请核对来源文件。", failed=True
-                )
-            fingerprint = await asyncio.to_thread(fingerprint_path, target)
-            handle, ledger_reused = await asyncio.to_thread(
-                _register_set,
-                ledger,
-                target=target,
-                fingerprint=fingerprint,
-                summary=_set_summary(pockets),
-                pockets=pockets,
-                receptor=entry.handle,
-                params=params,
-            )
-            return ToolResult(
-                output=_render_pockets(
-                    handle=handle,
-                    pockets=pockets,
-                    total=len(pockets),
-                    shown=limit,
-                    reused=True,
-                    note="",
-                ),
-                meta={
-                    "handle": handle,
-                    "count": len(pockets),
-                    "reused": ledger_reused,
-                },
-            )
-
-        payload = {
-            "kind": "pockets",
-            "receptor": {
-                "handle": str(entry.handle),
-                "fingerprint": str(entry.fingerprint or ""),
-            },
-            "params": params,
-            "pockets": collected,
-            "empty_reason": "",
-        }
-
-        def _persist() -> None:
-            target.mkdir(parents=True, exist_ok=True)
-            products.write_json_atomic(target / POCKET_SET_FILE, payload)
-            # 最后写：缺它说明上一次写在中间崩了，不能当完整产物复用。
-            products.write_json_atomic(target / SET_PARAMS_FILE, params)
-
-        try:
-            await asyncio.to_thread(_persist)
-        except OSError as error:
-            return ToolResult(
-                output=f"写口袋产物失败（{type(error).__name__}：{error}）", failed=True
-            )
-
-        fingerprint = await asyncio.to_thread(fingerprint_path, target)
-        handle, ledger_reused = await asyncio.to_thread(
-            _register_set,
-            ledger,
-            target=target,
-            fingerprint=fingerprint,
-            summary=_set_summary(collected),
-            pockets=collected,
-            receptor=entry.handle,
-            params=params,
-        )
-        return ToolResult(
-            output=_render_pockets(
-                handle=handle,
-                pockets=collected,
-                total=len(collected),
-                shown=limit,
-                reused=False,
-                note="；".join(note for note in notes if note),
-            ),
-            meta={
-                "handle": handle,
-                "count": len(collected),
-                "reused": ledger_reused,
-            },
-        )
-
-    async def _run_layer(
-        self,
-        layer: str,
-        *,
-        text: str,
-        doc: pdbtext.PdbDocument,
-        entry: Any,
-        chains: tuple[str, ...],
-        radius: float,
-        uniprot: str,
-        candidates: Sequence[str],
-        pdb_id: str,
-    ) -> PocketBundle | ToolResult:
-        """跑一层来源。缺参数时返回一条可操作的失败，不静默跳过。"""
-        if layer == "ligand":
-            ligand_text = ""
-            meta = getattr(entry, "meta", {}) or {}
-            ligand_file = str(meta.get("ligand_file") or "").strip()
-            path = getattr(entry, "path", None)
-            if (
-                ligand_file
-                and path is not None
-                and await asyncio.to_thread(Path(path).is_dir)
-            ):
-                candidate = Path(path) / ligand_file
-                if await asyncio.to_thread(candidate.is_file):
-                    try:
-                        ligand_text = await asyncio.to_thread(
-                            candidate.read_text, encoding="utf-8", errors="replace"
-                        )
-                    except OSError:
-                        ligand_text = ""
-            if ligand_text:
-                return await asyncio.to_thread(
-                    _ligand_bundle,
-                    doc,
-                    ligand_text=ligand_text,
-                    ligand_label=str(meta.get("ligand_label") or ""),
-                    chains=chains,
-                    radius=radius,
-                    pdb_id=pdb_id,
-                )
-            return await asyncio.to_thread(
-                _structure_bundle, text, chains=chains, radius=radius, pdb_id=pdb_id
-            )
-
-        if layer == "complex":
-            if not uniprot:
-                return ToolResult(
-                    output=(
-                        "要走复合物来源就得给 uniprot（如 P00519）。"
-                        "不知道编号就先 target_lookup 查。"
-                    ),
-                    failed=True,
-                )
-            return await asyncio.to_thread(
-                complex_pockets,
-                uniprot=uniprot,
-                receptor_chains=chains,
-                radius=radius,
-            )
-
-        if layer == "prior":
-            if not candidates:
-                return ToolResult(
-                    output=(
-                        "要走先验来源就得给 candidates（PDB 编号清单）。"
-                        "编号要来自用户或 search_pdb 的结果，不要凭记忆写。"
-                    ),
-                    failed=True,
-                )
-            bundle, verdicts = await asyncio.to_thread(
-                prior_pockets,
-                receptor_text=text,
-                candidates=candidates,
-                receptor_chains=chains,
-                radius=radius,
-            )
-            rejected = [item for item in verdicts if not item.ok]
-            if rejected:
-                bundle.note += "；剔除：" + "、".join(
-                    f"{item.pdb_id}（{item.state}）" for item in rejected[:5]
-                )
-            return bundle
-
-        return ToolResult(output=f"不认识的来源：{layer}", failed=True)
 
 
 def _parse_residue_tokens(
@@ -2177,8 +1552,9 @@ class DefinePocketTool(Tool):
             return ToolResult(
                 output=(
                     f"frame 写的是 {raw_frame}，但受体 {receptor_entry.handle} 的坐标系是 "
-                    f"{receptor_frame}。口袋中心按受体坐标记，两者不一致时下游会把"
-                    "数字套到错误的坐标上；先 align_structures 把结构叠合，再来定义口袋。"
+                    f"{receptor_frame}。口袋中心按受体坐标记；"
+                    "当前缺少可验证的坐标对应关系，无法直接使用已有位置。"
+                    "请提供有效对应关系或目标对象上的定义。"
                 ),
                 failed=True,
             )
@@ -2531,7 +1907,7 @@ class DefinePocketTool(Tool):
 
 def domain_tools() -> list[Tool]:
     """这组模块登记的全部工具。"""
-    return [DetectPocketsTool(), DefinePocketTool()]
+    return [DefinePocketTool()]
 
 
 if __name__ == "__main__":

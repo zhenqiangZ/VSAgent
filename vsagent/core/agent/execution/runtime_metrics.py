@@ -34,6 +34,16 @@ class MetricEvent:
     unknown: bool = False
     reused: bool = False
     clipped: bool = False
+    # 关联键：调用标识、part、任务尝试与请求；重放份额单独记。
+    invocation_id: str = ""
+    part_id: str = ""
+    task_attempt: int = 0
+    # 截断前可观测量、交给模型前的文本估算、截断原因与原文是否仍可定位。
+    observed_chars: int | None = None
+    model_tokens: int | None = None
+    truncation_reason: str = ""
+    locatable: bool | None = None
+    replay: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -53,6 +63,14 @@ class MetricEvent:
             "unknown": self.unknown,
             "reused": self.reused,
             "clipped": self.clipped,
+            "invocation_id": self.invocation_id,
+            "part_id": self.part_id,
+            "task_attempt": self.task_attempt,
+            "observed_chars": self.observed_chars,
+            "model_tokens": self.model_tokens,
+            "truncation_reason": self.truncation_reason,
+            "locatable": self.locatable,
+            "replay": self.replay,
         }
 
 
@@ -64,6 +82,8 @@ class RuntimeMetrics:
     task_id: str = ""
     turn_id: str = ""
     role: str = ""
+    invocation_id: str = ""
+    task_attempt: int = 0
     events: list[MetricEvent] = field(default_factory=list)
     _seen: set[tuple[str, str, str, int]] = field(default_factory=set, init=False)
 
@@ -83,6 +103,14 @@ class RuntimeMetrics:
         reused: bool = False,
         clipped: bool = False,
         dedupe: bool = True,
+        invocation_id: str = "",
+        part_id: str = "",
+        task_attempt: int = 0,
+        observed_chars: int | None = None,
+        model_tokens: int | None = None,
+        truncation_reason: str = "",
+        locatable: bool | None = None,
+        replay: str = "",
     ) -> bool:
         """Append one observation; exact duplicate request/call pairs are ignored."""
         key = (kind, request_id, call_id, int(attempt))
@@ -108,6 +136,14 @@ class RuntimeMetrics:
                 unknown=bool(unknown),
                 reused=bool(reused),
                 clipped=bool(clipped),
+                invocation_id=str(invocation_id or self.invocation_id),
+                part_id=str(part_id or call_id),
+                task_attempt=int(task_attempt or self.task_attempt),
+                observed_chars=observed_chars,
+                model_tokens=model_tokens,
+                truncation_reason=str(truncation_reason or ""),
+                locatable=locatable,
+                replay=str(replay or ""),
             )
         )
         return True
@@ -124,9 +160,75 @@ class RuntimeMetrics:
             "task_id": self.task_id,
             "turn_id": self.turn_id,
             "role": self.role,
+            "invocation_id": self.invocation_id,
+            "task_attempt": self.task_attempt,
             "counts": self.counts(),
             "events": [event.as_dict() for event in self.events],
         }
+
+    def output_accounting(self) -> dict[str, Any]:
+        """对账唯一输出与累计注入：每个 call 只记一次原始量，注入按 request 累加。"""
+        calls: dict[str, dict[str, Any]] = {}
+        totals = {
+            "raw_events": 0,
+            "raw_amount": 0,
+            "injected_events": 0,
+            "injected_amount": 0,
+            "unknown_events": 0,
+            "archived_events": 0,
+        }
+        for event in self.events:
+            if event.kind == "tool_output_raw":
+                key = event.part_id or event.call_id
+                row = calls.setdefault(
+                    key,
+                    {
+                        "raw_events": 0,
+                        "raw_amount": 0,
+                        "injected_events": 0,
+                        "injected_amount": 0,
+                        "requests": [],
+                        "unknown": False,
+                        "observed_chars": event.observed_chars,
+                        "truncation_reason": event.truncation_reason,
+                        "locatable": event.locatable,
+                    },
+                )
+                row["raw_events"] += 1
+                row["raw_amount"] += event.amount
+                if event.unknown:
+                    row["unknown"] = True
+                    totals["unknown_events"] += 1
+                totals["raw_events"] += 1
+                totals["raw_amount"] += event.amount
+            elif event.kind == "tool_output_injected":
+                key = event.part_id or event.call_id
+                row = calls.setdefault(
+                    key,
+                    {
+                        "raw_events": 0,
+                        "raw_amount": 0,
+                        "injected_events": 0,
+                        "injected_amount": 0,
+                        "requests": [],
+                        "unknown": False,
+                        "observed_chars": event.observed_chars,
+                        "truncation_reason": event.truncation_reason,
+                        "locatable": event.locatable,
+                    },
+                )
+                row["injected_events"] += 1
+                row["injected_amount"] += event.amount
+                if event.request_id and event.request_id not in row["requests"]:
+                    row["requests"].append(event.request_id)
+                if event.unknown:
+                    row["unknown"] = True
+                    totals["unknown_events"] += 1
+                if event.status == "archived":
+                    totals["archived_events"] += 1
+                totals["injected_events"] += 1
+                totals["injected_amount"] += event.amount
+        return {"totals": totals, "calls": calls}
 
     def render(self) -> str:
         """Compact, non-sensitive summary for a receipt or test."""

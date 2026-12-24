@@ -32,7 +32,7 @@ from vsagent.core.agent.state.ledger import (
 )
 from ...models import TaskState
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import export, ligand, products
+from . import downstream, export, ligand, products
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 __all__ = [
@@ -98,7 +98,7 @@ def _ligandset_rows(entry: Any) -> list[dict[str, Any]]:
     """配体集 → `[{id,name,smiles,score}]`，`score` 取这一行的 **pChEMBL**。
 
     原先这里把 `score` 固定写成 0.0，理由是「配体集没有分数」。但 `chembl(action=actives)`
-    与 `build_reference_set` 的产物每一行都带 `pchembl_value`，扔掉它之后
+    与已登记活性参考集的每一行都带 `pchembl_value`，扔掉它之后
     `matched_pairs` 从配体集取对子时两侧都是 0，活性差恒为 0，全被 `min_delta`
     滤掉——返回「没有对子」，看上去像这个库没有匹配对，实际是活性列被扔了。
     方向与 `_rows_of` 对配体集返回的 `higher_is_better=True` 一致：pChEMBL 越大越强。
@@ -129,21 +129,14 @@ def _ligandset_rows(entry: Any) -> list[dict[str, Any]]:
 
 
 def _ligand_table(entry: Any) -> list[dict[str, str]]:
-    """配体集的原始行。两种布局：产物目录里的 `ligands.csv`，或直接是 CSV 文件。
+    """配体集的原始行（下游读取契约 `downstream.read_ligand_table`）。
 
-    **按列名读，不按列位置**：`import_ligandset` 写的是 `id` / `name`，
-    `chembl(action=actives)` 写的是 `molecule_chembl_id` / `molecule_pref_name`，
-    两套名字在 `_ligandset_rows` 里各自认。
+    两种布局：产物目录里的 `ligands.csv`，或直接是 CSV 文件。按列名读，不按列位置。
     """
-    path = Path(str(getattr(entry, "path", "") or ""))
-    csv_path = path / ligand.CSV_FILE if path.is_dir() else path
-    if not csv_path.is_file():
-        raise ToolError(f"{entry.handle} 的配体表读不出来：{csv_path} 不是文件")
     try:
-        with csv_path.open(encoding="utf-8-sig", newline="") as handle:
-            return [dict(row) for row in csv.DictReader(handle)]
-    except OSError as error:
-        raise ToolError(f"读 {csv_path} 失败（{type(error).__name__}：{error}）") from error
+        return downstream.read_ligand_table(entry)
+    except downstream.ReadProblem as problem:
+        raise ToolError(problem.message) from problem
 
 
 def _rows_of(entry: Any) -> tuple[list[dict[str, Any]], str, bool]:
@@ -155,28 +148,18 @@ def _rows_of(entry: Any) -> tuple[list[dict[str, Any]], str, bool]:
 
 
 def _batch_members(entry: Any) -> list[str]:
-    """一批候选的分子编号。配体集读 `ligands.csv`，候选表读 `candidates.json`。
-
-    `record_assay` 的 `batch` 参数指向 `pick_diverse` 的产物（配体集），也可能指向
-    一张候选表——两种都要能数出「这一批有几个」。
-    """
+    """一批候选的分子编号。配体集读 `ligands.csv`，候选表读 `candidates.json`。"""
     path = Path(str(getattr(entry, "path", "") or ""))
     if path.is_dir() and (path / "candidates.json").is_file():
-        payload = products.read_json(path / "candidates.json")
-        return [
-            str(item.get("id") or "")
-            for item in (payload.get("rows") or [])
-            if isinstance(item, dict) and item.get("id")
-        ]
-    if path.is_dir() and (path / ligand.CSV_FILE).is_file():
-        path = path / ligand.CSV_FILE
-    if not path.is_file():
-        raise ToolError(f"{entry.handle} 里没有可读的分子表：{path}")
+        try:
+            rows = downstream.read_candidate_rows(entry)
+        except downstream.ReadProblem as problem:
+            raise ToolError(problem.message) from problem
+        return [row["id"] for row in rows]
     try:
-        with path.open(encoding="utf-8-sig", newline="") as handle:
-            rows = list(csv.DictReader(handle))
-    except OSError as error:
-        raise ToolError(f"读 {path} 失败（{type(error).__name__}：{error}）") from error
+        rows = downstream.read_ligand_table(entry)
+    except downstream.ReadProblem as problem:
+        raise ToolError(problem.message) from problem
     return [
         str(row.get("id") or row.get("molecule_chembl_id") or "").strip()
         for row in rows
@@ -1073,7 +1056,10 @@ def _render_analogs(handle: str, count: int, attempted: int, skipped: int,
                  + (f"（跳过 {skipped} 个：与组内原有分子相同、化合价不合理或重复）"
                     if skipped else "") + "。")
     lines.append(f"产物目录：{target}")
-    lines.append(f"下一步：prepare_ligands(ligands={handle}, confirm=true) 再精选。")
+    lines.append(
+        f"下一步：需要三维对接输入时，把 {handle} 交给制备入口（确认后才会生成构象与 PDBQT）；"
+        "只做 2D 整理可直接用 SAR 或候选表。"
+    )
     return "\n".join(lines)
 
 
@@ -1085,7 +1071,7 @@ class EnumerateAnalogsTool(Tool):
         description=(
             "这个骨架还能怎么改，能生出哪些分子？\n"
             "输入：scaffold 与 group 填 scaffold_analysis 的分组；max 控制个数；max_mw 与 max_logp 过滤性质。\n"
-            "输出：新配体集，可直接进 prepare_ligands。\n"
+            "输出：新配体集（可直接交给制备入口或 2D 筛选）。\n"
             "边界：生成的分子没有算过活性，只是结构上成立；化合价不合理或重复的会跳过并计数。"
         ),
         parameters={
@@ -1742,7 +1728,9 @@ class RecordAssayTool(Tool):
             lines.append(f"{hypothesis.id}（{hypothesis.label()}）：{hypothesis.claim}")
             lines.extend(hypothesis_lines)
         else:
-            lines.append("下一步：把这些活性当参考集（build_reference_set 的输入），或做匹配分子对。")
+            lines.append(
+                "下一步：把这些活性当参考集（参考集选择需要含 pchembl_value 的活性表），或做匹配分子对。"
+            )
         if batch_members:
             lines.append("")
             account_lines, batch_counts = _batch_account(
@@ -1777,7 +1765,7 @@ class SarTool(Tool):
             "action=pairs 填 source（带分数的候选表），可选 max_cut、min_delta；"
             "action=enumerate 填 scaffold（groups 的产物）与 group，可选 max、max_mw、max_logp。\n"
             "输出：groups 给每组的分子数与代表分子；mcs 给共同子结构与覆盖不到的分子及原因；"
-            "pairs 给匹配分子对与两侧分数差；enumerate 给新配体集，可直接进 prepare_ligands。\n"
+            "pairs 给匹配分子对与两侧分数差；enumerate 给新配体集（可直接交给制备入口）。\n"
             "边界：这是二维骨架，三维形状用 pose；pairs 只做单侧切分；"
             "只有用户要新分子时才用 enumerate，枚举结果没有算过活性，只是结构上成立。"
         ),

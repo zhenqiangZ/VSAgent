@@ -432,8 +432,6 @@ _TOOL_LABELS = {
     "target_lookup": "查靶点",
     "detect_pockets": "找口袋",
     "define_pocket": "定口袋",
-    "prepare_receptor": "准备受体",
-    "prepare_ligands": "准备配体",
     "dock": "对接",
     "score_affinity": "亲和力打分",
     "rank_candidates": "候选排名",

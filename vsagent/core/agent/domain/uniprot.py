@@ -488,7 +488,7 @@ def _render_entry(record: dict[str, Any]) -> str:
     if structures:
         lines.append(
             f"  结构：{len(structures)} 个实验结构（UniProt 登记；"
-            "RCSB 当前数量以 survey_structures 为准），分辨率最好的几个（这决定对接能不能做）："
+            "RCSB 当前数量以 search_pdb 的当前检索为准），分辨率最好的几个（这决定对接能不能做）："
         )
         for row in structures[:MAX_PDB_IN_DIGEST]:
             resolution = f"{row['resolution']:.2f} Å" if row["resolution"] else "无分辨率"

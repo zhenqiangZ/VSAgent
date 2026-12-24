@@ -798,10 +798,10 @@ class WriteRunTool(Tool):
         description=(
             "把一个受体（可选的对接产物）写成**运行目录**（`meta.json` / `receptor.pdb` / `ligands/`），"
             "登记成 artifact，网页端据此渲染结构页；两个 view 都会先做预处理。\n"
-            "口袋来源三选一：给了 `pockets` 直接用那份口袋集（`detect_pockets` 的产物）；"
+            "口袋来源：给了 `pockets` 直接用已登记的正式口袋集或单个口袋（`define_pocket` 的产物）；"
             "给了 `candidates` 就走先验（核对编号与链序列，"
-            "按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；都没给就搜该蛋白的带配体复合物。"
-            "三路都拿不到就写空口袋并说明原因。\n"
+            "按 CA 叠合后用共晶配体圈口袋，`source=ligand`）；显式给 `uniprot` 才搜该蛋白的带配体复合物。"
+            "缺少有效数据时直接报错，不隐式跑完整分析。\n"
             "`uniprot` 是蛋白编号（如 P00519），**不是** PDB 编号；只给 `pdb_id` 会让主来源"
             "只剩手上这一份结构。center / score / min_distance 一律现算，不要自己编。\n"
             "返回运行目录的 artifact handle 与结构页地址，附本次处理摘要；"
@@ -845,8 +845,8 @@ class WriteRunTool(Tool):
                 "pockets": {
                     "type": "string",
                     "description": (
-                        "口袋集 handle（detect_pockets 的产物）。给了就直接用它，"
-                        "不再自己算口袋——多路叠合的结果原样上网页"
+                        "正式口袋集或单个口袋 handle（define_pocket 的产物）。给了就直接用它，"
+                        "不再自己算口袋——已登记的结果原样上网页"
                     ),
                 },
                 "affinity": {
@@ -1039,75 +1039,6 @@ class WriteRunTool(Tool):
                 output=f"受体坐标无法按标准 PDB 列位解析：{error}", failed=True
             )
 
-        # ---- 口袋：先验清单优先，其次 P0（延迟导入避免成环）----
-        from . import pockets as pockets_module
-
-        note_parts: list[str] = []
-        bundle = pockets_module.PocketBundle()
-        p0_total = 0
-        p0_used = 0
-        verdicts: tuple = ()
-
-        candidates = _candidates_of(arguments.get("candidates"))
-        raw_pockets = str(arguments.get("pockets") or "").strip()
-        pocket_set: Any = None
-        if raw_pockets:
-            try:
-                pocket_set = ledger.get(raw_pockets)
-                expect_handle(pocket_set, ArtifactHandle, "pockets")
-            except Exception as error:
-                return ToolResult(output=str(error), failed=True)
-            if str((pocket_set.meta or {}).get("kind") or "") != "pockets":
-                return ToolResult(
-                    output=(
-                        f"{pocket_set.handle} 不是口袋集（kind="
-                        f"{(pocket_set.meta or {}).get('kind')!r}）。"
-                        "先用 detect_pockets 算出口袋，再把它的 handle 传进来。"
-                    ),
-                    failed=True,
-                )
-        if view == "structure":
-            # 结构展示**不碰口袋来源**：不算、不联网。用户要的是「看结构」，
-            # 这时去检索几十个复合物会让一个本该秒开的动作变成几分钟的等待。
-            bundle = pockets_module.PocketBundle(
-                origin="none",
-                note="view=structure：只展示结构，未计算口袋",
-            )
-            note_parts.append(bundle.note)
-        elif pocket_set is not None:
-            # 已经算过的口袋集优先：模型通常先 detect_pockets 叠多路、挑完再写运行目录。
-            # 再算一遍不只是浪费，还会让网页上那份与聊天里说的那份不是同一份。
-            try:
-                bundle = pockets_module.bundle_from_set(pocket_set)
-            except pockets_module.ToolError as error:
-                return ToolResult(output=str(error), failed=True)
-            note_parts.append(bundle.note)
-            p0_total, p0_used = bundle.total, bundle.used
-        elif candidates:
-            # 给了先验清单就走这一侧，**不再按 UniProt 检索复合物**：那种检索只返回
-            # 「带配体的已发布复合物」，覆盖到的口袋窄。清单覆盖面宽，代价是清单本身
-            # 不可信，所以逐个核对编号与序列，逐条把结论报回去。
-            bundle, verdicts = pockets_module.prior_pockets(
-                receptor_text=text,
-                candidates=candidates,
-                receptor_chains=chains,
-            )
-            p0_total, p0_used = bundle.total, bundle.used
-        elif uniprot:
-            bundle = pockets_module.complex_pockets(
-                uniprot=uniprot, receptor_chains=chains
-            )
-            p0_total, p0_used = bundle.total, bundle.used
-        else:
-            bundle = pockets_module.PocketBundle(
-                origin="none",
-                note="没有 UniProt 编号，主来源无从查起（没查成）",
-            )
-
-        # ---- 参考配体：与 target.ligand 同名的簇才标 is_reference ----
-        reference = _reference_ligand(pdb_id, ligand_entries, meta)
-        _mark_reference(bundle.pockets, reference)
-
         # ---- 写盘 ----
         run_id = _run_id(
             arguments.get("run_id"), pdb_id, name, str(ledger.session_id or "")
@@ -1126,6 +1057,90 @@ class WriteRunTool(Tool):
                 ),
                 failed=True,
             )
+
+        # ---- 口袋：正式定义优先；其余来源必须显式给出，缺数据直接失败 ----
+        from . import pockets as pockets_module
+
+        note_parts: list[str] = []
+        bundle = pockets_module.PocketBundle()
+        p0_total = 0
+        p0_used = 0
+        verdicts: tuple = ()
+
+        candidates = _candidates_of(arguments.get("candidates"))
+        explicit_uniprot = str(arguments.get("uniprot") or "").strip()
+        raw_pockets = str(arguments.get("pockets") or "").strip()
+        pocket_set: Any = None
+        if raw_pockets:
+            try:
+                pocket_set = ledger.get(raw_pockets)
+                expect_handle(pocket_set, ArtifactHandle, "pockets")
+            except Exception as error:
+                return ToolResult(output=str(error), failed=True)
+            kind = str((pocket_set.meta or {}).get("kind") or "")
+            if kind not in ("pockets", "pocket"):
+                return ToolResult(
+                    output=(
+                        f"{pocket_set.handle} 不是正式口袋定义（kind={kind or '空'}）。"
+                        "此步骤需要可用且属于当前对象的正式定义，当前仅有临时结果。"
+                        "请核对对象归属和必要条件后，通过正式接口登记。"
+                    ),
+                    failed=True,
+                )
+            if not _pocket_belongs_to(pocket_set, entry):
+                return ToolResult(
+                    output=(
+                        f"{pocket_set.handle} 不属于当前受体 {entry.handle}。"
+                        "此步骤需要可用且属于当前对象的正式定义，当前仅有临时结果。"
+                        "请核对对象归属和必要条件后，通过正式接口登记。"
+                    ),
+                    failed=True,
+                )
+        if view == "structure":
+            # 结构展示**不碰口袋来源**：不算、不联网。用户要的是「看结构」。
+            bundle = pockets_module.PocketBundle(
+                origin="none",
+                note="view=structure：只展示结构，未计算口袋",
+            )
+            note_parts.append(bundle.note)
+        elif pocket_set is not None:
+            kind = str((pocket_set.meta or {}).get("kind") or "")
+            try:
+                if kind == "pockets":
+                    bundle = pockets_module.bundle_from_set(pocket_set)
+                else:
+                    bundle = pockets_module.bundle_from_pocket(pocket_set)
+            except pockets_module.ToolError as error:
+                return ToolResult(output=str(error), failed=True)
+            note_parts.append(bundle.note)
+            p0_total, p0_used = bundle.total, bundle.used
+        elif candidates:
+            # 显式先验清单：逐个核对编号与序列，逐条把结论报回去。
+            bundle, verdicts = pockets_module.prior_pockets(
+                receptor_text=text,
+                candidates=candidates,
+                receptor_chains=chains,
+            )
+            p0_total, p0_used = bundle.total, bundle.used
+        elif explicit_uniprot:
+            bundle = pockets_module.complex_pockets(
+                uniprot=explicit_uniprot, receptor_chains=chains
+            )
+            p0_total, p0_used = bundle.total, bundle.used
+        else:
+            return ToolResult(
+                output=(
+                    "当前资料不足以核实所需对象。请明确缺少的数据范围，"
+                    "并使用获准的数据来源补齐。已有材料足够时无需进行全面调查。"
+                ),
+                failed=True,
+            )
+
+        # ---- 参考配体：与 target.ligand 同名的簇才标 is_reference ----
+        reference = _reference_ligand(pdb_id, ligand_entries, meta)
+        _mark_reference(bundle.pockets, reference)
+
+        # ---- 写盘 ----
         try:
             target = _prepare_run_dir(run_id)
             molecules = _write_ligands(target, ligand_entries)
@@ -1511,7 +1526,9 @@ def _read_docking(
     if expected and actual:
         if expected != actual:
             raise ValueError(
-                "对接产物属于另一份受体（指纹不一致）；先 switch_receptor，或对当前受体重新对接"
+                "对接产物属于另一份受体（指纹不一致）；"
+                "现有结果可供参考，但尚未改变当前正式对象。"
+                "需要切换时由主控按用户授权通过正式状态接口执行。"
             )
     else:
         handle = str((manifest.get("receptor") or {}).get("handle") or "")
@@ -1937,6 +1954,16 @@ def _candidates_of(explicit: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+
+def _pocket_belongs_to(pocket_entry: Any, receptor_entry: Any) -> bool:
+    """正式口袋/集合必须明确属于当前受体，避免把别的结构定义导出到这份受体下。"""
+    declared = str((getattr(pocket_entry, "meta", {}) or {}).get("receptor") or "").strip()
+    if declared:
+        return declared == str(receptor_entry.handle)
+    parents = [str(item) for item in (getattr(pocket_entry, "parents", ()) or ())]
+    return bool(parents) and str(receptor_entry.handle) in parents
+
+
 def _origin_method(origin: str) -> str:
     return {
         "complex": "rcsb-complex",
@@ -2004,6 +2031,8 @@ def _run_report(
             "  展示模式：只展示结构（未计算口袋、未联网）。"
             "要口袋就把 view 改成 pockets 再写一次。"
         )
+    elif bundle.pockets:
+        lines.append(f"  口袋来源：已登记的正式口袋定义，共 {len(bundle.pockets)} 个口袋。")
     else:
         lines.append(
             f"  口袋来源：{bundle.origin}（{_origin_label(bundle.origin)}）"
@@ -2038,6 +2067,8 @@ def _run_report(
             f"  主来源：UniProt {uniprot} 名下**搜到 {p0_total} 个**带配体复合物，"
             f"本次下载并使用 **{p0_used} 个**（只报 used 会让人以为这个蛋白只有这么多）。"
         )
+    elif bundle.pockets:
+        lines.append("  口袋来自已登记的正式定义。")
     else:
         lines.append("  来源都没有给出结果。")
     if note_parts:
@@ -2562,8 +2593,8 @@ class OpenViewerTool(Tool):
         name="open_viewer",
         description=(
             "给一个已写出的产物返回它在**本地网页**上的地址。运行目录形如 "
-            "`http://127.0.0.1:<port>/#/structure/<run_id>`；`survey_structures` 写的"
-            "结构全景形如 `#/survey/<survey_id>`。\n"
+            "`http://127.0.0.1:<port>/#/structure/<run_id>`；结构全景产物形如"
+            " `#/survey/<survey_id>`。\n"
             "消息里出现具体的结构、口袋、位姿或相互作用时，必须用这个工具取地址；"
             "不要自己拼接。默认只返回地址，需要打开浏览器时传 open_browser=true。"
         ),
@@ -2621,7 +2652,7 @@ class OpenViewerTool(Tool):
                 return ToolResult(output=str(error), failed=True)
             meta = entry.meta or {}
             run_id = str(meta.get("run_id") or (entry.path.name if entry.path else ""))
-            # 结构全景是另一种产物（`survey_structures` 写的），页面地址也不同：
+            # 结构全景是另一种产物，页面地址也不同：
             # 它没有运行目录，只有一份 survey.json 与它的目录名。
             survey_id = str(meta.get("survey_id") or "")
 

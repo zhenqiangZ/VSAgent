@@ -7,8 +7,8 @@
 **分数一律是「越高越像」**：Tanimoto 与形状分都是 0–1，方向写死在产物 meta 里
 （`higher_is_better`），不交给模型判断。
 
-**查询集与待筛库都收 handle**：参考集是 `build_reference_set` 的产物，待筛库是
-`import_ligandset` / `curate_ligands` 的产物，两者形状一致（`ligands.csv`），
+**查询集与待筛库都收 handle**：参考集已登记的参考配体集，待筛库是
+导入与精选的配体集产物，两者形状一致（`ligands.csv`），
 所以这里只认 handle，不收路径。
 """
 
@@ -28,7 +28,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import ligand, products
+from . import downstream, ligand, products
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 __all__ = [
@@ -97,15 +97,15 @@ def fingerprint_for(mol: Any, metric: str):
 # 读写配体集
 # ---------------------------------------------------------------------------
 def _smiles_of(entry: Any) -> list[dict[str, str]]:
-    """把一个配体集读成 `[{id, name, smiles}]`。形状由 `ligand._source_cleaned` 保证。"""
+    """把一个配体集读成 `[{id, name, smiles}]`（下游读取契约：ligandset 的 ligands.csv）。"""
     try:
-        items, _kind = ligand._source_cleaned(entry)
-    except ligand.LigandError as error:
-        raise ToolError(str(error)) from error
+        ligand_input = downstream.read_ligand_records(entry, kind="ligandset")
+    except downstream.ReadProblem as problem:
+        raise ToolError(problem.message) from problem
     return [
-        {"id": item.id, "name": item.name, "smiles": item.cleaned.smiles}
-        for item in items
-        if item.cleaned.smiles
+        {"id": row["id"], "name": row["name"], "smiles": row["smiles"]}
+        for row in ligand_input.records
+        if row["smiles"]
     ]
 
 
@@ -263,7 +263,7 @@ class ScreenSimilarityTool(Tool):
             "按 **2D 指纹相似度**给一个库排序，产出一张候选表（分数列 similarity，越高越像）。"
             + CHEM_TOOL_DESCRIPTION_NOTE
             + "\n"
-            "查询可以是参考集（`query`，通常是 build_reference_set 的产物），"
+            "查询可以是参考配体集（`query`，带活性或已整理的参考集），"
             "也可以是一个分子（`smiles`），二选一；库用 `library`。多个查询时取"
             "**最像的那一个**作为这个分子的分数——「像不像已知活性」问的是最近邻。"
             "给了 `smarts` 就只做子结构检索，相似度分不参与。\n"
@@ -362,7 +362,7 @@ class ScreenSimilarityTool(Tool):
         if not queries:
             return ToolResult(
                 output="查询集是空的：参考集里一条带 SMILES 的分子都没有。"
-                "先 build_reference_set，或直接给一个 smiles。",
+                "先登记一份可用于查询的参考配体集，或直接给一个 smiles。",
                 failed=True,
             )
         try:
@@ -486,7 +486,7 @@ class ScreenSimilarityTool(Tool):
         lines.append(f"最高 {kept[0]['score']:.3f}：{kept[0]['id']}")
         lines.append(f"产物目录：{target}")
         lines.append(
-            f"下一步：rank_candidates(sources=dock产物,{handle}) 把它并进共识表。"
+            f"下一步：把这份 {handle} 与对接产物一起交给共识合并（rank_candidates），并进同一张表。"
         )
         return ToolResult(
             output="\n".join(lines),
@@ -626,30 +626,24 @@ def _usr_similarity(left: Sequence[float], right: Sequence[float]) -> float:
 
 
 def _prepared_records(entry: Any) -> tuple[list[dict[str, Any]], str]:
-    """读已备 3D 的配体集：返回 (记录, 错误说明)。"""
+    """读已备 3D 的配体集：返回 (记录, 错误说明)。
+
+    路径由 `downstream.read_ligand_records(kind="prepared")` 相对产物根解析：
+    `pdbqt` 字段已经是 `ligands/x.pdbqt` 形式，不再拼 `meta["pdbqt_dir"]`；
+    越界、缺文件与未成功的记录不进入结果。
+    """
     meta = dict(entry.meta or {})
     if str(meta.get("stage") or "") != "prepared":
         return [], (
             f"{entry.handle} 还没有准备 3D（stage={meta.get('stage') or '未知'}）。"
-            "先用 prepare_ligands 把 SMILES 变成 PDBQT——形状要看原子在空间里怎么摆。"
+            "形状筛选要看原子在空间里怎么摆：请提供含三维坐标的已制备配体集"
+            "（每个分子有成功的 PDBQT 文件）。"
         )
-    manifest_path = Path(str(entry.path)) / ligand.MANIFEST_FILE
     try:
-        manifest = products.read_json(manifest_path)
-    except (OSError, ValueError) as error:
-        return [], f"读 {manifest_path} 失败（{type(error).__name__}：{error}）"
-    # `pdbqt` 里**已经带了 `ligands/` 前缀**（`prepare_ligands` 写的是相对产物根的
-    # 路径，见 `ligand.py` 的 `f"{PDBQT_DIR}/{filename}"`）。这里原先又拼了一次
-    # `meta["pdbqt_dir"]`，于是变成 `…/ligands/ligands/x.pdbqt`——库里的每一条都
-    # 读不出坐标，而报出来的是「5 条读不出坐标」，看着像分子的问题。
-    # 判据当时没抓住，因为夹具里写的 `pdbqt` 是裸文件名，与真实产物不同形。
-    root = Path(str(entry.path))
-    records = []
-    for item in manifest.get("records") or []:
-        if str(item.get("status") or "") != "ok" or not item.get("pdbqt"):
-            continue
-        records.append({**item, "path": root / str(item["pdbqt"])})
-    return records, ""
+        ligand_input = downstream.read_ligand_records(entry, kind="prepared")
+    except downstream.ReadProblem as problem:
+        return [], problem.message
+    return [dict(row) for row in ligand_input.records], ""
 
 
 class ScreenShapeTool(Tool):
@@ -661,7 +655,7 @@ class ScreenShapeTool(Tool):
             "按 **3D 形状**给一个库排序，产出候选表（分数列 shape，越高越像）。"
             + CHEM_TOOL_DESCRIPTION_NOTE
             + "\n"
-            "两侧都要**已经准备过 3D**（`prepare_ligands` 的产物）；查询也可以是"
+            "两侧都要**已经准备过 3D**（含三维坐标与成功 PDBQT 的已制备配体集）；查询也可以是"
             "准备过的受体（用它的共晶配体）。缺 3D 会直接说缺，不会静默跳过。\n"
             "用的是 USR（12 维距离分布，**对齐无关**），不是体积重叠：它分得清"
             "「摊开还是团着」，分不清细节；要精细排序靠 dock 与 2D 相似度，"
@@ -755,7 +749,16 @@ class ScreenShapeTool(Tool):
                     ),
                     failed=True,
                 )
-            points = _pdb_points(Path(str(query_entry.path)) / ligand_name)
+            try:
+                receptor_files = downstream.read_receptor_inputs(query_entry, require_pdb=False)
+                ligand_path = receptor_files.ligand
+            except downstream.ReadProblem as problem:
+                return ToolResult(output=problem.message, failed=True)
+            if ligand_path is None:
+                return ToolResult(
+                    output=f"{query_entry.handle} 的共晶配体 {ligand_name} 不可用。", failed=True
+                )
+            points = _pdb_points(ligand_path)
             descriptor = usr_descriptor(points)
             if not descriptor:
                 return ToolResult(
@@ -876,7 +879,7 @@ class ScreenShapeTool(Tool):
         if skipped:
             lines.append(
                 f"还有 {skipped} 条没处理（单批上限 {SHAPE_LIMIT}）；"
-                "分批跑，或用 curate_ligands 先缩小库。"
+                "分批跑，或先用 Prepare 整理并缩小库后重新登记。"
             )
         lines.append(f"产物目录：{target}")
         lines.append(f"下一步：rank_candidates 把它与 dock / 相似度的产物并起来。")
@@ -955,17 +958,16 @@ def _ranked_rows(entry: Any) -> tuple[list[dict[str, Any]], str]:
     # 「筛完直接挑」这条最常见的顺序会在挑选这一步失败，而前面每一步都是好的。
     manifest = path / ligand.MANIFEST_FILE
     if path.is_dir() and manifest.is_file() and not (path / ligand.CSV_FILE).is_file():
-        payload = products.read_json(manifest)
+        try:
+            ligand_input = downstream.read_ligand_records(entry, kind="prepared")
+        except downstream.ReadProblem:
+            return [], "prepared"
         rows = [
-            {
-                "id": str(item.get("id") or ""),
-                "name": str(item.get("name") or ""),
-                "smiles": str(item.get("smiles") or ""),
-            }
-            for item in (payload.get("records") or [])
-            if isinstance(item, dict) and str(item.get("status") or "ok") == "ok"
+            {"id": row["id"], "name": row["name"], "smiles": row["smiles"]}
+            for row in ligand_input.records
+            if row["id"] and row["smiles"]
         ]
-        return [row for row in rows if row["id"] and row["smiles"]], "prepared"
+        return rows, "prepared"
     return _smiles_of(entry), "ligandset"
 
 
@@ -976,20 +978,15 @@ def _pose_voxels(entry: Any, wanted: set[str]) -> tuple[dict[str, set[tuple[int,
     """
     from . import docking
 
-    manifest_path = Path(str(entry.path)) / docking.MANIFEST_FILE
     try:
-        manifest = products.read_json(manifest_path)
-    except (OSError, ValueError) as error:
-        return {}, f"{entry.handle} 的 {docking.MANIFEST_FILE} 读不出来（{error}）"
+        poses, problems = downstream.read_pose_files(
+            entry, field=downstream.POSE_PDB_FIELD, wanted=wanted
+        )
+    except downstream.ReadProblem as problem:
+        return {}, f"{entry.handle} 的 {docking.MANIFEST_FILE} 读不出来（{problem.message}）"
     voxels: dict[str, set[tuple[int, int, int]]] = {}
-    for item in manifest.get("results") or []:
-        identifier = str(item.get("id") or "")
-        if identifier not in wanted:
-            continue
-        relative = str(item.get("pose_pdb") or "").strip()
-        if not relative:
-            continue
-        points = _pdb_points(Path(str(entry.path)) / relative)
+    for identifier, path in poses.items():
+        points = _pdb_points(path)
         cells = pose_volume_cells(points)
         if cells:
             voxels[identifier] = cells

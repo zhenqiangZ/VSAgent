@@ -49,7 +49,7 @@ from ..tools import (
     ToolResult,
     ToolSpec,
 )
-from . import computation_quality, products
+from . import computation_quality, downstream, products
 from .docking import read_box
 
 PYTHON_ENV = "VSA_DTA_PYTHON"
@@ -333,25 +333,29 @@ def _params(arguments: dict[str, Any]) -> ScoreParams:
 # 输入：受体与配体
 # ---------------------------------------------------------------------------
 def _receptor_inputs(entry: Any) -> tuple[Path, tuple[float, float, float]]:
-    """从 prepared 受体条目里取 (receptor.pdb, 口袋中心)。"""
-    meta = dict(entry.meta or {})
-    if str(meta.get("stage") or "") != "prepared":
-        raise ToolError(
-            "受体还不处于 prepared 状态。先用 prepare_receptor 的 confirm=true 写盘，"
-            "再拿它来打分。")
-    directory = Path(entry.path) if entry.path is not None else None
-    if directory is None or not directory.is_dir():
-        raise ToolError("prepared 受体的产物目录不在了；重新跑 prepare_receptor。")
+    """从 prepared 受体条目里取 (receptor.pdb, 口袋中心)。
 
-    name = str(meta.get("pdb_file") or "receptor.pdb")
-    if Path(name).name != name:                       # 防目录穿越
-        raise ToolError(f"受体 meta 里的 pdb_file 不是文件名：{name}")
-    pdb = directory / name
-    if not pdb.is_file():
-        raise ToolError(f"受体的 PDB 不在：{pdb}；重新跑 prepare_receptor。")
-
-    box = read_box(directory, meta)
-    return pdb, box.center
+    读取契约：stage=prepared、产物目录、`pdb_file` 单文件名且存在；盒子由
+    `docking.read_box` 解析（box_file 优先，其次 meta.params）。打分只要 PDB 与中心，
+    不要求 PDBQT。
+    """
+    try:
+        files = downstream.read_receptor_inputs(entry)
+    except downstream.ReadProblem as problem:
+        if problem.code == downstream.NOT_PREPARED:
+            raise ToolError(
+                f"受体 {getattr(entry, 'handle', '')} 尚未满足预测输入要求（stage="
+                f"{dict(getattr(entry, 'meta', None) or {}).get('stage') or '未知'}，需为 prepared 状态）。"
+                "请检查受体结构（PDB 文件）与口袋中心，必要时交由 Prepare 补充制备。"
+            ) from problem
+        raise ToolError(problem.message) from problem
+    if files.pdb is None:
+        raise ToolError(f"受体缺少 PDB 文件：{files.root}")
+    try:
+        box = read_box(files.root, dict(files.meta))
+    except ToolError as error:
+        raise ToolError(f"{error} 受体缺少可用的口袋中心。") from error
+    return files.pdb, box.center
 
 
 def _model_inputs(
@@ -370,75 +374,47 @@ def _model_inputs(
     if str(entry.meta.get("kind") or "") != "model":
         raise ToolError(
             f"{entry.handle} 不是模型（kind={entry.meta.get('kind')!r}）。"
-            "用 registry kind=artifact 找 fit_affinity 登记的那一条。"
+            "请给一个 fit_affinity 登记的模型 artifact（kind=model）。"
         )
     config = Path(str(entry.meta.get("config") or ""))
     pocket = Path(str(entry.meta.get("pocket") or ""))
     if not config.is_file():
-        raise ToolError(f"模型的推理配置不在了：{config}。重新跑 fit_affinity。")
+        raise ToolError(f"模型的推理配置不在了：{config}。需要重新微调该模型。")
     if not pocket.is_file():
-        raise ToolError(f"模型训练时的口袋不在了：{pocket}。重新跑 fit_affinity。")
+        raise ToolError(f"模型训练时的口袋不在了：{pocket}。需要重新微调该模型。")
     return entry, config, pocket
 
 
 def _ligand_records(entry: Any) -> tuple[str, list[dict[str, str]]]:
     """返回 (来源种类, [{id, path, smiles}])。
 
-    两种来源都只取「成功」的条目，且路径必须落在产物目录内。
+    两种来源都只取「成功」的条目，且路径必须落在产物目录内：
+    - prepared 配体集：manifest stage=prepared，records[*].status=ok 且 `pdbqt` 可解析；
+    - 兼容对接产物：results[*].status=ok 且 `pose_pdbqt` 可解析。
     """
     meta = dict(entry.meta or {})
-    root = Path(entry.path) if entry.path is not None else None
-    if root is None or not root.is_dir():
-        raise ToolError(f"{entry.handle} 的产物目录不在了；重新跑上游工具。")
-
     if str(meta.get("kind") or "") == "docking":
-        return "docking", _docking_records(root)
-
-    if isinstance(entry.handle, LigandSetHandle):
-        if str(meta.get("stage") or "") != "prepared":
-            raise ToolError(
-                "配体集还不处于 prepared 状态。先用 prepare_ligands 准备（打分要 3D 坐标，"
-                "原始配体集只有 SMILES），或改成传 dock 的产物。")
-        return "ligandset", _prepared_records(root)
-
-    raise ToolError(
-        f"{entry.handle} 不能用来打分：要 prepared 的配体集，或 dock 的产物。")
-
-
-def _prepared_records(root: Path) -> list[dict[str, str]]:
-    manifest = products.read_json(root / "manifest.json")
-    records = []
-    for record in manifest.get("records") or []:
-        if str(record.get("status") or "") != "ok":
-            continue
-        relative = str(record.get("pdbqt") or "")
-        source = (root / relative).resolve()
-        if not relative or not source.is_relative_to(root) or not source.is_file():
-            continue
-        records.append({
-            "id": str(record.get("id") or source.stem),
-            "path": str(source),
-            "smiles": str(record.get("smiles") or ""),
-        })
-    return records
-
-
-def _docking_records(root: Path) -> list[dict[str, str]]:
-    manifest = products.read_json(root / "manifest.json")
-    records = []
-    for result in manifest.get("results") or []:
-        if str(result.get("status") or "") != "ok":
-            continue
-        relative = str(result.get("pose_pdbqt") or "")
-        source = (root / relative).resolve()
-        if not relative or not source.is_relative_to(root) or not source.is_file():
-            continue
-        records.append({
-            "id": str(result.get("id") or source.stem),
-            "path": str(source),
-            "smiles": str(result.get("smiles") or ""),
-        })
-    return records
+        kind = "docking"
+    elif isinstance(entry.handle, LigandSetHandle):
+        kind = "prepared"
+    else:
+        raise ToolError(
+            f"{entry.handle} 不能用来打分：要 prepared 的配体集，或 dock 的产物。"
+        )
+    if kind == "prepared" and str(meta.get("stage") or "") != "prepared":
+        raise ToolError(
+            f"配体集 {entry.handle} 尚未满足预测输入要求（stage={meta.get('stage') or '未知'}，"
+            "需为 prepared 状态）。打分需要三维坐标：请提供已制备的配体集（含成功的 PDBQT），"
+            "或提供兼容的对接产物。"
+        )
+    try:
+        ligand_input = downstream.read_ligand_records(entry, kind=kind)
+    except downstream.ReadProblem as problem:
+        raise ToolError(problem.message) from problem
+    return kind, [
+        {"id": row["id"], "path": str(row["path"]), "smiles": row["smiles"]}
+        for row in ligand_input.records
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -749,12 +725,18 @@ class ScoreAffinityTool(Tool):
         raw_ligands = str(arguments.get("ligands") or "").strip()
         if not raw_receptor:
             return ToolResult(
-                output="缺少参数 receptor。先 registry 看清有哪份已准备的受体。",
+                output=(
+                    "缺少参数 receptor：请给一份已准备受体的 handle（含 receptor.pdb 与口袋中心）。"
+                    "先查看会话里已有的受体，再填它的编号。"
+                ),
                 failed=True,
             )
         if not raw_ligands:
             return ToolResult(
-                output="缺少参数 ligands。先 registry 看清有哪份已准备的配体集。",
+                output=(
+                    "缺少参数 ligands：请给一个已制备配体集（含成功的 PDBQT）或兼容对接产物的 handle。"
+                    "先查看会话里已有的配体集，再填它的编号。"
+                ),
                 failed=True,
             )
         raw_model = str(arguments.get("model") or "").strip()

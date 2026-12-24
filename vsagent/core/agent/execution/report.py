@@ -204,6 +204,7 @@ def session_row(session) -> dict:
     steps = 0
     tools = 0
     failed = 0
+    denied = 0
     failed_tools: list[str] = []
     reasoning = 0
     text_chars = 0
@@ -214,6 +215,9 @@ def session_row(session) -> dict:
             elif part.type is PartType.TOOL:
                 tools += 1
                 if part.tool_status is ToolStatus.FAILED:
+                    if str(getattr(part, "tool_failure", "") or "") == "permission":
+                        denied += 1
+                        continue
                     failed += 1
                     if part.tool_name and len(failed_tools) < 8:
                         failed_tools.append(part.tool_name)
@@ -235,6 +239,7 @@ def session_row(session) -> dict:
         "steps": steps,
         "tools": tools,
         "failed": failed,
+        "denied": denied,
         "failed_tools": failed_tools,
         "reasoning_chars": reasoning,
         "text_chars": text_chars,

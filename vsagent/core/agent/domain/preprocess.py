@@ -409,7 +409,7 @@ def screen_lipids(groups: Iterable[HeteroGroup]) -> LigandScreen:
 
     **只在算口袋时用，不进 `screen_ligands`。** 那个函数同时决定
     `clean_structure` 留下哪些杂原子——准备后的受体把胆固醇、磷脂删掉，等于让用户
-    看不到本来该看到的膜成分，而 `prepare_receptor` 有自己的 `keep_hetero` 管这件事。
+    看不到本来该看到的膜成分，而结构制备接口有自己的 `keep_hetero` 管这件事。
 
     漏掉一个脂质的后果是页面上多一个假口袋（用户看得见）；错杀一个真配体的后果是
     那个口袋整块消失（用户看不见）。所以代号名单之外还要四条几何判据全中才排除，

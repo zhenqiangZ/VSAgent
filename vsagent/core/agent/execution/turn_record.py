@@ -38,6 +38,11 @@ class ToolOutcome:
     failure_kind: str = ""
     meta: dict[str, Any] = field(default_factory=dict)
     artifacts: tuple[str, ...] = ()
+    # 非敏感输出观测：截断前可观测量、给模型前的估算、原因与可定位性。
+    observed_chars: int | None = None
+    model_tokens: int | None = None
+    truncation_reason: str = ""
+    locatable: bool | None = None
 
 
 @dataclass(frozen=True)

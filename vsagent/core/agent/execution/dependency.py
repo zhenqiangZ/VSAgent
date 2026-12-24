@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.roles.contracts import AgentTask
 
@@ -117,6 +118,122 @@ def ready(
         if all(dep in done for dep in task.dependencies):
             out.append(task)
     return out
+
+
+@dataclass(frozen=True)
+class Gap:
+    """一条实际缺少的依赖：缺哪个键、谁需要它、为什么。"""
+
+    key: str
+    role: str
+    reason: str
+
+    def render(self) -> str:
+        return f"{self.key}（{self.role} 需要）：{self.reason}"
+
+
+def _produced_key(entry: Any) -> str:
+    """登记条目代表的正式输入键；只有明确的正式键才参与满足性判断。"""
+    meta = getattr(entry, "meta", None)
+    if not isinstance(meta, Mapping):
+        return ""
+    for name in ("input_key", "output_key", "key"):
+        value = str(meta.get(name) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _entry_usable(entry: Any) -> bool:
+    status = str(getattr(entry, "status", "active") or "active")
+    if status not in ("active", "provisional"):
+        return False
+    return str(getattr(entry, "file_state", "ok") or "ok") == "ok"
+
+
+def _available_keys(
+    input_refs: Mapping[str, Any],
+    ledger: Any,
+    *,
+    satisfied: Iterable[str] = (),
+    slots: Iterable[str] = (),
+) -> set[str]:
+    """已经可用的输入键：显式传入的槽位、上游已交付的键、以及登记表里有效的对象。"""
+    keys: set[str] = set(str(item) for item in slots if str(item))
+    keys |= {str(item) for item in satisfied if str(item)}
+    for slot in input_refs or {}:
+        keys.add(str(slot))
+    table: dict[str, Any] = {}
+    entries = getattr(ledger, "entries", None) if ledger is not None else None
+    if callable(entries):
+        try:
+            rows = entries(include_archived=True, include_inactive=True)
+        except TypeError:
+            rows = entries()
+        for entry in rows:
+            handle = str(getattr(entry, "handle", "") or "")
+            if handle:
+                table[handle] = entry
+    for value in (input_refs or {}).values():
+        entry = table.get(str(value))
+        if entry is None or not _entry_usable(entry):
+            continue
+        key = _produced_key(entry)
+        if key:
+            keys.add(key)
+    return keys
+
+
+def role_gaps(
+    role: str,
+    *,
+    input_refs: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    satisfied: Iterable[str] = (),
+    declared: Iterable[str] = (),
+) -> tuple[Gap, ...]:
+    """这个角色开工前真正还缺的依赖（不按角色关键词猜，只看输入契约）。
+
+    - `prepare` 没有固定前置：只认调用方显式 `declared` 的输入键；
+    - 其它角色按 `catalog.ROLE_REQUIRED_INPUTS` 的必需输入判断；
+    - 已有可用输入（槽位、上游已交付、登记表里的正式对象）不算缺；
+    - `prerequisites` 里的角色名只表示「谁通常产出这些键」，不强制派发。
+    """
+    from vsagent.core.agent.roles import catalog
+
+    keys: tuple[str, ...]
+    if role == "prepare":
+        keys = tuple(dict.fromkeys(str(item) for item in declared if str(item).strip()))
+    else:
+        keys = tuple(catalog.ROLE_REQUIRED_INPUTS.get(role, ()))
+    available = _available_keys(input_refs or {}, ledger, satisfied=satisfied)
+    gaps: list[Gap] = []
+    for key in keys:
+        if key in available:
+            continue
+        producers = catalog.INPUT_PRODUCERS.get(key, ())
+        names = [name for name in producers if name != role]
+        hint = "、".join(names) if names else "、".join(producers) or "无正式提供者"
+        gaps.append(Gap(key=key, role=role, reason=f"缺少可用输入（可由 {hint} 提供）"))
+    return tuple(gaps)
+
+
+def missing_dependencies(
+    role: str,
+    *,
+    input_refs: Mapping[str, Any] | None = None,
+    ledger: Any = None,
+    satisfied: Iterable[str] = (),
+    declared: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """`role_gaps` 的键名版本，便于调用方直接放进报告/状态。"""
+    return tuple(gap.key for gap in role_gaps(
+        role,
+        input_refs=input_refs,
+        ledger=ledger,
+        satisfied=satisfied,
+        declared=declared,
+    ))
 
 
 def blocked(

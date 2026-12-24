@@ -34,7 +34,7 @@ sidecar 元数据。这些解析都用不上化学依赖——固定列文本而
 变成 10 倍，而「观测到的残基」这类按 (序号, 插入码) 去重的统计又不受影响——两个数
 一错一对，比都错更难发现。摘要里会写明模型套数。
 
-最后一条只关于两个导入动作：**只有 `load_structure(source=file)` 与 `import_ligandset` 收路径，
+最后一条只关于两个导入动作：**只有 `load_structure(source=file)`、`register_product` 等入口收路径，
 而且它们都会把输入落盘一份。** 其余工具一律收 handle；但自备结构（同源建模、突变体、
 冷冻电镜局部重建）与自备配体库是真实需求，模型也确实编得出 `D:/work/model.pdb`。
 折中是把「收路径」压缩成这两个动作：导入时**复制进产物目录**，登记成 receptor / ligandset，
@@ -807,120 +807,96 @@ def _entry_meta(
 # ---------------------------------------------------------------------------
 # 工具
 # ---------------------------------------------------------------------------
-class FetchStructureTool(Tool):
-    """按 PDB 编号取一套实验结构，登记成 receptor。"""
+async def _fetch_structure(arguments: dict[str, Any]) -> ToolResult:
+    """按 PDB 编号取一套实验结构，登记成 receptor（load_structure 内部实现）。"""
 
-    spec = ToolSpec(
-        name="fetch_structure",
-        description=(
-            "这个 PDB 条目里有什么，坐标能不能直接用于对接？\n"
-            "输入：pdb_id 填四位条目号，必须来自 target_lookup 的结果；refresh=true 才重新下载。\n"
-            "输出：坐标写盘并登记成状态 raw 的受体，返回方法、分辨率、每条链的残基范围、共晶配体、水与交替构象。\n"
-            "边界：UniProt 编号与 AlphaFold 编号都不是条目号；大条目只提供 mmCIF，本机没有 gemmi 时会明确报错。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "pdb_id": {
-                    "type": "string",
-                    "description": "四位的 PDB 条目编号，例如 1M17（大小写不敏感）",
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "description": "true 时忽略本地文件强制重新下载（认为远端条目已修订时才用）",
-                },
-            },
-            "required": ["pdb_id"],
-        },
-    )
-    primary_argument = "pdb_id"
-    context_argument = "ledger"
+    ledger = arguments.get("ledger")
+    if not isinstance(ledger, SessionLedger):
+        return ToolResult(
+            output="内核装配问题：load_structure(source=pdb) 需要一个会话登记表，但这次调用没有拿到。",
+            failed=True,
+        )
+    try:
+        code = normalize_pdb_id(str(arguments.get("pdb_id") or ""))
+    except ValueError as error:
+        return ToolResult(output=str(error), failed=True)
 
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
+    refresh = bool(arguments.get("refresh"))
+    path = _structure_path(code)
+
+    text = None if refresh else await asyncio.to_thread(_read_structure, path)
+    # 读盘时也要认得出「这份是从 mmCIF 转来的」：那行 REMARK 就在正文里，
+    # 不另存旁挂文件（见 CIF_CONVERTED_MARKER 的说明）。
+    source_format = _source_format(text) if text else ""
+    if text is None:
+        try:
+            text, source_format = await asyncio.to_thread(
+                _download, code, timeout=DOWNLOAD_TIMEOUT
+            )
+        except http.RetryableToolError as error:
+            return error.as_result()
+        except http.ToolError as error:
+            return error.as_result()
+        try:
+            await asyncio.to_thread(_write_structure, path, text)
+        except OSError as error:
             return ToolResult(
-                output="内核装配问题：load_structure(source=pdb) 需要一个会话登记表，但这次调用没有拿到。",
+                output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
                 failed=True,
             )
-        try:
-            code = normalize_pdb_id(str(arguments.get("pdb_id") or ""))
-        except ValueError as error:
-            return ToolResult(output=str(error), failed=True)
+        origin = "已下载并写盘"
+    else:
+        origin = "读自本地文件（未联网；需要刷新用 refresh=true）"
 
-        refresh = bool(arguments.get("refresh"))
-        path = _structure_path(code)
+    facts = await asyncio.to_thread(parse_pdb, text, pdb_id=code)
+    # 指纹从内存里的文本算，不再读一遍文件：_write_structure 用字节写入，两者必然
+    # 一致（见那里的说明），所以这不会让同一份结构算出两个指纹。
+    fingerprint = await asyncio.to_thread(fingerprint_text, text)
+    size = len(text.encode("utf-8"))
 
-        text = None if refresh else await asyncio.to_thread(_read_structure, path)
-        # 读盘时也要认得出「这份是从 mmCIF 转来的」：那行 REMARK 就在正文里，
-        # 不另存旁挂文件（见 CIF_CONVERTED_MARKER 的说明）。
-        source_format = _source_format(text) if text else ""
-        if text is None:
-            try:
-                text, source_format = await asyncio.to_thread(
-                    _download, code, timeout=DOWNLOAD_TIMEOUT
-                )
-            except http.RetryableToolError as error:
-                return error.as_result()
-            except http.ToolError as error:
-                return error.as_result()
-            try:
-                await asyncio.to_thread(_write_structure, path, text)
-            except OSError as error:
-                return ToolResult(
-                    output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
-                    failed=True,
-                )
-            origin = "已下载并写盘"
-        else:
-            origin = "读自本地文件（未联网；需要刷新用 refresh=true）"
-
-        facts = await asyncio.to_thread(parse_pdb, text, pdb_id=code)
-        # 指纹从内存里的文本算，不再读一遍文件：_write_structure 用字节写入，两者必然
-        # 一致（见那里的说明），所以这不会让同一份结构算出两个指纹。
-        fingerprint = await asyncio.to_thread(fingerprint_text, text)
-        size = len(text.encode("utf-8"))
-
-        # 登记而不是每次新建：同一个编号被反复取用是常态（换着问链、问配体）。
-        # include_archived 是必要的：切换受体会把旧条目移出默认视图，那时若看不见它，
-        # 同一份结构会被重复登记一份——而重复的受体条目会让「产物属于哪个受体」变形。
-        existing = await asyncio.to_thread(
-            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
-        )
-        if existing:
-            registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
-        else:
-            entry = await asyncio.to_thread(
-                ledger.add,
-                "receptor",
-                path=path,
-                summary=_entry_summary(facts),
-                fingerprint=fingerprint,
-                meta=_entry_meta(
-                    facts,
-                    path,
-                    source_url=RCSB_ENTRY_URL.format(pdb_id=code),
-                    extra={"source_format": source_format},
-                ),
-            )
-            registered = f"已登记 {entry.handle}"
-
-        return ToolResult(
-            output=_render(
+    # 登记而不是每次新建：同一个编号被反复取用是常态（换着问链、问配体）。
+    # include_archived 是必要的：切换受体会把旧条目移出默认视图，那时若看不见它，
+    # 同一份结构会被重复登记一份——而重复的受体条目会让「产物属于哪个受体」变形。
+    existing = await asyncio.to_thread(
+        ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
+    )
+    if existing:
+        handle_value = str(existing[0].handle)
+        registered = f"登记表里已有同一份：{handle_value}（未重复登记）"
+    else:
+        entry = await asyncio.to_thread(
+            ledger.add,
+            "receptor",
+            path=path,
+            summary=_entry_summary(facts),
+            fingerprint=fingerprint,
+            meta=_entry_meta(
                 facts,
-                path=path,
-                fingerprint=fingerprint,
-                origin=origin,
-                registered=registered,
-                size=size,
-                label=f"PDB {code}",
+                path,
+                source_url=RCSB_ENTRY_URL.format(pdb_id=code),
+                extra={"source_format": source_format},
             ),
-            meta={
-                "pdb_id": code,
-                "fingerprint": fingerprint,
-                "chains": list(facts.polymer_chains),
-            },
         )
+        handle_value = str(entry.handle)
+        registered = f"已登记 {handle_value}"
+
+    return ToolResult(
+        output=_render(
+            facts,
+            path=path,
+            fingerprint=fingerprint,
+            origin=origin,
+            registered=registered,
+            size=size,
+            label=f"PDB {code}",
+        ),
+        meta={
+            "pdb_id": code,
+            "handle": handle_value,
+            "fingerprint": fingerprint,
+            "chains": list(facts.polymer_chains),
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1157,182 +1133,158 @@ def _af_download(entry: dict[str, Any], *, timeout: float) -> tuple[str, str]:
         ) from None
 
 
-class FetchAlphafoldTool(Tool):
-    """按 UniProt 编号取 AlphaFold 预测模型，登记成一个原始受体。"""
+async def _fetch_alphafold(arguments: dict[str, Any]) -> ToolResult:
+    """按 UniProt 编号取 AlphaFold 预测模型，登记成 raw 受体（load_structure 内部实现）。"""
 
-    spec = ToolSpec(
-        name="fetch_alphafold",
-        description=(
-            "这个靶点有没有 AlphaFold 预测模型，模型可不可信？\n"
-            "输入：uniprot_id 填 UniProt 编号或 AF- 编号；refresh=true 会连坐标一起重下。\n"
-            "输出：只取 AF-<编号>-F1，写盘并登记成状态 raw 的受体，附逐残基 pLDDT 与低置信区。\n"
-            "边界：这是预测结构，没有配体、水与分辨率；口袋残基的 pLDDT 普遍低于 70 时，位姿只能当排序参考。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "uniprot_id": {
-                    "type": "string",
-                    "description": "UniProt 编号（P00533）或模型编号（AF-P00533-F1）",
-                },
-                "refresh": {
-                    "type": "boolean",
-                    "description": "true 时忽略本地坐标重新下载（AFDB 发了新版本才用）",
-                },
-            },
-            "required": ["uniprot_id"],
-        },
-    )
-    primary_argument = "uniprot_id"
-    context_argument = "ledger"
+    ledger = arguments.get("ledger")
+    if not isinstance(ledger, SessionLedger):
+        return ToolResult(
+            output="内核装配问题：load_structure(source=alphafold) 需要一个会话登记表，但这次调用没有拿到。",
+            failed=True,
+        )
+    try:
+        accession = _af_accession(str(arguments.get("uniprot_id") or ""))
+    except ValueError as error:
+        return ToolResult(output=str(error), failed=True)
 
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
-            return ToolResult(
-                output="内核装配问题：load_structure(source=alphafold) 需要一个会话登记表，但这次调用没有拿到。",
-                failed=True,
+    try:
+        entries = await asyncio.to_thread(_af_entries, accession)
+    except http.RetryableToolError as error:
+        return error.as_result()
+    except http.ToolError as error:
+        return error.as_result()
+
+    model = _pick_entry(entries, accession)
+    entry_id = str(model.get("entryId") or f"AF-{accession}-F1")
+    version = model.get("latestVersion")
+    path = _af_path(entry_id)
+
+    refresh = bool(arguments.get("refresh"))
+    text = None if refresh else await asyncio.to_thread(_read_structure, path)
+    source_format = _source_format(text) if text else ""
+    if text is None:
+        try:
+            text, source_format = await asyncio.to_thread(
+                _af_download, model, timeout=DOWNLOAD_TIMEOUT
             )
-        try:
-            accession = _af_accession(str(arguments.get("uniprot_id") or ""))
-        except ValueError as error:
-            return ToolResult(output=str(error), failed=True)
-
-        try:
-            entries = await asyncio.to_thread(_af_entries, accession)
         except http.RetryableToolError as error:
             return error.as_result()
         except http.ToolError as error:
             return error.as_result()
-
-        model = _pick_entry(entries, accession)
-        entry_id = str(model.get("entryId") or f"AF-{accession}-F1")
-        version = model.get("latestVersion")
-        path = _af_path(entry_id)
-
-        refresh = bool(arguments.get("refresh"))
-        text = None if refresh else await asyncio.to_thread(_read_structure, path)
-        source_format = _source_format(text) if text else ""
-        if text is None:
-            try:
-                text, source_format = await asyncio.to_thread(
-                    _af_download, model, timeout=DOWNLOAD_TIMEOUT
-                )
-            except http.RetryableToolError as error:
-                return error.as_result()
-            except http.ToolError as error:
-                return error.as_result()
-            try:
-                await asyncio.to_thread(_write_structure, path, text)
-            except OSError as error:
-                return ToolResult(
-                    output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
-                    failed=True,
-                )
-            origin = "已下载并写盘"
-        else:
-            origin = "读自本地缓存（未重新下载；要换版本用 refresh=true）"
-
-        facts = await asyncio.to_thread(parse_pdb, text)
-        # AF 的 PDB 没有 EXPDTA 段，直接解析会得到「方法未知」。填上这一句是为了
-        # 让列表、meta 与后续会话都看得出「这份是算出来的」——那是最容易被忘掉的一条。
-        # HEADER 里那个日期也清掉：对实验结构它是沉积日期，对预测模型只是文件生成日期，
-        # 印成「沉积于」会把一份算出来的模型说成一条实验记录。
-        facts = replace(
-            facts,
-            method=f"AlphaFold 预测模型 v{version}" if version else "AlphaFold 预测模型",
-            deposition_date="",
-        )
-        plddt = await asyncio.to_thread(_plddt_facts, text)
-        fingerprint = await asyncio.to_thread(fingerprint_text, text)
-        size = len(text.encode("utf-8"))
-
-        start = model.get("uniprotStart")
-        end = model.get("uniprotEnd")
-        fragments = _af_fragment_count(entries, accession)
-
-        extra: dict[str, Any] = {
-            "source_format": source_format,
-            "alphafold_id": entry_id,
-            "alphafold_version": version,
-            "uniprot_accession": accession,
-            "coverage": [start, end] if start and end else None,
-            "fragments": fragments,
-            "gene": model.get("gene") or "",
-            "organism": model.get("organismScientificName") or "",
-            "model_created": str(model.get("modelCreatedDate") or "")[:10],
-            "plddt_mean": round(plddt.mean, 1) if plddt else None,
-        }
-
-        existing = await asyncio.to_thread(
-            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
-        )
-        if existing:
-            registered = f"登记表里已有同一份：{existing[0].handle}（未重复登记）"
-        else:
-            item = await asyncio.to_thread(
-                ledger.add,
-                "receptor",
-                path=path,
-                summary=_entry_summary(
-                    facts, source="alphafold", label=f"AlphaFold 模型 {entry_id}"
-                ),
-                fingerprint=fingerprint,
-                meta=_entry_meta(
-                    facts,
-                    path,
-                    source="alphafold",
-                    source_url=ALPHAFOLD_ENTRY_URL.format(entry_id=entry_id),
-                    extra=extra,
-                ),
+        try:
+            await asyncio.to_thread(_write_structure, path, text)
+        except OSError as error:
+            return ToolResult(
+                output=f"写盘 {_relative(path)} 失败（{type(error).__name__}：{error}）",
+                failed=True,
             )
-            registered = f"已登记 {item.handle}"
+        origin = "已下载并写盘"
+    else:
+        origin = "读自本地缓存（未重新下载；要换版本用 refresh=true）"
 
-        lines = [
-            _render(
+    facts = await asyncio.to_thread(parse_pdb, text)
+    # AF 的 PDB 没有 EXPDTA 段，直接解析会得到「方法未知」。填上这一句是为了
+    # 让列表、meta 与后续会话都看得出「这份是算出来的」——那是最容易被忘掉的一条。
+    # HEADER 里那个日期也清掉：对实验结构它是沉积日期，对预测模型只是文件生成日期，
+    # 印成「沉积于」会把一份算出来的模型说成一条实验记录。
+    facts = replace(
+        facts,
+        method=f"AlphaFold 预测模型 v{version}" if version else "AlphaFold 预测模型",
+        deposition_date="",
+    )
+    plddt = await asyncio.to_thread(_plddt_facts, text)
+    fingerprint = await asyncio.to_thread(fingerprint_text, text)
+    size = len(text.encode("utf-8"))
+
+    start = model.get("uniprotStart")
+    end = model.get("uniprotEnd")
+    fragments = _af_fragment_count(entries, accession)
+
+    extra: dict[str, Any] = {
+        "source_format": source_format,
+        "alphafold_id": entry_id,
+        "alphafold_version": version,
+        "uniprot_accession": accession,
+        "coverage": [start, end] if start and end else None,
+        "fragments": fragments,
+        "gene": model.get("gene") or "",
+        "organism": model.get("organismScientificName") or "",
+        "model_created": str(model.get("modelCreatedDate") or "")[:10],
+        "plddt_mean": round(plddt.mean, 1) if plddt else None,
+    }
+
+    existing = await asyncio.to_thread(
+        ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
+    )
+    if existing:
+        af_handle = str(existing[0].handle)
+        registered = f"登记表里已有同一份：{af_handle}（未重复登记）"
+    else:
+        item = await asyncio.to_thread(
+            ledger.add,
+            "receptor",
+            path=path,
+            summary=_entry_summary(
+                facts, source="alphafold", label=f"AlphaFold 模型 {entry_id}"
+            ),
+            fingerprint=fingerprint,
+            meta=_entry_meta(
                 facts,
-                path=path,
-                fingerprint=fingerprint,
-                origin=origin,
-                registered=registered,
-                size=size,
-                label=f"AlphaFold {entry_id}",
-            )
-        ]
-        if start and end:
-            created = str(model.get("modelCreatedDate") or "")[:10]
-            lines.append(
-                f"  覆盖 UniProt {start}–{end} 位"
-                f"（{model.get('gene') or accession}，"
-                f"{model.get('organismScientificName') or '物种未知'}）"
-                + (f"；模型建于 {created}，版本变了坐标也会变" if created else "")
-            )
-        wanted = f"AF-{accession}-F1"
-        if entry_id != wanted:
-            lines.append(
-                f"  注意：AlphaFold DB 没有 {wanted}，这里给的是 {entry_id}——"
-                "先确认这条序列就是你想用的那条（同工型与片段都会走到这里）"
-            )
-        lines.extend(_plddt_lines(plddt))
-        lines.append(
-            "  这是预测模型：没有共晶配体可借，也没有记录在案的口袋；需要正式区域时依据"
-            "当前任务明确给出受体与盒子或残基定义。几何检查能跑，但它说明不了构象对不对。"
+                path,
+                source="alphafold",
+                source_url=ALPHAFOLD_ENTRY_URL.format(entry_id=entry_id),
+                extra=extra,
+            ),
         )
-        if fragments > 1:
-            lines.append(
-                f"  这个蛋白超出单模型上限，AFDB 把它切成 {fragments} 段；本工具只取第 1 段，"
-                "其余片段本应用取不到——要全长得自己下载后逐段 load_structure(source=file)。"
-            )
+        af_handle = str(item.handle)
+        registered = f"已登记 {af_handle}"
 
-        return ToolResult(
-            output="\n".join(lines),
-            meta={
-                "alphafold_id": entry_id,
-                "fingerprint": fingerprint,
-                "plddt_mean": round(plddt.mean, 1) if plddt else None,
-                "chains": list(facts.polymer_chains),
-            },
+    lines = [
+        _render(
+            facts,
+            path=path,
+            fingerprint=fingerprint,
+            origin=origin,
+            registered=registered,
+            size=size,
+            label=f"AlphaFold {entry_id}",
         )
+    ]
+    if start and end:
+        created = str(model.get("modelCreatedDate") or "")[:10]
+        lines.append(
+            f"  覆盖 UniProt {start}–{end} 位"
+            f"（{model.get('gene') or accession}，"
+            f"{model.get('organismScientificName') or '物种未知'}）"
+            + (f"；模型建于 {created}，版本变了坐标也会变" if created else "")
+        )
+    wanted = f"AF-{accession}-F1"
+    if entry_id != wanted:
+        lines.append(
+            f"  注意：AlphaFold DB 没有 {wanted}，这里给的是 {entry_id}——"
+            "先确认这条序列就是你想用的那条（同工型与片段都会走到这里）"
+        )
+    lines.extend(_plddt_lines(plddt))
+    lines.append(
+        "  这是预测模型：没有共晶配体可借，也没有记录在案的口袋；需要正式区域时依据"
+        "当前任务明确给出受体与盒子或残基定义。几何检查能跑，但它说明不了构象对不对。"
+    )
+    if fragments > 1:
+        lines.append(
+            f"  这个蛋白超出单模型上限，AFDB 把它切成 {fragments} 段；本工具只取第 1 段，"
+            "其余片段本应用取不到——要全长得自己下载后逐段 load_structure(source=file)。"
+        )
+
+    return ToolResult(
+        output="\n".join(lines),
+        meta={
+            "alphafold_id": entry_id,
+            "handle": af_handle,
+            "fingerprint": fingerprint,
+            "plddt_mean": round(plddt.mean, 1) if plddt else None,
+            "chains": list(facts.polymer_chains),
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1469,227 +1421,91 @@ def _label(facts: StructureFacts) -> str:
     return f"PDB {facts.pdb_id}" if facts.pdb_id else "本地结构（文件里没有条目编号）"
 
 
-class ImportStructureTool(Tool):
-    """导入本机的一个坐标文件，登记成 receptor。**全库两个收路径的动作之一。**"""
+async def _import_structure(arguments: dict[str, Any]) -> ToolResult:
+    """导入本机坐标文件，登记成 receptor（load_structure 内部实现）。"""
 
-    spec = ToolSpec(
-        name="import_structure",
-        description=(
-            "本机这份坐标文件能不能导进来，之前是不是已经导过？\n"
-            "输入：path 填本机 .pdb 或 .ent 文件，mmCIF 不收。\n"
-            "输出：文件复制进结构目录，登记成状态 raw 的受体；内容相同的不重复登记，直接给出已有编号。\n"
-            "边界：导入后一律用 handle，不要再传路径；判重按文件内容，不按文件名。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "本机坐标文件的路径，建议给绝对路径",
-                }
-            },
-            "required": ["path"],
-        },
+    ledger = arguments.get("ledger")
+    if not isinstance(ledger, SessionLedger):
+        return ToolResult(
+            output="内核装配问题：load_structure(source=file) 需要一个会话登记表，但这次调用没有拿到。",
+            failed=True,
+        )
+    source = Path(str(arguments.get("path") or "")).expanduser()
+    try:
+        payload = await asyncio.to_thread(_check_importable, source)
+        facts, _ = await asyncio.to_thread(_parse_imported, source, payload)
+    except http.ToolError as error:
+        return ToolResult(output=str(error), failed=True)
+
+    # 指纹算的是**原始字节**：导入这条路要求逐字节保真（见 _write_structure），
+    # 用「解码再编码」后的文本算指纹，会在遇到非 UTF-8 字节时（replace 会把它们
+    # 变成替代符）让两份不同内容的文件算出同一个指纹。下载那条路用文本算，
+    # 因为它本来就是文本，而且写盘走同一段编码。
+    fingerprint = await asyncio.to_thread(fingerprint_bytes, payload)
+    size = len(payload)
+
+    # 先按指纹查重再写盘：重复导入是常态（换个会话、重跑一遍建模流程），
+    # 而每导一次就在磁盘上多留一份拷贝，久了没人分得清哪份是哪次的结果。
+    # include_archived 与 load_structure(source=pdb) 同理：切换受体后旧条目会移出默认视图。
+    existing = await asyncio.to_thread(
+        ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
     )
-    primary_argument = "path"
-    context_argument = "ledger"
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
-            return ToolResult(
-                output="内核装配问题：load_structure(source=file) 需要一个会话登记表，但这次调用没有拿到。",
-                failed=True,
-            )
-        source = Path(str(arguments.get("path") or "")).expanduser()
-        try:
-            payload = await asyncio.to_thread(_check_importable, source)
-            facts, _ = await asyncio.to_thread(_parse_imported, source, payload)
-        except http.ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-
-        # 指纹算的是**原始字节**：导入这条路要求逐字节保真（见 _write_structure），
-        # 用「解码再编码」后的文本算指纹，会在遇到非 UTF-8 字节时（replace 会把它们
-        # 变成替代符）让两份不同内容的文件算出同一个指纹。下载那条路用文本算，
-        # 因为它本来就是文本，而且写盘走同一段编码。
-        fingerprint = await asyncio.to_thread(fingerprint_bytes, payload)
-        size = len(payload)
-
-        # 先按指纹查重再写盘：重复导入是常态（换个会话、重跑一遍建模流程），
-        # 而每导一次就在磁盘上多留一份拷贝，久了没人分得清哪份是哪次的结果。
-        # include_archived 与 load_structure(source=pdb) 同理：切换受体后旧条目会移出默认视图。
-        existing = await asyncio.to_thread(
-            ledger.find, kind="receptor", fingerprint=fingerprint, include_archived=True
-        )
-        if existing:
-            return ToolResult(
-                output=_render(
-                    facts,
-                    path=existing[0].path or source,
-                    fingerprint=fingerprint,
-                    origin=(
-                        f"内容与登记表里已有的 {existing[0].handle} 完全相同"
-                        "（未复制、未重复登记）"
-                    ),
-                    registered=f"继续用 {existing[0].handle} 即可",
-                    size=size,
-                    label=_label(facts),
-                ),
-                meta={"handle": str(existing[0].handle), "fingerprint": fingerprint},
-            )
-
-        try:
-            target = await asyncio.to_thread(
-                _import_target, structure_dir(), _import_name(source, facts), payload
-            )
-            await asyncio.to_thread(_write_structure, target, payload)
-        except http.ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-        except OSError as error:
-            return ToolResult(
-                output=f"写盘结构目录失败（{type(error).__name__}：{error}）",
-                failed=True,
-            )
-
-        resolved_source = await asyncio.to_thread(source.resolve)
-        entry = await asyncio.to_thread(
-            ledger.add,
-            "receptor",
-            path=target,
-            summary=_entry_summary(facts, source="local"),
-            fingerprint=fingerprint,
-            meta=_entry_meta(
-                facts,
-                target,
-                source="local",
-                extra={"imported_from": str(resolved_source)},
-            ),
-        )
+    if existing:
         return ToolResult(
             output=_render(
                 facts,
-                path=target,
+                path=existing[0].path or source,
                 fingerprint=fingerprint,
-                origin=f"已复制进结构目录并写盘（原文件 {source} 未被动过）",
-                registered=f"已登记 {entry.handle}",
+                origin=(
+                    f"内容与登记表里已有的 {existing[0].handle} 完全相同"
+                    "（未复制、未重复登记）"
+                ),
+                registered=f"继续用 {existing[0].handle} 即可",
                 size=size,
                 label=_label(facts),
             ),
-            meta={"handle": str(entry.handle), "fingerprint": fingerprint},
+            meta={"handle": str(existing[0].handle), "fingerprint": fingerprint},
         )
 
-
-# ---------------------------------------------------------------------------
-# 结构质量评估
-# ---------------------------------------------------------------------------
-METALS = frozenset(
-    {"NA", "K", "MG", "CA", "MN", "FE", "ZN", "CU", "CO", "NI", "CD", "HG", "CS", "RB",
-     "SR", "BA", "YB", "GD", "SM", "EU", "AU", "AG", "PT", "MO", "W"}
-)
-"""金属离子。它们不是配体，但会占住口袋，也会让 `strip_hetero` 产生歧义。"""
-
-GOOD_RESOLUTION = 2.5
-POOR_RESOLUTION = 3.5
-MAX_MISSING_SHOWN = 5
-
-
-def _coordinate_path(entry: Any) -> Path | None:
-    """受体条目对应的坐标文件。
-
-    **在函数体里导入 `export`**：`export` 顶层就 import 了本模块，顶层反过来 import
-    会成环。这条路径（raw 是文件本身、prepared 是目录里的 `receptor.pdb`）与
-    `write_run` 用的是同一份实现，不在这里另写一份。
-    """
-    from . import export
-
-    return export._receptor_coordinate(entry)
-
-
-def _metals(text: str) -> list[tuple[str, int]]:
-    """金属离子 → 原子数。按元素列判，不看残基名（名字可以是 ZN、ZN2、NA…）。"""
-    from . import pdbtext
-
-    counts: dict[str, int] = {}
     try:
-        document = pdbtext.parse(text)
-    except Exception:
-        return []
-    for atom in document.atoms:
-        if not atom.is_hetero:
-            continue
-        element = (atom.element or atom.resname).strip().upper()
-        if element in METALS:
-            counts[element] = counts.get(element, 0) + 1
-    return sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-
-
-def _render_assessment(
-    *,
-    label: str,
-    facts: Any,
-    metals: Sequence[tuple[str, int]],
-    path: Path,
-) -> str:
-    lines = [f"结构评估：{label}"]
-    method = facts.method or "未知"
-    resolution = f"{facts.resolution:.2f} Å" if facts.resolution else "无（NMR / 电镜的常见情况）"
-    lines.append(f"方法：{method}；分辨率：{resolution}；模型套数：{facts.models}（统计只算第一套）。")
-    lines.append(f"原子数：{facts.total_atoms}；水原子：{facts.water_atoms}。")
-
-    polymer = facts.polymer_chains
-    lines.append(f"聚合物链：{'、'.join(polymer) if polymer else '（没有）'}")
-    for chain in facts.chains:
-        missing = chain.missing
-        if missing is None:
-            gap = "缺失残基：无法判断（这份文件没有 SEQRES）"
-        elif missing == 0:
-            gap = "缺失残基：0（声明与观测一致）"
-        else:
-            gap = (
-                f"缺失残基：{missing}（声明 {chain.seqres_length}、观测 "
-                f"{chain.observed_residues}；缺口＝对接用不上的那几段）"
-            )
-        span = (
-            f"{chain.first_residue}–{chain.last_residue}"
-            if chain.first_residue is not None
-            else "无观测"
+        target = await asyncio.to_thread(
+            _import_target, structure_dir(), _import_name(source, facts), payload
         )
-        lines.append(f"  {chain.chain_id}：{span}，{gap}")
-
-    if facts.hetero_chains:
-        lines.append(
-            "只出现在杂原子里的链："
-            + "、".join(chain.chain_id for chain in facts.hetero_chains)
-            + "（糖链 / 离子 / 孤立配体，不是可对接的肽链）"
-        )
-    if metals:
-        lines.append("金属：" + "、".join(f"{name}×{count}" for name, count in metals))
-    # 金属离子也走 HETATM，但把它们列成「共晶配体候选」会误导：它们不是可对接的分子。
-    ligands = [item for item in facts.ligands if item[0].upper() not in METALS]
-    if ligands:
-        lines.append(
-            "非水杂原子（共晶配体候选）："
-            + "、".join(f"{name}×{count}" for name, count in ligands[:MAX_MISSING_SHOWN])
-        )
-    if facts.alt_locs:
-        lines.append(
-            f"交替构象标记：{'、'.join(facts.alt_locs)}（准备受体时要显式选一个）"
+        await asyncio.to_thread(_write_structure, target, payload)
+    except http.ToolError as error:
+        return ToolResult(output=str(error), failed=True)
+    except OSError as error:
+        return ToolResult(
+            output=f"写盘结构目录失败（{type(error).__name__}：{error}）",
+            failed=True,
         )
 
-    # 结论只给一句，依据写在上面：这句话会被模型直接转述给用户，含糊没有意义。
-    if facts.method and "NMR" in facts.method.upper():
-        verdict = "NMR 结构：多套模型只算了第一套，对接前先确认想用哪一套构象"
-    elif facts.resolution is None:
-        verdict = "没有分辨率数据：模型质量无法从文件判断，谨慎使用"
-    elif facts.resolution <= GOOD_RESOLUTION:
-        verdict = f"分辨率 {facts.resolution:.2f} Å，可用于对接"
-    elif facts.resolution <= POOR_RESOLUTION:
-        verdict = f"分辨率 {facts.resolution:.2f} Å 偏低，侧链位置不可全信"
-    else:
-        verdict = f"分辨率 {facts.resolution:.2f} Å 很差，只适合看大致折叠"
-    lines.append(f"结论：{verdict}。")
-    lines.append(f"坐标文件：{path}")
-    return "\n".join(lines)
+    resolved_source = await asyncio.to_thread(source.resolve)
+    entry = await asyncio.to_thread(
+        ledger.add,
+        "receptor",
+        path=target,
+        summary=_entry_summary(facts, source="local"),
+        fingerprint=fingerprint,
+        meta=_entry_meta(
+            facts,
+            target,
+            source="local",
+            extra={"imported_from": str(resolved_source)},
+        ),
+    )
+    return ToolResult(
+        output=_render(
+            facts,
+            path=target,
+            fingerprint=fingerprint,
+            origin=f"已复制进结构目录并写盘（原文件 {source} 未被动过）",
+            registered=f"已登记 {entry.handle}",
+            size=size,
+            label=_label(facts),
+        ),
+        meta={"handle": str(entry.handle), "fingerprint": fingerprint},
+    )
 
 
 class LoadStructureTool(Tool):
@@ -1736,345 +1552,109 @@ class LoadStructureTool(Tool):
     )
     primary_argument = "pdb_id"
     context_argument = "ledger"
+    session_argument = "session"
+    session_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         source = str(arguments.get("source") or "").strip().lower()
         if source == "pdb":
-            result = await FetchStructureTool().run(arguments)
+            result = await _fetch_structure(arguments)
         elif source == "alphafold":
-            result = await FetchAlphafoldTool().run(arguments)
+            result = await _fetch_alphafold(arguments)
         elif source == "file":
-            result = await ImportStructureTool().run(arguments)
+            result = await _import_structure(arguments)
         else:
             return ToolResult(
                 output="source 只认 pdb / alphafold / file：实验结构用 pdb，预测模型用 alphafold，本机文件用 file。",
                 failed=True,
             )
         result.meta["action"] = source
+        if not result.failed:
+            result = _prepare_loaded_input(arguments, result)
         return result
 
 
-class AssessStructureTool(Tool):
-    """看一套结构能不能用、哪里不能用。"""
+def _prepare_loaded_input(arguments: dict[str, Any], result: ToolResult) -> ToolResult:
+    """登记成功后增量准备本次任务输入，并同时报告登记与文件准备两个状态。"""
+    session = arguments.get("session")
+    ledger = arguments.get("ledger")
+    if session is None or not isinstance(ledger, SessionLedger):
+        return result
+    from vsagent.core.agent.execution.workspace import is_task_workspace, materialize_inputs
 
-    spec = ToolSpec(
-        name="assess_structure",
-        description=(
-            "这套结构的质量够不够用来对接，缺了哪几段？\n"
-            "输入：structure 填结构或受体的 handle。\n"
-            "输出：实验方法、分辨率、模型套数、每条链声明与观测的残基范围、缺口、金属离子、共晶配体与交替构象。\n"
-            "边界：没有 SEQRES 时缺口写「无法判断」，不报 0；NMR 的多套模型只统计第一套；只读，不登记。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "structure": {
-                    "type": "string",
-                    "description": "受体 handle（raw 或 prepared 都收）",
-                },
-            },
-            "required": ["structure"],
-            "additionalProperties": False,
-        },
+    if not is_task_workspace(session):
+        return result
+    handle = str(result.meta.get("handle") or "").strip()
+    if not handle:
+        return result
+    slot = next(
+        (key for key, value in (getattr(session, "input_refs", {}) or {}).items() if value == handle),
+        "",
     )
-    primary_argument = "structure"
-    context_argument = "ledger"
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
-            return ToolResult(
-                output="内核装配问题：assess_structure 需要一个会话登记表，但这次调用没有拿到。",
-                failed=True,
-            )
-        raw = str(arguments.get("structure") or "").strip()
-        if not raw:
-            return ToolResult(
-                output="缺少参数 structure。先 registry 看清有哪份受体。", failed=True
-            )
-        try:
-            entry = ledger.get(raw)
-            from vsagent.core.agent.state.ledger import ReceptorHandle, expect_handle
-
-            expect_handle(entry, ReceptorHandle, "structure")
-        except Exception as error:
-            return ToolResult(output=str(error), failed=True)
-        path = _coordinate_path(entry)
-        if path is None:
-            return ToolResult(
-                output=(
-                    f"{entry.handle} 找不到坐标文件（准备产物不完整？）。"
-                    "先 registry(handles=[…]) 看这条登记的是什么。"
-                ),
-                failed=True,
-            )
-        try:
-            text = await asyncio.to_thread(
-                path.read_text, encoding="utf-8", errors="replace"
-            )
-        except OSError as error:
-            return ToolResult(output=f"读坐标失败：{error}", failed=True)
-
-        facts = await asyncio.to_thread(
-            parse_pdb, text, pdb_id=str((entry.meta or {}).get("pdb_id") or "")
-        )
-        metals = await asyncio.to_thread(_metals, text)
-        source_format = str((entry.meta or {}).get("source_format") or _source_format(text))
-        label = f"{entry.handle} · {facts.pdb_id or path.stem}"
-        output = _render_assessment(label=label, facts=facts, metals=metals, path=path)
-        if source_format == "mmCIF":
-            output += "\n来源格式：mmCIF（本机转换过；原始条目超出 PDB 格式上限）"
-        missing_total = sum(chain.missing or 0 for chain in facts.chains)
-        unknown = any(chain.missing is None for chain in facts.chains)
-        return ToolResult(
-            output=output,
-            meta={
-                "method": facts.method,
-                "resolution": facts.resolution,
-                "models": facts.models,
-                "chains": list(facts.polymer_chains),
-                "missing_residues": None if unknown else missing_total,
-                "metals": [name for name, _count in metals],
-                "source_format": source_format,
-            },
-        )
-
-
-class AlignStructuresTool(Tool):
-    """把两套结构按 CA 原子叠起来：整体 RMSD、逐残基差值、变换矩阵。只读。"""
-
-    spec = ToolSpec(
-        name="align_structures",
-        description=(
-            "两套结构叠得上不上，哪个残基的位置差得最多？\n"
-            "输入：fixed 是参考结构，moving 是要搬过去的那一套；mode 选 chain（默认，"
-            "整条链配对）或 residue（只按 residues 里列出的残基配对）。\n"
-            "输出：整体 RMSD、差值最大的几个残基、把 moving 搬到 fixed 的 4×4 变换矩阵；"
-            "不输出坐标。\n"
-            "边界：只按 CA 原子算，不做侧链叠合；两套结构的链序列对不上时明说，"
-            "不勉强给一个数。"
-        ),
-        parameters={
-            "type": "object",
-            "properties": {
-                "fixed": {"type": "string", "description": "参考结构或受体的 handle"},
-                "moving": {"type": "string", "description": "要叠到参考上的结构或受体的 handle"},
-                "mode": {
-                    "type": "string",
-                    "enum": ["chain", "residue"],
-                    "description": "chain 用整条链的 CA（默认）；residue 只用 residues 列的残基",
-                },
-                "residues": {
-                    "type": "string",
-                    "description": "mode=residue 时用：残基号，逗号分隔，例如 745,788,790",
-                },
-                "top": {
-                    "type": "integer",
-                    "description": "偏差最大的残基列几个，默认 10，上限 50",
-                },
-            },
-            "required": ["fixed", "moving"],
-            "additionalProperties": False,
-        },
-    )
-    context_argument = "ledger"
-
-    async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        ledger = arguments.get("ledger")
-        if not isinstance(ledger, SessionLedger):
-            return ToolResult(
-                output="内核装配问题：align_structures 需要一个会话登记表，但这次调用没有拿到。",
-                failed=True,
-            )
-        mode = str(arguments.get("mode") or "chain").strip().lower()
-        if mode not in ("chain", "residue"):
-            return ToolResult(output=f"mode 只认 chain / residue，收到 {mode!r}", failed=True)
-        top = arguments.get("top", 10)
-        if isinstance(top, bool) or not isinstance(top, int) or not 1 <= top <= 50:
-            return ToolResult(output="top 要在 1 到 50 之间", failed=True)
-
-        fixed_text, failure = await asyncio.to_thread(
-            _structure_text, ledger, arguments.get("fixed"), "fixed"
-        )
-        if failure is not None:
-            return failure
-        moving_text, failure = await asyncio.to_thread(
-            _structure_text, ledger, arguments.get("moving"), "moving"
-        )
-        if failure is not None:
-            return failure
-
-        try:
-            from . import align
-
-            fixed_seqs = await asyncio.to_thread(align.sequences, fixed_text)
-            moving_seqs = await asyncio.to_thread(align.sequences, moving_text)
-        except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-        if not fixed_seqs or not moving_seqs:
-            return ToolResult(
-                output="有一侧读不出聚合物链，没法按 CA 配对（只有配体或水的坐标不算结构）。",
-                failed=True,
-            )
-        pair = await asyncio.to_thread(align.best_pair, fixed_seqs, moving_seqs)
-        assert pair is not None
-        fixed_chain, moving_chain, identity, coverage = pair
-
-        try:
-            fixed_ca = await asyncio.to_thread(_ca_by_residue, fixed_text, fixed_chain)
-            moving_ca = await asyncio.to_thread(_ca_by_residue, moving_text, moving_chain)
-        except ToolError as error:
-            return ToolResult(output=str(error), failed=True)
-        common = sorted(set(fixed_ca) & set(moving_ca))
-        if len(common) < 3:
-            return ToolResult(
-                output=(
-                    f"两条链共同带 CA 的残基只有 {len(common)} 个，叠不起来（至少要 3 个）。"
-                    f"配到的链是 {fixed_chain}→{moving_chain}。"
-                ),
-                failed=True,
-            )
-
-        wanted = common
-        if mode == "residue":
-            numbers = _residue_numbers(arguments.get("residues"))
-            if not numbers:
-                return ToolResult(
-                    output="mode=residue 时 residues 不能为空：写残基号，逗号分隔，例如 745,788,790。",
-                    failed=True,
-                )
-            wanted = [number for number in common if number in numbers]
-            missing = sorted(numbers - set(common))
-            if len(wanted) < 3:
-                return ToolResult(
-                    output=(
-                        "指定的残基里带 CA 的不足 3 个，叠不起来："
-                        f"可用 {len(common)} 个，缺 {', '.join(str(v) for v in missing) or '无'}。"
-                    ),
-                    failed=True,
-                )
-
-        import numpy as np
-
-        def _fit() -> tuple[
-            Any,
-            tuple[float, ...],
-            float,
-            dict[int, float],
-        ]:
-            fixed_xyz = np.array([fixed_ca[number] for number in wanted], dtype=float)
-            moving_xyz = np.array([moving_ca[number] for number in wanted], dtype=float)
-            matrix, offset, rmsd = align.kabsch(moving_xyz, fixed_xyz)
-            moved = (matrix @ moving_xyz.T).T + offset
-            deltas = {
-                number: float(np.linalg.norm(moved[index] - fixed_xyz[index]))
-                for index, number in enumerate(wanted)
-            }
-            return matrix, offset, rmsd, deltas
-
-        matrix, offset, rmsd, deltas = await asyncio.to_thread(_fit)
-
-        lines = [
-            f"叠合 {arguments.get('moving')} 到 {arguments.get('fixed')}："
-            f"链 {fixed_chain}→{moving_chain}，按 {len(wanted)} 个 CA 原子，"
-            f"整体 RMSD {rmsd:.3f} 埃",
-            f"链序列同一性 {identity:.3f}，覆盖 {coverage:.2f}"
-            + ("（两侧可能不是同一个蛋白，下面的差值是硬叠出来的）" if identity < 0.5 else ""),
+    if not slot:
+        base = f"acquired_{handle.replace('#', '_')}"
+        slot = base
+        index = 2
+        while slot in (getattr(session, "input_refs", {}) or {}):
+            slot = f"{base}_{index}"
+            index += 1
+        session.input_refs = {**(getattr(session, "input_refs", {}) or {}), slot: handle}
+        specs = dict(getattr(session, "input_specs", {}) or {})
+        specs[slot] = {
+            "description": "本次任务获取的结构对象",
+            "assets": ["source"],
+            "required": True,
+            "source": "acquired",
+        }
+        session.input_specs = specs
+    result.meta["ref"] = handle
+    result.meta["registered"] = True
+    result.meta["input_slot"] = slot
+    try:
+        prepared = materialize_inputs(session, ledger=ledger)
+        manifest = prepared.get("manifest") or {}
+        rows = [
+            row for row in manifest.get("inputs") or ()
+            if isinstance(row, dict)
+            and str(row.get("slot") or "") == slot
+            and str(row.get("ref") or "") == handle
         ]
-        ranked = sorted(deltas.items(), key=lambda item: (-item[1], item[0]))
-        lines.append(f"差值最大的 {min(top, len(ranked))} 个残基：")
-        for number, delta in ranked[:top]:
-            lines.append(f"  {fixed_chain}:{number}  {delta:.2f} 埃")
-        lines.append("变换矩阵（4×4，把 moving 搬到 fixed）：")
-        for row in matrix:
-            lines.append("  " + "  ".join(f"{value: .4f}" for value in row))
-        lines.append("  " + "  ".join(f"{value: .4f}" for value in offset) + "  0.0000  1.0000")
-        lines.append(
-            "只读，不出坐标；要出叠合后的图，把这份矩阵交给 write_run 或 visualization。"
+        row = next(
+            (item for item in rows if item.get("state") in ("ready", "metadata_only")),
+            rows[0] if rows else None,
         )
-        return ToolResult(
-            output="\n".join(lines),
-            meta={
-                "rmsd": round(rmsd, 3),
-                "chain": f"{fixed_chain}->{moving_chain}",
-                "paired": len(wanted),
-                "identity": round(identity, 3),
-                "coverage": round(coverage, 2),
-                "worst": [
-                    {"residue": f"{fixed_chain}:{number}", "delta": round(delta, 3)}
-                    for number, delta in ranked[:top]
-                ],
-            },
-        )
-
-
-def _structure_text(
-    ledger: SessionLedger, raw: Any, name: str
-) -> tuple[str, ToolResult | None]:
-    """把 handle 解成一份坐标文本。受体走准备产物的坐标，结构条目走它自己的文件。"""
-    value = str(raw or "").strip()
-    if not value:
-        return "", ToolResult(output=f"缺少参数 {name}（结构或受体的 handle）", failed=True)
-    try:
-        entry = ledger.get(value)
+        state = str(row.get("state") or "missing_asset") if row else "missing_asset"
+        path = str(row.get("path") or "") if row else ""
+        revision = int(manifest.get("revision") or 0)
+        result.meta.update({
+            "input_state": state,
+            "input_path": path or None,
+            "script_path": path or None,
+            "path": path or None,
+            "prepared": state == "ready",
+            "manifest_revision": revision,
+        })
+        if state == "ready" and path:
+            result.output += f"\n输入文件已准备：{slot} → {path}（清单修订 {revision}）"
+        else:
+            reason = str(row.get("reason") or "") if row else ""
+            result.output += (
+                f"\n已登记 {handle}；但输入文件未准备（{state}"
+                + (f"：{reason}" if reason else "")
+                + "）"
+            )
     except Exception as error:
-        return "", ToolResult(output=str(error), failed=True)
-
-    kind = str(getattr(entry.handle, "kind", ""))
-    path: Path | None = None
-    if kind == "receptor":
-        path = _coordinate_path(entry)
-    else:
-        candidate = Path(str(entry.path))
-        if candidate.is_file():
-            path = candidate
-        elif candidate.is_dir():
-            for filename in ("receptor.pdb", "structure.pdb"):
-                if (candidate / filename).is_file():
-                    path = candidate / filename
-                    break
-    if path is None or not path.is_file():
-        return "", ToolResult(
-            output=f"{name} 指向的条目找不到坐标文件（{value}）。用结构或准备后的受体。",
-            failed=True,
+        result.meta.update({
+            "input_state": "stage_failed",
+            "input_path": None,
+            "script_path": None,
+            "path": None,
+            "prepared": False,
+        })
+        result.output += (
+            f"\n已登记 {handle}；但输入文件准备失败（stage_failed：{type(error).__name__}）"
         )
-    try:
-        return path.read_text(encoding="utf-8"), None
-    except OSError as error:
-        return "", ToolResult(output=f"读坐标失败：{error}", failed=True)
-
-
-def _ca_by_residue(text: str, chain: str) -> dict[int, tuple[float, float, float]]:
-    """指定链上每个残基的 CA 坐标，按残基号索引。"""
-    from . import pdbtext
-
-    try:
-        document = pdbtext.parse(text)
-    except pdbtext.PdbEditError as error:
-        raise ToolError(f"坐标解析不了：{error}") from error
-    found: dict[int, tuple[float, float, float]] = {}
-    for atom in document.atoms:
-        if atom.is_hetero or atom.chain != chain or atom.name.strip().upper() != "CA":
-            continue
-        try:
-            number = int(atom.number)
-        except ValueError:
-            continue
-        found.setdefault(number, atom.coord)
-    return found
-
-
-def _residue_numbers(raw: Any) -> set[int]:
-    numbers: set[int] = set()
-    for piece in str(raw or "").replace("，", ",").split(","):
-        text = piece.strip()
-        if not text:
-            continue
-        try:
-            numbers.add(int(text))
-        except ValueError:
-            continue
-    return numbers
+    return result
 
 
 def domain_tools() -> list[Tool]:
@@ -2083,11 +1663,8 @@ def domain_tools() -> list[Tool]:
     取结构只有一个入口，实验结构、预测模型与本机文件靠 source 区分；
     有实验结构时就不该用预测模型，入口说明里写着这个偏好。
     """
-    return [
-        LoadStructureTool(),
-        AssessStructureTool(),
-        AlignStructuresTool(),
-    ]
+    return [LoadStructureTool()]
+
 
 if __name__ == "__main__":
     from debug_tools import main

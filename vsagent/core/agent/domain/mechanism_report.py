@@ -22,7 +22,7 @@ from vsagent.core.agent.state.ledger import (
 )
 from vsagent.core.paths import config_home
 from ..tools import FailureKind, Tool, ToolError, ToolResult, ToolSpec
-from . import products
+from . import downstream, products
 
 __all__ = [
     "SubmitMechanismReportTool",
@@ -428,17 +428,12 @@ def _matching_refs(
 
 
 def _ligand_ids(entry: Any) -> set[str]:
-    directory = Path(str(getattr(entry, "path", "") or ""))
-    csv_path = directory / "ligands.csv"
-    if not csv_path.is_file():
+    """可读的配体集（ligands.csv）里的分子编号；读不出来时给空集（调用方按缺项提示）。"""
+    try:
+        rows = downstream.read_ligand_table(entry)
+    except downstream.ReadProblem:
         return set()
-    with csv_path.open(encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        return {
-            str(row.get("id") or "").strip()
-            for row in reader
-            if str(row.get("id") or "").strip()
-        }
+    return {str(row.get("id") or "").strip() for row in rows if str(row.get("id") or "").strip()}
 
 
 def _subject_source(

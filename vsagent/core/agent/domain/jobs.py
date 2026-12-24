@@ -4,8 +4,8 @@
 任务只在当前进程里有一份 `asyncio.Task`，重启后没有对应任务，读到时按中断
 处理，由 `resume` 接着跑剩余部分。
 
-这里不引入通用批处理平台：作业只有四种动作，参数就是原工具的参数，恢复时
-再调一次原工具，靠 `only_ids` 或 `offset` 收窄到未完成部分。
+ingest 作业走 `P/batch` 的服务入口（不构造旧 Tool 类），首次、resume、retry
+共用同一实现；dock 仍走原 Tool。作业动作保持 status/cancel/retry/resume 四种。
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..state.ledger import SessionLedger
 from ..tools import Tool, ToolResult, ToolSpec
 from . import products
 
@@ -190,12 +191,18 @@ def finish_from_result(job_id: str, result: ToolResult) -> None:
     )
 
 
-async def _run_job(job_id: str, tool: Tool, arguments: dict[str, Any], context: Any) -> None:
+async def _run_job(job_id: str, runner: Any, arguments: dict[str, Any], context: Any) -> None:
+    """后台执行入口：``runner`` 是可调用对象（首次/恢复共用），不限于 Tool。"""
     token = _CURRENT.set(job_id)
     try:
         await asyncio.to_thread(update_job, job_id, status="running", started_at=time.time())
         try:
-            result = await tool.execute(arguments, context=context)
+            if isinstance(runner, Tool):
+                result = await runner.execute(arguments, context=context)
+            elif asyncio.iscoroutinefunction(runner):
+                result = await runner(arguments, context)
+            else:
+                result = await asyncio.to_thread(runner, arguments, context)
         except asyncio.CancelledError:
             await asyncio.to_thread(
                 update_job, job_id, status="cancelled", finished_at=time.time()
@@ -216,9 +223,9 @@ async def _run_job(job_id: str, tool: Tool, arguments: dict[str, Any], context: 
 
 
 def launch(
-    job_id: str, tool: Tool, arguments: dict[str, Any], context: Any
+    job_id: str, runner: Any, arguments: dict[str, Any], context: Any
 ) -> asyncio.Task[Any]:
-    task = asyncio.create_task(_run_job(job_id, tool, arguments, context))
+    task = asyncio.create_task(_run_job(job_id, runner, arguments, context))
     register_task(job_id, task)
     return task
 
@@ -257,7 +264,18 @@ async def submit(
             )
     record = await asyncio.to_thread(create_job, kind, fingerprint, inputs, params)
     job_id = str(record["job_id"])
-    launch(job_id, tool, params, arguments.get("ledger"))
+    if kind == "ingest":
+        # 首次执行：服务入口（同一实现也供 resume/retry 使用），不再构造旧 Tool。
+        launch(
+            job_id,
+            _ingest_runner(
+                record, ledger=arguments.get("ledger"), output_root=_ingest_root()
+            ),
+            params,
+            arguments.get("ledger"),
+        )
+    else:
+        launch(job_id, tool, params, arguments.get("ledger"))
     return ToolResult(
         output=(
             f"已提交 {kind} 作业 {job_id}（后台执行）。"
@@ -267,34 +285,6 @@ async def submit(
         ),
         meta={"job_id": job_id, "status": "running", "kind": kind, "background": True},
     )
-
-
-def _request_cancel_files(job_id: str) -> tuple[dict[str, Any], asyncio.Task[Any] | None, bool]:
-    record = read_job(job_id)
-    if record.get("status") in FINAL_STATUSES:
-        return record, None, False
-    cancel_event(job_id).set()
-    record = update_job(job_id, status="cancelling", cancel_requested=True)
-    task = _TASKS.get(job_id)
-    if task is not None and record.get("kind") == "dock":
-        return record, task, True
-    if task is None:
-        record = update_job(job_id, status="cancelled", finished_at=time.time())
-    return record, None, False
-
-
-def request_cancel(job_id: str) -> dict[str, Any]:
-    record, task, should_cancel = _request_cancel_files(job_id)
-    if should_cancel and task is not None:
-        task.cancel()
-    return record
-
-
-async def request_cancel_async(job_id: str) -> dict[str, Any]:
-    record, task, should_cancel = await asyncio.to_thread(_request_cancel_files, job_id)
-    if should_cancel and task is not None:
-        task.cancel()
-    return record
 
 
 def _verify_dock_inputs(record: dict[str, Any], ledger: Any) -> str:
@@ -315,16 +305,86 @@ def _verify_dock_inputs(record: dict[str, Any], ledger: Any) -> str:
     return ""
 
 
-def _verify_ingest_inputs(record: dict[str, Any]) -> str:
-    inputs = record.get("inputs") or {}
-    source = Path(str(inputs.get("source") or ""))
-    if not source.is_dir():
-        return f"源目录不在了：{source}。"
-    count = len([path for path in source.iterdir() if path.suffix.lower() == ".pdb"])
-    expected = inputs.get("file_count")
-    if isinstance(expected, int) and count != expected:
-        return f"源目录从 {expected} 个 PDB 变成 {count} 个，输入已变，不能恢复。"
-    return ""
+def _ingest_root() -> Path:
+    """产物根在调用方线程里取一次：后台线程不依赖 HOME 是否被改写。"""
+    from . import ligand as _ligand
+
+    return _ligand.prepared_ligandset_dir()
+
+
+def _ingest_runner(record: dict[str, Any], *, ledger: Any = None, output_root: Path | None = None) -> Any:
+    """返回一个可调用对象：首次、resume、retry 都走 ``ligand.run_ingest_direct``。
+
+    不再构造旧 Tool 类；服务自己校验输入、重核旧尝试、只跑剩余记录。
+    ``ledger`` 是提交/恢复那次调用实际持有的登记表（后台线程里不依赖 contextvar）。
+    """
+    from . import ligand as ligand_service
+
+    def _run(arguments: dict[str, Any], _context: Any) -> ToolResult:
+        # 每次执行都重新读盘：resume 时上一次尝试由服务回写进记录，不能吃闭包里的旧值。
+        fresh_record = read_job(str(record.get("job_id") or "")) or record
+        if not isinstance(ledger, SessionLedger):
+            return ToolResult(
+                output="恢复 ingest 作业需要会话登记表，但这次调用没有拿到。",
+                failed=True,
+            )
+        from vsagent.core.preparation import batch as _batch
+
+        params = dict(fresh_record.get("params") or {})
+        source = Path(
+            str(
+                (fresh_record.get("inputs") or {}).get("source")
+                or params.get("source")
+                or ""
+            )
+        )
+        try:
+            plan = _batch.plan_batch(
+                source, offset=params.get("offset"), limit=params.get("limit")
+            )
+        except (_batch.BatchError, OSError) as error:
+            return ToolResult(output=f"恢复被拒绝：{error}", failed=True)
+        # 新尝试：不沿用旧凭据。resume 用上一次尝试的记录做重核；retry/首次不带旧记录。
+        previous = fresh_record.get("attempt") or {}
+        resumed = bool(arguments.get("_resumed"))
+        if arguments.get("_retry"):
+            previous = {}
+            resumed = False
+        result = ligand_service.run_ingest_direct(
+            plan,
+            ledger=ledger,
+            name=str(params.get("name") or source.name),
+            job_id=str(fresh_record.get("job_id") or ""),
+            resumed=resumed,
+            previous=previous,
+            output_root=output_root,
+        )
+        return result
+
+    return _run
+
+
+def _request_cancel_files(job_id: str) -> tuple[dict[str, Any], asyncio.Task[Any] | None, bool]:
+    record = read_job(job_id)
+    if record.get("status") in FINAL_STATUSES:
+        return record, None, False
+    cancel_event(job_id).set()
+    record = update_job(job_id, status="cancelling", cancel_requested=True)
+    task = _TASKS.get(job_id)
+    if task is not None and record.get("kind") in ("dock", "ingest"):
+        # dock 走 task.cancel()；ingest 只置取消标志，让批量服务在分子边界收手，
+        # 不写半成品。
+        return record, task, record.get("kind") == "dock"
+    if task is None:
+        record = update_job(job_id, status="cancelled", finished_at=time.time())
+    return record, None, False
+
+
+async def request_cancel_async(job_id: str) -> dict[str, Any]:
+    record, task, should_cancel = await asyncio.to_thread(_request_cancel_files, job_id)
+    if should_cancel and task is not None:
+        task.cancel()
+    return record
 
 
 def _remaining_ids(record: dict[str, Any]) -> list[str]:
@@ -338,41 +398,21 @@ def _remaining_ids(record: dict[str, Any]) -> list[str]:
 
 
 def _tool_for(kind: str) -> Tool:
+    """只保留 dock；ingest 已迁到 ``P/batch`` 服务，不构造旧 Tool 类。"""
     if kind == "dock":
         from .docking import DockTool
 
         return DockTool()
-    if kind == "ingest":
-        from .ligand import IngestLigandDirectoryTool
-
-        return IngestLigandDirectoryTool()
     raise ValueError(f"不认识的作业类型：{kind}")
 
 
-def _resume_arguments(record: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    kind = str(record.get("kind") or "")
-    params = dict(record.get("params") or {})
-    if kind == "dock":
-        remaining = _remaining_ids(record)
-        if not remaining:
-            return {}, "作业没有记录剩余编号；用原参数重新提交一次 dock。"
-        params["only_ids"] = remaining
-        params.pop("exclude_ids", None)
-        params["offset"] = 0
-        params["limit"] = min(len(remaining), 500)
-        params.pop("force", None)
-        return params, ""
-    progress = record.get("progress") or {}
-    next_offset = progress.get("next_offset")
-    if not isinstance(next_offset, int):
-        return params, ""
-    original_offset = int(params.get("offset") or 0)
-    original_limit = int(params.get("limit") or 0)
-    touched = next_offset - original_offset
-    params["offset"] = next_offset
-    if original_limit:
-        params["limit"] = max(original_limit - max(touched, 0), 1)
-    return params, ""
+def _ingest_attempt(record: dict[str, Any], *, retry: bool) -> dict[str, Any]:
+    """为 retry/新尝试保留旧记录并清空当前 attempt（授权由新调用现给）。"""
+    previous = record.get("attempt") or {}
+    attempts = list(record.get("attempts") or [])
+    if previous:
+        attempts.append(previous)
+    return {"attempt": None, "attempts": attempts}
 
 
 async def resume(job_id: str, ledger: Any) -> ToolResult:
@@ -384,23 +424,60 @@ async def resume(job_id: str, ledger: Any) -> ToolResult:
             failed=True,
         )
     kind = str(record.get("kind") or "")
-    problem = await asyncio.to_thread(
-        _verify_dock_inputs if kind == "dock" else _verify_ingest_inputs,
-        *( (record, ledger) if kind == "dock" else (record,) ),
-    )
-    if problem:
-        return ToolResult(output=problem, failed=True)
-    arguments, problem = _resume_arguments(record)
-    if problem:
-        return ToolResult(output=problem, failed=True)
+    if kind == "dock":
+        problem = await asyncio.to_thread(_verify_dock_inputs, record, ledger)
+        if problem:
+            return ToolResult(output=problem, failed=True)
+        remaining = _remaining_ids(record)
+        if not remaining:
+            return ToolResult(
+                output="作业没有记录剩余编号；用原参数重新提交一次 dock。", failed=True
+            )
+        params = dict(record.get("params") or {})
+        params["only_ids"] = remaining
+        params.pop("exclude_ids", None)
+        params["offset"] = 0
+        params["limit"] = min(len(remaining), 500)
+        params.pop("force", None)
+        _CANCEL.pop(job_id, None)
+        await asyncio.to_thread(
+            update_job, job_id, status="running", errors=[], cancel_requested=False
+        )
+        launch(job_id, _tool_for(kind), params, ledger)
+        return ToolResult(
+            output=(
+                f"作业 {job_id} 已从剩余部分继续（后台执行）；"
+                f"用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。"
+            ),
+            meta={"job_id": job_id, "status": "running", "kind": kind},
+        )
+    if kind != "ingest":
+        return ToolResult(output=f"不认识的作业类型：{kind}", failed=True)
+    if not isinstance(ledger, SessionLedger):
+        return ToolResult(
+            output="恢复 ingest 作业需要会话登记表，但这次调用没有拿到。",
+            failed=True,
+        )
+    # ingest：resume 只把上一次尝试的记录交给服务重核；新尝试编号与字段由服务生成/回写。
     _CANCEL.pop(job_id, None)
-    await asyncio.to_thread(
-        update_job, job_id, status="running", errors=[], cancel_requested=False
+    updated = await asyncio.to_thread(
+        update_job,
+        job_id,
+        status="running",
+        errors=[],
+        cancel_requested=False,
     )
-    tool = _tool_for(kind)
-    launch(job_id, tool, arguments, ledger)
+    launch(
+        job_id,
+        _ingest_runner(updated, ledger=ledger, output_root=_ingest_root()),
+        {"_resumed": True},
+        ledger,
+    )
     return ToolResult(
-        output=f"作业 {job_id} 已从剩余部分继续（后台执行）；用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。",
+        output=(
+            f"作业 {job_id} 已从剩余部分继续（后台执行）；"
+            f"用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。"
+        ),
         meta={"job_id": job_id, "status": "running", "kind": kind},
     )
 
@@ -414,15 +491,39 @@ async def retry(job_id: str, ledger: Any) -> ToolResult:
             failed=True,
         )
     kind = str(record.get("kind") or "")
-    problem = await asyncio.to_thread(
-        _verify_dock_inputs if kind == "dock" else _verify_ingest_inputs,
-        *( (record, ledger) if kind == "dock" else (record,) ),
-    )
-    if problem:
-        return ToolResult(output=problem, failed=True)
-    arguments = dict(record.get("params") or {})
+    if kind == "dock":
+        problem = await asyncio.to_thread(_verify_dock_inputs, record, ledger)
+        if problem:
+            return ToolResult(output=problem, failed=True)
+        arguments = dict(record.get("params") or {})
+        _CANCEL.pop(job_id, None)
+        await asyncio.to_thread(
+            update_job,
+            job_id,
+            status="running",
+            errors=[],
+            progress={},
+            cancel_requested=False,
+            result=None,
+        )
+        launch(job_id, _tool_for(kind), arguments, ledger)
+        return ToolResult(
+            output=(
+                f"作业 {job_id} 已按原参数重试（后台执行）；"
+                f"用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。"
+            ),
+            meta={"job_id": job_id, "status": "running", "kind": kind},
+        )
+    if kind != "ingest":
+        return ToolResult(output=f"不认识的作业类型：{kind}", failed=True)
+    if not isinstance(ledger, SessionLedger):
+        return ToolResult(
+            output="重试 ingest 作业需要会话登记表，但这次调用没有拿到。",
+            failed=True,
+        )
+    fields = _ingest_attempt(record, retry=True)
     _CANCEL.pop(job_id, None)
-    await asyncio.to_thread(
+    updated = await asyncio.to_thread(
         update_job,
         job_id,
         status="running",
@@ -430,11 +531,19 @@ async def retry(job_id: str, ledger: Any) -> ToolResult:
         progress={},
         cancel_requested=False,
         result=None,
+        **fields,
     )
-    tool = _tool_for(kind)
-    launch(job_id, tool, arguments, ledger)
+    launch(
+        job_id,
+        _ingest_runner(updated, ledger=ledger, output_root=_ingest_root()),
+        {"_retry": True},
+        ledger,
+    )
     return ToolResult(
-        output=f"作业 {job_id} 已按原参数重试（后台执行）；用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。",
+        output=(
+            f"作业 {job_id} 已按原参数重试（后台执行）；"
+            f"用 job(action=status, wait={int(MAX_STATUS_WAIT)}) 等结束或到期后再看。"
+        ),
         meta={"job_id": job_id, "status": "running", "kind": kind},
     )
 

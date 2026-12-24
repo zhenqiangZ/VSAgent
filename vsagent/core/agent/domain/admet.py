@@ -21,12 +21,13 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
 from vsagent.core.agent.state.ledger import LigandSetHandle, SessionLedger, expect_handle, fingerprint_path
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import ligand, products
+from . import downstream, ligand, products
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 __all__ = [
@@ -131,6 +132,36 @@ def _cyp_alerts(mol: Any, catalogs: dict[str, Any]) -> list[str]:
     return hits
 
 
+@dataclass(frozen=True, slots=True)
+class _Cleaned:
+    smiles: str
+    input_smiles: str
+    heavy_atoms: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Item:
+    """ADMET 逐行计算用的最小输入：id/name/smiles 与来源序号。"""
+
+    id: str
+    name: str
+    source_index: int
+    cleaned: _Cleaned
+
+
+def downstream_item(row: dict[str, Any]) -> _Item:
+    return _Item(
+        id=str(row.get("id") or ""),
+        name=str(row.get("name") or row.get("id") or ""),
+        source_index=int(row.get("source_index") or 0),
+        cleaned=_Cleaned(
+            smiles=str(row.get("smiles") or ""),
+            input_smiles=str(row.get("input_smiles") or row.get("smiles") or ""),
+            heavy_atoms=int(row.get("heavy_atoms") or 0),
+        ),
+    )
+
+
 def _csv_text(rows: Sequence[dict[str, Any]], columns: Sequence[str]) -> str:
     buffer = io.StringIO()
     writer = csv.DictWriter(buffer, fieldnames=list(columns), lineterminator="\n",
@@ -169,7 +200,10 @@ def _render(handle: str, rows: Sequence[dict[str, Any]], target: Path,
         "未支持：hPPB、CYP 抑制——规则层给不出可信值，需要模型层（将来像 DTA 一样走子进程）。"
     )
     lines.append(f"产物目录：{target}")
-    lines.append(f"下一步：把这张表和候选表一起看，或 prepare_ligands(ligands={handle})。")
+    lines.append(
+        f"下一步：把这张表和候选表一起看；需要三维对接输入时，把 {handle} 交给制备入口"
+        "（确认后才会生成构象与 PDBQT）。"
+    )
     return "\n".join(lines)
 
 
@@ -217,7 +251,11 @@ class AdmetTool(Tool):
         raw = str(arguments.get("ligands") or "").strip()
         if not raw:
             return ToolResult(
-                output="缺少参数 ligands。先 import_ligandset 或 registry。", failed=True
+                output=(
+                    "缺少参数 ligands：请给一个配体集 handle（含 id、smiles 的 ligands.csv 或 ADMET 产物）。"
+                    "先查看会话里已有的配体集，再填它的编号。"
+                ),
+                failed=True,
             )
         try:
             entry = ledger.get(raw)
@@ -249,11 +287,18 @@ class AdmetTool(Tool):
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         try:
-            items, _kind = ligand._source_cleaned(entry)
-        except ligand.LigandError as error:
-            return ToolResult(output=str(error), failed=True)
+            ligand_input = downstream.read_ligand_records(entry, kind="ligandset")
+        except downstream.ReadProblem as problem:
+            return ToolResult(output=problem.message, failed=True)
+        items = [downstream_item(row) for row in ligand_input.records]
         if not items:
-            return ToolResult(output=f"{entry.handle} 里没有可算的分子。", failed=True)
+            return ToolResult(
+                output=(
+                    f"{entry.handle} 的配体表里没有带 SMILES 的行，算不出任何端点；"
+                    "请提供含 id 与 smiles 两列的配体表。"
+                ),
+                failed=True,
+            )
         batch = items[:MAX_MOLECULES]
         remaining = len(items) - len(batch)
 

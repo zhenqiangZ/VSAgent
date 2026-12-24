@@ -46,7 +46,7 @@ from ..tools import (
 )
 from ..compute import device as compute_device
 from ..compute import lease as compute_lease
-from . import computation_quality, jobs, products
+from . import computation_quality, downstream, jobs, products
 from . import docking_setup
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
@@ -162,6 +162,15 @@ MAX_LOG_CHARS = 512 * 1024
 LOG_KEEP_CHARS = 64 * 1024
 MAX_EXCERPT_CHARS = 2000
 MAX_FAILURES_INLINE = 5
+
+RECEPTOR_MISSING_MESSAGE = (
+    "当前受体尚未满足对接输入要求。请检查受体结构、PDBQT 文件及搜索空间，"
+    "必要时交由 Prepare 补充制备。"
+)
+LIGAND_MISSING_MESSAGE = (
+    "当前配体集缺少可用于本次对接的有效记录。请检查配体清单、分子编号、三维坐标和实际文件，"
+    "必要时交由 Prepare 补充处理。"
+)
 
 _VINA_RESULT = re.compile(
     r"^REMARK VINA RESULT:\s+"
@@ -560,7 +569,7 @@ def read_box(receptor_dir: Path, meta: dict[str, Any]) -> Box:
         return _make_box(center, size, "meta.params")
     raise ToolError(
         f"受体缺少盒子：{box_path} 不存在，meta.params 里也没有 box_center/box_size。"
-        "重新跑 prepare_receptor，或显式给盒子。"
+        "请检查受体搜索空间：box_file 不存在，meta.params 里也没有 box_center/box_size。"
     )
 
 
@@ -979,22 +988,28 @@ def _meta_chains(entry: Any) -> tuple[str, ...]:
 
 
 def _receptor_inputs(entry: Any) -> tuple[Path, Box]:
-    meta = dict(entry.meta or {})
-    if str(meta.get("stage") or "") != "prepared":
+    """受体读取契约（downstream）：stage、目录、pdbqt_file、box_file 都相对产物根解析。"""
+    try:
+        files = downstream.read_receptor_inputs(entry, require_pdbqt=True)
+    except downstream.ReadProblem as problem:
+        if problem.code == downstream.NOT_PREPARED:
+            raise ToolError(
+                f"受体 {getattr(entry, 'handle', '')} 尚未满足对接输入要求（stage="
+                f"{dict(entry.meta or {}).get('stage') or '未知'}，需为 prepared 状态）。"
+                + RECEPTOR_MISSING_MESSAGE
+            ) from problem
         raise ToolError(
-            "受体还不处于 prepared 状态。先用 prepare_receptor 的 confirm=true 写盘，"
-            "再把它拿来对接。"
-        )
-    directory = Path(entry.path) if entry.path is not None else None
-    if directory is None or not directory.is_dir():
-        raise ToolError("prepared 受体的产物目录不在了；重新跑 prepare_receptor。")
-    name = str(meta.get("pdbqt_file") or "receptor.pdbqt")
-    if Path(name).name != name:
-        raise ToolError(f"受体 meta 里的 pdbqt_file 不是文件名：{name}")
-    pdbqt = directory / name
-    if not pdbqt.is_file():
-        raise ToolError(f"受体的 PDBQT 不在：{pdbqt}；重新跑 prepare_receptor。")
-    return pdbqt, read_box(directory, meta)
+            f"{problem.message} 当前受体尚未满足对接输入要求，请检查受体结构、PDBQT 文件及搜索空间。"
+        ) from problem
+    if files.pdbqt is None:
+        raise ToolError(RECEPTOR_MISSING_MESSAGE)
+    try:
+        box = read_box(files.root, dict(files.meta))
+    except ToolError as error:
+        raise ToolError(
+            f"{error} 当前受体尚未满足对接输入要求：请检查搜索空间（box_file / meta.params）。"
+        ) from error
+    return files.pdbqt, box
 
 
 def _ligand_records(entry: Any) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
@@ -1002,55 +1017,38 @@ def _ligand_records(entry: Any) -> tuple[list[dict[str, Any]], dict[str, list[st
 
     后两份名单是给 `only_ids` 用的：未知编号与「在库里但没准备好」是两种错误，
     不能混成一句「跳过」，否则模型会以为分子被跑过了。
+    读取走 `downstream.read_ligand_records(kind="prepared")`：条目 stage 与
+    manifest stage 双重检查，`pdbqt` 相对产物根解析（`ligands/x.pdbqt`，不再拼
+    `pdbqt_dir`），越界与缺文件按不可用记录处理。
     """
     meta = dict(entry.meta or {})
     if str(meta.get("stage") or "") != "prepared":
         raise ToolError(
-            "配体集还不处于 prepared 状态。先跑 prepare_ligands（confirm=true），"
-            "再把它的 handle 拿来对接。"
+            f"配体集 {getattr(entry, 'handle', '')} 尚未满足对接输入要求（stage="
+            f"{meta.get('stage') or '未知'}，需为 prepared 状态）。" + LIGAND_MISSING_MESSAGE
         )
-    directory = Path(entry.path) if entry.path is not None else None
-    if directory is None or not directory.is_dir():
-        raise ToolError("prepared 配体集的产物目录不在了；重新跑 prepare_ligands。")
-    manifest_path = directory / MANIFEST_FILE
-    if not manifest_path.is_file():
-        raise ToolError(f"配体集缺少 {MANIFEST_FILE}：{directory}")
     try:
-        manifest = products.read_json(manifest_path)
-    except (OSError, json.JSONDecodeError) as error:
-        raise ToolError(f"读配体集 manifest 失败（{type(error).__name__}：{error}）") from error
-    if str(manifest.get("stage") or "") != "prepared":
-        raise ToolError("配体集的 manifest 不是 prepared 状态；重新跑 prepare_ligands。")
-
-    root = directory.resolve()
+        ligand_input = downstream.read_ligand_records(entry, kind="prepared")
+    except downstream.ReadProblem as problem:
+        if problem.code == downstream.STAGE_MISMATCH:
+            raise ToolError(
+                f"{problem.message}。当前配体集缺少可用于本次对接的有效记录："
+                "请检查配体清单的 stage 是否为 prepared。"
+            ) from problem
+        raise ToolError(problem.message) from problem
     records: list[dict[str, Any]] = []
-    known: list[str] = []
-    unusable: list[str] = []
-    for index, record in enumerate(manifest.get("records") or [], start=1):
-        identifier = str(record.get("id") or f"LIG-{index:04d}")
-        known.append(identifier)
-        if str(record.get("status") or "") != "ok":
-            unusable.append(identifier)
-            continue
-        relative = str(record.get("pdbqt") or "")
-        if not relative:
-            unusable.append(identifier)
-            continue
-        source = (root / relative).resolve()
-        if not source.is_relative_to(root) or not source.is_file():
-            unusable.append(identifier)
-            continue
+    for row in ligand_input.records:
         records.append(
             {
-                "id": identifier,
-                "name": str(record.get("name") or identifier),
-                "smiles": str(record.get("smiles") or ""),
-                "heavy_atoms": _as_int(record.get("heavy_atoms")),
-                "quality_status": str(record.get("quality_status") or ""),
-                "source": source,
+                "id": row["id"],
+                "name": row["name"],
+                "smiles": row["smiles"],
+                "heavy_atoms": row["heavy_atoms"],
+                "quality_status": row["quality_status"],
+                "source": row["path"],
             }
         )
-    return records, {"known": known, "unusable": unusable}
+    return records, {"known": list(ligand_input.known_ids), "unusable": list(ligand_input.unusable_ids)}
 
 
 def _as_int(value: Any) -> int:
@@ -2208,8 +2206,9 @@ class DockTool(Tool):
         if not records:
             return ToolResult(
                 output=(
-                    "配体集里没有可对接的记录：prepare_ligands 的产物里 status 全是失败，"
-                    "或者 PDBQT 文件都不在了。重新跑 prepare_ligands。"
+                    "当前配体集缺少可用于本次对接的有效记录：清单里 status 全是失败，"
+                    "或者 PDBQT 文件都不在了。请检查配体清单、分子编号、三维坐标和实际文件，"
+                    "必要时交由 Prepare 补充处理。"
                 ),
                 failed=True,
             )
@@ -2321,7 +2320,7 @@ class DockTool(Tool):
                     return ToolResult(
                         output=(
                             "配体的 PDBQT 里读不出原子类型（第 77–78 列为空）。"
-                            "重新跑 prepare_ligands。"
+                            "请检查配体清单、分子编号、三维坐标和实际文件，必要时交由 Prepare 补充处理。"
                         ),
                         failed=True,
                     )

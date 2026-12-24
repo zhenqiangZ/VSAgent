@@ -33,7 +33,7 @@ from vsagent.core.agent.state.ledger import (
     fingerprint_path,
 )
 from ..tools import Tool, ToolError, ToolResult, ToolSpec
-from . import docking, ligand, products, screen
+from . import docking, downstream, ligand, products, screen
 from .chemistry import CHEM_TOOL_DESCRIPTION_NOTE, require_chem
 
 __all__ = [
@@ -248,6 +248,22 @@ def _mol_from_block(text: str):
     except Exception:
         pass
     return mol
+
+
+def downstream_smiles(entry: Any) -> list[dict[str, str]]:
+    """配体集读成 `[{id, name, smiles}]`（下游契约：`ligands.csv` 按列名读）。"""
+    try:
+        rows = downstream.read_ligand_table(entry)
+    except downstream.ReadProblem as problem:
+        raise ToolError(problem.message) from problem
+    out: list[dict[str, str]] = []
+    for index, row in enumerate(rows, start=1):
+        smiles = str(row.get("smiles") or "").strip()
+        if not smiles:
+            continue
+        identifier = str(row.get("id") or "").strip() or f"LIG-{index:04d}"
+        out.append({"id": identifier, "name": str(row.get("name") or identifier), "smiles": smiles})
+    return out
 
 
 def _mol_from_pdb(path: Path):
@@ -699,14 +715,14 @@ class BuildPharmacophoreTool(Tool):
         except Exception as error:
             return ToolResult(output=str(error), failed=True)
         try:
-            rows = screen._smiles_of(actives)
+            rows = downstream_smiles(actives)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         if len(rows) < MIN_ACTIVES:
             return ToolResult(
                 output=(
                     f"参考集只有 {len(rows)} 个分子，少于 {MIN_ACTIVES}。"
-                    "两三个分子的共同特征说明不了什么——先用 build_reference_set 放宽活性下限，"
+                    "两三个分子的共同特征说明不了什么——先准备更多同系列参考分子并登记，"
                     "或者直接走 screen_similarity。"
                 ),
                 failed=True,
@@ -720,10 +736,11 @@ class BuildPharmacophoreTool(Tool):
         if str((actives.meta or {}).get("stage") or "") == "aligned" and aligned_sdf:
             from rdkit import Chem, rdBase
 
-            path = Path(str(actives.path)) / aligned_sdf
-            if not path.is_file():
+            try:
+                path = downstream.resolve_product_path(Path(str(actives.path)), aligned_sdf)
+            except downstream.ReadProblem as problem:
                 return ToolResult(
-                    output=f"{actives.handle} 说自己是叠合产物，但 {aligned_sdf} 不在了。",
+                    output=f"{actives.handle} 说自己是叠合产物，但 {aligned_sdf} 不可用：{problem.message}",
                     failed=True,
                 )
             with rdBase.BlockLogs():
@@ -753,11 +770,12 @@ class BuildPharmacophoreTool(Tool):
 
         poses: dict[str, Path] = {}
         if docking_entry is not None:
-            manifest = products.read_json(Path(str(docking_entry.path)) / docking.MANIFEST_FILE)
-            for item in manifest.get("results") or []:
-                relative = str(item.get("pose_pdb") or "").strip()
-                if relative:
-                    poses[str(item.get("id") or "")] = Path(str(docking_entry.path)) / relative
+            try:
+                poses, _problems = downstream.read_pose_files(
+                    docking_entry, field=downstream.POSE_PDB_FIELD
+                )
+            except downstream.ReadProblem as problem:
+                return ToolResult(output=problem.message, failed=True)
 
         molecules: list[Any] = []
         dropped: list[dict[str, str]] = []
@@ -899,7 +917,7 @@ class ScreenPharmacophoreTool(Tool):
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         try:
-            rows = screen._smiles_of(library_entry)
+            rows = downstream_smiles(library_entry)
         except ToolError as error:
             return ToolResult(output=str(error), failed=True)
         if not rows:
@@ -968,7 +986,7 @@ class ScreenPharmacophoreTool(Tool):
         if failed:
             lines.append(f"{failed} 个分子生成 3D 或提特征失败，未参与排序。")
         lines.append(f"产物目录：{target}")
-        lines.append("下一步：rank_candidates 把它与 dock / 相似度的产物并起来。")
+        lines.append("下一步：把这张药效团评分表与对接、相似度产物一起交给共识合并（rank_candidates）。")
         return ToolResult(
             output="\n".join(lines),
             meta={"handle": handle, "count": len(kept), "hit": total, "failed": failed,

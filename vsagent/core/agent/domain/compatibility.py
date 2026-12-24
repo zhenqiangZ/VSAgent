@@ -177,7 +177,7 @@ def check_pocket_receptor(
         return PocketCompatibility(
             False,
             "receptor_not_prepared",
-            "受体还不处于 prepared 状态。先用 prepare_receptor 的 confirm=true 写盘。",
+            "受体尚未满足输入要求：stage 不是 prepared。需要已制备的受体结构（PDB 与坐标参照）。",
         )
 
     try:
@@ -222,7 +222,9 @@ def check_pocket_receptor(
             "pocket_frame_mismatch",
             f"口袋 {pocket_entry.handle} 的坐标系是 {pocket_frame or '未记录'}，"
             f"受体 {receptor_entry.handle} 是 {receptor_frame or '未记录'}："
-            "两套结构没有叠合，中心不能直接套用；先用 align_structures 叠合两套结构。",
+            "两套结构没有叠合，中心不能直接套用。"
+            "当前缺少可验证的坐标对应关系，无法直接使用已有位置。"
+            "请提供有效对应关系或目标对象上的定义。",
             frame=receptor_frame,
             shared_receptor=shared_receptor,
         )

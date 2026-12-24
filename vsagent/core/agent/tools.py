@@ -820,12 +820,12 @@ class BashTool(Tool):
     spec = ToolSpec(
         name="bash",
         description=(
-            "当没有专用工具可用时（要查环境、跑项目自带脚本），执行一条 shell 命令，"
-            "返回合并后的标准输出与标准错误。读文件、搜文本、改文件不要用它——"
-            "`read` / `grep` / `write` / `patch` 会留下可核查的记录。"
-            "每调用一次都是一个全新的解释器，换目录要写在同一句里"
-            "（`cd 目录 && 命令`）；默认 600 秒超时，超时会杀掉整棵进程树。命令会改动磁盘，"
-            "执行前先确认；非零退出码不算异常，按输出判断。"
+            "执行当前任务需要的命令、Python 脚本或专业计算程序。可按任务直接选择获准的方法，"
+            "无需先尝试专用工具。每次调用使用独立进程，工作目录和环境变量不会自动延续。"
+            "执行前核对输入、输出位置及授权范围。文件读取、搜索、编写和修改可使用对应文件工具。"
+            "返回程序输出与执行状态，必要时检查实际产物。不得借命令访问未授权目录、"
+            "绕过审批或修改共享登记表。默认 600 秒超时，超时会杀掉整棵进程树；"
+            "非零退出码不算异常，按输出判断。"
         ),
         parameters={
             "type": "object",
@@ -866,12 +866,18 @@ class BashTool(Tool):
             task = workspace_for(session)
         isolated = False
         sandbox_meta: dict[str, Any] = {"backend": "none", "directory": False}
+        runtime_meta: dict[str, Any] = {}
         argv = ["/bin/bash", "-c", command]
         cwd = Path(task.work) if task is not None else self.cwd
         if task is not None:
+            from vsagent.core.agent.execution import scientific_runtime
             from vsagent.core.agent.execution.sandbox import Sandbox
 
-            argv, isolated, sandbox_meta = Sandbox(task).wrap(command)
+            runtime = scientific_runtime.runtime_state(task)
+            runtime_meta = runtime.public_dict()
+            argv, isolated, sandbox_meta = Sandbox(
+                task, manifest=runtime.manifest
+            ).wrap(command)
             cwd = None if isolated else task.work
         # POSIX 上让子进程自成会话，`terminate_tree` 才能按进程组把孙子进程一起收掉。
         # Windows 不支持这个开关，那边靠 taskkill /T。
@@ -901,6 +907,7 @@ class BashTool(Tool):
         # 之后每一步都要重发，进来多少就留多少。
         raw_output = decode_output(stdout).strip()
         output = clip_bash_output(raw_output)
+        clipped = output != raw_output
         return ToolResult(
             output=output or "（命令没有输出）",
             failed=process.returncode != 0,
@@ -909,9 +916,17 @@ class BashTool(Tool):
                 "duration_ms": round((time.monotonic() - started) * 1000),
                 "exit_code": process.returncode,
                 "cancelled": False,
-                "truncated": output != raw_output,
+                "truncated": clipped,
+                # 截断前可观测量：只记数字，不保留被截掉的正文。
+                "observed_chars": len(raw_output),
+                "observed_lines": raw_output.count("\n") + 1 if raw_output else 0,
+                "returned_chars": len(output),
+                "truncation_reason": "bash_output_limit" if clipped else "",
+                # 生成端截掉的正文没有另存；只能按提示缩小范围重跑定位。
+                "original_locatable": not clipped,
                 "isolated": isolated,
                 "sandbox": sandbox_meta,
+                "runtime": runtime_meta,
             },
         )
 

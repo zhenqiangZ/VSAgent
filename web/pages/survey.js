@@ -1,6 +1,6 @@
 // 结构全景页面：一个靶点的全部实验结构，按配体分组。
 //
-// 数据来自 `survey_structures` 写的 `~/.vsagent/surveys/<id>/survey.json`，
+// 数据来自结构全景产物 `~/.vsagent/surveys/<id>/survey.json`，
 // 由 `/api/survey/<id>` 原样转出来。页面只读：不下载坐标、不算口袋，
 // 也不替读者判断哪个配体算「真配体」。
 //

@@ -15,7 +15,7 @@
 直接推到第一。这里按「已有几路」取平均，再用覆盖路数打破平局——证据多的优先。
 
 **`analyze_pose` / `pick_controls` 是这里声明 `context_argument="ledger"` 的只读工具**
-（纪律 2 的例外，另一处是 `assess_structure`）。它们必须沿 handle 找到产物——坐标只在
+（纪律 2 的例外）。它们必须沿 handle 找到产物——坐标只在
 登记表里，候选表也一样；但**一个字节都不写、不登记任何东西**，所以模型不会因此
 以为手上多了一个 handle。理由写在这里，是因为「只读却挂了登记表」看着像违规。
 """
@@ -53,6 +53,7 @@ from . import (
     align,
     computation_quality,
     docking,
+    downstream,
     export,
     pdbtext,
     pharmacophore,
@@ -190,6 +191,14 @@ def _read_manifest(entry: Any, filename: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ToolError(f"{entry.handle} 的 {filename} 不是一个对象")
     return payload
+
+
+def _product_file(entry: Any, relative: Any) -> Path | None:
+    """产物内相对文件解析（下游契约）：越界或缺失时返回 None，由调用方给诊断。"""
+    try:
+        return downstream.resolve_product_path(Path(str(entry.path)), relative)
+    except downstream.ReadProblem:
+        return None
 
 
 def _number(value: Any) -> float | None:
@@ -2448,10 +2457,11 @@ def _resolve_pose(
             ),
             failed=True,
         )
-    pose = Path(str(entry.path)) / relative
-    if not pose.is_file():
+    pose = _product_file(entry, relative)
+    if pose is None:
         return None, ToolResult(
-            output=f"产物里记的位姿文件不在了：{pose}（目录被移动或清过？）", failed=True
+            output=f"产物里记的位姿文件不可用或不在产物目录内：{relative}（目录被移动或清过？）",
+            failed=True,
         )
 
     receptor, failure = _receptor_of(ledger, entry, manifest)
@@ -2892,10 +2902,10 @@ class AlternativePosesTool(Tool):
                 ),
                 failed=True,
             )
-        path = Path(str(entry.path)) / relative
-        if not path.is_file():
+        path = _product_file(entry, relative)
+        if path is None:
             return ToolResult(
-                output=f"产物里记的位姿文件不在了：{path}（目录被移动或清过？）",
+                output=f"产物里记的位姿文件不可用或不在产物目录内：{relative}（目录被移动或清过？）",
                 failed=True,
             )
         try:
@@ -3114,7 +3124,10 @@ class ContactMapTool(Tool):
             if not relative:
                 skipped += 1
                 continue
-            path = Path(str(entry.path)) / relative
+            path = _product_file(entry, relative)
+            if path is None:
+                skipped += 1
+                continue
             try:
                 document = pdbtext.parse(path.read_text(encoding="utf-8"))
             except OSError:
@@ -4079,7 +4092,10 @@ class InteractionKnowledgeTool(Tool):
                 if not relative:
                     group["skipped"] += 1
                     continue
-                pose_path = Path(str(entry.path)) / relative
+                pose_path = _product_file(entry, relative)
+                if pose_path is None:
+                    group["skipped"] += 1
+                    continue
                 try:
                     pose_text = pose_path.read_text(encoding="utf-8")
                     document = pdbtext.parse(pose_text)
@@ -4169,7 +4185,11 @@ class InteractionKnowledgeTool(Tool):
                     ),
                     failed=True,
                 )
-            ligand_path = Path(str(entry.path)) / ligand_relative
+            ligand_path = _product_file(entry, ligand_relative)
+            if ligand_path is None:
+                return ToolResult(
+                    output=f"{entry.handle} 的共晶配体 {ligand_relative} 不可用。", failed=True
+                )
             try:
                 ligand_text = ligand_path.read_text(encoding="utf-8")
                 ligand_document = pdbtext.parse(ligand_text)
@@ -5873,8 +5893,8 @@ class EfficiencyProfileTool(Tool):
                 "actives": {
                     "type": "string",
                     "description": (
-                        "可选：带 pchembl_value 的配体集 handle（chembl(action=actives) → "
-                        "build_reference_set，或自己导入的活性表）。给了才算 LLE"
+                        "可选：带 pchembl_value 的配体集 handle（如 chembl(action=actives) 产物、"
+                        "已登记的活性参考集，或带实测活性列的配体表）。给了才算 LLE"
                     ),
                 },
                 "sort": {
@@ -5958,8 +5978,8 @@ class EfficiencyProfileTool(Tool):
                 return ToolResult(
                     output=(
                         f"{actives} 里没有一条带 pchembl_value 的记录，算不了 LLE。"
-                        "LLE 要实测活性：用 chembl(action=actives) → build_reference_set 的产品，"
-                        "或者导入一份带 pchembl_value 列的 CSV。"
+                        "LLE 要实测活性：使用 chembl(action=actives) 产物、已登记的活性参考集，"
+                        "或经由 Prepare 整理并登记的带 pchembl_value 配体表。"
                     ),
                     failed=True,
                 )
@@ -6190,7 +6210,7 @@ class ValidateDockingTool(Tool):
             return ToolResult(
                 output=(
                     f"{receptor.handle} 还没有准备过（stage={meta.get('stage') or '未知'}）。"
-                    "重对接要用 prepare_receptor 的产物——它才会写出 ligand.pdb。"
+                    "重对接要用已制备并登记的受体产物——产物里须包含 ligand.pdb。"
                 ),
                 failed=True,
             )
@@ -6249,8 +6269,8 @@ class ValidateDockingTool(Tool):
                     }
                 )
                 continue
-            pose = Path(str(docking_entry.path)) / relative
-            if not pose.is_file():
+            pose = _product_file(docking_entry, relative)
+            if pose is None:
                 rows.append(
                     {"id": identifier, "rmsd": None, "pass": False,
                      "detail": f"位姿文件不在了：{relative}"}
@@ -7632,10 +7652,10 @@ class PoseGeometryTool(Tool):
                 ),
                 failed=True,
             )
-        path = Path(str(entry.path)) / relative
-        if not path.is_file():
+        path = _product_file(entry, relative)
+        if path is None:
             return ToolResult(
-                output=f"产物里记的位姿文件不在了：{path}（目录被移动或清过？）",
+                output=f"产物里记的位姿文件不可用或不在产物目录内：{relative}（目录被移动或清过？）",
                 failed=True,
             )
         try:
@@ -7965,121 +7985,6 @@ def _render_new_comparison(
         )
     lines.append(f"完整明细：{handle}（{target / pose_compare.COMPARISON_FILE}）")
     return "\n".join(lines)
-
-
-def _run_legacy_compare(
-    ledger: SessionLedger,
-    arguments: dict[str, Any],
-    *,
-    cutoff: float,
-    top: int,
-) -> ToolResult:
-    pose_a, failure = _resolve_pose(
-        ledger,
-        {
-            "docking": arguments.get("docking_a"),
-            "molecule": arguments.get("molecule_a"),
-        },
-        tool_name="compare_poses",
-    )
-    if failure is not None:
-        return failure
-    pose_b, failure = _resolve_pose(
-        ledger,
-        {
-            "docking": arguments.get("docking_b"),
-            "molecule": arguments.get("molecule_b"),
-        },
-        tool_name="compare_poses",
-    )
-    if failure is not None:
-        return failure
-
-    receptor_a = str(getattr(pose_a.receptor, "handle", ""))
-    receptor_b = str(getattr(pose_b.receptor, "handle", ""))
-    if receptor_a != receptor_b:
-        return ToolResult(
-            output=(
-                f"两份对接用的受体不同（{receptor_a or '未知'} 与 {receptor_b or '未知'}），"
-                "坐标系不同，RMSD 与接触差异都没有意义。"
-                "换用同一受体的两份对接再比。"
-            ),
-            failed=True,
-        )
-
-    lines = [
-        f"两个位姿（受体 {receptor_a}）："
-        f"a={pose_a.entry.handle}/{pose_a.molecule}，"
-        f"b={pose_b.entry.handle}/{pose_b.molecule}"
-    ]
-    rmsd = _paired_rmsd(pose_a.ligand_atoms, pose_b.ligand_atoms)
-    if rmsd is None:
-        lines.append(
-            f"配体原子数不同（a {len(pose_a.ligand_atoms)}、b {len(pose_b.ligand_atoms)}），"
-            "不给整体 RMSD；下面只比接触与氢键。"
-        )
-    else:
-        lines.append(
-            f"配体 RMSD：{rmsd:.3f} 埃（同一坐标系直接量，按原子顺序配对，"
-            "未做对称等价原子校正）"
-        )
-
-    contacts_a = {item.label: item for item in _contacts(
-        pose_a.receptor_atoms, pose_a.ligand_atoms, cutoff
-    )}
-    contacts_b = {item.label: item for item in _contacts(
-        pose_b.receptor_atoms, pose_b.ligand_atoms, cutoff
-    )}
-    shared = sorted(set(contacts_a) & set(contacts_b))
-    only_a = sorted(set(contacts_a) - set(contacts_b))
-    only_b = sorted(set(contacts_b) - set(contacts_a))
-    lines.append(
-        f"接触残基：共有 {len(shared)} 个，只在 a 有 {len(only_a)} 个，"
-        f"只在 b 有 {len(only_b)} 个"
-    )
-    if shared:
-        lines.append("  共有：" + "、".join(shared[:top]) + ("……" if len(shared) > top else ""))
-    if only_a:
-        lines.append("  只在 a：" + "、".join(only_a[:top]) + ("……" if len(only_a) > top else ""))
-    if only_b:
-        lines.append("  只在 b：" + "、".join(only_b[:top]) + ("……" if len(only_b) > top else ""))
-
-    bonds_a = _hbonds(pose_a.receptor_atoms, pose_a.ligand_atoms)
-    bonds_b = _hbonds(pose_b.receptor_atoms, pose_b.ligand_atoms)
-    keys_a = {(bond.donor_label, bond.acceptor_label) for bond in bonds_a}
-    keys_b = {(bond.donor_label, bond.acceptor_label) for bond in bonds_b}
-    shared_bonds = sorted(keys_a & keys_b)
-    only_bonds_a = sorted(keys_a - keys_b)
-    only_bonds_b = sorted(keys_b - keys_a)
-    lines.append(
-        f"氢键：a {len(bonds_a)} 条、b {len(bonds_b)} 条，共有 {len(shared_bonds)} 条"
-    )
-    for label, items in (
-        ("共有", shared_bonds),
-        ("只在 a", only_bonds_a),
-        ("只在 b", only_bonds_b),
-    ):
-        if not items:
-            continue
-        shown = "、".join(f"{donor}–{acceptor}" for donor, acceptor in items[:top])
-        lines.append(f"  {label}：{shown}" + ("……" if len(items) > top else ""))
-    lines.append(
-        "只看两个具体的位姿；同一分子的多个摆法用 pose(action=alternatives)，"
-        "整批的接触频次用 pose(action=coverage)。"
-    )
-    return ToolResult(
-        output="\n".join(lines),
-        meta={
-            "receptor": receptor_a,
-            "a": f"{pose_a.entry.handle}/{pose_a.molecule}",
-            "b": f"{pose_b.entry.handle}/{pose_b.molecule}",
-            "rmsd": None if rmsd is None else round(rmsd, 3),
-            "shared_contacts": shared,
-            "only_a": only_a,
-            "only_b": only_b,
-            "shared_hbonds": [f"{d}–{a}" for d, a in shared_bonds],
-        },
-    )
 
 
 MAX_BATCH_REFERENCES = 12
@@ -8567,13 +8472,12 @@ class ComparePosesTool(Tool):
         name="compare_poses",
         description=(
             "同一个受体里，两个位姿差在哪？\n"
-            "输入：旧写法 docking_a / molecule_a 与 docking_b / molecule_b 各一组；"
-            "新写法 reference 与 candidate 各给来源对象（source / ligand_id / molecule / "
+            "输入：reference 与 candidate 各给来源对象（source / ligand_id / molecule / "
             "pose_index，受体、对接产物或 pose:对象）；批量写法 references 与 candidates"
             "（candidates 可给 molecules 展开）。可加 alignment（auto/chain/pocket）、"
             "pocket 口袋 handle、metrics 选 shape/mapping/interaction/pharmacophore/quality，"
-            "省略时全部计算；三种写法互斥。\n"
-            "输出：旧写法给配体 RMSD、接触残基与氢键差异；单对给可比性、叠合方式、空间重叠、"
+            "省略时全部计算；两种写法互斥。\n"
+            "输出：单对给可比性、叠合方式、空间重叠、"
             "原子映射、相互作用差异、药效特征匹配、质量限制与 pose_comparison 产物 handle；"
             "批量给逐对汇总表与 pose_comparison_batch 产物 handle；不同骨架不给整体 RMSD。\n"
             "边界：比较的是蛋白坐标系里的空间关系，不做配体自由叠合；只给比较证据，不给综合分数。"
@@ -8581,13 +8485,9 @@ class ComparePosesTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "docking_a": {"type": "string", "description": "旧写法：第一份对接产物的 handle"},
-                "molecule_a": {"type": "string", "description": "旧写法：第一份里的分子 id"},
-                "docking_b": {"type": "string", "description": "旧写法：第二份对接产物的 handle"},
-                "molecule_b": {"type": "string", "description": "旧写法：第二份里的分子 id"},
                 "reference": {
                     "type": "object",
-                    "description": "新写法：参考位姿来源对象，字段 source / ligand_id / molecule / pose_index",
+                    "description": "参考位姿来源对象，字段 source / ligand_id / molecule / pose_index",
                     "properties": {
                         "source": {
                             "type": "string",
@@ -8611,7 +8511,7 @@ class ComparePosesTool(Tool):
                 },
                 "candidate": {
                     "type": "object",
-                    "description": "新写法：候选位姿来源对象，字段同 reference",
+                    "description": "候选位姿来源对象，字段同 reference",
                     "properties": {
                         "source": {
                             "type": "string",
@@ -8686,10 +8586,6 @@ class ComparePosesTool(Tool):
             return ToolResult(output=str(error), failed=True)
 
         workspace = arguments.get("workspace")
-        old_present = any(
-            str(arguments.get(name) or "").strip()
-            for name in ("docking_a", "molecule_a", "docking_b", "molecule_b")
-        )
         batch_present = any(
             arguments.get(name) is not None for name in ("references", "candidates")
         )
@@ -8697,19 +8593,6 @@ class ComparePosesTool(Tool):
             arguments.get(name) is not None
             for name in ("reference", "candidate", "alignment", "pocket", "metrics")
         )
-        if old_present and (single_present or batch_present):
-            return ToolResult(
-                output=(
-                    "旧写法（docking_a/molecule_a/docking_b/molecule_b）与"
-                    "新写法（reference/candidate 或 references/candidates，"
-                    "含 alignment/pocket/metrics）只能二选一。"
-                ),
-                failed=True,
-            )
-        if old_present:
-            return await asyncio.to_thread(
-                _run_legacy_compare, ledger, arguments, cutoff=cutoff, top=top
-            )
         if batch_present and (
             arguments.get("reference") is not None
             or arguments.get("candidate") is not None
@@ -8722,8 +8605,7 @@ class ComparePosesTool(Tool):
             return ToolResult(
                 output=(
                     "缺少参数：用 reference 与 candidate 两个来源对象，"
-                    "或 references 与 candidates 批量比较，"
-                    "或旧写法 docking_a/molecule_a 与 docking_b/molecule_b。"
+                    "或 references 与 candidates 批量比较。"
                 ),
                 failed=True,
             )

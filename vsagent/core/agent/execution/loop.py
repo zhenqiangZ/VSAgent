@@ -34,7 +34,7 @@ from vsagent.core.agent.execution.pocket_scope import FILE_TOOLS, output_snapsho
 from vsagent.core.agent.execution.workspace import is_task_workspace, workspace_for
 from vsagent.core.agent.execution.read_cache import ReadCache
 from vsagent.core.agent.execution.runtime_metrics import RuntimeMetrics
-from vsagent.core.agent.execution import task_grant
+from vsagent.core.agent.execution import scientific_runtime, task_grant
 from vsagent.core.agent.execution.turn_record import (
     ArtifactRecord,
     ConfirmationRecord,
@@ -66,8 +66,13 @@ from vsagent.core.agent.roles.prompt import (
     item_tokens,
     model_tool_output,
     pocket_reference_directory,
+    reference_directory,
+    prepare_guidance,
+    pocket_tool_description,
+    program_execution_discipline,
     stable_prefix,
     summary_messages,
+    tool_output_observation,
 )
 from vsagent.core.agent.provider import (
     ChatProvider,
@@ -161,10 +166,6 @@ MOLECULE_TOOLS = frozenset(
         "dock",
         "score_affinity",
         "fit_affinity",
-        "prepare_ligands",
-        "ingest_ligand_directory",
-        "curate_ligands",
-        "build_reference_set",
         "align_ligands",
         "screen",
         "screen_similarity",
@@ -187,23 +188,24 @@ CLOSING_EXTRA_DENY = frozenset({"bash", "dispatch_campaign"})
 
 # 会产出新东西的工具。收尾阶段只放行登记、写交付物、核对与主题收口。
 EXECUTE_TOOLS = frozenset({
-    "prepare_receptor", "prepare_ligands", "curate_ligands", "import_ligandset",
-    "build_reference_set", "dock", "validate_docking", "fit_affinity",
+    "dock", "validate_docking", "fit_affinity",
     "score_affinity", "screen", "build_pharmacophore",
-    "align_ligands", "detect_pockets", "define_pocket", "switch_receptor",
+    "align_ligands", "define_pocket", "switch_receptor",
     "rank_candidates", "predict_admet", "efficiency_profile", "record_assay",
-    "sar", "write_run", "register_artifact",
+    "sar", "write_run", "register_artifact", "register_product",
+    "invalidate_artifact", "supersede_artifact", "archive_artifact",
+    "revalidate_artifact",
 })
 
 # 收尾被拒时给模型的话。旧文案让所有角色都去调 `write_run`，而它只对
 # 产出运行目录的角色有意义；这里按层级说清「现在还能做哪几类事」。
 CLOSING_HINT_WORKER = (
     "本轮步数快用完了，不再取新数据、不再开新计算。"
-    "把已经做出来的登记好（add_evidence、workspace），"
+    "把已经做出来的登记好{registration}，"
     "用你这个角色自己的交付工具把结论交出去，"
     "{runner}"
     "然后按任务书给出结论；有产物与来源就写清楚，没做到的部分如实说明。"
-    "还要记下一步就用 task；主题在轮末自动封存，不必为了交付先收主题。"
+    "{step_line}主题在轮末自动封存，不必为了交付先收主题。"
 )
 CLOSING_HINT_ROOT = (
     "本轮步数快用完了，不再派发新角色、不再开新计算。"
@@ -235,20 +237,51 @@ def closing_tools(session: Session, root: Path | None = None) -> frozenset[str]:
         frozenset(names) - EXECUTE_TOOLS - CLOSING_EXTRA_DENY
     ) | {"close_topic", "task", "finish_task"}
     # 登记把已有文件落成可复核交付，不再开新计算；收尾阶段仍允许，
-    # 否则最后一步跑完的文件交不出去。
+    # 否则最后一步跑完的文件交不出去。登记只对已经完成的文件开放：
+    # 它不在 EXECUTE_TOOLS 里，却仍在收尾名单里，靠的是这里的显式放行。
     if role == "pocket" and "register_artifact" in names:
         closing |= {"register_artifact"}
+    if "register_product" in names:
+        closing |= {"register_product"}
     if role in RUN_CLOSING_ROLES:
         closing |= RUN_CLOSING
     return closing
 
 
 def closing_hint(session: Session) -> str:
-    """收尾阶段拒绝一次调用时，告诉模型现在该做什么。"""
+    """收尾阶段拒绝一次调用时，告诉模型现在该做什么。
+
+    只提当前角色在收尾名单里真正拥有的工具，避免引用已经移出的能力。
+    """
     if int(getattr(session, "depth", 0) or 0) > 0:
         role = str(getattr(session, "agent_role", "") or "").strip()
         runner = "需要运行目录的用 write_run，" if role in RUN_CLOSING_ROLES else ""
-        return CLOSING_HINT_WORKER.format(runner=runner)
+        allowed = set(closing_tools(session))
+        visible = allowed_tools(session)
+        if visible is not None:
+            allowed &= set(visible)
+        names = [
+            name
+            for name in (
+                "add_evidence",
+                "workspace",
+                "register_artifact",
+                "register_product",
+                "read",
+                "registry",
+            )
+            if name in allowed
+        ]
+        registration = f"（{'、'.join(names)}）" if names else ""
+        if "task" in allowed:
+            step_line = "还要记下一步就用 task；"
+        elif "finish_task" in allowed:
+            step_line = "结束时用 finish_task 登记完成程度与缺口；"
+        else:
+            step_line = ""
+        return CLOSING_HINT_WORKER.format(
+            runner=runner, registration=registration, step_line=step_line
+        )
     return CLOSING_HINT_ROOT
 
 
@@ -513,6 +546,12 @@ class _PendingPermission:
     request_key: str = ""
     task_request: dict[str, Any] | None = None
     grant_key: str = ""
+    task_id: str = ""
+    attempt: int = 0
+    role: str = ""
+    asked_at: float = 0.0
+    scope_digest: str = ""
+    part_id: str = ""
 
 
 def _task_identity(session: Session) -> tuple[str, int]:
@@ -642,12 +681,15 @@ class AgentLoop:
         self._denied_requests: dict[str, str] = {}
         self._task_terminated = False
         self._active_session_id = ""
+        self._active_task_id = ""
+        self._active_task_attempt = 0
         self._displayed_request_ids: set[str] = set()
         # Tool call ids already measured as injected in this turn. A later
         # request that sends the same (possibly clipped) output again is a
         # reuse, not a second raw-output event.
         self._injected_tool_calls: set[str] = set()
         self.runtime_metrics = RuntimeMetrics()
+        self._input_watch: dict[str, dict[str, Any]] = {}
         self.permission_metrics: dict[str, int] = {
             "requests": 0,
             "events": 0,
@@ -656,25 +698,179 @@ class AgentLoop:
             "allowed": 0,
             "denied": 0,
             "executed": 0,
+            "grant_created": 0,
+            "grant_reused": 0,
+            "grant_missed": 0,
+            "grant_revoked": 0,
+            "choice_once": 0,
+            "choice_task": 0,
+            "choice_deny": 0,
+            "choice_hold": 0,
+            "choice_unknown": 0,
         }
+        # 低敏审批关联记录：request_id/part_id/grant_id/单调等待与原因码；
+        # 不含命令正文、文件内容或授权凭证。
+        self.permission_audit: list[dict[str, Any]] = []
+        self._active_tool_tasks: dict[str, tuple[asyncio.Task[Any], bool]] = {}
+        self._revoked_active_parts: set[str] = set()
         self.bus.subscribe("permission.displayed", self._on_permission_displayed)
         # 这一轮因为用户选择「先扣住」而停下：调用留在会话里，下一轮开始前按
         # `resume_pending` 接着执行。每轮开头清掉。
         self._awaiting = False
+        self._timed_out_requests: set[str] = set()
+
+    def _audit(
+        self,
+        kind: str,
+        *,
+        session: Session | None = None,
+        session_id: str = "",
+        task_id: str = "",
+        attempt: int = 0,
+        role: str = "",
+        part_id: str = "",
+        message_id: str = "",
+        request_id: str = "",
+        tool: str = "",
+        scope: str = "",
+        choice: str = "",
+        grant_id: str = "",
+        reason: str = "",
+        wait_ms: int = 0,
+    ) -> dict[str, Any]:
+        if session is not None:
+            session_id = session.id
+            task_id = str(session.logical_task_id or session.task_id or "task")
+            attempt = max(1, int(getattr(session, "task_attempt", 0) or 1))
+            role = str(getattr(session, "agent_role", "") or "")
+        event = {
+            "kind": kind,
+            "at": time.monotonic(),
+            "session_id": session_id,
+            "task_id": task_id,
+            "attempt": int(attempt),
+            "role": role,
+            "part_id": part_id,
+            "message_id": message_id,
+            "request_id": request_id,
+            "tool": tool,
+            "scope": scope,
+            "choice": choice,
+            "grant_id": grant_id,
+            "reason": reason,
+            "wait_ms": max(0, int(wait_ms)),
+            "approval_choice": choice if kind == "choice" else "",
+            "grant_created": kind == "grant_created",
+            "grant_reused": kind == "grant_used",
+            "grant_miss_reason": reason if kind == "grant_miss" else "",
+            "grant_revoked_reason": reason if kind == "grant_revoked" else "",
+            "approval_wait_ms": max(0, int(wait_ms)) if kind == "choice" else 0,
+        }
+        self.permission_audit.append(event)
+        return event
+
+    @staticmethod
+    def _approval_target(tool: Tool, arguments: dict[str, Any]) -> str:
+        primary = str(getattr(tool, "primary_argument", "") or "")
+        raw = arguments.get(primary) if primary else None
+        if isinstance(raw, str) and raw.strip():
+            text = raw.strip()
+        else:
+            try:
+                text = json.dumps(arguments, ensure_ascii=False, sort_keys=True, default=str)
+            except (TypeError, ValueError):
+                text = str(arguments)
+        return text if len(text) <= 400 else text[:397] + "…"
+
+    @staticmethod
+    def _approval_impact(tool_name: str) -> str:
+        if tool_name == "bash":
+            return "运行命令可能修改当前任务的可写目录；不会自动获得当前任务之外的权限。"
+        if tool_name in {"write", "patch", "register_artifact"}:
+            return "只影响当前任务的可写范围；原始输入、其他任务和配置不在范围内。"
+        if tool_name == "register_product":
+            return "只登记当前任务已完成的产物；不执行脚本、不改原件、不改变其他对象状态。"
+        return "本次操作可能产生副作用；后续操作仍需由框架重新判定。"
+
+    def _runtime_environment_text(self, session: Session, workspace: Any) -> str:
+        state = scientific_runtime.runtime_state(workspace)
+        active: task_grant.TaskGrant | None = None
+        for grant in self._task_grants.values():
+            ok, _basis = task_grant.current(grant, session)
+            if ok:
+                active = grant
+                break
+        if active is None:
+            scope_text = "当前无可复用任务授权，仅本次批准覆盖当前请求"
+        else:
+            scope_text = (
+                f"{active.tool}/{active.operation}（角色 {active.role}，"
+                f"attempt {active.attempt}，仅限当前任务）"
+            )
+        return scientific_runtime.dynamic_environment_lines(state, scope_text)
+
+    def _record_grant_revoked(self, grant: task_grant.TaskGrant, reason: str) -> None:
+        self._audit(
+            "grant_revoked",
+            session_id=grant.session_id,
+            task_id=grant.task_id,
+            attempt=grant.attempt,
+            role=grant.role,
+            request_id=grant.grant_id,
+            tool=grant.tool,
+            scope=grant.scope_digest,
+            grant_id=grant.grant_id,
+            reason=reason,
+        )
+        self.permission_metrics["grant_revoked"] += 1
+
+    def _record_choice(
+        self,
+        pending: _PendingPermission,
+        choice: str,
+        *,
+        reason: str = "",
+        grant_id: str = "",
+        wait_ms: int | None = None,
+    ) -> dict[str, Any]:
+        chosen = choice if choice in {"once", "task", "deny", "hold"} else "unknown"
+        if wait_ms is None:
+            wait_ms = (
+                max(0, int((time.monotonic() - pending.asked_at) * 1000))
+                if pending.asked_at
+                else 0
+            )
+        key = f"choice_{chosen}"
+        self.permission_metrics[key] = self.permission_metrics.get(key, 0) + 1
+        return self._audit(
+            "choice",
+            session_id=pending.session_id,
+            task_id=pending.task_id,
+            attempt=pending.attempt,
+            role=pending.role,
+            part_id=pending.part_id,
+            message_id=pending.message_id,
+            request_id=pending.request_key,
+            tool=pending.tool.spec.name,
+            scope=pending.scope_digest,
+            choice=chosen,
+            grant_id=grant_id,
+            reason=reason,
+            wait_ms=wait_ms,
+        )
 
     def cancel(self) -> None:
-        """请求中断当前生成，并把等在那里的判定一并拒掉。
-
-        不拒的话按 esc 中断之后循环会停在等答复上，界面看着已经回到可用状态，
-        这一轮的 worker 却一直没有结束。
-        """
+        """请求中断当前生成，并把等在那里的判定一并拒掉。"""
         self.cancelled = True
         for pending in list(self._pending_permissions.values()):
             if not pending.future.done():
                 pending.future.set_result(PermissionDecision(Verdict.DENY, reason="已经中断"))
-        # 终态立即撤销任务授权，并清掉待答复的分组；不把等待取消当成已经停止。
+                self._record_choice(pending, "unknown", reason="cancelled")
+        for grant in list(self._task_grants.values()):
+            self._record_grant_revoked(grant, "cancelled")
         self._task_grants.clear()
         self._denied_requests.clear()
+        self._timed_out_requests.clear()
         self._permission_groups.clear()
         self._task_terminated = True
 
@@ -700,6 +896,16 @@ class AgentLoop:
         pending = self._pending_permissions.get(part_id)
         if pending is None or pending.future.done():
             return False
+        wait_ms = (
+            max(0, int((time.monotonic() - pending.asked_at) * 1000))
+            if pending.asked_at
+            else 0
+        )
+        if verdict is Verdict.ALLOW:
+            choice = "task" if task else "once"
+        else:
+            choice = "hold" if hold else "deny"
+        created: task_grant.TaskGrant | None = None
         if verdict is Verdict.ALLOW:
             if task:
                 request = pending.task_request
@@ -722,6 +928,7 @@ class AgentLoop:
                         )
                     else:
                         self._task_grants[pending.grant_key] = grant
+                        created = grant
                         decision = PermissionDecision(
                             Verdict.ALLOW, rule=task_grant.license_text(grant), task=True
                         )
@@ -744,6 +951,30 @@ class AgentLoop:
             self.permission_metrics["allowed"] += 1
         else:
             self.permission_metrics["denied"] += 1
+        self._record_choice(
+            pending,
+            choice,
+            reason=decision.note(),
+            grant_id=created.grant_id if created is not None else "",
+            wait_ms=wait_ms,
+        )
+        if created is not None:
+            # Only an explicit task choice creates a grant; keep creation and
+            # reuse correlated by the same grant_id and request_id.
+            self.permission_metrics["grant_created"] += 1
+            self._audit(
+                "grant_created",
+                session_id=pending.session_id,
+                task_id=pending.task_id,
+                attempt=pending.attempt,
+                role=pending.role,
+                message_id=pending.message_id,
+                request_id=pending.request_key,
+                tool=created.tool,
+                scope=created.scope_digest,
+                grant_id=created.grant_id,
+                reason="task_choice",
+            )
         self.runtime_metrics.record(
             "confirmation",
             request_id=part_id,
@@ -886,20 +1117,51 @@ class AgentLoop:
         """Return a valid task grant for this exact execution, if any."""
         if not is_task_workspace(session):
             return None
-        for grant in list(self._task_grants.values()):
+        request_id = self._permission_request_key(session, tool_name, arguments)
+        misses: list[tuple[str, task_grant.TaskGrant, str, str]] = []
+        for key, grant in list(self._task_grants.items()):
             allowed, basis = task_grant.allows(grant, session, tool_name, arguments)
-            if not allowed:
-                continue
-            self.bus.publish(
-                "task_grant.used",
-                {
-                    "session_id": session.id,
-                    "grant_id": grant.grant_id,
-                    "tool": tool_name,
-                    "basis": basis,
-                },
+            if allowed:
+                self.bus.publish(
+                    "task_grant.used",
+                    {
+                        "session_id": session.id,
+                        "grant_id": grant.grant_id,
+                        "tool": tool_name,
+                        "basis": basis,
+                    },
+                )
+                self.permission_metrics["grant_reused"] += 1
+                self._audit(
+                    "grant_used",
+                    session=session,
+                    request_id=request_id,
+                    tool=tool_name,
+                    scope=grant.scope_digest,
+                    grant_id=grant.grant_id,
+                    reason="reused",
+                )
+                return PermissionDecision(Verdict.ALLOW, rule=basis, task=True)
+            if grant.session_id == session.id and grant.tool == tool_name:
+                misses.append((key, grant, basis, task_grant.miss_category(basis)))
+        if tool_name in TASK_GRANT_TOOLS:
+            reason = "not_created"
+            if misses:
+                reason = misses[0][3]
+                if reason in {"revoked", "expired", "identity_changed", "backend_changed"}:
+                    for key, grant, _basis, category in misses:
+                        if self._task_grants.pop(key, None) is not None:
+                            self._record_grant_revoked(grant, category)
+                            self._invalidate_read_cache(reason=f"grant-{category}")
+            self.permission_metrics["grant_missed"] += 1
+            self._audit(
+                "grant_miss",
+                session=session,
+                request_id=request_id,
+                tool=tool_name,
+                scope=misses[0][1].scope_digest if misses else "",
+                reason=reason,
             )
-            return PermissionDecision(Verdict.ALLOW, rule=basis, task=True)
         return None
 
     def _validate_task_grant(
@@ -923,9 +1185,17 @@ class AgentLoop:
         return task_grant.request_for(session, tool.spec.name, arguments)
 
     def _task_prompt(self, session: Session) -> str:
-        """Dynamic task-permission paragraph, selected from live state."""
+        """Dynamic task-permission paragraph, selected from live state.
+
+        当前任务实际有一条有效的任务授权时才写已授权；被拒绝过的请求
+        不能凭旧授权恢复。授权过期、撤销或后端变化后立即回到未授权提示。
+        """
         if not is_task_workspace(session):
             return ""
+        if self.cancelled:
+            return ""
+        if self._denied_requests:
+            return TASK_GRANT_UNAVAILABLE_PROMPT
         for grant in self._task_grants.values():
             ok, _reason = task_grant.current(grant, session)
             if ok:
@@ -934,13 +1204,21 @@ class AgentLoop:
 
     def remove_task_grants(self, reason: str = "task-ended") -> None:
         """Terminal task state: grants and pending requests stop being valid."""
+        for part_id, (active, grant_backed) in list(self._active_tool_tasks.items()):
+            if grant_backed and not active.done():
+                self._revoked_active_parts.add(part_id)
+                active.cancel()
+        for grant in list(self._task_grants.values()):
+            self._record_grant_revoked(grant, reason)
         self._task_grants.clear()
         self._denied_requests.clear()
+        self._timed_out_requests.clear()
         for pending in list(self._pending_permissions.values()):
             if pending.task_request is not None and not pending.future.done():
                 pending.future.set_result(
                     PermissionDecision(Verdict.DENY, reason="任务授权已撤销，请求失效")
                 )
+                self._record_choice(pending, "unknown", reason=reason)
         self._permission_groups.clear()
         if reason == "task-ended":
             self._task_terminated = True
@@ -950,26 +1228,91 @@ class AgentLoop:
     def revoke_task_grants(self, reason: str = "revoked") -> None:
         """Public revoke entry; keeps the same invalidation path as task end."""
         self.remove_task_grants(reason)
+        self._invalidate_read_cache(reason=reason)
+
+    def _grant_still_current(
+        self, session: Session, tool_name: str, arguments: dict[str, Any]
+    ) -> bool:
+        """授权在执行期间仍然有效（重验身份、过期、撤销、范围与后端）。"""
+        for grant in list(self._task_grants.values()):
+            allowed, _reason = task_grant.allows(grant, session, tool_name, arguments)
+            if allowed:
+                return True
+        return False
+
+    def _invalidate_read_cache(self, reason: str) -> None:
+        """授权撤销、过期或后端变化后同步失效读取缓存：已撤权内容不能从缓存恢复。"""
+        cache = getattr(self, "read_cache", None)
+        if cache is not None:
+            cache.invalidate(reason=reason)
 
     def clear_permission_denials(self) -> None:
         """A new user turn / active retry may ask again; conditions re-checked."""
         self._denied_requests.clear()
+        self._timed_out_requests.clear()
 
     def _on_permission_displayed(self, data: dict[str, Any]) -> None:
-        """Count only a real UI display for this loop's active session.
+        """Count only a real UI display for this loop's active session and task.
 
         ``permission.displayed`` is a bus-wide event.  A loop must not count
-        another session's dialog, and a duplicate delivery of the same
-        ``request_id`` must not become two displays.
+        another session's dialog, a display from another task/attempt, or a
+        duplicate delivery of the same ``request_id`` as another display.  The
+        owning task comes from the pending permission (falling back to the
+        active turn identity) rather than from the event alone.
         """
         if str(data.get("session_id") or "") != self._active_session_id:
             return
-        key = str(data.get("request_id") or data.get("part_id") or "")
-        if not key or key in self._displayed_request_ids:
+        request_id = str(data.get("request_id") or "")
+        if not request_id:
             return
-        self._displayed_request_ids.add(key)
+        key = request_id
+        event_task = str(data.get("task_id") or "").strip()
+        try:
+            event_attempt = int(data.get("attempt") or 0)
+        except (TypeError, ValueError):
+            event_attempt = 0
+        owners = [
+            item
+            for item in self._pending_permissions.values()
+            if item.session_id == self._active_session_id
+            and item.request_key == request_id
+        ]
+        if owners:
+            identities = {(item.task_id, item.attempt) for item in owners}
+            if len(identities) != 1:
+                return
+            expected_task, expected_attempt = next(iter(identities))
+        else:
+            expected_task = self._active_task_id
+            expected_attempt = self._active_task_attempt
+        if event_task and expected_task and event_task != expected_task:
+            return
+        if event_attempt and expected_attempt and event_attempt != expected_attempt:
+            return
+        owner_task = expected_task or event_task
+        owner_attempt = expected_attempt or event_attempt
+        dedupe_key = f"{key}|{owner_task}|{owner_attempt}"
+        if dedupe_key in self._displayed_request_ids:
+            return
+        self._displayed_request_ids.add(dedupe_key)
         self.permission_metrics["displayed"] += 1
-        self.runtime_metrics.record("display", request_id=key, status="shown")
+        self.runtime_metrics.record(
+            "display",
+            request_id=key,
+            task_attempt=owner_attempt,
+            status="shown",
+        )
+        self._audit(
+            "displayed",
+            session_id=str(data.get("session_id") or ""),
+            task_id=owner_task,
+            attempt=owner_attempt,
+            role=str(data.get("role") or ""),
+            part_id=str(data.get("part_id") or ""),
+            message_id=str(data.get("message_id") or ""),
+            request_id=key,
+            reason="task_mode" if data.get("task_mode") else "maintenance",
+        )
 
     def _settle_budget_holds(
         self,
@@ -980,8 +1323,15 @@ class AgentLoop:
         succeeded: bool,
         reason: str = "",
     ) -> None:
+        """按真实结果结算预占：取消、失败与未消费的部分释放，不记成已用。"""
         note = reason.strip()[:400]
+        cancelled = bool(getattr(self, "cancelled", False)) or bool(
+            getattr(self, "_task_terminated", False)
+        )
         for resource, reservation_id in holds:
+            if cancelled:
+                budget.settle(reservation_id, "release", reason=note or "cancelled")
+                continue
             committed = returned if resource == "billed_calls" else succeeded
             budget.settle(
                 reservation_id,
@@ -1035,6 +1385,7 @@ class AgentLoop:
                 scope=scope,
                 status=str(item.get("outcome") or ""),
                 reason=str(item.get("reason") or ""),
+                replay=str(item.get("replay") or ""),
                 dedupe=False,
             )
         record.add_read(
@@ -1059,14 +1410,30 @@ class AgentLoop:
         if metrics is None:
             return
         raw_output = part.tool_output if isinstance(part.tool_output, str) else None
+        observation = tool_output_observation(part)
         metrics.record(
             "tool_output_raw",
             call_id=part.id,
+            part_id=part.id,
             source=tool_name or part.tool_name,
             status="observed" if raw_output is not None else "unknown",
             amount=estimate_tokens(raw_output) if raw_output is not None else 0,
             unknown=raw_output is None,
+            observed_chars=observation["observed_chars"],
+            model_tokens=observation["model_tokens"],
+            truncation_reason=observation["truncation_reason"],
+            locatable=observation["locatable"],
         )
+
+    @staticmethod
+    def _find_tool_part(session: Session, call_id: str) -> Part | None:
+        if not call_id:
+            return None
+        for message in reversed(session.messages):
+            for part in message.parts:
+                if part.id == call_id and part.type is PartType.TOOL:
+                    return part
+        return None
 
     def _raw_tool_model_text(self, session: Session, call_id: str) -> str | None:
         """Return the pre-truncation model-facing tool text, or ``None``.
@@ -1075,15 +1442,11 @@ class AgentLoop:
         message. It returns the model-facing text (SAR suppression included),
         never a body into the metrics ledger.
         """
-        if not call_id:
+        part = self._find_tool_part(session, call_id)
+        if part is None:
             return None
-        for message in reversed(session.messages):
-            for part in message.parts:
-                if part.id != call_id or part.type is not PartType.TOOL:
-                    continue
-                text = model_tool_output(part)
-                return text if isinstance(text, str) else None
-        return None
+        text = model_tool_output(part)
+        return text if isinstance(text, str) else None
 
     def _record_request_injection(
         self,
@@ -1124,15 +1487,19 @@ class AgentLoop:
                     "tool_output_injected",
                     request_id=request_id,
                     call_id=call_id,
+                    part_id=call_id,
                     attempt=attempt,
                     status="unknown",
                     amount=0,
                     unknown=True,
                     reason="tool result not observable",
+                    truncation_reason="unknown",
                 )
                 request_unknown = True
                 continue
             injected = estimate_tokens(content)
+            part = self._find_tool_part(session, call_id)
+            observation = tool_output_observation(part) if part is not None else None
             raw_text = self._raw_tool_model_text(session, call_id)
             compare_unknown = raw_text is None
             clipped = False
@@ -1149,10 +1516,21 @@ class AgentLoop:
             if compare_unknown:
                 status = "unknown"
                 reason = "raw tool output unavailable"
+            if status == "archived":
+                truncation_reason = "archived"
+            elif status == "unknown":
+                truncation_reason = "unknown"
+            elif clipped:
+                truncation_reason = (
+                    (observation or {}).get("truncation_reason") or "model_output_limit"
+                )
+            else:
+                truncation_reason = (observation or {}).get("truncation_reason") or ""
             metrics.record(
                 "tool_output_injected",
                 request_id=request_id,
                 call_id=call_id,
+                part_id=call_id,
                 attempt=attempt,
                 status=status,
                 reason=reason,
@@ -1160,6 +1538,10 @@ class AgentLoop:
                 unknown=compare_unknown,
                 reused=reused,
                 clipped=clipped,
+                observed_chars=(observation or {}).get("observed_chars"),
+                model_tokens=injected,
+                truncation_reason=truncation_reason,
+                locatable=(observation or {}).get("locatable"),
             )
             tool_total += injected
             if call_id:
@@ -1256,12 +1638,20 @@ class AgentLoop:
         self.last_exit_reason = None
         self._closing = False
         self._active_session_id = session.id
+        self._active_task_id = str(
+            getattr(session, "logical_task_id", "") or getattr(session, "task_id", "") or ""
+        )
+        self._active_task_attempt = max(
+            1, int(getattr(session, "task_attempt", 0) or 1)
+        )
         self._displayed_request_ids.clear()
         self._injected_tool_calls.clear()
         self.runtime_metrics = RuntimeMetrics(
             session_id=session.id,
             task_id=str(session.task_id or ""),
             role=str(session.agent_role or ""),
+            invocation_id=str(getattr(session, "invocation_id", "") or ""),
+            task_attempt=int(getattr(session, "task_attempt", 0) or 0),
         )
         # A new user turn is the active-retry point for denied requests; old
         # denials do not make a new condition impossible to ask about.
@@ -1269,7 +1659,7 @@ class AgentLoop:
         self._task_terminated = False
         from vsagent.core.agent.execution.workspace import workspace_for
 
-        workspace_for(session)
+        workspace_for(session, ledger=self.ledger)
         self._awaiting = False
         # 答案状态按轮清空：上一轮的说法与证据不进入这一轮。
         self.answer_state = None
@@ -1392,6 +1782,10 @@ class AgentLoop:
         self.cancelled = False
         self.last_exit_reason = None
         self._awaiting = False
+        # 与 stream_reply 一样，把这一轮算作新的起点：上一轮结束时的收束/终止
+        # 标记不能把用户这一条直接命令判成迟到结果。
+        self._closing = False
+        self._task_terminated = False
         # 与 stream_reply 一样，把这一轮算作新的起点：这一条命令的产物不该
         # 混进下一轮发问的证据里。
         self.evidence.clear()
@@ -2280,24 +2674,15 @@ class AgentLoop:
             owner.parts = [item for item in owner.parts if item is not part]
         self._publish(message, Part(type=PartType.TEXT, role=PartRole.FINAL_ANSWER, text=text))
 
-    def _note_delivery(self, session: Session, verdict: Any = None) -> None:
+    def _note_delivery(self, session: Session) -> None:
         """这一轮回答已经发出去了：收齐的结果就此交付。
 
         只在「汇总结果」与「复核」两格之后推进，普通追问不动状态机。复核与交付
         连着走：回答发出之前已经没有别的动作可做，两格记的是同一件事的两面。
         复核本身不是这段代码在做——它是主 Agent 在正文里做的判断，这里只记账。
-
-        带闸门结论时，没通过的轮次停在复核，不写成已交付。`verdict` 为空是旧调用
-        路径（测试与手工记账），保持原来的行为。
         """
         from vsagent.core.agent.execution import campaign_state
 
-        if (
-            verdict is not None
-            and not verdict.passed
-            and self.validator_mode == "enforce"
-        ):
-            return
         state = session.campaign_state
         if state not in (campaign_state.INTEGRATION, campaign_state.CRITICAL_REVIEW):
             return
@@ -2396,25 +2781,42 @@ class AgentLoop:
         名单来自 `agents.toml`（见 `roles/agents.py`），会话建立时定稿、运行当中
         不变。名单外的工具连名字都不出现，模型不会去调它不存在的东西；真去调时
         执行处还会按同一份名单拒绝（`tool_guard`）。
+
+        Pocket 的四项通用工具说明由角色专属副本替换；其他角色与其余工具继续
+        使用原始 schema，参数、风险与审批约束不变。
         """
         allowed = allowed_tools(session, self.workspace_root)
         only = None if allowed is None else set(allowed)
         specs = self.registry.specs(only=only)
-        if not is_task_workspace(session):
-            return specs
-        scope = scope_for(session, self.workspace_root)
+        role = str(getattr(session, "agent_role", "") or "").strip()
+        if not role and int(getattr(session, "depth", 0) or 0) <= 0:
+            role = "principal"
+        scope = (
+            scope_for(session, self.workspace_root)
+            if is_task_workspace(session)
+            else None
+        )
         described: list[dict[str, Any]] = []
         for spec in specs:
-            name = spec.get("function", {}).get("name")
-            if name in FILE_TOOLS | {"bash", "register_artifact", "define_pocket"}:
-                item = {**spec, "function": dict(spec["function"])}
-                item["function"]["description"] += (
+            function = spec.get("function", {})
+            name = str(function.get("name") or "")
+            description = str(function.get("description") or "")
+            override = pocket_tool_description(role, name)
+            if override is not None:
+                description = override
+            if scope is not None and name in FILE_TOOLS | {
+                "bash", "register_artifact", "register_product", "define_pocket"
+            }:
+                description += (
                     f" 本任务可读本次输入、工作区和获准参考；程序与临时结果写入"
                     f" {scope.writable.relative_to(scope.workspace).as_posix()}，"
                     f"交付写入 {scope.outputs.relative_to(scope.workspace).as_posix() if scope.outputs else 'outputs'}。"
                     " Bash 每次单独确认；有可靠隔离后端时在任务沙箱内运行。"
                 )
-                described.append(item)
+            if description != function.get("description"):
+                described.append(
+                    {**spec, "function": {**function, "description": description}}
+                )
             else:
                 described.append(spec)
         return described
@@ -2424,6 +2826,24 @@ class AgentLoop:
         if final_step:
             return []
         return self.tool_specs(session)
+
+    @staticmethod
+    def _file_input_dependencies(session: Session, task_workspace: Any) -> bool:
+        """框架已知的文件依赖：声明槽位、清单输入或当前用户附件。"""
+        if getattr(session, "input_refs", None) or getattr(session, "input_specs", None):
+            return True
+        if task_workspace is not None:
+            try:
+                if task_workspace.input_entries():
+                    return True
+            except Exception:
+                pass
+        try:
+            from vsagent.core.agent.execution.workspace import attachments_for
+
+            return bool(attachments_for(session))
+        except Exception:
+            return False
 
     def _assemble(
         self,
@@ -2454,11 +2874,30 @@ class AgentLoop:
             else (self.tool_specs(session) if with_tools else [])
         )
         task_workspace = (
-            workspace_for(session)
+            workspace_for(session, ledger=self.ledger)
             if is_task_workspace(session)
             else None
         )
         tool_names = {item.get("function", {}).get("name") for item in tools}
+        task_env = task_workspace.env_text() if task_workspace is not None else ""
+        python_available = False
+        python_visible = False
+        if task_workspace is not None and "bash" in tool_names:
+            state = scientific_runtime.runtime_state(task_workspace)
+            python_available = bool(state.interpreter_ready and state.environment_ok)
+            python_visible = bool(state.interpreter_ready)
+        discipline = program_execution_discipline(
+            str(getattr(session, "agent_role", "") or "").strip()
+            or ("principal" if int(getattr(session, "depth", 0) or 0) <= 0 else ""),
+            bash_available="bash" in tool_names,
+            python_available=python_available,
+            file_inputs=self._file_input_dependencies(session, task_workspace),
+            program_delivery=bool(getattr(session, "required_outputs", None)),
+        )
+        if task_env:
+            runtime_text = self._runtime_environment_text(session, task_workspace)
+            if runtime_text:
+                task_env = f"{task_env}\n{runtime_text}"
         bundle = ContextAssembler(self.context_window).build(
             session,
             prefix,
@@ -2471,11 +2910,13 @@ class AgentLoop:
             env_text="\n\n".join(
                 piece for piece in (
                     self._env_text(session),
-                    pocket_reference_directory(
+                    reference_directory(
                         session, self.workspace_root, tools, self.registry, self.policy
                     ) if task_workspace is None else "",
-                    task_workspace.env_text() if task_workspace is not None else "",
+                    prepare_guidance(session, tools, api_available=python_visible),
+                    task_env,
                     self._task_prompt(session) if task_workspace is not None else "",
+                    discipline,
                     (
                         f"单次命令上限 {BASH_TIMEOUT:g} 秒。"
                         "可直接运行本次必要的命令或程序；每次使用新的解释器；"
@@ -3417,6 +3858,7 @@ class AgentLoop:
             if isinstance(part.tool_status, ToolStatus)
             else str(part.tool_status or "")
         )
+        observation = tool_output_observation(part)
         record.add_tool(
             ToolOutcome(
                 part_id=part.id,
@@ -3427,6 +3869,10 @@ class AgentLoop:
                 failure_kind=part.tool_failure,
                 meta=dict(meta),
                 artifacts=tuple(dict.fromkeys(keys)),
+                observed_chars=observation["observed_chars"],
+                model_tokens=observation["model_tokens"],
+                truncation_reason=observation["truncation_reason"],
+                locatable=observation["locatable"],
             )
         )
         for item in artifacts:
@@ -3480,6 +3926,56 @@ class AgentLoop:
                     (part.tool_output or "").split()
                 )[:400]
 
+    def _sync_task_inputs(self, session: Session) -> None:
+        """刷新输入清单；版本变化使读取缓存失效，撤权同时撤销旧任务授权。"""
+        if not is_task_workspace(session):
+            return
+        try:
+            workspace = workspace_for(session, ledger=self.ledger)
+        except Exception:
+            return
+        if workspace is None:
+            return
+        entries = workspace.input_entries()
+        revision = workspace.manifest_revision()
+        ready = frozenset(
+            (
+                str(row.get("slot") or ""),
+                str(row.get("ref") or ""),
+                str(row.get("asset") or ""),
+                str(row.get("version") or ""),
+                str(row.get("path") or ""),
+            )
+            for row in entries
+            if str(row.get("state") or "") == "ready"
+        )
+        visible = frozenset(
+            (
+                str(row.get("slot") or ""),
+                str(row.get("ref") or ""),
+                str(row.get("asset") or ""),
+            )
+            for row in entries
+            if str(row.get("state") or "") == "ready"
+        )
+        previous = self._input_watch.get(session.id)
+        if previous is not None:
+            removed = previous.get("visible", frozenset()) - visible
+            changed = (
+                previous.get("revision") != revision
+                or previous.get("ready") != ready
+            )
+            if changed:
+                if self.read_cache is not None:
+                    self.read_cache.invalidate(reason="inputs_changed")
+                if removed:
+                    self.revoke_task_grants("inputs-changed")
+        self._input_watch[session.id] = {
+            "revision": revision,
+            "ready": ready,
+            "visible": visible,
+        }
+
     async def _execute_tool_once(
         self,
         session: Session,
@@ -3494,6 +3990,7 @@ class AgentLoop:
 
         PreToolUse 钩子排在判定之前：它是机械拦截，用户点允许也过不去。
         """
+        self._sync_task_inputs(session)
         tool = self.registry.get(part.tool_name)
         if tool is None:
             self._fail_tool(
@@ -3756,22 +4253,81 @@ class AgentLoop:
             attempt = 0
             while True:
                 try:
-                    result = await tool.execute(
-                        part.tool_input,
-                        context=self.ledger,
-                        task_state=session.task_state,
-                        session=session,
-                        invocation=f"{session.id}/{message.id}/{part.id}",
-                        evidence=self.evidence,
-                        viewer=self.viewer,
-                        spawner=self.spawner,
-                        event_runtime=self._event_runtime(session),
-                        cache=self.read_cache,
-                        registry=self.registry,
-                        workspace=self.workspace,
-                        root=self.workspace_root,
-                        on_arguments=record_arguments,
+                    execute_task = asyncio.create_task(
+                        tool.execute(
+                            part.tool_input,
+                            context=self.ledger,
+                            task_state=session.task_state,
+                            session=session,
+                            invocation=f"{session.id}/{message.id}/{part.id}",
+                            evidence=self.evidence,
+                            viewer=self.viewer,
+                            spawner=self.spawner,
+                            event_runtime=self._event_runtime(session),
+                            cache=self.read_cache,
+                            registry=self.registry,
+                            workspace=self.workspace,
+                            root=self.workspace_root,
+                            on_arguments=record_arguments,
+                        )
                     )
+                    self._active_tool_tasks[part.id] = (
+                        execute_task,
+                        bool(decision.task),
+                    )
+                    try:
+                        result = await execute_task
+                        if self.cancelled or self._task_terminated:
+                            # 取消或撤销发生在执行期间：结果不再交付，状态与
+                            # 产物登记都拒绝迟到结果，只保留已经写下的文件。
+                            self._fail_tool(
+                                message,
+                                part,
+                                "任务已取消或授权已撤销，迟到结果被拒绝",
+                                FailureKind.PERMISSION,
+                            )
+                            return
+                        if decision.task and not self._grant_still_current(
+                            session, tool.spec.name, part.tool_input
+                        ):
+                            # 授权在执行期间被撤销、过期或后端降级：迟到结果同样作废。
+                            self._fail_tool(
+                                message,
+                                part,
+                                "任务授权已失效，迟到结果被拒绝",
+                                FailureKind.PERMISSION,
+                            )
+                            return
+
+                    except asyncio.CancelledError:
+                        if not execute_task.done():
+                            execute_task.cancel()
+                        try:
+                            await execute_task
+                        except BaseException:
+                            pass
+                        if not execute_task.done():
+                            # 取消之后仍没有结束的调用不能留成迟到结果：撤销其
+                            # 结果，进程清理由工具自身负责（Bash 终止整棵进程树）。
+                            self._fail_tool(
+                                message,
+                                part,
+                                "调用已取消，结果作废",
+                                FailureKind.PERMISSION,
+                            )
+                            return
+                        if part.id in self._revoked_active_parts:
+                            self._revoked_active_parts.discard(part.id)
+                            self._fail_tool(
+                                message,
+                                part,
+                                "任务授权已撤销，正在执行的调用已停止",
+                                FailureKind.PERMISSION,
+                            )
+                            return
+                        raise
+                    finally:
+                        self._active_tool_tasks.pop(part.id, None)
                     returned = True
                     break
                 except RetryableToolError as error:
@@ -3843,12 +4399,20 @@ class AgentLoop:
             # 界面与网页端也能直接取数字，不必去正则解析中文输出。
             part.tool_meta = dict(result.meta or {})
             part.tool_status = ToolStatus.FAILED if result.failed else ToolStatus.COMPLETED
+            tool_meta = dict(result.meta or {})
+            processed = tool_meta.get("processed_count")
+            if isinstance(processed, bool) or not isinstance(processed, int) or processed < 0:
+                processed = 0
             self.runtime_metrics.record(
                 "tool",
                 request_id=part.id,
                 source=tool.spec.name,
                 status=part.tool_status.value,
                 reason=part.tool_failure or "",
+                # 实际处理量：只有可信批处理器给出可核验的计数时才记录；
+                # 通用 Bash 无法可靠观测内部处理量，记为 unknown（不转成 0）。
+                amount=processed,
+                unknown=("processed_count" not in tool_meta),
             )
             self._record_tool_output_estimate(part, tool.spec.name)
             if call_key:
@@ -3993,16 +4557,34 @@ class AgentLoop:
         """
         task_mode = is_task_workspace(session)
         self._active_session_id = session.id
+        self._active_task_id = str(
+            session.logical_task_id or session.task_id or "task"
+        )
+        self._active_task_attempt = max(
+            1, int(getattr(session, "task_attempt", 0) or 1)
+        )
+        asked_at = time.monotonic()
         request_key = self._permission_request_key(session, tool.spec.name, part.tool_input)
         if task_mode and request_key in self._denied_requests:
             return PermissionDecision(
                 Verdict.DENY,
                 reason=f"同一请求此前已被拒绝，条件未变；{self._denied_requests[request_key]}",
             )
+        # 超时与无人订阅同样记为“条件未变时不再重复弹窗”：同一请求在
+        # 条件变化（新轮、任务授权变更）之前不会再次询问用户。
+        if task_mode and request_key in self._timed_out_requests:
+            return PermissionDecision(
+                Verdict.DENY,
+                reason="同一请求此前等待超时，条件未变；不重复询问",
+            )
         task_request = (
             self._task_grant_request(session, tool, part.tool_input) if task_mode else None
         )
         grant_key = task_grant.key(session, tool.spec.name) if task_request else ""
+        scope_digest = str(task_request.get("scope_digest") or "") if task_request else ""
+        task_id = str(session.logical_task_id or session.task_id or "task")
+        attempt = max(1, int(getattr(session, "task_attempt", 0) or 1))
+        role = str(getattr(session, "agent_role", "") or "")
 
         group = self._permission_groups.get(request_key) if task_mode else None
         reused = group is not None
@@ -4014,7 +4596,7 @@ class AgentLoop:
             future, waiters = group
             waiters.append(part.id)
             self._permission_groups[request_key] = (future, waiters)
-        self._pending_permissions[part.id] = _PendingPermission(
+        pending = _PendingPermission(
             future,
             tool,
             part.tool_input,
@@ -4023,7 +4605,14 @@ class AgentLoop:
             request_key,
             task_request,
             grant_key,
+            task_id=task_id,
+            attempt=attempt,
+            role=role,
+            asked_at=asked_at,
+            scope_digest=scope_digest,
+            part_id=part.id,
         )
+        self._pending_permissions[part.id] = pending
         part.tool_status = ToolStatus.AWAITING
         part.permission = decision.note()
         self.bus.publish(
@@ -4041,7 +4630,55 @@ class AgentLoop:
                 "request_id": request_key,
                 "task_mode": task_mode,
                 "task_scope": task_request,
+                "role": role or str(session.agent_name or ""),
+                "operation_text": (
+                    str(task_request.get("operation_text") or task_request.get("operation") or "")
+                    if task_request
+                    else task_grant.operation_label(tool.spec.name)
+                ),
+                "operation": (
+                    str(task_request.get("operation") or "")
+                    if task_request
+                    else tool.spec.name
+                ),
+                "target": self._approval_target(tool, part.tool_input),
+                "impact": self._approval_impact(tool.spec.name),
+                # 登记类请求的核验值：只取框架实际核验过的字段，未核验时为空。
+                "validated_target": (
+                    str(task_request.get("validated_target") or "")
+                    if task_request
+                    else ""
+                ),
+                "purpose": (
+                    str(task_request.get("purpose") or "")
+                    if task_request
+                    else ""
+                ),
+                "kind": (
+                    str(task_request.get("kind") or "")
+                    if task_request
+                    else ""
+                ),
+                "verified_parents": (
+                    list(task_request.get("verified_parents") or ())
+                    if task_request
+                    else []
+                ),
             }
+            self._audit(
+                "ask",
+                session=session,
+                part_id=part.id,
+                message_id=message.id,
+                request_id=request_key,
+                tool=tool.spec.name,
+                scope=scope_digest,
+                reason=(
+                    "task_scope_available"
+                    if task_request
+                    else ("single_only" if task_mode else "maintenance")
+                ),
+            )
             delivered = self.bus.publish("permission.ask", payload)
             self.permission_metrics["events"] += 1
             if delivered == 0:
@@ -4050,6 +4687,7 @@ class AgentLoop:
                     reason="没有界面可以询问权限（无人值守运行），这次调用被拒绝；"
                     "需要放行的话请在 TUI 里手动跑，或改项目规则。",
                 )
+                self._record_choice(pending, "unknown", reason="no_subscriber")
                 if not future.done():
                     future.set_result(denial)
                 self._pending_permissions.pop(part.id, None)
@@ -4062,6 +4700,9 @@ class AgentLoop:
                 Verdict.DENY,
                 reason=f"权限询问等了 {int(PERMISSION_TIMEOUT)} 秒没有人答复，这次调用被拒绝。",
             )
+            self._record_choice(pending, "unknown", reason="timeout")
+            if task_mode:
+                self._timed_out_requests.add(request_key)
             if not future.done():
                 future.set_result(denial)
             return denial

@@ -15,7 +15,6 @@ from typing import Any
 from .domain.export import OpenViewerTool, RecordViewPageTool, WriteRunTool
 from .domain.research_decision import RecordResearchDecisionTool
 from .domain.screening import RecordScreeningPlanTool
-from .domain.survey import SurveyStructuresTool
 from .execution.finish import FinishTaskTool
 from vsagent.core.agent.state.adopt import AdoptHypothesisTool
 from vsagent.core.agent.state.event_log import domain_tools as event_tools
@@ -56,8 +55,6 @@ def build_core_tools(
         # 子任务的结束声明；主控名单里没有它，装配后也看不到。
         FinishTaskTool(),
         HypothesisTool(),
-        # 结构全景：常驻注册，按角色名单决定可见性；是否取数由当前任务与授权决定。
-        SurveyStructuresTool(),
         ReadTurnTool(),
         SearchHistoryTool(sessions),
     ]

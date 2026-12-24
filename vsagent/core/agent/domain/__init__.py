@@ -40,7 +40,7 @@
 | `uniprot.py` | 靶点检索与取详情（`target_lookup`，1 个） |
 | `pdbtext.py` | PDB 纯文本编辑层（零第三方依赖，不登记工具） |
 | `preprocess.py` | 结构清洗与杂原子组几何筛查（不登记工具） |
-| `structure.py` | `load_structure`（source=pdb / alphafold / file 一个入口）、结构评估、按 CA 叠合（3 个工具） |
+| `structure.py` | `load_structure`（source=pdb / alphafold / file 一个入口，1 个工具） |
 | `chembl.py` | `chembl` 一个入口：action=actives 取已知活性、action=analogs 找类似物（1 个工具；分子画像的库函数在这里，入口在 `pubchem.py`） |
 | `pubchem.py` | `pubchem` 一个入口：action=identity 化合物身份、action=similar 全库相似检索（1 个工具） |
 | `opentargets.py` | 靶点档案（`target_profile`，1 个）：可成药性、化学探针、安全性、疾病关联与疾病 → 候选靶点 |
@@ -50,10 +50,8 @@
 | `docking.py` | AutoDock Vina 对接（1 个工具） |
 | `jobs.py` | 后台对接与配体准备的作业记录、取消与续跑（`job`，1 个） |
 | `products.py` | 内容寻址产物目录、`params.json` 提交标记、原子写盘（不登记工具） |
-| `pockets.py` | 三层口袋来源的装配点 + `detect_pockets` / `define_pocket` 两个工具（第 2 步） |
+| `pockets.py` | 正式口袋定义与集合登记（`define_pocket`，1 个工具） |
 | `pocket_intel.py` | 靶点口袋情报：模型先验与口袋表、`pocket_intel` 产物（1 个工具） |
-| `pocketcmp.py` | `compare_pockets` 一个入口：mode=anti 同家族两个受体逐残基比差异、mode=similar 按口袋窗口的局部序列相似性找可借配体的邻近受体（1 个工具） |
-| `survey.py` | 全部实验结构的全景 `survey_structures`：按配体分组、每组套数与最佳分辨率，产物进页面。**常驻** |
 | `analysis.py` | 候选表合成（平均秩、分档与并列组）、候选用途标注、Pareto 非支配筛选、`pose` 一个入口（action=contacts / alternatives / coverage / hydrophobic）、效率体检（LE/LELP/LLE）、重对接验证、两个位姿逐原子比较、整批相互作用汇总（`interaction_knowledge`）、两份计算结果的来源关系与名次比较（`compare_computations`）；9 个工具 |
 | `computation_quality.py` | 计算结果的质量分层、协议签名与来源字段（不登记工具，对接、亲和力与相互作用共用） |
 | `screening.py` | 把显式给出的筛选策略登记成 artifact（`record_screening_plan`，常驻，由 `coretools` 装配） |
@@ -63,7 +61,7 @@
 | `admet.py` | 类药性规则层：ESOL / Veber / BBB / CYP 警示（1 个工具） |
 | `sar.py` | 构效关系：`sar` 一个入口（action=groups / mcs / pairs / enumerate）、实验回填（2 个工具） |
 | `pharmacophore.py` | 共识药效团：从活性里提炼特征点、按距离指纹筛库，构建与筛库收在 `build_pharmacophore` 一件里（1 个工具） |
-| `align.py` | 先验清单的取证与叠合：核序列、按 CA 求变换（不登记工具，`align_structures` 与口袋借用共用） |
+| `align.py` | 先验清单的取证与叠合：核序列、按 CA 求变换（不登记工具） |
 | `rsearch.py` | 搜索工具（一）：RCSB 文本/属性搜 + GraphQL 批量取配体（1 个工具） |
 | `literature.py` | 搜索工具（二）：`literature` 一个入口，action=search 检索 PubMed / Europe PMC，action=read 读开放全文 |
 | `websearch.py` | 搜索工具（三）：`web` 一个入口，action=search 联网搜索、action=fetch 抓单页（结果进本地语料） |
@@ -71,8 +69,8 @@
 | `finetune.py` | 用已测活性微调 VCrossFormer（1 个工具） |
 | `affinity.py` | 用微调后的权重给位姿打 pK（1 个工具；分数方向与 dock 相反，两者不可比较） |
 | `fit_train.py` | 训练脚本本体（不登记工具，交给 DTA 环境跑） |
-| `receptor.py` | 准备受体（1 个工具） |
-| `ligand.py` | 导入 / PDB 目录接入 / 准备 / 筛库 / 参考集 / 叠合（6 个工具） |
+| `registration.py` | 正式产物登记（`register_product`，1 个工具） |
+| `ligand.py` | 配体清洗/构象接口、PDB 目录导入服务与叠合（1 个工具） |
 | `listing.py` | 浏览登记表与切换当前受体（`registry` / `switch_receptor`，2 个） |
 | `artifacts.py` | 产物生命周期：失效、替代、归档、恢复（4 个） |
 | `research.py` | 科研工作区与证据：`workspace`、`add_evidence`、`review_hypothesis`（3 个） |
@@ -115,19 +113,17 @@ __all__ = [
     "pdbtext",
     "pharmacophore",
     "pocket_intel",
-    "pocketcmp",
     "pockets",
     "preprocess",
     "products",
     "pubchem",
-    "receptor",
+    "registration",
     "reporting",
     "rsearch",
     "sar",
     "screen",
     "script_artifact",
     "structure",
-    "survey",
     "uniprot",
     "websearch",
 ]

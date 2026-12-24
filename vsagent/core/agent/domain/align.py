@@ -22,9 +22,13 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+
+from vsagent.science import ScienceError
+from vsagent.science import alignment as science_alignment
+from vsagent.science import mapping as science_mapping
+from vsagent.science import structure as science_structure
 
 from ..tools import ToolError
 from .chemistry import CHEM_INSTALL_HINT
@@ -34,11 +38,9 @@ __all__ = [
     "IDENTITY_FLOOR",
     "Verdict",
     "align_candidate",
-    "apply_transform",
     "best_pair",
     "chain_superposition",
     "identity",
-    "kabsch",
     "moved_groups",
     "pocket_residues_of",
     "pocket_superposition",
@@ -123,60 +125,22 @@ def _gemmi() -> Any:
     return gemmi
 
 
-def _read(text: str) -> Any:
-    """把坐标文本读成 gemmi 的结构。读不出来时给一条说清是哪一份的错。"""
-    gemmi = _gemmi()
-    try:
-        structure = gemmi.read_pdb_string(text)
-    except Exception as error:  # gemmi 读不了时抛的类型不固定，一律转成可转述的一句
-        raise ToolError(f"这份坐标读不出来（{type(error).__name__}：{error}）") from error
-    structure.setup_entities()
-    return structure
-
-
 def sequences(text: str) -> dict[str, str]:
     """一份坐标里每条**聚合物**链的一字母序列，键是链编号。
 
     只留第一个模型：多模型文件（NMR）里各模型的序列是一样的，收进来只是重复。
     非聚合物链（水、离子、配体）没有序列，不收。
     """
-    gemmi = _gemmi()
-    structure = _read(text)
-    out: dict[str, str] = {}
-    for chain in structure[0]:
-        polymer = chain.get_polymer()
-        if not len(polymer):
-            continue
-        letters = gemmi.one_letter_code([residue.name for residue in polymer])
-        if letters:
-            out[chain.name] = letters
-    return out
+    try:
+        document = science_structure.read_structure(text, format="pdb", label="<text>")
+        return science_structure.get_sequences(document, model=1)
+    except ScienceError as error:
+        raise ToolError(f"这份坐标读不出来（{error}）") from error
 
 
-def identity(left: str, right: str) -> tuple[float, float]:
-    """两条序列的 (同一性, 覆盖度)。
-
-    同一性 = 比对上的相同残基 / **较短那条**的长度，回答「比对区里像不像」；
-    覆盖度 = 较短 / 较长，回答「比上了多少」。两个数要一起看：
-
-    | 情形 | 同一性 | 覆盖度 |
-    | --- | --- | --- |
-    | 同一个蛋白 | 1.00 | 1.00 |
-    | 截短构建体（208 对 394） | 1.00 | 0.53 |
-    | 同家族的另一条链 | 0.36 | 1.00 |
-    | 只比上一小段（40 对 274） | 1.00 | 0.15 |
-
-    只报一个数的话，第一行与第二行分不开（这正是把正确结论改错的那次事故），
-    第二行与第四行也分不开。分母用 `min()` 还有一个好处：等长序列的结果
-    与旧实现（分母取 `max()`）**逐位相同**，换口径不会动到已经验过的那些样本。
-    """
-    if not left or not right:
-        return 0.0, 0.0
-    gemmi = _gemmi()
-    result = gemmi.align_string_sequences(list(left), list(right), [])
-    matches = sum(1 for char in result.match_string if char == "|")
-    short, long = sorted((len(left), len(right)))
-    return matches / short, short / long
+# 同一性与配对规则只有一份实现在 `vsagent.science.mapping`；这里保留现役调用者用的名字。
+identity = science_mapping.identity
+best_pair = science_mapping.best_pair
 
 
 def same_protein(
@@ -186,84 +150,10 @@ def same_protein(
     floor: float = IDENTITY_FLOOR,
     coverage_floor: float = COVERAGE_FLOOR,
 ) -> bool:
-    """两道闸门都过才算同一个蛋白。判据只有这一处，调用方不要自己写比较。"""
-    return identity_value >= floor and coverage >= coverage_floor
-
-
-def best_pair(
-    receptor: dict[str, str], candidate: dict[str, str]
-) -> tuple[str, str, float, float] | None:
-    """两边的链两两比，取同一性最高的一对，返回 (受体链, 候选链, 同一性, 覆盖度)。
-
-    任一边没有聚合物链时返回 None。
-
-    **配成对的链要报出来**：受体是多聚体、候选是复合物时，「拿哪条链比的」
-    决定了这个结论能不能信——不报出来，读者无从复核。
-
-    排序按 (同一性, 覆盖度) 字典序：同一性打平时取覆盖更全的那一对。
-    这在候选是复合物时很要紧——里面可能既有受体的完整同源链，又有一小段
-    恰好也 100% 相同的肽；只按同一性排会留下那段肽，然后拿它的配体去圈口袋。
-    """
-    best: tuple[str, str, float, float] | None = None
-    for receptor_chain, receptor_seq in receptor.items():
-        for candidate_chain, candidate_seq in candidate.items():
-            score, coverage = identity(receptor_seq, candidate_seq)
-            if best is None or (score, coverage) > (best[2], best[3]):
-                best = (receptor_chain, candidate_chain, score, coverage)
-    return best
-
-
-def kabsch(moving: Any, fixed: Any) -> tuple[Any, Any, float]:
-    """求把 moving 搬到 fixed 的旋转与平移，返回 (3×3 矩阵, 平移向量, RMSD)。
-
-    只做一次刚体叠合，不改变原子配对。调用方要先决定哪些原子一一对应；
-    对应关系错了，这里仍会给出一个看似合理的变换。
-    """
-    import numpy as np
-
-    moving_array = np.asarray(moving, dtype=float)
-    fixed_array = np.asarray(fixed, dtype=float)
-    if (
-        moving_array.ndim != 2
-        or fixed_array.ndim != 2
-        or moving_array.shape != fixed_array.shape
-        or moving_array.shape[1] != 3
-    ):
-        raise ToolError(
-            "叠合需要两组形状相同的三维坐标，收到 "
-            f"{getattr(moving_array, 'shape', None)} 与 {getattr(fixed_array, 'shape', None)}"
-        )
-    if len(moving_array) < 3:
-        raise ToolError(f"叠合至少需要 3 个原子，收到 {len(moving_array)} 个")
-    moving_center = moving_array.mean(axis=0)
-    fixed_center = fixed_array.mean(axis=0)
-    centered_moving = moving_array - moving_center
-    centered_fixed = fixed_array - fixed_center
-    covariance = centered_moving.T @ centered_fixed
-    left, _values, right = np.linalg.svd(covariance)
-    sign = 1.0 if np.linalg.det(right.T @ left.T) >= 0 else -1.0
-    matrix = right.T @ np.diag([1.0, 1.0, sign]) @ left.T
-    offset = fixed_center - matrix @ moving_center
-    moved = (matrix @ moving_array.T).T + offset
-    rmsd = float(np.sqrt(((moved - fixed_array) ** 2).sum(axis=1).mean()))
-    return matrix, offset, rmsd
-
-
-def apply_transform(matrix: Any, offset: Any, points: Iterable[Sequence[float]]) -> list[tuple[float, float, float]]:
-    """把 3×3 旋转与平移作用到坐标序列上，返回新的坐标列表。"""
-    mat = [[float(value) for value in row] for row in matrix]
-    off = [float(value) for value in offset]
-    out: list[tuple[float, float, float]] = []
-    for point in points:
-        values = [float(value) for value in point]
-        out.append(
-            (
-                sum(mat[0][j] * values[j] for j in range(3)) + off[0],
-                sum(mat[1][j] * values[j] for j in range(3)) + off[1],
-                sum(mat[2][j] * values[j] for j in range(3)) + off[2],
-            )
-        )
-    return out
+    """两道闸门都过才算同一个蛋白。阈值由本层默认值给出，比较只有一处实现。"""
+    return science_mapping.same_protein(
+        identity_value, coverage, floor=floor, coverage_floor=coverage_floor
+    )
 
 
 def _replace_coords(line: str, coord: Sequence[float]) -> str:
@@ -279,13 +169,18 @@ def _replace_coords(line: str, coord: Sequence[float]) -> str:
 def transform_atoms(atoms: Iterable[Any], matrix: Any, offset: Any) -> tuple[Any, ...]:
     """把一组原子坐标搬到参考系，返回新的原子记录，不动原来的那一份。"""
     items = list(atoms)
-    moved = apply_transform(matrix, offset, [atom.coord for atom in items])
+    try:
+        moved = science_alignment.apply_transform(
+            matrix, offset, [atom.coord for atom in items]
+        )
+    except ScienceError as error:
+        raise ToolError(str(error)) from error
     return tuple(
         dataclasses.replace(
             atom,
-            x=coord[0],
-            y=coord[1],
-            z=coord[2],
+            x=float(coord[0]),
+            y=float(coord[1]),
+            z=float(coord[2]),
             line=_replace_coords(str(getattr(atom, "line", "")), coord),
         )
         for atom, coord in zip(items, moved)
@@ -295,54 +190,45 @@ def transform_atoms(atoms: Iterable[Any], matrix: Any, offset: Any) -> tuple[Any
 def _chain_residues(
     text: str, chain: str
 ) -> list[tuple[tuple[str, str, str, str], tuple[float, float, float] | None]]:
-    from . import pdbtext
+    """一条聚合物链的残基键与 CA 坐标，保持坐标文件里的顺序。"""
+    try:
+        document = science_structure.read_structure(text, format="pdb", label="<text>")
+    except ScienceError as error:
+        raise ToolError(f"这份坐标读不出来（{error}）") from error
+    residues = science_structure.get_residues(
+        document, model=1, chain=chain, entity_type="polymer"
+    )
+    result: list[
+        tuple[tuple[str, str, str, str], tuple[float, float, float] | None]
+    ] = []
+    for residue in residues:
+        key = (residue.chain, str(residue.number), residue.icode, residue.resname)
+        ca: tuple[float, float, float] | None = None
+        for index in residue.atom_indices:
+            atom = document.atoms[index]
+            if atom.name.strip().upper() == "CA":
+                ca = atom.coord
+                break
+        result.append((key, ca))
+    return result
 
-    document = pdbtext.parse(text)
-    order: list[tuple[str, str, str, str]] = []
-    ca: dict[tuple[str, str, str, str], tuple[float, float, float]] = {}
-    seen: set[tuple[str, str, str, str]] = set()
-    for atom in document.atoms:
-        if atom.is_hetero or atom.chain != chain:
-            continue
-        key = (atom.chain, atom.number, atom.icode, atom.resname)
-        if key not in seen:
-            seen.add(key)
-            order.append(key)
-        if atom.name.strip().upper() == "CA" and key not in ca:
-            ca[key] = atom.coord
-    return [(key, ca.get(key)) for key in order]
 
-
-def _aligned_residue_pairs(
+def _mapping_of(
     fixed_residues: Sequence[tuple[tuple[str, str, str, str], Any]],
     moving_residues: Sequence[tuple[tuple[str, str, str, str], Any]],
-) -> list[tuple[tuple[str, str, str, str], tuple[str, str, str, str]]]:
-    if not fixed_residues or not moving_residues:
-        return []
-    gemmi = _gemmi()
-    fixed_letters = gemmi.one_letter_code([key[3] for key, _ in fixed_residues])
-    moving_letters = gemmi.one_letter_code([key[3] for key, _ in moving_residues])
-    if not fixed_letters or not moving_letters:
-        return []
-    result = gemmi.align_string_sequences(
-        list(fixed_letters), list(moving_letters), []
+) -> dict[tuple[str, str, str, str], tuple[str, str, str, str]]:
+    pairs = science_mapping.residue_correspondence(
+        [key for key, _ in fixed_residues], [key for key, _ in moving_residues]
     )
-    pairs: list[tuple[tuple[str, str, str, str], tuple[str, str, str, str]]] = []
-    fi = 0
-    mi = 0
-    for count_text, op in re.findall(r"(\d+)([MID])", result.cigar_str()):
-        count = int(count_text)
-        if op == "M":
-            for _ in range(count):
-                if fi < len(fixed_residues) and mi < len(moving_residues):
-                    pairs.append((fixed_residues[fi][0], moving_residues[mi][0]))
-                fi += 1
-                mi += 1
-        elif op == "I":
-            fi += count
-        else:
-            mi += count
-    return pairs
+    return dict(pairs)
+
+
+def _fit_rigid(moving_xyz: Any, fixed_xyz: Any) -> tuple[Any, Any, float]:
+    try:
+        fit = science_alignment.kabsch(moving_xyz, fixed_xyz)
+    except ScienceError as error:
+        raise ToolError(str(error)) from error
+    return fit.rotation, fit.translation, fit.rmsd
 
 
 def residue_correspondence(
@@ -354,11 +240,11 @@ def residue_correspondence(
     """按序列比对建立两条链的残基对应，键包含链、序号、插入码与残基名。
 
     与只按残基号相交不同，这里按序列比对配对：链编号不同、插入码存在或
-    两端各有缺残基时仍能给出对应。
+    两端各有缺残基时仍能给出对应。方向固定为 fixed → moving。
     """
     fixed_residues = _chain_residues(fixed_text, fixed_chain)
     moving_residues = _chain_residues(moving_text, moving_chain)
-    return dict(_aligned_residue_pairs(fixed_residues, moving_residues))
+    return _mapping_of(fixed_residues, moving_residues)
 
 
 def chain_superposition(
@@ -370,7 +256,7 @@ def chain_superposition(
     """按两条链对应的 CA 原子做整链叠合，返回变换、RMSD、配对数与残基映射。"""
     fixed_residues = _chain_residues(fixed_text, fixed_chain)
     moving_residues = _chain_residues(moving_text, moving_chain)
-    mapping = dict(_aligned_residue_pairs(fixed_residues, moving_residues))
+    mapping = _mapping_of(fixed_residues, moving_residues)
     moving_ca = dict(moving_residues)
     pairs: list[tuple[tuple[str, str, str, str], tuple[str, str, str, str]]] = []
     fixed_xyz: list[tuple[float, float, float]] = []
@@ -401,7 +287,19 @@ def chain_superposition(
             "mapping": mapping,
             "pairs": pairs,
         }
-    matrix, offset, rmsd = kabsch(moving_xyz, fixed_xyz)
+    try:
+        matrix, offset, rmsd = _fit_rigid(moving_xyz, fixed_xyz)
+    except ToolError as error:
+        return {
+            "ok": False,
+            "reason": str(error),
+            "matrix": None,
+            "offset": None,
+            "rmsd": None,
+            "paired": len(pairs),
+            "mapping": mapping,
+            "pairs": pairs,
+        }
     return {
         "ok": True,
         "reason": "",
@@ -424,7 +322,7 @@ def pocket_superposition(
     """按口袋残基的 CA 做局部叠合；共同残基不足 3 个时返回原因。"""
     fixed_residues = _chain_residues(fixed_text, fixed_chain)
     moving_residues = _chain_residues(moving_text, moving_chain)
-    mapping = dict(_aligned_residue_pairs(fixed_residues, moving_residues))
+    mapping = _mapping_of(fixed_residues, moving_residues)
     fixed_ca = {key: value for key, value in fixed_residues if value is not None}
     moving_ca = {key: value for key, value in moving_residues if value is not None}
     pairs: list[tuple[tuple[str, str, str, str], tuple[str, str, str, str]]] = []
@@ -466,7 +364,19 @@ def pocket_superposition(
             "mapping": mapping,
             "pairs": pairs,
         }
-    matrix, offset, rmsd = kabsch(moving_xyz, fixed_xyz)
+    try:
+        matrix, offset, rmsd = _fit_rigid(moving_xyz, fixed_xyz)
+    except ToolError as error:
+        return {
+            "ok": False,
+            "reason": str(error),
+            "matrix": None,
+            "offset": None,
+            "rmsd": None,
+            "paired": len(pairs),
+            "mapping": mapping,
+            "pairs": pairs,
+        }
     return {
         "ok": True,
         "reason": "",

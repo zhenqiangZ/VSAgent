@@ -17,8 +17,8 @@ DATABASE_TOOLS = (
     "chembl", "pubchem",
     "disease_targets", "check_druggability",
     "search_pocket_information",
-    "search_pdb", "load_structure", "assess_structure",
-    "define_pocket", "detect_pockets", "compare_pockets",
+    "search_pdb", "load_structure",
+    "define_pocket",
 )
 
 COMPUTATIONAL_TOOLS = (

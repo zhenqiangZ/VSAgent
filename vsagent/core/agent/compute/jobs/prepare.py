@@ -6,13 +6,32 @@ from pathlib import Path
 from typing import Any
 
 from vsagent.core import atomic
-from vsagent.core.agent.domain import ligand, products
+from vsagent.core.agent.domain import products
+from vsagent.core.preparation import batch
+from vsagent.core.preparation import ligand as prep
 
 from .. import protocol
 from ..worker import WorkerState
 
+# 兼容别名：错误/质量常量只认 PR-01 与批量服务那一份，不在本模块另起。
+ERROR_MOLECULE = batch.ERROR_MOLECULE
+ERROR_FORMAT = batch.ERROR_FORMAT
+ERROR_TOOL = batch.ERROR_TOOL
+ERROR_ENVIRONMENT = batch.ERROR_ENVIRONMENT
+ERROR_RESOURCE = batch.ERROR_RESOURCE
+QUALITY_OK = batch.QUALITY_OK
+QUALITY_DEGRADED = batch.QUALITY_DEGRADED
+QUALITY_FAILED = batch.QUALITY_FAILED
+QUALITY_SKIPPED = batch.QUALITY_SKIPPED
+QUALITY_UNVERIFIED = batch.QUALITY_UNVERIFIED
+
 
 def run(job: dict[str, Any], state: WorkerState) -> None:
+    """作业类型 ``prepare_ligands``：逐分子调用 PR-01 的 prepare_molecule。
+
+    本模块仍是 compute worker 的作业类型（不是旧 Tool 类）；转换实现、错误分类与
+    质量常量来自 vsagent.core.preparation。
+    """
     items = list(job.get("items") or [])
     used = _used_names(state.records)
     include_oversized = bool(state.policy.get("include_oversized"))
@@ -34,7 +53,7 @@ def run(job: dict[str, Any], state: WorkerState) -> None:
                     index,
                     item,
                     status=protocol.TERMINAL_DEFERRED,
-                    quality=ligand.QUALITY_SKIPPED,
+                    quality=QUALITY_SKIPPED,
                     error_kind="oversized",
                     error=(
                         f"{item.get('heavy_atoms') or 0} 个重原子，超过 "
@@ -47,48 +66,48 @@ def run(job: dict[str, Any], state: WorkerState) -> None:
 
         state.set_current(index, item)
         started = time.monotonic()
-        cleaned = ligand.Cleaned(
+        cleaned = prep.Cleaned(
             input_smiles=str(item.get("smiles") or ""),
             smiles=str(item.get("smiles") or ""),
             heavy_atoms=int(item.get("heavy_atoms") or 0),
             fragments_removed=0,
         )
         try:
-            prepared = ligand.prepare_molecule(cleaned, seed=state.effective_seed)
-        except ligand.EmbedError as error:
+            prepared = prep.prepare_molecule(cleaned, seed=state.effective_seed)
+        except prep.EmbedError as error:
             state.record(
                 _record(
                     index,
                     item,
                     status=protocol.TERMINAL_EMBED,
-                    quality=ligand.QUALITY_FAILED,
-                    error_kind=ligand.ERROR_MOLECULE,
+                    quality=QUALITY_FAILED,
+                    error_kind=ERROR_MOLECULE,
                     error=str(error),
                     elapsed_ms=_elapsed(started),
                 )
             )
             continue
-        except ligand.MeekoError as error:
+        except prep.MeekoError as error:
             state.record(
                 _record(
                     index,
                     item,
                     status=protocol.TERMINAL_MEEKO,
-                    quality=ligand.QUALITY_FAILED,
-                    error_kind=ligand.ERROR_TOOL,
+                    quality=QUALITY_FAILED,
+                    error_kind=ERROR_TOOL,
                     error=str(error),
                     elapsed_ms=_elapsed(started),
                 )
             )
             continue
-        except ligand.LigandError as error:
+        except prep.LigandError as error:
             state.record(
                 _record(
                     index,
                     item,
                     status=protocol.TERMINAL_INVALID,
-                    quality=ligand.QUALITY_FAILED,
-                    error_kind=ligand.ERROR_FORMAT,
+                    quality=QUALITY_FAILED,
+                    error_kind=ERROR_FORMAT,
                     error=str(error),
                     elapsed_ms=_elapsed(started),
                 )
@@ -100,7 +119,7 @@ def run(job: dict[str, Any], state: WorkerState) -> None:
                     index,
                     item,
                     status=protocol.TERMINAL_INTERNAL,
-                    quality=ligand.QUALITY_FAILED,
+                    quality=QUALITY_FAILED,
                     error_kind="internal_error",
                     error=f"{type(error).__name__}: {error}\n{traceback.format_exc()}",
                     elapsed_ms=_elapsed(started),
@@ -115,7 +134,7 @@ def run(job: dict[str, Any], state: WorkerState) -> None:
                 index,
                 item,
                 status=protocol.TERMINAL_OK,
-                quality=ligand.QUALITY_OK,
+                quality=QUALITY_OK,
                 error_kind="",
                 error="",
                 elapsed_ms=_elapsed(started),

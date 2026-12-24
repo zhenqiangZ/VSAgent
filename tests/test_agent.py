@@ -251,8 +251,8 @@ from vsagent.core.agent.domain import preprocess as preprocess_module  # noqa: E
 from vsagent.core.agent.domain import structure as structure_module  # noqa: E402
 from vsagent.core.agent.domain import chembl as chembl_module  # noqa: E402
 from vsagent.core.agent.domain import chemistry as chemistry_module  # noqa: E402
-from vsagent.core.agent.domain import receptor as receptor_module  # noqa: E402
 from vsagent.core.agent.domain import ligand as ligand_module  # noqa: E402
+from vsagent.core.preparation import conversion as conversion_module  # noqa: E402
 from vsagent.core.agent.domain import docking as docking_module  # noqa: E402
 from vsagent.core.agent.domain import jobs as jobs_module  # noqa: E402
 from vsagent.core.agent.domain import affinity as affinity_module  # noqa: E402
@@ -260,7 +260,6 @@ from vsagent.core.agent.domain import listing as listing_module  # noqa: E402
 from vsagent.core.agent.domain import export as export_module  # noqa: E402
 from vsagent.core.agent.domain import complexes as complexes_module  # noqa: E402
 from vsagent.core.agent.domain import pockets as pockets_module  # noqa: E402
-from vsagent.core.agent.domain import pocketcmp as pocketcmp_module  # noqa: E402
 from vsagent.core.agent.domain import align as align_module  # noqa: E402
 from vsagent.core.agent.domain import pose_resolver as pose_resolver_module  # noqa: E402
 from vsagent.core.agent.domain import pose_compare as pose_compare_module  # noqa: E402
@@ -2366,10 +2365,8 @@ def check_authorization() -> None:
         f"预算取这次声明的分子数：{record['scope']['max_molecules']}",
     )
     check(
-        "dock" in record["allowed_tools"]
-        and "prepare_receptor" in record["allowed_tools"]
-        and "bash" not in record["allowed_tools"],
-        f"工具名单只收本任务角色里要问的那几个：{record['allowed_tools']}",
+        record["allowed_tools"] == ["dock"] and "bash" not in record["allowed_tools"],
+        f"家族授权只收本次被批准的那一个工具，不按角色名单扩大：{record['allowed_tools']}",
     )
     check(len(authorization.active(root)) == 1, "有效记录读得回来")
 
@@ -2764,14 +2761,14 @@ def check_prompt() -> None:
         "list_workspace" not in system_prompt and "describe_entry" not in system_prompt,
         "前缀不点名首步看不见的工具（撞墙一次就是白花一步）",
     )
-    # 复核癖：工具已经把结果写进返回，模型还要再读一遍或再算一次。
+    # 复核癖：已有资料足够时直接使用，条件未变时不重复相同操作。
     check(
-        "工具已返回并登记结果时，不要无目的重复执行" in system_prompt,
-        "提示里写着：工具已经给出的事实不要重复执行",
+        "已有资料足够时使用已有资料" in system_prompt,
+        "提示里写着：已有资料足够时直接使用",
     )
     check(
-        "避免重复读取、重复计算或无意义的文件检查" in system_prompt,
-        "点明了不该做的（重复读取与计算）",
+        "条件未变时不重复相同失败操作" in system_prompt,
+        "点明了条件未变时不重复相同失败操作",
     )
     # 现场来的三条：模型写 pwd、写 cp、把上一条命令的 cd 当基准。它只能从系统提示里知道
     # 「每次调用是一个新解释器」「这里是哪个平台」，否则只能靠一次次失败去猜。
@@ -2808,8 +2805,9 @@ def check_prompt() -> None:
     )
     check(
         "根据问题的复杂程度决定是否制定计划" in system_prompt
-        and "委派时说明要解决的问题" in system_prompt,
-        "主控按问题决定是否制定计划，委派时说明要解决的问题",
+        and "向 Pocket 说明要解决的问题" in system_prompt
+        and "传递用户原话中的关键要求" in system_prompt,
+        "主控按问题决定是否制定计划，委派时说明要解决的问题与关键要求",
     )
     check(
         "route_intent" not in system_prompt
@@ -6672,999 +6670,127 @@ def check_products() -> None:
 
 
 async def check_ligand_import() -> None:
-    """导入配体集：格式、去盐、去重、截断、失败与复用。
+    """配体读取/写入契约：格式、坏记录不消失、截断与写回不覆盖（公开 API）。"""
+    from vsagent.core.preparation import io as prep_io
 
-    只替换化学清洗那一段（`canonicalize_smiles`）与 SDF 读取：这两处要真 RDKit，
-    而本机判据不依赖具体化学实现。文件读取、产物目录、写盘、登记全部是真的。
-    """
     work = PROBE / "ligand_import"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    original_dir = ligand_module.ligands_dir
-    original_canon = ligand_module.canonicalize_smiles
-    original_sdf = ligand_module._read_sdf
-    original_probe = chemistry_module._probe_deps
-
-    def fake_canonical(raw: str) -> ligand_module.Cleaned:
-        text = str(raw).strip()
-        if not text or text.startswith("-") or "bad" in text:
-            raise ligand_module.LigandError("SMILES 解析失败")
-        parts = text.split(".")
-        main = parts[0]
-        heavy = sum(1 for char in main if char.isalpha() and char.isupper())
-        return ligand_module.Cleaned(
-            input_smiles=text,
-            smiles=main,
-            heavy_atoms=heavy,
-            fragments_removed=len(parts) - 1,
-            warnings=(f"去掉了 {len(parts) - 1} 个片段",) if len(parts) > 1 else (),
-        )
-
     try:
-        ligand_module.ligands_dir = lambda: work / "ligands"
-        ligand_module.canonicalize_smiles = fake_canonical
-        chemistry_module._probe_deps = lambda: ()
-
-        tool = ligand_module.ImportLigandsetTool()
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-
-        # ---- 一、CSV：ChEMBL 列、去重、无效 ----
-        library = work / "library.csv"
-        library.write_text(
-            "molecule_chembl_id,molecule_pref_name,smiles,pchembl_value\n"
-            "CHEMBL1,aspirin,CCO,5.0\n"
-            "CHEMBL2,caffeine,CCN,6.0\n"
-            "CHEMBL3,duplicate,CCO,4.0\n"
-            "CHEMBL4,broken,bad-smiles,3.0\n",
+        csv_file = work / "lib.csv"
+        csv_file.write_text(
+            "id,name,smiles,pchembl_value\nA,a,CCO,7\nB,b,,7\nA2,a2,OCC,8\n",
             encoding="utf-8",
         )
-        result = await tool.execute({"path": str(library)}, context=ledger)
-        check(not result.failed, f"CSV 导入成功：{result.output}")
+        batch = prep_io.read_ligands(csv_file)
+        check(len(batch.records) == 3, f"只读保留全部原始记录：{len(batch.records)}")
         check(
-            result.meta["count"] == 2
-            and result.meta["duplicate"] == 1
-            and result.meta["invalid"] == 1,
-            f"可用 2、重复 1、无效 1：{result.meta}",
-        )
-        handle = result.meta["handle"]
-        entry = ledger.get(handle)
-        check(
-            isinstance(entry.handle, LigandSetHandle),
-            "导入登记成 ligandset",
+            all(name in batch.records[0].as_dict() for name in
+                ("source_id", "record_id", "status", "reason", "output_refs")),
+            "记录公开字段齐全",
         )
         check(
-            entry.meta.get("stage") == "raw" and entry.path is not None and entry.path.is_dir(),
-            "原始配体集登记成 raw，path 是产物目录",
+            len(batch.invalid) == 1 and batch.invalid[0].source_index == 2
+            and batch.invalid[0].reason == "empty_smiles",
+            "坏记录保留在原位并带原因",
         )
-        check(
-            entry.parents == (),
-            "配体库不挂当前受体（换靶点不该被搁置）",
-        )
-        rows = list(csv.DictReader((entry.path / "ligands.csv").open(encoding="utf-8")))
-        check(
-            len(rows) == 2,
-            f"CSV 只写可用分子：{len(rows)} 行",
-        )
-        check(
-            rows[0]["id"] == "CHEMBL1" and rows[0]["name"] == "aspirin",
-            f"保留 ChEMBL 的 id 与名称：{rows[0]}",
-        )
-        check(
-            rows[0]["smiles"] == "CCO" and rows[0]["heavy_atoms"] == "3",
-            f"canonical SMILES 与重原子数写进 CSV：{rows[0]}",
-        )
-        manifest = json.loads((entry.path / "manifest.json").read_text(encoding="utf-8"))
-        check(
-            manifest["counts"]["input"] == 4 and manifest["counts"]["accepted"] == 2,
-            f"manifest 计数与 CSV 一致：{manifest['counts']}",
-        )
-        check(
-            {item["reason"] for item in manifest["skipped"]} == {"duplicate", "invalid_smiles"},
-            f"跳过原因逐条记下：{manifest['skipped']}",
-        )
-
-        # ---- 二、SMI：盐被去掉、注释与空行跳过 ----
-        salts = work / "salts.smi"
-        salts.write_text(
-            "# 注释行\n"
-            "CC(=O)[O-].[Na+] sodium_acetate\n"
-            "\n"
-            "CCO ethanol\n",
-            encoding="utf-8",
-        )
-        salt_result = await tool.execute({"path": str(salts)}, context=ledger)
-        check(not salt_result.failed, f"SMI 导入成功：{salt_result.output}")
-        salt_entry = ledger.get(salt_result.meta["handle"])
-        salt_rows = list(
-            csv.DictReader((salt_entry.path / "ligands.csv").open(encoding="utf-8"))
-        )
-        salt_row = next(row for row in salt_rows if row["id"] == "sodium_acetate")
-        check(
-            salt_row["smiles"] == "CC(=O)[O-]" and "Na" not in salt_row["smiles"],
-            f"盐只留最大片段：{salt_row}",
-        )
-        check(
-            len(salt_rows) == 2,
-            f"注释与空行不占记录：{len(salt_rows)} 行",
-        )
-
-        # ---- 三、limit：截断文案与计数 ----
-        limited = await tool.execute({"path": str(library), "limit": 1}, context=ledger)
-        check(
-            not limited.failed and limited.meta["count"] == 1 and limited.meta["remaining"] == 1,
-            f"limit 截断后只留 1 个、还剩 1 个：{limited.meta}",
-        )
-        check(
-            "没有导入" in limited.output and "limit" in limited.output,
-            f"截断时说清还剩多少、怎么接着做：{limited.output}",
-        )
-
-        # ---- 四、全部无效：失败且不登记 ----
-        before = len(ledger)
-        broken = work / "broken.csv"
-        broken.write_text("smiles\nbad-1\nbad-2\n", encoding="utf-8")
-        failed = await tool.execute({"path": str(broken)}, context=ledger)
-        check(
-            failed.failed and "没有可导入的分子" in failed.output,
-            f"全部无效时失败并说清：{failed.output}",
-        )
-        check(len(ledger) == before, "全部无效时登记表不增加")
-
-        # ---- 五、后缀与列名：失败要能指出可走的路 ----
-        notes = work / "notes.txt"
-        notes.write_text("hello\n", encoding="utf-8")
-        wrong_ext = await tool.execute({"path": str(notes)}, context=ledger)
-        check(
-            wrong_ext.failed and ".sdf" in wrong_ext.output and ".csv" in wrong_ext.output,
-            f"不认识的扩展名列清能收的：{wrong_ext.output}",
-        )
-        wrong_column = await tool.execute(
-            {"path": str(library), "smiles_column": "nope"}, context=ledger
-        )
-        check(
-            wrong_column.failed and "没有指定的 SMILES 列" in wrong_column.output,
-            f"指定列不存在时列实际表头：{wrong_column.output}",
-        )
-        custom = work / "custom.csv"
-        custom.write_text("id,name,molecule\nX,ex,CCO\n", encoding="utf-8")
-        custom_result = await tool.execute(
-            {"path": str(custom), "smiles_column": "molecule"}, context=ledger
-        )
-        check(
-            not custom_result.failed and custom_result.meta["count"] == 1,
-            f"smiles_column 能指定非默认列：{custom_result.output}",
-        )
-
-        # ---- 六、复用：同内容同参数不重复登记 ----
-        count_before = len(
-            [item for item in ledger.entries(include_archived=True)
-             if isinstance(item.handle, LigandSetHandle)]
-        )
-        again = await tool.execute({"path": str(library)}, context=ledger)
-        count_after = len(
-            [item for item in ledger.entries(include_archived=True)
-             if isinstance(item.handle, LigandSetHandle)]
-        )
-        check(
-            again.meta["handle"] == handle,
-            f"同内容同参数回到同一个 handle：{again.meta['handle']} 对 {handle}",
-        )
-        check(
-            count_after == count_before and "未重复导入" in again.output,
-            f"不重复登记，输出也说明：{again.output.splitlines()[0]}",
-        )
-
-        # ---- 七、SDF 分派：替换读取函数即可覆盖，不依赖真 RDKit ----
-        def fake_read_sdf(path: Path) -> list[ligand_module.RawLigand]:
-            return [
-                ligand_module.RawLigand(
-                    index=1, id="SDF1", name="sdf-one", smiles="CCO", source_ref="第 1 条记录"
-                ),
-                ligand_module.RawLigand(
-                    index=2, id="SDF2", name="sdf-two", smiles="bad", source_ref="第 2 条记录"
-                ),
-            ]
-
-        ligand_module._read_sdf = fake_read_sdf
-        sdf = work / "library.sdf"
-        sdf.write_text("fake sdf\n", encoding="utf-8")
-        sdf_result = await tool.execute({"path": str(sdf)}, context=ledger)
-        check(
-            not sdf_result.failed
-            and sdf_result.meta["count"] == 1
-            and sdf_result.meta["invalid"] == 1,
-            f"SDF 走同一条清洗链：{sdf_result.meta}",
-        )
-        _, sdf_skipped, sdf_counts = ligand_module._clean_records(
-            [
-                ligand_module.RawLigand(
-                    index=1,
-                    id="X",
-                    name="",
-                    smiles="",
-                    source_ref="第 1 条记录",
-                    problem="SDF 记录解析失败（sanitize 没通过）",
-                )
-            ],
-            limit=10,
-        )
-        check(
-            sdf_counts["invalid"] == 1
-            and sdf_skipped[0]["reason"] == "sdf_parse_failed",
-            f"读取阶段就坏掉的记录单独一档原因：{sdf_skipped}",
-        )
-
-        # ---- 八、PDBQT 目录：直接登记成 prepared，dock 能读 ----
-        # PDBQT 的原子行按列宽摆放，元素落在第 77–78 列；读不出原子的文件要记成无效。
-        def pdbqt_line(serial: int, element: str, x: float) -> str:
-            text = (
-                f"ATOM  {serial:5d}  C   LIG A   1    "
-                f"{x:8.3f}{0.0:8.3f}{0.0:8.3f}  1.00  0.00     0.000"
-            )
-            return text.ljust(76) + f"{element:>2}"
-
-        pdbqt_dir = work / "pdbqt_lib"
-        pdbqt_dir.mkdir(parents=True, exist_ok=True)
-        (pdbqt_dir / "ligand_a.pdbqt").write_text(
-            pdbqt_line(1, "C", 0.0) + "\n" + pdbqt_line(2, "O", 1.5) + "\n",
-            encoding="utf-8",
-        )
-        (pdbqt_dir / "ligand_b.pdbqt").write_text(
-            pdbqt_line(1, "C", 0.0) + "\n", encoding="utf-8"
-        )
-        (pdbqt_dir / "empty.pdbqt").write_text("REMARK empty\n", encoding="utf-8")
-
-        prepared_result = await tool.execute({"path": str(pdbqt_dir)}, context=ledger)
-        check(not prepared_result.failed, f"PDBQT 目录导入成功：{prepared_result.output}")
-        prepared_entry = ledger.get(prepared_result.meta["handle"])
-        check(
-            prepared_entry.meta.get("stage") == "prepared"
-            and prepared_entry.meta.get("tool") == "import_ligandset",
-            f"PDBQT 目录登记成 prepared：{prepared_entry.meta}",
-        )
-        prepared_manifest = json.loads(
-            (prepared_entry.path / "manifest.json").read_text(encoding="utf-8")
-        )
-        check(
-            prepared_manifest["counts"]["prepared"] == 2
-            and prepared_manifest["counts"]["invalid"] == 1,
-            f"有效 2、无效 1：{prepared_manifest['counts']}",
-        )
-        check(
-            all(
-                (prepared_entry.path / item["pdbqt"]).is_file()
-                for item in prepared_manifest["records"]
-                if item["status"] == "ok"
-            ),
-            "PDBQT 文件复制进产物目录",
-        )
-        dockable, inventory = docking_module._ligand_records(prepared_entry)
-        check(
-            len(dockable) == 2 and dockable[0]["heavy_atoms"] > 0,
-            f"dock 能读出这批复用记录：{dockable}",
-        )
-        check(
-            inventory["known"] == ["empty", "ligand_a", "ligand_b"]
-            and inventory["unusable"] == ["empty"],
-            f"清单 id 与不可用 id 分开列出：{inventory}",
-        )
-        again_prepared = await tool.execute({"path": str(pdbqt_dir)}, context=ledger)
-        check(
-            again_prepared.meta["handle"] == prepared_result.meta["handle"]
-            and again_prepared.meta["reused"],
-            f"同内容同参数回到同一个 handle：{again_prepared.meta}",
-        )
-        single = await tool.execute(
-            {"path": str(pdbqt_dir / "ligand_a.pdbqt")}, context=ledger
-        )
-        check(
-            not single.failed and single.meta["count"] == 1,
-            f"单个 .pdbqt 也能导入：{single.output}",
-        )
-
-        # ---- 九、接口与装配 ----
-        properties = tool.spec.parameters.get("properties") or {}
-        check(
-            tool.spec.parameters.get("required") == ["path"],
-            "path 是唯一必填参数",
-        )
-        check(
-            "ledger" not in properties,
-            "参数模式里不列 ledger（那是内核注入的）",
-        )
-        check(
-            tool.spec.parameters.get("additionalProperties") is False,
-            "不认识的参数直接拒绝",
-        )
-        missing = await tool.execute({"path": str(library)}, context=None)
-        check(
-            missing.failed and "内核装配问题" in missing.output,
-            f"没拿到登记表时报装配问题：{missing.output}",
-        )
-        no_file = await tool.execute({"path": str(work / "nope.csv")}, context=ledger)
-        check(
-            no_file.failed and "找不到" in no_file.output,
-            f"文件不存在时说清：{no_file.output}",
-        )
-        empty_dir = work / "no_pdbqt"
-        empty_dir.mkdir()
-        as_dir = await tool.execute({"path": str(empty_dir)}, context=ledger)
-        check(
-            as_dir.failed and "没有 .pdbqt" in as_dir.output,
-            f"目录里没有 .pdbqt 时说清：{as_dir.output}",
-        )
-        bad_limit = await tool.execute({"path": str(library), "limit": 0}, context=ledger)
-        check(
-            bad_limit.failed and "1 到" in bad_limit.output,
-            f"limit 越界时给出范围：{bad_limit.output}",
-        )
+        check(len(batch.issues) == 1, "坏记录同时投影到 issues")
+        limited = prep_io.read_ligands(csv_file, limit=1)
+        check(len(limited.records) == 1, "limit 限制返回条数")
+        smi = work / "x.smi"
+        smi.write_text("CCO A\nCC(=O)O.Cl Salt\n", encoding="utf-8")
+        check(len(prep_io.read_ligands(smi).records) == 2, "SMI 逐条读取")
+        written = prep_io.write_ligands(batch, work / "out.csv")
+        check((work / "out.csv").is_file() and len(written.records) == 3, "写回包含原始与坏记录")
+        again = prep_io.write_ligands(limited, work / "out.csv")
+        check(again.files and Path(again.files[-1]["path"]).name != "out.csv", "已有不同内容时换名不覆盖")
+        bad = work / "missing.csv"
+        try:
+            prep_io.read_ligands(bad)
+            check(False, "不存在的来源应报错")
+        except prep_io.SourceNotFound:
+            check(True, "不存在的来源给出明确错误")
     finally:
-        ligand_module.ligands_dir = original_dir
-        ligand_module.canonicalize_smiles = original_canon
-        ligand_module._read_sdf = original_sdf
-        chemistry_module._probe_deps = original_probe
         shutil.rmtree(work, ignore_errors=True)
 
 
 async def check_ingest_directory() -> None:
-    """PDB 目录接入：预演不写盘、分批不重叠、逐条失败、复用与登记。
+    """目录导入服务：扫描/分批纯函数、错误输入、旧入口不再被构造。"""
+    from vsagent.core.preparation import batch as prep_batch
 
-    转换函数整体替换：这里要核对的是扫描、分批、失败隔离、产物与登记，
-    不是 obabel 与 Meeko 的化学实现。产物目录、写盘与登记全部是真的。
-    """
     work = PROBE / "ingest_directory"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    original_dir = ligand_module.prepared_ligandset_dir
-    original_resolve = ligand_module._resolve_obabel
-    original_convert = ligand_module._convert_pdb
-    original_version = ligand_module._obabel_version
-    original_rdkit = ligand_module._rdkit_version
-    original_meeko = ligand_module._meeko_version
-    original_probe = chemistry_module._probe_deps
-    calls: list[str] = []
-
-    def fake_convert(path, *, obabel, workdir):
-        calls.append(path.stem)
-        if path.stem == "ccc_bad":
-            raise ligand_module.LigandError("两条路线都没有写出 PDBQT")
-        route = "obabel" if path.stem == "ddd_degraded" else "meeko"
-        return ligand_module.PdbConversion(
-            pdbqt=(
-                "ATOM      1  C1  UNL     1       0.000   0.000   0.000"
-                "  1.00  0.00           C\nROOT\nENDROOT\nTORSDOF 0\n"
-            ),
-            route=route,
-            quality="degraded" if route == "obabel" else "normal",
-            heavy_atoms=1,
-            warnings=("直转",) if route == "obabel" else (),
-        )
-
-    source = work / "pdbs"
-    source.mkdir(parents=True)
-    for name in ("aaa", "bbb", "ccc_bad", "ddd_degraded"):
-        (source / f"{name}.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
-    (source / "notes.txt").write_text("不是配体\n", encoding="utf-8")
-
     try:
-        ligand_module.prepared_ligandset_dir = lambda: work / "ligands" / "prepared"
-        ligand_module._resolve_obabel = lambda: "obabel"
-        ligand_module._convert_pdb = fake_convert
-        ligand_module._obabel_version = lambda binary: "test-obabel"
-        ligand_module._rdkit_version = lambda: "test-rdkit"
-        ligand_module._meeko_version = lambda: "test-meeko"
-        chemistry_module._probe_deps = lambda: ()
-
-        tool = ligand_module.IngestLigandDirectoryTool()
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-
-        preview = await tool.execute(
-            {"source": str(source), "limit": 2}, context=ledger
-        )
-        check(not preview.failed, f"预演成功：{preview.output}")
-        check(
-            preview.meta["count"] == 2
-            and preview.meta["remaining"] == 2
-            and preview.meta["next_offset"] == 2,
-            f"预演只报扫描与剩余：{preview.meta}",
-        )
-        check("notes.txt" not in preview.output, "只数 .pdb，不把其他文件算进来")
-        check(not (work / "ligands" / "prepared").exists(), "预演不建产物目录")
-        check(not ledger.entries(), "预演不登记")
-        check(not calls, "预演不调用转换")
-
-        first = await tool.execute(
-            {"source": str(source), "limit": 2, "confirm": True}, context=ledger
-        )
-        check(not first.failed, f"第一批转换成功：{first.output}")
-        check(
-            first.meta["count"] == 2
-            and first.meta["failed"] == 0
-            and first.meta["remaining"] == 2
-            and first.meta["next_offset"] == 2,
-            f"第一批两个、还剩两个：{first.meta}",
-        )
-        first_handle = first.meta["handle"]
-        entry = ledger.get(first_handle)
-        check(entry.meta.get("stage") == "prepared", "登记成已准备配体集")
-        check(entry.parents == (), "配体库不挂当前受体")
-        check(
-            (Path(entry.path) / "ligands" / "aaa.pdbqt").is_file()
-            and (Path(entry.path) / "ligands" / "bbb.pdbqt").is_file(),
-            "两批文件各自的 PDBQT 都在",
-        )
-        manifest = json.loads(
-            (Path(entry.path) / "manifest.json").read_text(encoding="utf-8")
-        )
-        check(
-            manifest["tool"] == "ingest_ligand_directory"
-            and manifest["source"]["format"] == "pdb-dir"
-            and manifest["counts"]["via_meeko"] == 2,
-            f"清单记下工具、来源格式与路线：{manifest['counts']}",
-        )
-        check(
-            [row["route"] for row in manifest["records"]] == ["meeko", "meeko"],
-            "记录里写明转换路线",
-        )
-
-        second = await tool.execute(
-            {"source": str(source), "limit": 2, "offset": 2, "confirm": True},
-            context=ledger,
-        )
-        check(not second.failed, f"第二批有一个可用：{second.output}")
-        check(
-            second.meta["count"] == 1
-            and second.meta["failed"] == 1
-            and second.meta["degraded"] == 1
-            and second.meta["next_offset"] == 4,
-            f"第二批一条可用、一条直转、一条失败：{second.meta}",
-        )
-        check("ccc_bad" in second.output, "失败条目出现在正文里")
-        check(
-            calls == ["aaa", "aaa", "bbb", "ccc_bad", "ccc_bad", "ddd_degraded"],
-            f"预检各转第一个，两批不重叠：{calls}",
-        )
-
-        reused = await tool.execute(
-            {"source": str(source), "limit": 2, "confirm": True}, context=ledger
-        )
-        check(
-            not reused.failed
-            and reused.meta["reused"]
-            and reused.meta["handle"] == first_handle,
-            f"同参数复用同一份：{reused.meta}",
-        )
-        check(
-            calls == ["aaa", "aaa", "bbb", "ccc_bad", "ccc_bad", "ddd_degraded"],
-            "复用不再跑转换",
-        )
-
-        only_bad = work / "only_bad"
-        only_bad.mkdir()
-        (only_bad / "ccc_bad.pdb").write_text(
-            "HETATM    1  C1  UNL     1\n", encoding="utf-8"
-        )
-        failed = await tool.execute(
-            {"source": str(only_bad), "confirm": True}, context=ledger
-        )
-        check(failed.failed and "没有转换出任何 PDBQT" in failed.output, "整批失败不登记")
-        check(
-            len([row for row in ledger.entries() if row.meta.get("stage") == "prepared"])
-            == 2,
-            "失败的一批没有新增登记",
-        )
-
-        out_of_range = await tool.execute(
-            {"source": str(source), "offset": 99, "confirm": True}, context=ledger
-        )
-        check(
-            out_of_range.failed and "offset 超出范围" in out_of_range.output,
-            f"offset 越界时说清：{out_of_range.output}",
-        )
+        empty = work / "empty"
+        empty.mkdir()
+        try:
+            prep_batch.plan_batch(empty)
+            check(False, "空目录应拒绝")
+        except prep_batch.BatchError as error:
+            check("没有 .pdb" in str(error), f"空目录错误说清缺什么：{error}")
+        src = work / "pdbs"
+        src.mkdir()
+        (src / "b.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
+        (src / "a.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
+        (src / "notes.txt").write_text("ignore\n", encoding="utf-8")
+        plan = prep_batch.plan_batch(src, limit=1)
+        check(len(plan.paths) == 2 and len(plan.selected) == 1, "只收 .pdb 并按 limit 分批")
+        check(plan.remaining == 1, "remaining 记录未处理数量")
+        second = prep_batch.plan_batch(src, offset=1, limit=1)
+        check([p.name for p in plan.selected + second.selected] == ["a.pdb", "b.pdb"], "两批不重叠且覆盖全部")
+        check(hasattr(ligand_module, "run_ingest_direct"), "目录导入服务入口保留")
+        check(not hasattr(ligand_module, "IngestLigandDirectoryTool"), "旧 Ingest 工具类已删除")
+        try:
+            jobs_module._tool_for("ingest")
+            check(False, "_tool_for 不应再构造 ingest 旧类")
+        except ValueError:
+            check(True, "ingest 作业走服务入口，不构造旧 Tool 类")
     finally:
-        ligand_module.prepared_ligandset_dir = original_dir
-        ligand_module._resolve_obabel = original_resolve
-        ligand_module._convert_pdb = original_convert
-        ligand_module._obabel_version = original_version
-        ligand_module._rdkit_version = original_rdkit
-        ligand_module._meeko_version = original_meeko
-        chemistry_module._probe_deps = original_probe
         shutil.rmtree(work, ignore_errors=True)
 
 
 async def check_ingest_status() -> None:
-    """PDB 目录：降级产物与正常产物分开计数，连续环境错误后暂停整批。"""
+    """作业记录与状态查询：创建、更新、终态与未知编号。"""
     work = PROBE / "ingest_status"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    original_dir = ligand_module.prepared_ligandset_dir
-    original_resolve = ligand_module._resolve_obabel
-    original_convert = ligand_module._convert_pdb
-    original_version = ligand_module._obabel_version
-    original_rdkit = ligand_module._rdkit_version
-    original_meeko = ligand_module._meeko_version
-    original_probe = chemistry_module._probe_deps
-
-    seen: list[str] = []
-
-    def fake_convert(path, *, obabel, workdir):
-        seen.append(path.stem)
-        if path.stem == "ab_deg":
-            return ligand_module.PdbConversion(
-                pdbqt="ATOM      1  C1  UNL     1\nROOT\nENDROOT\nTORSDOF 0\n",
-                route="obabel",
-                quality="degraded",
-                heavy_atoms=1,
-                warnings=("直转",),
-            )
-        if path.stem.startswith("env_"):
-            raise ligand_module.PdbConversionError(
-                "obabel 调用失败（返回码 134）", kind=ligand_module.ERROR_ENVIRONMENT
-            )
-        if path.stem == "zz_tail":
-            raise ligand_module.PdbConversionError(
-                "obabel 直转没有写出 PDBQT", kind=ligand_module.ERROR_MOLECULE
-            )
-        return ligand_module.PdbConversion(
-            pdbqt="ATOM      1  C1  UNL     1\nROOT\nENDROOT\nTORSDOF 0\n",
-            route="meeko",
-            quality="normal",
-            heavy_atoms=1,
-        )
-
-    source = work / "pdbs"
-    source.mkdir(parents=True)
-    names = ["aa_ok", "ab_deg"] + [f"env_{index}" for index in range(5)] + ["zz_tail"]
-    for name in names:
-        (source / f"{name}.pdb").write_text("HETATM    1  C1  UNL     1\n", encoding="utf-8")
-
+    original = jobs_module.jobs_dir
     try:
-        ligand_module.prepared_ligandset_dir = lambda: work / "prepared"
-        ligand_module._resolve_obabel = lambda: "obabel"
-        ligand_module._convert_pdb = fake_convert
-        ligand_module._obabel_version = lambda binary: "test-obabel"
-        ligand_module._rdkit_version = lambda: "test-rdkit"
-        ligand_module._meeko_version = lambda: "test-meeko"
-        chemistry_module._probe_deps = lambda: ()
-
-        tool = ligand_module.IngestLigandDirectoryTool()
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        result = await tool.execute(
-            {"source": str(source), "limit": 8, "confirm": True}, context=ledger
+        jobs_module.jobs_dir = lambda: work / "jobs"
+        record = jobs_module.create_job(
+            "ingest", "fp-status", {"source": str(work / "src")},
+            {"source": str(work / "src"), "confirm": True},
         )
-        check(not result.failed, f"有可用产物时整批仍算成功：{result.output}")
-        check(
-            result.meta["degraded"] == 1
-            and result.meta["skipped"] == 1
-            and result.meta["pdbqt_usable_rate"] == round(2 / 8, 4),
-            f"降级与未尝试分开统计：{result.meta}",
-        )
-        entry = ledger.get(result.meta["handle"])
-        manifest = products_module.read_json(Path(entry.path) / "manifest.json")
-        check(manifest["schema_version"] == 1, "清单带 schema_version")
-        counts = manifest["counts"]
-        check(
-            counts["ok"] == 1
-            and counts["degraded"] == 1
-            and counts["failed"] == 5
-            and counts["skipped"] == 1
-            and counts["paused"] is True,
-            f"连续环境错误后暂停，剩下记未尝试：{counts}",
-        )
-        check(counts["degraded_ids"] == ["ab_deg"], f"降级编号单独列出：{counts['degraded_ids']}")
-        rows = {row["id"]: row for row in manifest["records"]}
-        check(rows["ab_deg"]["quality_status"] == "degraded", "直转产物标降级")
-        check(rows["ab_deg"]["pdbqt_usable"] is True, "降级产物仍可对接")
-        check(
-            rows["env_0"]["quality_status"] == "failed"
-            and rows["env_0"]["error_kind"] == "environment_error",
-            f"环境错误带类别：{rows['env_0']}",
-        )
-        check(
-            rows["zz_tail"]["quality_status"] == "skipped"
-            and rows["zz_tail"]["conversion_status"] == "not_attempted",
-            f"熔断之后的分子没有尝试：{rows['zz_tail']}",
-        )
-
-        # 预检本身失败：一个都不转换，整批记 not_attempted，不建产物。
-        blocked_source = work / "blocked"
-        blocked_source.mkdir()
-        (blocked_source / "env_first.pdb").write_text(
-            "HETATM    1  C1  UNL     1\n", encoding="utf-8"
-        )
-        seen.clear()
-        blocked = await tool.execute(
-            {"source": str(blocked_source), "confirm": True}, context=ledger
-        )
-        check(
-            blocked.failed
-            and "环境预检没有通过" in blocked.output
-            and blocked.meta.get("environment_blocked") is True
-            and blocked.meta.get("not_attempted") == 1,
-            f"预检挡住整批并记未尝试：{blocked.output}",
-        )
-        check(seen == ["env_first"], f"预检失败后没有进批次：{seen}")
-
-        # 分片执行：一片 2 个，累计 5 个连续环境错误后不再提交后面的分片。
-        # 前面那个 8 个的分片会把 zz_tail 一起跑掉（虽然记录成未尝试）；这一条
-        # 才验证「没提交」——后面的分子根本没进转换函数。
-        original_workers = ligand_module.INGEST_WORKERS
-        ligand_module.INGEST_WORKERS = 2
+        job_id = record["job_id"]
+        check(record["status"] == "pending" and record["kind"] == "ingest", "作业记录创建成功")
+        updated = jobs_module.update_job(job_id, status="done")
+        check(updated["status"] == "done" and jobs_module.read_job(job_id)["status"] == "done", "作业状态可持久化读取")
         try:
-            chunk_source = work / "chunked"
-            chunk_source.mkdir()
-            chunk_names = ["aa_ok"] + [f"env_{index}" for index in range(6)] + ["zz_tail"]
-            for name in chunk_names:
-                (chunk_source / f"{name}.pdb").write_text(
-                    "HETATM    1  C1  UNL     1\n", encoding="utf-8"
-                )
-            seen.clear()
-            chunked = await tool.execute(
-                {"source": str(chunk_source), "limit": 8, "confirm": True}, context=ledger
-            )
-            check(not chunked.failed, f"分片批次仍报出失败明细：{chunked.output}")
-            check(
-                "env_5" not in seen and "zz_tail" not in seen,
-                f"熔断后不再提交后面的分片：{seen}",
-            )
-            chunk_manifest = products_module.read_json(
-                Path(ledger.get(chunked.meta["handle"]).path) / "manifest.json"
-            )
-            chunk_counts = chunk_manifest["counts"]
-            check(
-                chunk_counts.get("paused") is True
-                and chunk_counts.get("environment_blocked") is True
-                and chunk_counts.get("not_attempted", 0) >= 2,
-                f"清单里记下环境阻断与未尝试数：{chunk_counts}",
-            )
-        finally:
-            ligand_module.INGEST_WORKERS = original_workers
+            jobs_module.read_job("no-such-job")
+            check(False, "不存在的作业编号应报错")
+        except FileNotFoundError:
+            check(True, "不存在的作业编号明确报错")
     finally:
-        ligand_module.prepared_ligandset_dir = original_dir
-        ligand_module._resolve_obabel = original_resolve
-        ligand_module._convert_pdb = original_convert
-        ligand_module._obabel_version = original_version
-        ligand_module._rdkit_version = original_rdkit
-        ligand_module._meeko_version = original_meeko
-        chemistry_module._probe_deps = original_probe
+        jobs_module.jobs_dir = original
         shutil.rmtree(work, ignore_errors=True)
 
 
 async def check_ligand_prepare() -> None:
-    """准备配体：预演、ETKDG/Meeko 失败分档、复用、seed、limit、提交标记。"""
-    work = PROBE / "ligand_prepare"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
+    """配体单步 API：标准化、bad SMILES 失败分类与构象入口。"""
+    from vsagent.core.preparation import ligand as prep_ligand
 
-    original_dir = ligand_module.ligands_dir
-    original_probe = chemistry_module._probe_deps
-
-    def make_raw(
-        name: str, rows: list[tuple[str, str]], *, heavy_atoms: int = 3
-    ) -> Path:
-        directory = work / "raw" / name
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "manifest.json").write_text(
-            json.dumps({"kind": "ligandset", "stage": "raw"}), encoding="utf-8"
-        )
-        lines = [
-            "id,name,smiles,input_smiles,heavy_atoms,pchembl_value,source_index",
-            *[
-                f"{identifier},{identifier},{smiles},{smiles},{heavy_atoms},5.0,{index}"
-                for index, (identifier, smiles) in enumerate(rows, start=1)
-            ],
-        ]
-        (directory / "ligands.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        return directory
-
+    cleaned = prep_ligand.standardize_molecule("CC(=O)Oc1ccccc1C(=O)O")
+    check(cleaned.heavy_atoms == 13 and cleaned.fragments_removed == 0, "标准分子清洗字段正确")
+    salt = prep_ligand.standardize_molecule("CCO.Cl")
+    check(salt.fragments_removed == 1 and salt.smiles == "CCO", "去盐只保留主片段")
     try:
-        ligand_module.ligands_dir = lambda: work / "ligands"
-        chemistry_module._probe_deps = lambda: ()
-
-        tool = ligand_module.PrepareLigandsTool()
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-
-        source_dir = make_raw(
-            "library-abc",
-            [
-                ("A", "CCO"),
-                ("B", "CC[Hg]C"),
-                ("C", "CCO"),
-                ("D", "CCC"),
-            ],
-        )
-        source = ledger.add(
-            "ligandset",
-            path=source_dir,
-            summary="原始库",
-            fingerprint=fingerprint_path(source_dir),
-            meta={"stage": "raw"},
-            link_current_receptor=False,
-        )
-
-        # ---- 一、预演：不写盘、不登记、不跑 3D/Meeko ----
-        preview = await tool.execute({"ligands": str(source.handle)}, context=ledger)
-        check(not preview.failed, f"预演成功：{preview.output}")
-        check(
-            preview.meta.get("preview") is True and preview.meta.get("count") == 3,
-            f"预演报出去重后的条数：{preview.meta}",
-        )
-        check(
-            "预演" in preview.output and "confirm=true" in preview.output,
-            f"预演说清下一步：{preview.output}",
-        )
-        check(
-            not (work / "ligands" / "prepared").exists(),
-            "预演不建产物目录",
-        )
-
-        # ---- 二、confirm：成功与失败分档，重复不占名额 ----
-        result = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True}, context=ledger
-        )
-        check(not result.failed, f"准备成功：{result.output}")
-        check(
-            result.meta.get("count") == 2 and result.meta.get("failed") == 1,
-            f"成功 2、失败 1：{result.meta}",
-        )
-        handle = result.meta["handle"]
-        entry = ledger.get(handle)
-        check(
-            isinstance(entry.handle, LigandSetHandle)
-            and entry.meta.get("stage") == "prepared",
-            "准备后登记成 prepared ligandset",
-        )
-        check(entry.parents == (), "准备后的配体库仍不挂当前受体")
-        check(
-            entry.path is not None
-            and (entry.path / "manifest.json").is_file()
-            and (entry.path / "params.json").is_file(),
-            "产物目录有 manifest 与 params 提交标记",
-        )
-        manifest = json.loads((entry.path / "manifest.json").read_text(encoding="utf-8"))
-        counts = manifest["counts"]
-        check(
-            counts["input"] == 4
-            and counts["unique"] == 3
-            and counts["duplicate"] == 1
-            and counts["selected"] == 3
-            and counts["prepared"] == 2
-            and counts["meeko_failed"] == 1,
-            f"计数覆盖去重、截断与失败：{counts}",
-        )
-        pdbqts = sorted(item.name for item in (entry.path / "ligands").glob("*.pdbqt"))
-        check(
-            pdbqts == ["A.pdbqt", "D.pdbqt"],
-            f"只给成功的分子写 PDBQT：{pdbqts}",
-        )
-        statuses = {item["id"]: item["status"] for item in manifest["records"]}
-        check(
-            statuses == {"A": "ok", "B": "meeko_failed", "D": "ok"},
-            f"逐条记下成功与失败原因：{statuses}",
-        )
-        check(
-            "TORSDOF"
-            in (entry.path / "ligands" / "A.pdbqt").read_text(encoding="utf-8"),
-            "成功产物的 PDBQT 来自真实 3D 与 Meeko",
-        )
-
-        # ---- 三、同参数复用：不重跑 3D/Meeko ----
-        again = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True}, context=ledger
-        )
-        check(
-            not again.failed and again.meta["handle"] == handle,
-            f"同参数回到同一个 handle：{again.meta}",
-        )
-        check("未重复准备" in again.output, f"输出说明复用：{again.output}")
-
-        # ---- 四、换 seed：新目录、旧产物还在 ----
-        seeded = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True, "seed": 7}, context=ledger
-        )
-        check(
-            not seeded.failed and seeded.meta["handle"] != handle,
-            f"换 seed 生成另一份准备产物：{seeded.meta}",
-        )
-        seeded_entry = ledger.get(seeded.meta["handle"])
-        check(
-            seeded_entry.path is not None
-            and seeded_entry.path != entry.path
-            and (seeded_entry.path / "ligands" / "A.pdbqt").is_file(),
-            f"新 seed 生成另一份完整产物：{seeded_entry.path}",
-        )
-        check(entry.path.is_dir(), "换 seed 不覆盖旧产物")
-
-        # ---- 五、limit：只准备前 N 个，并说明还剩多少 ----
-        limited = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True, "limit": 1}, context=ledger
-        )
-        check(
-            not limited.failed and limited.meta.get("count") == 1,
-            f"limit 只准备 1 个：{limited.meta}",
-        )
-        limited_entry = ledger.get(limited.meta["handle"])
-        limited_manifest = json.loads(
-            (limited_entry.path / "manifest.json").read_text(encoding="utf-8")
-        )
-        check(
-            limited_manifest["counts"]["remaining"] == 2
-            and "没有处理" in limited.output,
-            f"截断说清还剩 2 个：{limited_manifest['counts']}",
-        )
-
-        # ---- 五之二、源清单缺重原子数：worker 按结构重算 ----
-        missing_dir = make_raw("missing-heavy", [("M", "CCO")], heavy_atoms=0)
-        missing_source = ledger.add(
-            "ligandset",
-            path=missing_dir,
-            summary="缺重原子数",
-            fingerprint=fingerprint_path(missing_dir),
-            meta={"stage": "raw"},
-            link_current_receptor=False,
-        )
-        missing_preview = await tool.execute(
-            {"ligands": str(missing_source.handle)}, context=ledger
-        )
-        check(
-            "缺重原子数" in missing_preview.output,
-            f"预演不把缺失的重原子数当成 0：{missing_preview.output}",
-        )
-        missing_result = await tool.execute(
-            {"ligands": str(missing_source.handle), "confirm": True}, context=ledger
-        )
-        check(not missing_result.failed, f"缺重原子数仍能准备：{missing_result.output}")
-        missing_entry = ledger.get(missing_result.meta["handle"])
-        missing_manifest = json.loads(
-            (missing_entry.path / "manifest.json").read_text(encoding="utf-8")
-        )
-        check(
-            missing_manifest["records"][0]["heavy_atoms"] == 3,
-            f"worker 按结构补上重原子数：{missing_manifest['records'][0]}",
-        )
-
-        # ---- 五之三、超大分子：默认推迟，不占成功数 ----
-        big_dir = make_raw("oversized", [("BIG", "C" * 201)], heavy_atoms=201)
-        big_source = ledger.add(
-            "ligandset",
-            path=big_dir,
-            summary="超大分子",
-            fingerprint=fingerprint_path(big_dir),
-            meta={"stage": "raw"},
-            link_current_receptor=False,
-        )
-        big_preview = await tool.execute(
-            {"ligands": str(big_source.handle)}, context=ledger
-        )
-        check(
-            "oversized 1 个" in big_preview.output,
-            f"预演标出超大分子：{big_preview.output}",
-        )
-        before_big = len(ledger)
-        big_result = await tool.execute(
-            {"ligands": str(big_source.handle), "confirm": True}, context=ledger
-        )
-        check(
-            big_result.failed and "超大分子推迟了 1 个" in big_result.output,
-            f"超大分子默认推迟：{big_result.output}",
-        )
-        check(len(ledger) == before_big, "全部推迟时不登记")
-        big_preview_all = await tool.execute(
-            {"ligands": str(big_source.handle), "include_oversized": True},
-            context=ledger,
-        )
-        check(
-            "默认不处理 oversized" not in big_preview_all.output,
-            f"显式要求处理时不再提示推迟：{big_preview_all.output}",
-        )
-
-        # ---- 六、已经 prepared 的 handle 拒绝重复准备 ----
-        reject = await tool.execute({"ligands": handle}, context=ledger)
-        check(
-            reject.failed and "已经准备过" in reject.output,
-            f"prepared handle 被拒：{reject.output}",
-        )
-
-        # ---- 七、全部失败：不登记 ----
-        fail_dir = make_raw("only-bad", [("E", "CC[Hg]C")])
-        fail_source = ledger.add(
-            "ligandset",
-            path=fail_dir,
-            summary="全失败",
-            fingerprint=fingerprint_path(fail_dir),
-            meta={"stage": "raw"},
-            link_current_receptor=False,
-        )
-        before_entries = len(ledger)
-        fail_result = await tool.execute(
-            {"ligands": str(fail_source.handle), "confirm": True}, context=ledger
-        )
-        check(
-            fail_result.failed and "没有准备出任何 PDBQT" in fail_result.output,
-            f"全部失败时失败并给出分档：{fail_result.output}",
-        )
-        check(len(ledger) == before_entries, "全部失败时不登记")
-
-        # ---- 八、删掉 params.json：提交标记失效，不复用 ----
-        assert entry.path is not None
-        (entry.path / "params.json").unlink()
-        rebuilt = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True}, context=ledger
-        )
-        check(
-            not rebuilt.failed and rebuilt.meta["handle"] != handle,
-            f"缺 params.json 时不复用旧目录：{rebuilt.meta}",
-        )
-
-        # ---- 九、参数与装配 ----
-        properties = tool.spec.parameters.get("properties") or {}
-        check(
-            "ligands" in (tool.spec.parameters.get("required") or []),
-            "ligands 是必填",
-        )
-        check(
-            "ledger" not in properties,
-            "参数模式里不列 ledger（那是内核注入的）",
-        )
-        check(
-            tool.spec.parameters.get("additionalProperties") is False,
-            "不认识的参数直接拒绝",
-        )
-        no_handle = await tool.execute({"ligands": ""}, context=ledger)
-        check(no_handle.failed and "缺少参数" in no_handle.output, "空 handle 被拦下")
-        missing = await tool.execute({"ligands": str(source.handle)}, context=None)
-        check(
-            missing.failed and "内核装配问题" in missing.output,
-            f"没拿到登记表时报装配问题：{missing.output}",
-        )
-        bad_limit = await tool.execute(
-            {"ligands": str(source.handle), "limit": 0}, context=ledger
-        )
-        check(
-            bad_limit.failed and "1 到" in bad_limit.output,
-            f"limit 越界时给出范围：{bad_limit.output}",
-        )
-        bad_seed = await tool.execute(
-            {"ligands": str(source.handle), "seed": -1}, context=ledger
-        )
-        check(
-            bad_seed.failed and "0 到" in bad_seed.output,
-            f"seed 越界时给出范围：{bad_seed.output}",
-        )
-        bad_confirm = await tool.execute(
-            {"ligands": str(source.handle), "confirm": "yes"}, context=ledger
-        )
-        check(
-            bad_confirm.failed and "true 或 false" in bad_confirm.output,
-            f"confirm 不是布尔时拒绝：{bad_confirm.output}",
-        )
-        bad_oversized = await tool.execute(
-            {"ligands": str(source.handle), "include_oversized": "yes"},
-            context=ledger,
-        )
-        check(
-            bad_oversized.failed and "true 或 false" in bad_oversized.output,
-            f"include_oversized 不是布尔时拒绝：{bad_oversized.output}",
-        )
-
-        # ---- 十、缺化学依赖：失败且不写盘 ----
-        chemistry_module._probe_deps = lambda: ("rdkit",)
-        before = len(ledger)
-        blocked = await tool.execute(
-            {"ligands": str(source.handle), "confirm": True}, context=ledger
-        )
-        check(
-            blocked.failed and "本机缺化学依赖" in blocked.output,
-            f"缺依赖时给出安装指引：{blocked.output}",
-        )
-        check(len(ledger) == before, "缺依赖时不登记")
-    finally:
-        ligand_module.ligands_dir = original_dir
-        chemistry_module._probe_deps = original_probe
-        shutil.rmtree(work, ignore_errors=True)
+        prep_ligand.standardize_molecule("not_a_smiles")
+        check(False, "坏 SMILES 应抛 LigandError")
+    except prep_ligand.LigandError as error:
+        check(not isinstance(error, (prep_ligand.EmbedError, prep_ligand.MeekoError)), "解析失败归类 LigandError")
+    mol, reason = prep_ligand.embed_smiles("not_a_smiles")
+    check(mol is None and "解析失败" in reason, "构象入口对坏 SMILES 返回原因而非抛异常")
 
 
 async def check_docking() -> None:
@@ -7766,6 +6892,10 @@ async def check_docking() -> None:
         receptor_dir.mkdir(parents=True, exist_ok=True)
         (receptor_dir / "receptor.pdbqt").write_text(
             "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
+        (receptor_dir / "receptor.pdb").write_text(
             "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
             encoding="utf-8",
         )
@@ -8726,6 +7856,10 @@ async def check_docking_gnina() -> None:
             "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
             encoding="utf-8",
         )
+        (receptor_dir / "receptor.pdb").write_text(
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
         (receptor_dir / "box.txt").write_text(
             "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
             "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
@@ -9077,14 +8211,6 @@ async def check_jobs() -> None:
     original_run = docking_module.run_vina
     original_pose = docking_module.best_pose_to_pdb
     original_dock_budget = docking_module.cpu_budget
-    original_prepared = ligand_module.prepared_ligandset_dir
-    original_obabel = ligand_module._resolve_obabel
-    original_convert = ligand_module._convert_pdb
-    original_version = ligand_module._obabel_version
-    original_rdkit = ligand_module._rdkit_version
-    original_meeko = ligand_module._meeko_version
-    original_workers = ligand_module.INGEST_WORKERS
-    original_probe = chemistry_module._probe_deps
 
     gates: dict[str, asyncio.Event] = {}
     runs: list[str] = []
@@ -9129,6 +8255,7 @@ async def check_jobs() -> None:
                     "heavy_atoms": 3,
                     "source_index": index,
                     "status": "ok",
+                    "quality_status": "ok",
                     "pdbqt": f"ligands/{identifier}.pdbqt",
                     "error": "",
                 }
@@ -9184,6 +8311,10 @@ async def check_jobs() -> None:
         receptor_dir.mkdir(parents=True)
         (receptor_dir / "receptor.pdbqt").write_text(
             "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
+        (receptor_dir / "receptor.pdb").write_text(
             "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
             encoding="utf-8",
         )
@@ -9547,118 +8678,13 @@ async def check_jobs() -> None:
         )
         docking_module.cpu_budget = original_dock_budget
 
-        # 配体目录接入：后台转换可以取消，连续环境错误后按 offset 续跑。
-        ligand_module.prepared_ligandset_dir = lambda: work / "ligands" / "prepared"
-        ligand_module._resolve_obabel = lambda: "obabel"
-        ligand_module._obabel_version = lambda binary: "test-obabel"
-        ligand_module._rdkit_version = lambda: "test-rdkit"
-        ligand_module._meeko_version = lambda: "test-meeko"
-        ligand_module.INGEST_WORKERS = 1
-        (work / "pdbs").mkdir()
-        for name in ("f1", "f2", "f3", "f4"):
-            (work / "pdbs" / f"{name}.pdb").write_text(
-                "HETATM    1  C1  UNL     1\n", encoding="utf-8"
-            )
-
-        def slow_convert(path, *, obabel, workdir):
-            calls.append(path.stem)
-            time.sleep(0.05)
-            return ligand_module.PdbConversion(
-                pdbqt=(
-                    "ATOM      1  C1  UNL     1       0.000   0.000   0.000"
-                    "  1.00  0.00           C\nROOT\nENDROOT\nTORSDOF 0\n"
-                ),
-                route="meeko",
-                quality="normal",
-                heavy_atoms=1,
-                warnings=(),
-            )
-
-        ligand_module._convert_pdb = slow_convert
-        ingest = ligand_module.IngestLigandDirectoryTool()
-        ingest_ledger = SessionLedger(
-            session_id="", snapshot_path=work / "ingest-ledger.json"
-        )
-        submitted = await ingest.execute(
-            {
-                "source": str(work / "pdbs"),
-                "limit": 4,
-                "confirm": True,
-                "background": True,
-            },
-            context=ingest_ledger,
-        )
-        ingest_id = str(submitted.meta["job_id"])
-        ingest_task = jobs_module._TASKS[ingest_id]
-        await wait_until(
-            lambda: jobs_module.read_job(ingest_id)["progress"].get("done", 0) >= 1,
-            "接入任务没有开始",
-        )
-        await job_tool.execute(
-            {"action": "cancel", "job_id": ingest_id}, context=ingest_ledger
-        )
-        await ingest_task
-        record = jobs_module.read_job(ingest_id)
-        check(
-            record["status"] == "cancelled"
-            and not any(
-                row.meta.get("stage") == "prepared"
-                for row in ingest_ledger.entries()
-            ),
-            f"取消的接入不登记半成品：{record['status']}",
-        )
-
-        (work / "env_pdbs").mkdir()
-        for name in ["aaa_ok"] + [f"env{index}" for index in range(5)] + ["zzz_tail"]:
-            (work / "env_pdbs" / f"{name}.pdb").write_text(
-                "HETATM    1  C1  UNL     1\n", encoding="utf-8"
-            )
-
-        def env_convert(path, *, obabel, workdir):
-            calls.append(path.stem)
-            if path.stem.startswith("env"):
-                raise ligand_module.PdbConversionError(
-                    "obabel 起不来", kind=ligand_module.ERROR_ENVIRONMENT
-                )
-            return ligand_module.PdbConversion(
-                pdbqt=(
-                    "ATOM      1  C1  UNL     1       0.000   0.000   0.000"
-                    "  1.00  0.00           C\nROOT\nENDROOT\nTORSDOF 0\n"
-                ),
-                route="meeko",
-                quality="normal",
-                heavy_atoms=1,
-                warnings=(),
-            )
-
-        ligand_module._convert_pdb = env_convert
-        submitted = await ingest.execute(
-            {
-                "source": str(work / "env_pdbs"),
-                "limit": 7,
-                "confirm": True,
-                "background": True,
-            },
-            context=ingest_ledger,
-        )
-        env_id = str(submitted.meta["job_id"])
-        await await_job(env_id)
-        record = jobs_module.read_job(env_id)
-        check(
-            record["status"] == "partial"
-            and record["progress"].get("next_offset") == 6,
-            f"连续环境错误暂停并记下下一偏移：{record['status']} {record['progress']}",
-        )
-        resumed = await job_tool.execute(
-            {"action": "resume", "job_id": env_id}, context=ingest_ledger
-        )
-        check(not resumed.failed, f"接入作业可以续跑：{resumed.output}")
-        await await_job(env_id)
-        record = jobs_module.read_job(env_id)
-        check(
-            record["status"] == "done" and calls.count("zzz_tail") == 2,
-            f"续跑从 next_offset 接着处理：{record['status']}",
-        )
+        # ingest 后台入口已迁到服务层：作业类型保留，但不再构造旧 Tool 类。
+        check(not hasattr(ligand_module, "IngestLigandDirectoryTool"), "旧 ingest 入口已删除")
+        try:
+            jobs_module._tool_for("ingest")
+            check(False, "_tool_for 不应再构造 ingest 旧类")
+        except ValueError:
+            check(True, "ingest 作业走服务入口，不构造旧 Tool 类")
     finally:
         jobs_module.jobs_dir = original_jobs_dir
         docking_module.dockings_dir = original_dock_dir
@@ -9666,14 +8692,6 @@ async def check_jobs() -> None:
         docking_module.run_vina = original_run
         docking_module.best_pose_to_pdb = original_pose
         docking_module.cpu_budget = original_dock_budget
-        ligand_module.prepared_ligandset_dir = original_prepared
-        ligand_module._resolve_obabel = original_obabel
-        ligand_module._convert_pdb = original_convert
-        ligand_module._obabel_version = original_version
-        ligand_module._rdkit_version = original_rdkit
-        ligand_module._meeko_version = original_meeko
-        ligand_module.INGEST_WORKERS = original_workers
-        chemistry_module._probe_deps = original_probe
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -9784,7 +8802,7 @@ def check_pocket_receptor_compatibility() -> None:
     check(
         not verdict.ok
         and verdict.code == "pocket_frame_mismatch"
-        and "align_structures" in verdict.message,
+        and "当前缺少可验证的坐标对应关系" in verdict.message,
         f"坐标系不同时拒绝并指向叠合：{verdict}",
     )
 
@@ -11468,8 +10486,8 @@ async def check_consistency() -> None:
             context=ledger,
         )
         check(
-            outside.failed and "align_structures" in outside.output,
-            f"frame 与受体不一致时拒绝并指向叠合：{outside.output}",
+            outside.failed and "当前缺少可验证的坐标对应关系" in outside.output,
+            f"frame 与受体不一致时拒绝并说明坐标缺口：{outside.output}",
         )
 
         made = await define.execute(
@@ -11487,38 +10505,6 @@ async def check_consistency() -> None:
             frame="2XYZ:A",
             meta={"stage": "raw", "pdb_id": "2XYZ", "chains": [{"chain_id": "A"}]},
         )
-        compare = pocketcmp_module.ComparePocketsTool()
-        try:
-            compare._pocket_side(ledger, {"pocket": str(pocket.handle)}, None, target)
-            check(False, "别的受体上的口袋不该拿来做本靶比较")
-        except pocketcmp_module.ToolError as error:
-            check(
-                "align_structures" in str(error) and str(raw.handle) in str(error),
-                f"跨结构口袋拒绝并说明归属：{error}",
-            )
-
-        same_owner = ledger.add(
-            "artifact",
-            path=root / "same-owner",
-            summary="坐标系对不上的口袋",
-            frame="3ABC:A",
-            meta={
-                "kind": "pocket",
-                "receptor": str(target.handle),
-                "frame": "3ABC:A",
-            },
-        )
-        try:
-            compare._pocket_side(
-                ledger, {"pocket": str(same_owner.handle)}, None, target
-            )
-            check(False, "坐标系不同的口袋不该通过比较")
-        except pocketcmp_module.ToolError as error:
-            check(
-                "3ABC:A" in str(error) and "align_structures" in str(error),
-                f"坐标系不同时拒绝并指向叠合：{error}",
-            )
-
         from vsagent.core.agent.domain import finetune as finetune_module
 
         prep_dir = root / "prep"
@@ -11554,7 +10540,7 @@ async def check_consistency() -> None:
             check(False, "坐标系不同的口袋不该进入亲和力训练")
         except ToolError as error:
             check(
-                "9XYZ:A" in str(error) and "align_structures" in str(error),
+                "9XYZ:A" in str(error) and "当前缺少可验证的坐标对应关系" in str(error),
                 f"亲和力训练前也核对坐标系：{error}",
             )
     finally:
@@ -12246,298 +11232,61 @@ def check_pockets() -> None:
     check(no_fetch.total == 2, f"总数仍然报出来（让用户知道搜到了几个）：{no_fetch.total}")
 
 async def check_pocket_tools() -> None:
-    """口袋工具：三层装配、登记形状、三路互斥、盒子进受体。
-
-    全程离线：只走「这份结构自带的共晶配体」那一层，复合物只验**缺参数时报什么**，
-    不真的联网。准备受体那一段用假的参数化函数替掉 Meeko——替掉的
-    只有模板匹配，文本编辑、算盒子、产物目录、写盘、登记都是真的。
-    """
+    """正式口袋定义：残基/中心两条路径、坏输入与公开制备 API 的盒子交接。"""
     work = PROBE / "pocket_tools"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
     original_dir = pockets_module.pockets_dir
-    original_prepared = receptor_module.prepared_receptor_dir
-    original_parameterize = receptor_module.parameterize
-    original_probe = chemistry_module._probe_deps
-
     pockets_module.pockets_dir = lambda: work / "pockets"
-    receptor_module.prepared_receptor_dir = lambda: work / "receptors"
-
-    def fake_parameterize(receptor_text: str, *, relax: bool) -> object:
-        lines = [
-            line
-            for line in receptor_text.splitlines()
-            if line[:6].strip() in ("ATOM", "HETATM")
-        ]
-        return receptor_module.Parameterization(
-            pdbqt="".join(
-                f"ATOM  {index:>5}  CA  ALA A   1\n"
-                for index in range(1, len(lines) + 1)
-            ),
-            atoms=len(lines),
-            monomers=len(lines),
-            ignored=(),
-            residues_with_added_h=len(lines),
-            residues_with_excess_h=(),
-            excess_bonds=(),
-            chosen_by_fewest_missing_h=(),
-        )
-
-    receptor_module.parameterize = fake_parameterize
-    chemistry_module._probe_deps = lambda: ()
-
     try:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        text = IEP_FIXTURE.read_text(encoding="utf-8")
         raw = ledger.add(
-            "receptor",
-            path=IEP_FIXTURE,
-            summary="1IEP",
-            fingerprint=fingerprint_text(text),
+            "receptor", path=IEP_FIXTURE, summary="1IEP",
+            fingerprint=fingerprint_text(IEP_FIXTURE.read_text(encoding="utf-8")),
             meta={"stage": "raw", "pdb_id": "1IEP", "chains": [{"chain_id": "A"}]},
         )
-        detect = pockets_module.DetectPocketsTool()
         define = pockets_module.DefinePocketTool()
-
-        # ---- 一、这份结构自带的配体 → 口袋 ----
-        found = await detect.execute({"receptor": str(raw.handle)}, context=ledger)
-        check(not found.failed, f"检测口袋成功：{found.output}")
-        check(found.meta.get("count", 0) >= 1, f"1IEP 至少一处口袋：{found.meta}")
-        set_entry = ledger.get(found.meta["handle"])
-        payload = products_module.read_json(set_entry.path / "pockets.json")
-        first = payload["pockets"][0]
-        check(first["source"] == "ligand", f"结构自带配体的来源是 ligand：{first['source']}")
-        check(
-            first["support"]["complexes"] == 1,
-            f"支持度记了复合物数：{first['support']}",
-        )
-        check(
-            first["box"]["size"] == [26.0, 26.0, 26.0],
-            f"盒子由中心 + 半径 + padding 现算：{first['box']}",
-        )
-        check(
-            [item["resseq"] for item in first["residues"][:3]] == [360, 315, 318],
-            f"口袋残基与夹具对得上：{first['residues'][:3]}",
-        )
-        check(
-            "define_pocket" in found.output,
-            f"返回里给出下一步：{found.output}",
-        )
-
-        # ---- 二、同参复用 ----
-        again = await detect.execute({"receptor": str(raw.handle)}, context=ledger)
-        check(again.meta.get("reused") is True, "同参第二次调用复用旧产物")
-        check(
-            again.meta.get("handle") == found.meta.get("handle"),
-            "复用时不重复登记",
-        )
-
-        # ---- 三、没有配体时留空，不编 ----
-        bare = work / "bare.pdb"
-        bare.write_text(
-            "\n".join(line for line in text.splitlines() if line[:6] != "HETATM") + "\n",
-            encoding="utf-8",
-        )
-        bare_entry = ledger.add(
-            "receptor",
-            path=bare,
-            summary="无配体结构",
-            fingerprint=fingerprint_text(bare.read_text(encoding="utf-8")),
-            meta={"stage": "raw", "chains": [{"chain_id": "A"}]},
-        )
-        empty = await detect.execute(
-            {"receptor": str(bare_entry.handle), "sources": "ligand"}, context=ledger
-        )
-        check(not empty.failed, "没有配体不是失败")
-        check(empty.meta.get("count") == 0, "空集就是空集")
-        check(
-            "没有可当配体的杂原子组" in empty.output,
-            f"空集要说清原因：{empty.output}",
-        )
-
-        # ---- 四、缺参数与坏来源 ----
-        no_uni = await detect.execute(
-            {"receptor": str(raw.handle), "sources": "complex"}, context=ledger
-        )
-        check(
-            no_uni.failed and "uniprot" in no_uni.output,
-            f"复合物来源要 uniprot：{no_uni.output}",
-        )
-        no_pred = await detect.execute(
-            {"receptor": str(bare_entry.handle), "sources": "predicted"}, context=ledger
-        )
-        check(
-            no_pred.failed and "不认识" in no_pred.output,
-            f"预测来源已移除，要当坏来源报出来：{no_pred.output}",
-        )
-        bad_src = await detect.execute(
-            {"receptor": str(raw.handle), "sources": "bogus"}, context=ledger
-        )
-        check(
-            bad_src.failed and "ligand" in bad_src.output,
-            f"坏来源要列出允许值：{bad_src.output}",
-        )
-        all_src = await detect.execute(
-            {"receptor": str(bare_entry.handle), "sources": "all"}, context=ledger
-        )
-        check(not all_src.failed, f"all 是合法来源：{all_src.output}")
-        check(all_src.meta.get("count") == 0, f"没有来源时仍是空集：{all_src.meta}")
-        check(
-            "sources=all 未包含" in all_src.output and "复合物" in all_src.output,
-            f"all 缺少来源要说明：{all_src.output}",
-        )
-
-        # ---- 五、define_pocket 三路 ----
-        picked = await define.execute(
-            {"pockets": found.meta["handle"], "index": 1, "name": "STI 位点"},
-            context=ledger,
-        )
-        check(not picked.failed, f"从口袋集选一处：{picked.output}")
-        chosen = ledger.get(picked.meta["handle"])
-        check(chosen.meta.get("kind") == "pocket", f"登记成单个口袋：{chosen.meta}")
-        check(
-            picked.meta.get("center") == first["center"],
-            "选出来的中心与口袋里的一致",
-        )
-
-        both = await define.execute(
-            {"pockets": found.meta["handle"], "index": 1, "residues": "A:315"},
-            context=ledger,
-        )
-        check(both.failed and "二选一" in both.output, f"三路互斥：{both.output}")
-        no_index = await define.execute(
-            {"pockets": found.meta["handle"]}, context=ledger
-        )
-        check(
-            no_index.failed and "index" in no_index.output,
-            f"缺 index 要说清：{no_index.output}",
-        )
-
         manual = await define.execute(
-            {"receptor": str(raw.handle), "residues": "A:315,A:318,A:319"},
-            context=ledger,
+            {"receptor": str(raw.handle), "residues": "A:315,A:318,A:360"}, context=ledger
         )
-        check(not manual.failed, f"残基那一路可用：{manual.output}")
+        check(not manual.failed, f"残基路径完成正式定义：{manual.output}")
+        pocket_entry = ledger.get(manual.meta["handle"])
+        pocket_json = products_module.read_json(pocket_entry.path / pockets_module.POCKET_FILE)
         check(
-            manual.meta["size"] != [26.0, 26.0, 26.0],
-            f"残基盒子按坐标算，不是固定的 26³：{manual.meta['size']}",
+            pocket_json["center"] == manual.meta["center"]
+            and pocket_json["box"]["size"] == manual.meta["size"],
+            "口袋产物记录与返回一致",
         )
+        check("profile" not in pocket_json, "定义路径不生成固定画像")
         missing = await define.execute(
             {"receptor": str(raw.handle), "residues": "A:9999"}, context=ledger
         )
-        check(
-            missing.failed and "225–498" in missing.output,
-            f"坏残基要列范围：{missing.output}",
-        )
+        check(missing.failed and "225–498" in missing.output, f"坏残基要列范围：{missing.output}")
         explicit = await define.execute(
-            {"receptor": str(raw.handle), "center": "1,2,3", "size": "20,20,20"},
-            context=ledger,
+            {"receptor": str(raw.handle), "center": "10,20,30", "size": "20,20,20"}, context=ledger
         )
-        check(
-            not explicit.failed and explicit.meta["size"] == [20.0, 20.0, 20.0],
-            "显式坐标可用",
+        check(not explicit.failed and explicit.meta["size"] == [20.0, 20.0, 20.0], "显式坐标可用")
+        wrong_kind = await define.execute(
+            {"pockets": explicit.meta["handle"], "index": 1}, context=ledger
         )
+        check(wrong_kind.failed, "单口袋 handle 不能冒充集合")
 
-        # ---- 六、盒子进受体 ----
-        prepare = receptor_module.PrepareReceptorTool()
-        done = await prepare.execute(
-            {
-                "structure": str(raw.handle),
-                "pocket": picked.meta["handle"],
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(not done.failed, f"口袋盒子能准备受体：{done.output}")
-        # 补氢那一行报的是**全部**残基（输入已去氢，全由模板补），
-        # 不是「补后仍有缺失」的异常数——后者实测只有 20，而总数是 1970（P3-2）。
-        check(
-            "补氢：" in done.output and "输入已去氢" in done.output,
-            f"补氢总数报全部残基：{done.output[:300]}",
+        from vsagent.core.preparation import receptor as prep_receptor
+        center = pocket_json["center"]
+        size = pocket_json["box"]["size"]
+        built = prep_receptor.build_receptor(
+            IEP_FIXTURE, chain="A", altloc="A", ligand="none",
+            pocket_box=(center, size), pocket_label=str(pocket_entry.handle),
         )
         check(
-            "补后仍有缺失" in done.output,
-            f"异常数单独说一句：{done.output[:300]}",
+            tuple(built.plan.box[0]) == tuple(center) and tuple(built.plan.box[1]) == tuple(size),
+            f"公开构建接口采用正式口袋盒子：{built.plan.box}",
         )
-        prepared = ledger.get(done.meta["handle"])
-        box_text = (prepared.path / "box.txt").read_text(encoding="utf-8")
-        check(
-            f"center_x = {first['center'][0]:.3f}" in box_text,
-            f"box.txt 来自口袋：{box_text}",
-        )
-        check(
-            f"口袋 {picked.meta['handle']}" in done.output,
-            f"返回里写明盒子来源：{done.output}",
-        )
-        # P1-B：只给口袋时没有抽共晶配体，原因要留在登记表里，
-        # 否则下游 affinity 只看到 ligand_file 为空，不知道该怎么补。
-        check(
-            "ligand.pdb" in prepared.meta["ligand_note"]
-            and prepared.meta["ligand_file"] is None
-            and not (prepared.path / "ligand.pdb").exists(),
-            f"没抽配体时写明原因：{prepared.meta['ligand_note']}",
-        )
-        check(
-            "不取共晶配体" in prepared.meta["prep_summary"],
-            f"准备摘要记录不取配体：{prepared.meta['prep_summary']}",
-        )
-
-        mutex = await prepare.execute(
-            {
-                "structure": str(raw.handle),
-                "pocket": picked.meta["handle"],
-                "box_center": "1,2,3",
-                "box_size": "10,10,10",
-            },
-            context=ledger,
-        )
-        check(mutex.failed and "互斥" in mutex.output, f"口袋与显式坐标互斥：{mutex.output}")
-
-        other = ledger.add(
-            "receptor",
-            path=bare,
-            summary="另一条受体",
-            fingerprint="other",
-            meta={"stage": "raw", "chains": [{"chain_id": "A"}]},
-        )
-        other_pocket = await define.execute(
-            {"receptor": str(other.handle), "residues": "A:315"}, context=ledger
-        )
-        wrong = await prepare.execute(
-            {
-                "structure": str(raw.handle),
-                "pocket": other_pocket.meta["handle"],
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(wrong.failed and "不属于" in wrong.output, f"跨受体的口袋要拒绝：{wrong.output}")
-
-        # 不给 pocket 时行为不变：盒子仍然来自共晶配体
-        legacy = await prepare.execute(
-            {
-                "structure": str(raw.handle),
-                "ligand": "STI",
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(
-            not legacy.failed and "共晶配体：STI" in legacy.output,
-            f"旧路径不变：{legacy.output}",
-        )
+        check(f"口袋 {pocket_entry.handle}" in built.plan.box_source,
+              f"盒子来源写出正式口袋引用：{built.plan.box_source}")
+        check(built.ligand_text == "", "不取共晶配体时产物不带配体文本")
     finally:
         pockets_module.pockets_dir = original_dir
-        receptor_module.prepared_receptor_dir = original_prepared
-        receptor_module.parameterize = original_parameterize
-        chemistry_module._probe_deps = original_probe
 
 
 def _chain_group(
@@ -12730,43 +11479,6 @@ async def check_lipid_screen() -> None:
         f"元素列缺失时按原子名推断：{[pdbtext.element_of(atom) for atom in fallback.atoms]}",
     )
 
-    # ---- 端到端：`detect_pockets` 只把药当成口袋，并把排掉的脂质报出来 ----
-    work = PROBE / "lipid_screen"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
-    original_dir = pockets_module.pockets_dir
-    pockets_module.pockets_dir = lambda: work / "pockets"
-    try:
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        path = work / "receptor.pdb"
-        path.write_text(text, encoding="utf-8")
-        raw = ledger.add(
-            "receptor",
-            path=path,
-            summary="夹具",
-            fingerprint=fingerprint_text(text),
-            meta={"stage": "raw", "pdb_id": "1ABC", "chains": [{"chain_id": "A"}]},
-        )
-        result = await pockets_module.DetectPocketsTool().execute(
-            {"receptor": str(raw.handle), "sources": "ligand"}, context=ledger
-        )
-        check(not result.failed, f"口袋工具跑通：{result.output}")
-        # 三个药在夹具里挨得近，聚成一簇；四组脂质一个都没进来。
-        check(
-            result.meta.get("count") == 1
-            and all(code in result.output for code in ("LG1", "TES", "IBP")),
-            f"只剩三组药聚成的那一处口袋：{result.output}",
-        )
-        check(
-            not any(code in result.output for code in ("CLR", "STE", "DDM", "PC")),
-            f"脂质没有进结果：{result.output}",
-        )
-        check(
-            "脂质或去垢剂 4 个" in result.output,
-            f"排掉几个要写在结论里：{result.output}",
-        )
-    finally:
-        pockets_module.pockets_dir = original_dir
 
 
 def check_pocket_profile() -> None:
@@ -12841,11 +11553,6 @@ def check_pocket_profile() -> None:
           f"合并之后画像还在：{merged[0].get('profile')}")
     check("score" not in merged[0], "P0 口袋仍然不给分")
 
-    # 归一化不能把画像丢掉：`detect_pockets` 走的就是这一层。
-    normalized = pockets_module._normalize_pockets(
-        merged, layer="ligand", radius=5.0, padding=8.0
-    )
-    check("profile" in normalized[0], f"归一化保留画像：{normalized[0].keys()}")
 
 
 async def check_rank_candidates() -> None:
@@ -13288,36 +11995,64 @@ async def check_contact_map() -> None:
         f"收紧到 2.5 Å 之后 3.0 Å 那条不算：{tight.output}",
     )
 
-    # 两个位姿的差别：同一坐标系里直接量 RMSD，再比接触与氢键。
+    # 两个位姿的差别：同一坐标系直接比较，输出可比性、空间重叠与相互作用摘要。
     compare = analysis_module.ComparePosesTool()
-    diff = await compare.execute(
-        {
-            "docking_a": str(docking_entry.handle),
-            "molecule_a": "near",
-            "docking_b": str(docking_entry.handle),
-            "molecule_b": "far",
-        },
-        context=ledger,
-    )
+    original_compare_dir = pose_compare_module.pose_comparisons_dir
+    pose_compare_module.pose_comparisons_dir = lambda: work / "comparisons"
+    try:
+        diff = await compare.execute(
+            {
+                "reference": {"source": str(docking_entry.handle), "molecule": "near"},
+                "candidate": {"source": str(docking_entry.handle), "molecule": "far"},
+                "metrics": ["shape", "mapping", "interaction"],
+            },
+            context=ledger,
+        )
+    finally:
+        pose_compare_module.pose_comparisons_dir = original_compare_dir
     check(not diff.failed, f"两位姿比较跑得通：{diff.output[:160]}")
-    check(abs(diff.meta.get("rmsd", 0) - 2.0) < 1e-6, f"同一条链上差 2 Å：{diff.meta}")
-    check(
-        "接触残基：共有" in diff.output and "A:315:THR" in diff.output,
-        f"接触按残基比：{diff.output}",
+    diff_entry = ledger.get(str(diff.meta.get("handle")))
+    diff_json = json.loads(
+        (Path(str(diff_entry.path)) / "comparison.json").read_text(encoding="utf-8")
     )
-    check("氢键：a 0 条、b 0 条" in diff.output, f"没有极性原子对时如实说 0：{diff.output}")
+    check(
+        diff_json.get("comparability", {}).get("comparable") is True
+        and diff_json.get("comparability", {}).get("mode") == "direct"
+        and diff_json["metrics"]["shape"].get("available") is True,
+        f"同一坐标系两构象直接可比：{diff_json.get('comparability')} {diff_json['metrics'].get('shape')}",
+    )
+    check(
+        diff_json["metrics"]["mapping"].get("available") is False
+        and diff_json["metrics"]["mapping"].get("reason") == "chemistry_unavailable",
+        f"无键级信息的位姿如实说明原子映射不可用：{diff_json['metrics'].get('mapping')}",
+    )
+    interaction = diff_json["metrics"]["interaction"]
+    check(
+        interaction.get("available") is True
+        and interaction.get("partial") is True
+        and interaction.get("ref_count") == 0
+        and interaction.get("cand_count") == 0
+        and "相互作用：" in diff.output,
+        f"相互作用摘要如实给 partial 与计数：{interaction} {diff.output[:300]}",
+    )
 
     bad_top = await compare.execute(
         {
-            "docking_a": str(docking_entry.handle),
-            "molecule_a": "near",
-            "docking_b": str(docking_entry.handle),
-            "molecule_b": "far",
+            "reference": {"source": str(docking_entry.handle), "molecule": "near"},
+            "candidate": {"source": str(docking_entry.handle), "molecule": "far"},
             "top": 0,
         },
         context=ledger,
     )
     check(bad_top.failed, "top 写 0 要拒绝（不是悄悄按默认值跑）")
+    schema_text = json.dumps(compare.spec.parameters, ensure_ascii=False)
+    check(
+        not any(
+            name in schema_text
+            for name in ("docking_a", "molecule_a", "docking_b", "molecule_b")
+        ),
+        f"比较工具 schema 不再暴露旧参数：{schema_text[:300]}",
+    )
 
     truncated = await contact_map.execute(
         {"docking": str(docking_entry.handle), "top": 1}, context=ledger
@@ -14006,11 +12741,12 @@ async def check_interaction_knowledge() -> None:
             for index in range(5):
                 number = 1 + index
                 x = 3.8 * index
+                z = 0.7 * (index % 2)
                 rows.append(
-                    _pdb_atom(index * 2 + 1, "N", "ALA", "A", number, x, 0.0, 0.0, element=" N")
+                    _pdb_atom(index * 2 + 1, "N", "ALA", "A", number, x, 0.0, z, element=" N")
                 )
                 rows.append(
-                    _pdb_atom(index * 2 + 2, "CA", "ALA", "A", number, x, 1.5, 0.0)
+                    _pdb_atom(index * 2 + 2, "CA", "ALA", "A", number, x, 1.5, z)
                 )
             (directory / "receptor.pdb").write_text("".join(rows), encoding="utf-8")
             (directory / "ligand.pdb").write_text(
@@ -14063,11 +12799,18 @@ async def check_interaction_knowledge() -> None:
         analysis_module.knowledge_dir = original_knowledge_dir
 
     from vsagent.core.agent.roles.templates import outputs_for
-    from vsagent.core.agent.validators.output_contract import verify
+    from vsagent.core.agent.validators.output_contract import verify, verify_handle
 
     check(
-        verify("InteractionKnowledge", ledger=ledger) is None,
-        "InteractionKnowledge 合同能在登记表里验到",
+        verify_handle(
+            "InteractionKnowledge",
+            ledger=ledger,
+            kind="artifact",
+            meta_kind="interaction_knowledge",
+            exact=str(across.meta["handle"]),
+        )
+        is None,
+        "InteractionKnowledge 合同能按精确句柄在登记表里验到",
     )
     check(
         outputs_for(
@@ -15048,11 +13791,12 @@ async def check_pose_compare() -> None:
             for name, dx, dy, element in (("N", 0.0, 0.0, " N"), ("CA", 0.0, 1.5, " C")):
                 x = base_x + dx
                 y = dy
+                z = 0.7 * (index % 2)
                 xr = x * cosine - y * sine + offset[0]
                 yr = x * sine + y * cosine + offset[1]
                 rows.append(
                     _pdb_atom(
-                        serial, name, resname, chain, number, xr, yr, offset[2],
+                        serial, name, resname, chain, number, xr, yr, z + offset[2],
                         element=element,
                     )
                 )
@@ -15106,6 +13850,40 @@ async def check_pose_compare() -> None:
         comparable.get("transform") is not None
         and comparable["transform"]["paired"] == 5,
         f"整链叠合配到五个 CA：{comparable.get('transform')}",
+    )
+
+    # 退化（共线）点集不能给出确定变换，但比较入口必须返回不可比说明而不是崩溃。
+    def collinear_receptor(offset: float) -> str:
+        rows = []
+        for index in range(5):
+            rows.append(
+                _pdb_atom(
+                    index + 1, "CA", "ALA", "A", 1 + index,
+                    3.8 * index + offset, 1.5, 0.0,
+                )
+            )
+        return "".join(rows)
+
+    _col_a, collinear_a = add_pose(
+        "collinear_a",
+        collinear_receptor(0.0) + benzene_lines,
+        fingerprint="fp-collinear-a",
+    )
+    _col_b, collinear_b = add_pose(
+        "collinear_b",
+        collinear_receptor(1.0) + benzene_lines,
+        fingerprint="fp-collinear-b",
+    )
+    degenerate = pose_compare_module.assess_comparability(collinear_a, collinear_b)
+    check(
+        degenerate.get("comparable") is False
+        and any("退化" in item or "共线" in item for item in degenerate.get("reasons") or []),
+        f"共线点集不可比且给出退化原因：{degenerate}",
+    )
+    degenerate_compare = pose_compare_module.compare(collinear_a, collinear_b)
+    check(
+        degenerate_compare["metrics"]["shape"]["available"] is False,
+        "退化叠合不计算依赖坐标的指标",
     )
 
     self_compare = pose_compare_module.compare(reference_pose, reference_pose)
@@ -15802,7 +14580,8 @@ async def check_compare_poses() -> None:
         for index in range(5):
             x = 3.8 * index
             y = 0.0
-            xr, yr, zr = transform_point(x, y, 0.0, angle=angle, offset=offset)
+            z = 0.7 * (index % 2)
+            xr, yr, zr = transform_point(x, y, z, angle=angle, offset=offset)
             rows.append(
                 _pdb_atom(
                     serial, "CA", resname, chain, start + index, xr, yr, zr,
@@ -16039,9 +14818,8 @@ async def check_compare_poses() -> None:
             f"只算请求的模块：{selected_json['metrics']}",
         )
 
-        conflict = await tool.execute(
+        legacy_only = await tool.execute(
             {
-                **args,
                 "docking_a": str(docking.handle),
                 "molecule_a": "cand",
                 "docking_b": str(docking.handle),
@@ -16050,13 +14828,20 @@ async def check_compare_poses() -> None:
             context=ledger,
         )
         check(
-            conflict.failed and "二选一" in conflict.output,
-            f"新旧两套参数同时给要拒绝：{conflict.output}",
+            legacy_only.failed and "缺少参数" in legacy_only.output,
+            f"旧四参数入口已删除：{legacy_only.output}",
+        )
+        check(
+            not any(
+                name in json.dumps(tool.spec.parameters, ensure_ascii=False)
+                for name in ("docking_a", "molecule_a", "docking_b", "molecule_b")
+            ),
+            "比较工具参数 schema 不含旧四参数",
         )
         missing = await tool.execute({}, context=ledger)
         check(
             missing.failed and "缺少参数" in missing.output,
-            f"两套参数都没给要说明：{missing.output}",
+            f"两套现役写法都没给要说明：{missing.output}",
         )
 
         original_runs = export_module.runs_dir
@@ -16368,19 +15153,16 @@ async def check_compare_poses_batch() -> None:
             mixed_single.failed and "只能二选一" in mixed_single.output,
             f"批量与单对接口互斥：{mixed_single.output}",
         )
-        mixed_old = await tool.execute(
+        legacy_only = await tool.execute(
             {
-                **batch_args,
                 "docking_a": str(docking.handle),
                 "molecule_a": "cand1",
-                "docking_b": str(docking.handle),
-                "molecule_b": "cand2",
             },
             context=ledger,
         )
         check(
-            mixed_old.failed and "只能二选一" in mixed_old.output,
-            f"批量与旧写法互斥：{mixed_old.output}",
+            legacy_only.failed and "缺少参数" in legacy_only.output,
+            f"批量工具不再接受旧四参数入口：{legacy_only.output}",
         )
         source_array = await tool.execute(
             {
@@ -16535,73 +15317,6 @@ async def check_compare_poses_batch() -> None:
         )
     finally:
         pose_compare_module.pose_comparisons_dir = original_compare_dir
-
-
-async def check_align_structures() -> None:
-    """结构叠合：整体 RMSD、逐残基差值、变换矩阵，只读且不出坐标。"""
-    work = PROBE / "align_structures"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
-
-    def chain_text(*, shift: float = 0.0, bump: float = 0.0) -> str:
-        rows = []
-        for number in range(1, 6):
-            x = 3.8 * (number - 1) + shift
-            y = bump if number == 3 else 0.0
-            rows.append(_pdb_atom(number, "CA", "ALA", "A", number, x, y, 0.0))
-        return "".join(rows)
-
-    fixed_path = work / "fixed.pdb"
-    fixed_path.write_text(chain_text(), encoding="utf-8")
-    moving_path = work / "moving.pdb"
-    moving_path.write_text(chain_text(shift=2.0, bump=1.0), encoding="utf-8")
-
-    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-    fixed = ledger.add(
-        "artifact", path=fixed_path, summary="参考结构", fingerprint="fp-fixed",
-        link_current_receptor=False,
-    )
-    moving = ledger.add(
-        "artifact", path=moving_path, summary="待叠结构", fingerprint="fp-moving",
-        link_current_receptor=False,
-    )
-
-    align_tool = structure_module.AlignStructuresTool()
-    result = await align_tool.execute(
-        {"fixed": str(fixed.handle), "moving": str(moving.handle)}, context=ledger
-    )
-    check(not result.failed, f"叠合跑得通：{result.output[:160]}")
-    check(result.meta.get("paired") == 5, f"五对 CA 都配上了：{result.meta}")
-    check(
-        result.meta.get("worst") and result.meta["worst"][0]["residue"] == "A:3",
-        f"差得最多的是第三位：{result.meta.get('worst')}",
-    )
-    check(result.meta.get("rmsd", 9) < 0.6, f"整体 RMSD：{result.meta.get('rmsd')}")
-    check("ATOM" not in result.output and "HETATM" not in result.output, "只读：不出坐标")
-    check("变换矩阵" in result.output and "1.0000" in result.output, "给出 4×4 变换矩阵")
-
-    local = await align_tool.execute(
-        {
-            "fixed": str(fixed.handle),
-            "moving": str(moving.handle),
-            "mode": "residue",
-            "residues": "1,2,4,5",
-        },
-        context=ledger,
-    )
-    check(not local.failed, f"按残基叠合跑得通：{local.output[:160]}")
-    check(local.meta.get("rmsd", 9) < 0.01, f"排除差的那一颗后 RMSD 归零：{local.meta}")
-    check(local.meta.get("paired") == 4, f"只用了四个残基：{local.meta}")
-
-    empty = await align_tool.execute(
-        {
-            "fixed": str(fixed.handle),
-            "moving": str(moving.handle),
-            "mode": "residue",
-        },
-        context=ledger,
-    )
-    check(empty.failed and "residues" in empty.output, "按残基叠合时不给残基号要拒绝")
 
 
 async def check_hydrophobic() -> None:
@@ -17806,264 +16521,81 @@ async def check_pose_geometry() -> None:
 
 
 async def check_curate_ligands() -> None:
-    """待筛库第一道闸：PAINS/Brenk、去重三种键、窗口闭区间、flag 模式。
+    """整理规则纯函数：标记不删、显式规则才排除、命中记录去向保留（公开 API）。"""
+    from vsagent.core.preparation import curation
+    from vsagent.core.preparation.types import LigandRecord
 
-    源配体集是手写目录（`manifest.json` + `ligands.csv`），因为 `import_ligandset`
-    自己在导入时就会按 canonical SMILES 去重——那样就测不到 `curate_ligands` 的去重了。
-    这也不是假想形状：ChEMBL 那种直接落 CSV 的条目就是这样进来的。
-    """
-    work = PROBE / "curate_ligands"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
+    def record(rid, flags=(), smiles="CCO"):
+        return LigandRecord(
+            source_id=f"src#{rid}", record_id=rid, source_index=1,
+            source_ref=f"第 {rid} 行", id=rid, name=rid, smiles=smiles, flags=tuple(flags),
+        )
 
-    rows = [
-        # id, name, smiles, input_smiles, heavy_atoms, source_index
-        ("caffeine", "caffeine", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C", "CN1C=NC2=C1C(=O)N(C(=O)N2C)C", 14, 1),
-        ("ibuprofen", "ibuprofen", "CC(C)Cc1ccc(cc1)C(C)C(=O)O", "CC(C)Cc1ccc(cc1)C(C)C(=O)O", 15, 2),
-        ("catechol", "catechol", "Oc1ccccc1O", "Oc1ccccc1O", 8, 3),
-        ("nitro", "nitro", "O=[N+]([O-])c1ccccc1", "O=[N+]([O-])c1ccccc1", 9, 4),
-        ("long", "long", "C" * 33 + "C(=O)O", "C" * 33 + "C(=O)O", 34, 5),
-        ("aspirin_a", "aspirin", "CC(=O)Oc1ccccc1C(=O)O", "OC(=O)c1ccccc1OC(C)=O", 13, 6),
-        ("aspirin_b", "aspirin copy", "CC(=O)Oc1ccccc1C(=O)O", "CC(=O)Oc1ccccc1C(=O)O", 13, 7),
-        ("ala_l", "L-alanine", "C[C@H](N)C(=O)O", "C[C@H](N)C(=O)O", 6, 8),
-        ("ala_d", "D-alanine", "C[C@@H](N)C(=O)O", "C[C@@H](N)C(=O)O", 6, 9),
-    ]
-    source_dir = work / "source"
-    source_dir.mkdir(parents=True, exist_ok=True)
-    header = "id,name,smiles,input_smiles,heavy_atoms,source_index\n"
-    csv_text = header + "".join(
-        f"{row[0]},{row[1]},{row[2]},{row[3]},{row[4]},{row[5]}\n" for row in rows
+    check(
+        curation.window_hits({"mw": 500, "logp": 5.1}, {"mw": (None, 500), "logp": (None, 5)})
+        == ["logp>5"],
+        "闭区间窗口：等于上限保留，超过才命中",
     )
-    (source_dir / ligand_module.CSV_FILE).write_text(csv_text, encoding="utf-8")
-    products_module.write_json_atomic(
-        source_dir / ligand_module.MANIFEST_FILE,
-        {"kind": "ligandset", "stage": "raw", "tool": "fixture", "counts": {"accepted": len(rows)}},
-    )
-    before_bytes = (source_dir / ligand_module.CSV_FILE).read_bytes()
-
-    original_dir = ligand_module.curated_ligandset_dir
-    ligand_module.curated_ligandset_dir = lambda: work / "curated"
-
+    first = record("m1", ("PAINS:test", "mw>500"))
+    second = record("m2", ("重复:m1",))
+    flagged = curation.dedupe_records((first, record("m1", smiles="OCC")), equivalence="canonical")
+    check(len(flagged) == 2 and any(flag.startswith("重复:") for flag in flagged[1].flags),
+          "去重只标不删，保留原始记录", )
+    kept, removed, counts = curation.exclude_records((first, second), exclude=("pains",))
+    check(len(kept) == 1 and len(removed) == 1 and counts["excluded"] == 1, "显式规则才排除并保留排除记录")
+    kept_all, removed_all, counts_all = curation.exclude_records((first, second), exclude=())
+    check(len(kept_all) == 2 and len(removed_all) == 0 and counts_all["excluded"] == 0,
+          "不给排除规则时一条不删")
+    kept_dedupe, removed_dedupe, counts_dedupe = curation.exclude_records((first, second), exclude=("dedupe",))
+    check(len(removed_dedupe) == 1 and counts_dedupe["duplicate"] == 1, "重复规则单独计数")
     try:
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        source = ledger.add(
-            "ligandset",
-            path=source_dir,
-            summary="夹具库",
-            fingerprint=fingerprint_text(csv_text),
-            meta={"kind": "ligandset", "stage": "raw"},
-            link_current_receptor=False,
-        )
-        curate = ligand_module.CurateLigandsTool()
-
-        # ---- 一、默认：PAINS + Brenk 都开 ----
-        strict = await curate.execute({"ligands": str(source.handle)}, context=ledger)
-        check(not strict.failed, f"筛库成功：{strict.output}")
-        check(strict.meta.get("kept") == 4, f"干净的四条留下：{strict.meta}")
-        check(strict.meta.get("dropped") == 5, f"五条被淘汰：{strict.meta}")
-        check("PAINS 1 条" in strict.output, f"PAINS 单独计数：{strict.output}")
-        check("catechol" in strict.output, f"淘汰示例里点了名：{strict.output}")
-        entry = ledger.get(strict.meta["handle"])
-        check(entry.meta.get("stage") == "curated", f"阶段标成 curated：{entry.meta.get('stage')}")
-        check(
-            [str(parent) for parent in entry.parents] == [str(source.handle)],
-            f"血缘记了源配体集：{entry.parents}",
-        )
-        # 形状必须与 import_ligandset 同形，否则 prepare_ligands 读不了
-        items, kind = ligand_module._source_cleaned(entry)
-        check(len(items) == 4 and kind == "raw", f"prepare_ligands 能直接读：{len(items)} 条")
-        check(
-            {item.id for item in items} == {"caffeine", "ibuprofen", "ala_l", "ala_d"},
-            f"读出来的正是留下的四条：{sorted(item.id for item in items)}",
-        )
-
-        # ---- 二、去重的三种键 ----
-        async def run(**extra: Any) -> Any:
-            arguments = {"ligands": str(source.handle), "pains": False, "brenk": False}
-            arguments.update(extra)
-            return await curate.execute(arguments, context=ledger)
-
-        none_kept = await run(dedupe="none")
-        check(none_kept.meta.get("kept") == 9, f"不去重时九条全在：{none_kept.meta}")
-
-        canonical = await run(dedupe="canonical")
-        check(canonical.meta.get("kept") == 8, f"canonical 去掉一条重复：{canonical.meta}")
-
-        inchikey = await run(dedupe="inchikey")
-        check(inchikey.meta.get("kept") == 8, f"完整 InChIKey 也去掉一条：{inchikey.meta}")
-
-        scaffold = await run(dedupe="scaffold")
-        check(
-            scaffold.meta.get("kept") == 7,
-            f"前 14 位把一对对映体算成同一个骨架：{scaffold.meta}",
-        )
-
-        # ---- 三、窗口是闭区间 ----
-        window = await run(dedupe="none", max_mw=194.2)
-        check(window.meta.get("kept") == 7, f"等于上限的保留：{window.meta}")
-        tighter = await run(dedupe="none", max_mw=194.0)
-        check(tighter.meta.get("kept") == 6, f"上限收 0.2 就少一条：{tighter.meta}")
-
-        # ---- 四、flag 只标注不删 ----
-        flag = await run(mode="flag", pains=True, brenk=True, dedupe="inchikey")
-        check(flag.meta.get("kept") == 9, f"flag 模式保留全集：{flag.meta}")
-        flag_entry = ledger.get(flag.meta["handle"])
-        with (flag_entry.path / ligand_module.CSV_FILE).open(encoding="utf-8") as handle:
-            flagged = [row for row in csv.DictReader(handle) if row["flags"]]
-        check(
-            len(flagged) == 5,
-            f"命中的五行都带了标记（catechol / nitro / long / 两个 aspirin）：{len(flagged)} 行",
-        )
-        check(
-            any("PAINS" in row["flags"] for row in flagged),
-            "标记里写明命中的是哪一类规则",
-        )
-        # flag 模式下「保留 / 淘汰」不互斥：9 条全在库里，5 条带标记。
-        # 原先照 drop 的口径写「保留 4 条，淘汰 5 条」，4 + 5 = 9 看着像算错了（P3-3）。
-        check("淘汰" not in flag.output, f"flag 模式不说「淘汰」：{flag.output}")
-        check(
-            "其中 5 条带标记" in flag.output and "仍在库里" in flag.output,
-            f"flag 模式说清「标了几条、还在库里」：{flag.output}",
-        )
-
-        # ---- 五、全灭要报失败并说清 ----
-        empty = await run(max_mw=50.0)
-        check(
-            empty.failed and "全部" in empty.output,
-            f"一条不剩是失败，不是空表：{empty.output}",
-        )
-
-        # ---- 六、源文件一个字节都不动 ----
-        check(
-            (source_dir / ligand_module.CSV_FILE).read_bytes() == before_bytes,
-            "筛完源配体集没被改写",
-        )
-
-        # ---- 七、同参复用 ----
-        again = await curate.execute({"ligands": str(source.handle)}, context=ledger)
-        check(again.meta.get("reused") is True, "同参第二次调用复用旧产物")
-        check(
-            again.meta.get("handle") == strict.meta.get("handle"),
-            "复用时不重复登记",
-        )
-
-        no_ledger = await curate.execute({"ligands": str(source.handle)})
-        check(
-            no_ledger.failed and "内核装配问题" in no_ledger.output,
-            f"没注入登记表是装配问题：{no_ledger.output}",
-        )
-        bad_mode = await curate.execute(
-            {"ligands": str(source.handle), "mode": "delete"}, context=ledger
-        )
-        check(bad_mode.failed and "mode" in bad_mode.output, f"认不出的模式要拒绝：{bad_mode.output}")
-    finally:
-        ligand_module.curated_ligandset_dir = original_dir
+        curation.exclude_records((first,), exclude=("unknown",))
+        check(False, "未知排除规则应拒绝")
+    except Exception:
+        check(True, "未知排除规则给出错误")
 
 
 async def check_reference_set() -> None:
-    """参考活性集：同一分子取最强、活性下限、PAINS 只标不删、too_small。
+    """参考活性集：只读来源、按活性保留最强、合并/丢弃均有去向。"""
+    from vsagent.core.preparation import reference as prep_reference
 
-    源是 `search_actives` 那种 CSV（`entry.path` 是文件）；也验一遍目录形态，
-    因为 `prepare_ligands` 的两侧都要能吃。
-    """
     work = PROBE / "reference_set"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    actives = work / "actives.csv"
-    actives.write_text(
-        "molecule_chembl_id,molecule_pref_name,smiles,pchembl_value\n"
-        # 同一个分子两条记录：只留强的 7.5
-        "C1,aspirin,CC(=O)Oc1ccccc1C(=O)O,6.5\n"
-        "C1,aspirin (strong),CC(=O)Oc1ccccc1C(=O)O,7.5\n"
-        "C2,caffeine,CN1C=NC2=C1C(=O)N(C(=O)N2C)C,8.0\n"
-        "C3,weak,CC(C)Cc1ccc(cc1)C(C)C(=O)O,5.0\n"
-        "C4,catechol,Oc1ccccc1O,6.9\n"
-        "C5,broken,not-a-smiles,7.0\n"
-        "C6,no-value,CCO,\n",
-        encoding="utf-8",
-    )
-
-    original_dir = ligand_module.reference_ligandset_dir
-    ligand_module.reference_ligandset_dir = lambda: work / "reference"
-
     try:
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        source = ledger.add(
-            "ligandset",
-            path=actives,
-            summary="ChEMBL 活性",
-            fingerprint=fingerprint_text(actives.read_text(encoding="utf-8")),
-            meta={"kind": "ligandset", "accession": "P00533"},
-            link_current_receptor=False,
+        csv_file = work / "actives.csv"
+        csv_file.write_text(
+            "id,name,smiles,pchembl_value\n"
+            "a1,a,CCO,8.0\n"
+            "a2,a-dup,CCO,7.0\n"
+            "b1,b,CCN,6.0\n"
+            "c1,c,CCC,5.0\n"
+            "d1,d,CCCl,\n",
+            encoding="utf-8",
         )
-        build = ligand_module.BuildReferenceSetTool()
-        result = await build.execute({"actives": str(source.handle)}, context=ledger)
-        check(not result.failed, f"参考集生成成功：{result.output}")
-        check(result.meta.get("kept") == 3, f"三条达到 pChEMBL≥6：{result.meta}")
-        check(result.meta.get("too_small") is True, f"少于 10 条要标 too_small：{result.meta}")
-        check(result.meta.get("pains") == 1, f"catechol 命中 PAINS：{result.meta}")
+        records = prep_reference.activities_of(csv_file)
+        check(len(records) == 5, "活性来源按原始记录读入")
+        selection = prep_reference.choose_reference(records, floor=6.0, keep_max=5)
+        ids = [record.id for record in selection.records]
+        values = [record.pchembl_value for record in selection.records]
+        check(ids == ["a1", "b1"] and values == [8.0, 6.0], f"按活性下限筛选并取最强：{ids}")
         check(
-            "只标不删" in result.output,
-            f"PAINS 只标注的语义要写在返回里：{result.output}",
+            len(selection.merged) == 1
+            and selection.merged[0]["source_id"] == records[1].source_id
+            and selection.merged[0]["merged_into"] == records[0].source_id,
+            "同分子较弱记录进入 merged 而非消失",
         )
-
-        entry = ledger.get(result.meta["handle"])
-        check(entry.meta.get("stage") == "reference", f"阶段是 reference：{entry.meta.get('stage')}")
-        check(entry.meta.get("label") == "active", f"标签是 active：{entry.meta.get('label')}")
-        payload = products_module.read_json(entry.path / ligand_module.MANIFEST_FILE)
+        reasons = {item["source_id"]: item["reason"] for item in selection.dropped}
         check(
-            payload["counts"]["pchembl_max"] == 8.0,
-            f"最强活性记在产物里：{payload['counts']}",
+            reasons.get(records[3].source_id) == "below_floor"
+            and reasons.get(records[4].source_id) == "no_activity",
+            f"低于下限与无活性分别记录去向：{reasons}",
         )
-        rows = {}
-        with (entry.path / ligand_module.CSV_FILE).open(encoding="utf-8") as handle:
-            for row in csv.DictReader(handle):
-                rows[row["id"]] = float(row["pchembl_value"])
-        check(rows.get("C1") == 7.5, f"同一分子取最强那条：{rows}")
-        check(rows.get("C3") is None, f"低于下限的不进来：{rows}")
-        check(len(rows) == 3, f"三条：{rows}")
-
-        # 形状必须是 prepare_ligands 能直接读的那种
-        items, kind = ligand_module._source_cleaned(entry)
-        check(len(items) == 3 and kind == "raw", f"可直接准备：{len(items)} 条")
-
-        # 目录形态也认（`import_ligandset` 的产物）
-        alt = work / "alt"
-        alt.mkdir(parents=True, exist_ok=True)
-        (alt / ligand_module.CSV_FILE).write_text(
-            "id,name,smiles,pchembl_value\nX1,ethanol,CCO,7.0\n", encoding="utf-8"
-        )
-        products_module.write_json_atomic(
-            alt / ligand_module.MANIFEST_FILE, {"kind": "ligandset", "stage": "raw"}
-        )
-        alt_entry = ledger.add(
-            "ligandset", path=alt, summary="目录形态",
-            fingerprint="fp-alt", meta={"kind": "ligandset", "stage": "raw"},
-            link_current_receptor=False,
-        )
-        from_dir = await build.execute({"actives": str(alt_entry.handle)}, context=ledger)
-        check(
-            not from_dir.failed and from_dir.meta.get("kept") == 1,
-            f"目录形态也认：{from_dir.output}",
-        )
-
-        empty = await build.execute(
-            {"actives": str(source.handle), "min_pchembl": 9}, context=ledger
-        )
-        check(
-            empty.failed and "一条都不剩" in empty.output,
-            f"全被筛掉要说清，不是空表：{empty.output}",
-        )
-        again = await build.execute({"actives": str(source.handle)}, context=ledger)
-        check(again.meta.get("reused") is True, "同参第二次调用复用旧产物")
-        no_ledger = await build.execute({"actives": str(source.handle)})
-        check(
-            no_ledger.failed and "内核装配问题" in no_ledger.output,
-            f"没注入登记表是装配问题：{no_ledger.output}",
-        )
+        check(selection.too_small is True, "少于最小参考集规模时明确标记")
+        large = prep_reference.choose_reference(records, floor=6.0, keep_max=1)
+        check([record.id for record in large.records] == ["a1"], "超过上限按活性截断")
     finally:
-        ligand_module.reference_ligandset_dir = original_dir
+        shutil.rmtree(work, ignore_errors=True)
 
 
 async def check_screen_similarity() -> None:
@@ -18237,7 +16769,7 @@ async def check_screen_shape() -> None:
         )
         records.append(
             {"id": name, "name": name, "smiles": "C", "status": "ok",
-             # **与 `prepare_ligands` 写出来的同形**：带 `ligands/` 前缀、相对产物根。
+             # **与配体准备产物同形**：带 `ligands/` 前缀、相对产物根。
              # 早先这里是裸文件名，于是「多拼一次 pdbqt_dir」的 bug 一直测不出来。
              "pdbqt": f"{ligand_module.PDBQT_DIR}/{name}.pdbqt", "heavy_atoms": 4}
         )
@@ -18360,7 +16892,7 @@ async def check_screen_shape() -> None:
             {"query": str(prepared.handle), "library": str(raw.handle)}, context=ledger
         )
         check(
-            not_prepared.failed and "prepare_ligands" in not_prepared.output,
+            not_prepared.failed and "已制备配体集" in not_prepared.output,
             f"缺 3D 时要提示先准备：{not_prepared.output}",
         )
         no_ledger = await screen.execute(
@@ -18646,35 +17178,10 @@ async def check_validate_docking() -> None:
 
 
 async def check_batch_offset() -> None:
-    """分批：两批合起来覆盖全部、不重叠；越界说清；换 offset 不复用；不给 offset 行为不变。"""
+    """对接分批：offset 两批合起来覆盖全部、不重叠；越界说清；换 offset 不复用。"""
     work = PROBE / "batch_offset"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    # ---- 一、先验纯函数：切片不重叠、不漏 ---
-    from vsagent.core.agent.domain.ligand import PrepItem, Cleaned
-
-    items = [
-        PrepItem(
-            id=f"m{index}",
-            name=f"m{index}",
-            source_index=index,
-            cleaned=Cleaned(input_smiles="C", smiles=f"C{index}", heavy_atoms=1,
-                            fragments_removed=0),
-        )
-        for index in range(5)
-    ]
-    first, first_counts = ligand_module._unique_items(items, limit=2, offset=0)
-    second, second_counts = ligand_module._unique_items(items, limit=2, offset=2)
-    head_ids = [item.id for item in first]
-    tail_ids = [item.id for item in second]
-    check(head_ids == ["m0", "m1"], f"第一批取前两个：{head_ids}")
-    check(tail_ids == ["m2", "m3"], f"第二批从第 3 个开始：{tail_ids}")
-    check(not set(head_ids) & set(tail_ids), "两批不重叠")
-    check(
-        first_counts["remaining"] == 3 and second_counts["remaining"] == 1,
-        f"remaining 是这一批之后还剩多少：{first_counts} / {second_counts}",
-    )
 
     original_dir = docking_module.dockings_dir
     original_resolve = docking_module.resolve_vina
@@ -18713,6 +17220,10 @@ async def check_batch_offset() -> None:
         receptor_dir.mkdir(parents=True, exist_ok=True)
         (receptor_dir / "receptor.pdbqt").write_text(
             "REMARK receptor\n"
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
+        (receptor_dir / "receptor.pdb").write_text(
             "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
             encoding="utf-8",
         )
@@ -18814,58 +17325,6 @@ async def check_batch_offset() -> None:
             "不给 offset 等价于 offset=0（命中同一份产物）",
         )
 
-        # ---- 二、prepare_ligands 的 offset 是真跑 Meeko ----
-        raw_dir = work / "raw"
-        raw_dir.mkdir(parents=True, exist_ok=True)
-        (raw_dir / ligand_module.CSV_FILE).write_text(
-            "id,name,smiles\nm1,a,CCO\nm2,b,CCCl\nm3,c,CCC\n", encoding="utf-8"
-        )
-        products_module.write_json_atomic(
-            raw_dir / ligand_module.MANIFEST_FILE, {"kind": "ligandset", "stage": "raw"}
-        )
-        raw = ledger.add(
-            "ligandset", path=raw_dir, summary="三个分子",
-            fingerprint="fp-raw-offset", meta={"kind": "ligandset", "stage": "raw"},
-            link_current_receptor=False,
-        )
-        prepare = ligand_module.PrepareLigandsTool()
-        one = await prepare.execute(
-            {"ligands": str(raw.handle), "offset": 0, "limit": 1, "confirm": True},
-            context=ledger,
-        )
-        two = await prepare.execute(
-            {"ligands": str(raw.handle), "offset": 1, "limit": 1, "confirm": True},
-            context=ledger,
-        )
-        check(not one.failed and not two.failed, f"两批准备都成功：{one.output} / {two.output}")
-        first_entry = ledger.get(one.meta["handle"])
-        second_entry = ledger.get(two.meta["handle"])
-        check(
-            first_entry.path != second_entry.path,
-            "两批准备落在两个目录（offset 进缓存键）",
-        )
-        first_ids = [
-            row["id"] for row in
-            products_module.read_json(first_entry.path / ligand_module.MANIFEST_FILE)["records"]
-            if row.get("status") == "ok"
-        ]
-        second_ids = [
-            row["id"] for row in
-            products_module.read_json(second_entry.path / ligand_module.MANIFEST_FILE)["records"]
-            if row.get("status") == "ok"
-        ]
-        check(first_ids == ["m1"], f"第一批只准备 m1：{first_ids}")
-        check(second_ids == ["m2"], f"第二批只准备 m2：{second_ids}")
-        check(not set(first_ids) & set(second_ids), "两批准备的不是同一个分子")
-
-        empty = await prepare.execute(
-            {"ligands": str(raw.handle), "offset": 99, "limit": 1, "confirm": True},
-            context=ledger,
-        )
-        check(
-            empty.failed and "越过末尾" in empty.output,
-            f"准备的 offset 越界也要说清：{empty.output}",
-        )
     finally:
         docking_module.dockings_dir = original_dir
         docking_module.resolve_vina = original_resolve
@@ -19164,6 +17623,10 @@ async def check_dock_subset() -> None:
             "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
             encoding="utf-8",
         )
+        (receptor_dir / "receptor.pdb").write_text(
+            "ATOM      1  C   LIG A   1       1.000   2.000   3.000  1.00  0.00           C\n",
+            encoding="utf-8",
+        )
         (receptor_dir / "box.txt").write_text(
             "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
             "size_x = 20.0\nsize_y = 21.0\nsize_z = 22.0\n",
@@ -19337,9 +17800,9 @@ async def check_mmcif() -> None:
     structure_module.structure_dir = lambda: store
     try:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        fetch = structure_module.FetchStructureTool()
+        fetch = structure_module.LoadStructureTool()
 
-        result = await fetch.execute({"pdb_id": "6VXX"}, context=ledger)
+        result = await fetch.execute({"source": "pdb", "pdb_id": "6VXX"}, context=ledger)
         check(not result.failed, f"mmCIF 能转换并登记：{result.output.splitlines()[0]}")
         entry = ledger.entries()[0]
         check(
@@ -19358,7 +17821,7 @@ async def check_mmcif() -> None:
         )
 
         before = len(calls)
-        again = await fetch.execute({"pdb_id": "6VXX"}, context=ledger)
+        again = await fetch.execute({"source": "pdb", "pdb_id": "6VXX"}, context=ledger)
         check(not again.failed, "第二次取同一个编号成功")
         check(len(calls) == before, f"第二次读盘、不联网：新增 {len(calls) - before} 次")
         check(
@@ -19373,7 +17836,7 @@ async def check_mmcif() -> None:
 
         structure_module._cif_to_pdb = broken
         entries_before = len(ledger.entries())
-        failed = await fetch.execute({"pdb_id": "7ABC", "refresh": True}, context=ledger)
+        failed = await fetch.execute({"source": "pdb", "pdb_id": "7ABC", "refresh": True}, context=ledger)
         check(failed.failed, "转换失败要报失败")
         check(
             "转换成 PDB 失败" in failed.output and "load_structure(source=file)" in failed.output,
@@ -19394,135 +17857,6 @@ async def check_mmcif() -> None:
         structure_module.http.get_text_or_none = original_text
         structure_module.structure_dir = original_dir
         structure_module._cif_to_pdb = original_cif
-
-
-async def check_assess_structure() -> None:
-    """结构评估：缺口来自 SEQRES 差集、无 SEQRES 报「无法判断」、NMR 只算第一套。"""
-    work = PROBE / "assess_structure"
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True, exist_ok=True)
-
-    full = work / "1M17.pdb"
-    full.write_text(_pdb_fixture(), encoding="utf-8")
-
-    bare_text = "".join(
-        [
-            "EXPDTA    X-RAY DIFFRACTION\n",
-            "REMARK   2 RESOLUTION.    2.10 ANGSTROMS.\n",
-            _pdb_atom(1, "CA", "ALA", "A", 1, 1.0, 1.0, 1.0),
-            _pdb_atom(2, "CA", "GLY", "A", 2, 2.0, 1.0, 1.0),
-            # 一个锌离子：金属要单独报，不能混进配体
-            _pdb_atom(3, "ZN", "ZN", "A", 900, 3.0, 3.0, 3.0, kind="HETATM", element="ZN"),
-            "END\n",
-        ]
-    )
-    bare = work / "bare.pdb"
-    bare.write_text(bare_text, encoding="utf-8")
-
-    nmr_text = "".join(
-        [
-            "EXPDTA    SOLUTION NMR\n",
-            "SEQRES   1 A    2  MET ALA\n",
-            _pdb_atom(1, "CA", "MET", "A", 1, 1.0, 1.0, 1.0),
-            _pdb_atom(2, "CA", "ALA", "A", 2, 2.0, 1.0, 1.0),
-            "END\n",
-        ]
-    )
-    nmr = work / "nmr.pdb"
-    nmr.write_text(nmr_text, encoding="utf-8")
-
-    prepared_dir = work / "prepared"
-    prepared_dir.mkdir(parents=True, exist_ok=True)
-    (prepared_dir / "receptor.pdb").write_text(bare_text, encoding="utf-8")
-
-    ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-    raw = ledger.add(
-        "receptor", path=full, summary="1M17", fingerprint=fingerprint_text(_pdb_fixture()),
-        meta={"stage": "raw", "pdb_id": "1M17"},
-    )
-    bare_entry = ledger.add(
-        "receptor", path=bare, summary="裸结构", fingerprint=fingerprint_text(bare_text),
-        meta={"stage": "raw"},
-    )
-    nmr_entry = ledger.add(
-        "receptor", path=nmr, summary="NMR", fingerprint=fingerprint_text(nmr_text),
-        meta={"stage": "raw"},
-    )
-    prepared = ledger.add(
-        "receptor", path=prepared_dir, summary="准备过的", fingerprint="fp-prep",
-        meta={"stage": "prepared", "pdb_file": "receptor.pdb"},
-    )
-    not_a_receptor = ledger.add(
-        "ligandset", path=full, summary="不是受体", fingerprint="fp-not-receptor",
-        meta={"stage": "raw"}, link_current_receptor=False,
-    )
-
-    assess = structure_module.AssessStructureTool()
-    before = len(ledger.entries(include_archived=True))
-
-    result = await assess.execute({"structure": str(raw.handle)}, context=ledger)
-    check(not result.failed, f"结构评估成功：{result.output.splitlines()[0]}")
-    check(
-        result.meta.get("method") == "X-RAY DIFFRACTION",
-        f"方法读出来了：{result.meta.get('method')}",
-    )
-    check(
-        result.meta.get("resolution") == 2.6,
-        f"分辨率读出来了：{result.meta.get('resolution')}",
-    )
-    check(result.meta.get("models") == 2, f"模型套数：{result.meta.get('models')}")
-    check(
-        result.output.count("缺失残基：2（声明 5、观测 3") == 1,
-        f"缺口按 SEQRES 差集算，并写明声明/观测：{result.output}",
-    )
-    check(
-        "交替构象标记：B" in result.output,
-        f"交替构象写出来（准备时要选一个）：{result.output}",
-    )
-    check("AQ4" in result.output, "共晶配体列出来")
-    check("水原子：1" in result.output, f"水原子数：{result.output}")
-
-    no_seqres = await assess.execute({"structure": str(bare_entry.handle)}, context=ledger)
-    check(
-        "无法判断" in no_seqres.output,
-        f"没有 SEQRES 时说「无法判断」，不报 0：{no_seqres.output}",
-    )
-    check(
-        no_seqres.meta.get("missing_residues") is None,
-        f"meta 里也不写成 0：{no_seqres.meta.get('missing_residues')}",
-    )
-    check(
-        "金属：ZN×1" in no_seqres.output and no_seqres.meta.get("metals") == ["ZN"],
-        f"金属单独报：{no_seqres.output}",
-    )
-    check(
-        "共晶配体候选" not in no_seqres.output,
-        f"金属不算「共晶配体候选」（那会让人以为锌是配体）：{no_seqres.output}",
-    )
-
-    nmr_result = await assess.execute({"structure": str(nmr_entry.handle)}, context=ledger)
-    check(
-        "NMR" in nmr_result.output and "第一套" in nmr_result.output,
-        f"NMR 的结论要提第一套模型：{nmr_result.output}",
-    )
-
-    prepared_result = await assess.execute(
-        {"structure": str(prepared.handle)}, context=ledger
-    )
-    check(
-        not prepared_result.failed,
-        f"准备过的受体也收（坐标在目录里）：{prepared_result.output}",
-    )
-
-    wrong = await assess.execute({"structure": str(not_a_receptor.handle)}, context=ledger)
-    check(wrong.failed, f"不是受体要拒绝：{wrong.output}")
-    no_ledger = await assess.execute({"structure": str(raw.handle)})
-    check(
-        no_ledger.failed and "内核装配问题" in no_ledger.output,
-        f"没注入登记表是装配问题：{no_ledger.output}",
-    )
-    after = len(ledger.entries(include_archived=True))
-    check(after == before, f"只读：调用前后登记表条目数不变（{before} → {after}）")
 
 
 async def check_admet() -> None:
@@ -19761,7 +18095,7 @@ async def check_sar() -> None:
         )
         check(
             all(row["id"] and row["heavy_atoms"] for row in made),
-            "每条都有 id 与重原子数（prepare_ligands 要用）",
+            "每条都有 id 与重原子数（配体准备接口要用）",
         )
         acyclic_group = await enum_tool.execute(
             {"scaffold": str(grouped.meta["handle"]), "group": 2}, context=ledger
@@ -20634,12 +18968,17 @@ async def check_build_pharmacophore() -> None:
             for index in range(5):
                 number = 1 + index
                 x = 3.8 * index
-                nx, ny, nz = transform(x, 0.0, 0.0, angle=angle, shift=shift)
+                z_base = 0.7 * (index % 2)
+                nx, ny, nz = transform(
+                    x, 0.0, z_base, angle=angle, shift=shift
+                )
                 rows.append(
                     _pdb_atom(serial, "N", "ALA", "A", number, nx, ny, nz, element=" N")
                 )
                 serial += 1
-                cx, cy, cz = transform(x, 1.5, 0.0, angle=angle, shift=shift)
+                cx, cy, cz = transform(
+                    x, 1.5, z_base + 0.4, angle=angle, shift=shift
+                )
                 rows.append(
                     _pdb_atom(serial, "CA", "ALA", "A", number, cx, cy, cz)
                 )
@@ -21091,6 +19430,14 @@ async def check_write_run_docking() -> None:
             },
         )
 
+        original_pockets_dir = pockets_module.pockets_dir
+        pockets_module.pockets_dir = lambda: runs_root / "pockets"
+        defined = await pockets_module.DefinePocketTool().execute(
+            {"receptor": str(receptor.handle), "center": "10,20,30", "size": "20,20,20"},
+            context=ledger,
+        )
+        pocket_handle = defined.meta["handle"]
+
         def make_docking(name: str, results: list[dict], *, receptor_fp: str = ""):
             directory = runs_root / name
             (directory / "poses").mkdir(parents=True)
@@ -21164,6 +19511,7 @@ async def check_write_run_docking() -> None:
         result = await tool.execute(
             {
                 "receptor": str(receptor.handle),
+                "pockets": pocket_handle,
                 "docking": str(docking.handle),
                 "run_id": "dock-run",
                 "name": "docked",
@@ -21240,6 +19588,7 @@ async def check_write_run_docking() -> None:
         again = await tool.execute(
             {
                 "receptor": str(receptor.handle),
+                "pockets": pocket_handle,
                 "docking": str(fewer.handle),
                 "run_id": "dock-run",
             },
@@ -21271,6 +19620,7 @@ async def check_write_run_docking() -> None:
         bad_result = await tool.execute(
             {
                 "receptor": str(receptor.handle),
+                "pockets": pocket_handle,
                 "docking": str(bad.handle),
                 "run_id": "dock-run",
             },
@@ -21295,6 +19645,7 @@ async def check_write_run_docking() -> None:
         wrong_result = await tool.execute(
             {
                 "receptor": str(receptor.handle),
+                "pockets": pocket_handle,
                 "docking": str(wrong.handle),
                 "run_id": "dock-run",
             },
@@ -21323,6 +19674,7 @@ async def check_write_run_docking() -> None:
         both = await tool.execute(
             {
                 "receptor": str(receptor.handle),
+                "pockets": pocket_handle,
                 "docking": str(docking.handle),
                 "ligands": str(ligandset.handle),
                 "run_id": "dock-run",
@@ -21337,7 +19689,7 @@ async def check_write_run_docking() -> None:
 
         # ---- 没有 docking：molecules 为空、provenance 不带 poses ----
         plain = await tool.execute(
-            {"receptor": str(receptor.handle), "run_id": "plain-run"},
+            {"receptor": str(receptor.handle), "pockets": pocket_handle, "run_id": "plain-run"},
             context=ledger,
             task_state=TaskState(),
         )
@@ -21355,7 +19707,7 @@ async def check_write_run_docking() -> None:
 
         # ---- 同一个 run_id 从「有对接」改写成「没对接」：旧 pose 也要清掉 ----
         cleared = await tool.execute(
-            {"receptor": str(receptor.handle), "run_id": "dock-run"},
+            {"receptor": str(receptor.handle), "pockets": pocket_handle, "run_id": "dock-run"},
             context=ledger,
             task_state=TaskState(),
         )
@@ -21371,6 +19723,8 @@ async def check_write_run_docking() -> None:
     finally:
         export_module.runs_dir = original_runs_dir
         pockets_module.complex_pockets = original_complex
+        if "original_pockets_dir" in locals():
+            pockets_module.pockets_dir = original_pockets_dir
         shutil.rmtree(runs_root, ignore_errors=True)
 
 
@@ -21671,7 +20025,10 @@ async def _check_write_run_body(export_module, pockets_module,
 
         # ---- 没有 uniprot 也没有 pdb_id → 不编 ----
         result5 = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "bare-check"})
-        check(result5.meta.get("origin") == "none", "两个主键都没有时 origin=none")
+        check(
+            result5.failed and "当前资料不足以核实所需对象" in result5.output,
+            f"没有任何口袋依据时直接报错，不隐式跑分析：{result5.output[:200]}",
+        )
 
         # ---- 运行目录名非法 → 明确拒绝 ----
         bad = await _run_tool(tool, {"receptor": str(entry3.handle), "run_id": "../escape"})
@@ -21877,230 +20234,6 @@ def _two_ligand_pdb() -> str:
         )
     lines.append("END")
     return "".join(lines)
-
-
-async def check_survey() -> None:
-    """结构全景：命中总数、全部取回、按配体分组、标题点名优先、产物与登记。
-
-    这一组盯的是 `ses_0014` 那个毛病的反面：拿到「命中 44 条」之后只看了 3 条，
-    就按名称（`TTX`）查了一次 0 条，把「没有参考构象」写进结论。所以这里不查
-    单个条目，查的是**分母有没有被摊开**：总数、每组套数、谁在标题里被点名。
-    """
-    import json as _json
-    import shutil
-    import tempfile
-    from pathlib import Path as _Path
-
-    from vsagent.core.agent.domain import http as http_module
-    from vsagent.core.agent.domain import rsearch as rsearch_module
-    from vsagent.core.agent.domain import survey as survey_module
-    from vsagent.core.agent.state.ledger import SessionLedger
-
-    tmp = _Path(tempfile.mkdtemp(prefix="vsa-survey-"))
-    original_dir = rsearch_module.search_dir
-    original_survey = survey_module.surveys_dir
-    original_post = http_module.post_json
-    original_get = http_module.get_json
-    original_text = http_module.get_text
-    rsearch_module.search_dir = lambda: tmp / "search"
-    survey_module.surveys_dir = lambda: tmp / "surveys"
-
-    ids = ["6J8I", "6J8G", "7W9K", "2EB2"]
-
-    def poly(entity_id, description, accession):
-        return {
-            "rcsb_id": entity_id,
-            "rcsb_polymer_entity": {"pdbx_description": description},
-            "rcsb_polymer_entity_container_identifiers": {"uniprot_ids": [accession]},
-        }
-
-    def comp(code, name):
-        return {
-            "nonpolymer_comp": {
-                "chem_comp": {
-                    "id": code,
-                    "name": name,
-                    "type": "non-polymer",
-                    "formula_weight": 300.0,
-                }
-            }
-        }
-
-    entries = {
-        # 河豚毒素那一套：代号 9SR，标题里写着 tetrodotoxin。
-        "6J8I": {
-            "rcsb_id": "6J8I",
-            "struct": {"title": "Nav1.7 with tetrodotoxin"},
-            "rcsb_entry_info": {
-                "nonpolymer_entity_count": 2,
-                "experimental_method": "ELECTRON MICROSCOPY",
-                "resolution_combined": [3.2],
-            },
-            "polymer_entities": [
-                poly("6J8I_1", "Sodium channel protein type 9 subunit alpha", "Q15858"),
-                poly("6J8I_2", "Sodium channel subunit beta-1", "Q07699"),
-            ],
-            "nonpolymer_entities": [
-                comp("9SR", "(1R,5R)-3-amino-14-(hydroxymethyl)-pentol"),
-                comp("NAG", "2-acetamido-2-deoxy-beta-D-glucopyranose"),
-            ],
-        },
-        "6J8G": {
-            "rcsb_id": "6J8G",
-            "struct": {"title": "Nav1.7 with saxitoxin"},
-            "rcsb_entry_info": {
-                "nonpolymer_entity_count": 2,
-                "experimental_method": "ELECTRON MICROSCOPY",
-                "resolution_combined": [3.2],
-            },
-            "polymer_entities": [
-                poly("6J8G_1", "Sodium channel protein type 9 subunit alpha", "Q15858"),
-                poly("6J8G_2", "Sodium channel subunit beta-1", "Q07699"),
-            ],
-            "nonpolymer_entities": [
-                comp("9SL", "[(3aS,4R,10aS)-2,6-diamino-purin-4-yl]methyl carbamate"),
-                comp("NAG", "2-acetamido-2-deoxy-beta-D-glucopyranose"),
-            ],
-        },
-        # 只有脂质的一套：标题里没有配体名，套数最多但排不到前面。
-        "7W9K": {
-            "rcsb_id": "7W9K",
-            "struct": {"title": "Nav1.7-beta1-beta2 complex"},
-            "rcsb_entry_info": {
-                "nonpolymer_entity_count": 2,
-                "experimental_method": "ELECTRON MICROSCOPY",
-                "resolution_combined": [2.2],
-            },
-            "polymer_entities": [
-                poly("7W9K_1", "Sodium channel protein type 9 subunit alpha", "Q15858"),
-                poly("7W9K_2", "Sodium channel subunit beta-1", "Q07699"),
-            ],
-            "nonpolymer_entities": [
-                comp("Y01", "CHOLESTEROL HEMISUCCINATE"),
-                comp("LPE", "LPC-ETHER"),
-            ],
-        },
-        # 无配体的一套。
-        "2EB2": {
-            "rcsb_id": "2EB2",
-            "struct": {"title": "EGFR kinase domain"},
-            "rcsb_entry_info": {
-                "nonpolymer_entity_count": 0,
-                "experimental_method": "X-RAY DIFFRACTION",
-                "resolution_combined": [2.5],
-            },
-            "polymer_entities": [
-                poly("2EB2_1", "Epidermal growth factor receptor", "P00533"),
-            ],
-            "nonpolymer_entities": [],
-        },
-    }
-
-    names = {"9SR": "Tetrodotoxin", "9SL": "Saxitoxin"}
-
-    def post_json(url, payload, **kwargs):
-        if "rcsbsearch" in url:
-            return {
-                "total_count": len(ids),
-                "result_set": [{"identifier": pid} for pid in ids],
-            }
-        if "graphql" in url:
-            wanted = payload.get("variables", {}).get("ids", [])
-            return {"data": {"entries": [entries[pid] for pid in wanted if pid in entries]}}
-        raise AssertionError(f"没预料到的 POST：{url}")
-
-    def get_json(url, params=None, **kwargs):
-        if "chemcomp" not in url:
-            raise AssertionError(f"没预料到的 GET：{url}")
-        code = url.rsplit("/", 1)[-1]
-        synonyms = (
-            [{"type": "Preferred Name", "name": names[code]}] if code in names else None
-        )
-        return {
-            "chem_comp": {"id": code, "name": names.get(code, code)},
-            "rcsb_chem_comp_synonyms": synonyms,
-        }
-
-    def get_text(url, **kwargs):
-        raise AssertionError(f"结构全景不该下载任何坐标：{url}")
-
-    http_module.post_json = post_json
-    http_module.get_json = get_json
-    http_module.get_text = get_text
-
-    try:
-        ledger = SessionLedger(session_id="", snapshot_path=tmp / "ledger.json")
-        tool = survey_module.SurveyStructuresTool()
-
-        # ---- 1. 摊开分母：命中几套、取回几套、按配体分几组 ----
-        result = await tool.execute({"accession": "Q15858"}, context=ledger)
-        check(not result.failed, f"全景跑通：{result.output[:200]}")
-        check(result.meta["total"] == 4, f"报命中总数：{result.meta['total']}")
-        check(result.meta["count"] == 4, f"全部取回：{result.meta['count']}")
-        check("全部取回" in result.output, f"正文写明没有抽样：{result.output[:120]}")
-        check(result.meta["groups"] == 4, f"四组配体：{result.meta['groups']}")
-
-        # ---- 2. 名称来自化学组分字典，代号与名称一起给 ----
-        check("9SR Tetrodotoxin" in result.output, f"9SR 的常用名要显示：{result.output}")
-        check("9SL Saxitoxin" in result.output, f"9SL 的常用名要显示：{result.output}")
-
-        # ---- 3. 标题点名过的排在脂质前面 ----
-        check("★" in result.output, f"标题点名的组要有标记：{result.output}")
-        star = result.output.index("9SR")
-        lipid = result.output.index("Y01")
-        check(star < lipid, "标题点名的配体排在按套数排的脂质前面")
-
-        # ---- 4. 添加剂、其他链、无配体各归各的 ----
-        check("添加剂与离子" in result.output and "NAG 2 套" in result.output,
-              f"糖归到添加剂那一节：{result.output}")
-        check("Sodium channel subunit beta-1" in result.output, "其他聚合物链单列")
-        check("无配体：1 套" in result.output, f"无配体单独报：{result.output}")
-
-        # ---- 5. 产物落盘、登记成 artifact、按目录名复用 ----
-        handle = result.meta["handle"]
-        check(handle.startswith("artifact#"), f"登记成 artifact：{handle}")
-        payload_path = tmp / "surveys"
-        files = list(payload_path.rglob("survey.json"))
-        check(len(files) == 1, f"写了一份 survey.json：{files}")
-        payload = _json.loads(files[0].read_text(encoding="utf-8"))
-        check(payload["accession"] == "Q15858", "产物里记着靶点")
-        check(len(payload["entries"]) == 4, f"产物里是全部条目：{len(payload['entries'])}")
-        check(payload["groups"][0]["title_hits"] > 0, "产物里也是点名组在前")
-        check(payload["groups"][-1]["title_hits"] == 0, "产物末尾是没被点名的组")
-        check(payload["apo"][0]["pdb_id"] == "2EB2", f"无配体记的是 2EB2：{payload['apo']}")
-
-        again = await tool.execute({"accession": "Q15858"}, context=ledger)
-        check(again.meta["handle"] == handle, f"同一份全景再跑一次复用 handle：{again.meta['handle']}")
-        check(again.meta["reused"] is True, "第二次标 reused")
-
-        # ---- 6. ligand_class 只筛不丢：apo 只留无配体的那套 ----
-        apo = await tool.execute({"accession": "Q15858", "ligand_class": "apo"}, context=ledger)
-        check(apo.meta["count"] == 1, f"apo 筛出 1 套：{apo.meta['count']}")
-        check("2EB2" in apo.output, f"正文里出现 2EB2：{apo.output}")
-
-        # ---- 7. 零命中与失败分开写 ----
-        # 换一个编号：同一个查询体在缓存里已经有结果了，拿它测零命中会读到旧响应。
-        http_module.post_json = lambda url, payload, **kw: {"total_count": 0, "result_set": []}
-        empty = await tool.execute({"accession": "P00000"}, context=ledger)
-        check(not empty.failed and empty.meta["reason"] == "checked",
-              f"零命中不是失败：{empty.output[:120]}")
-        check("查了，没有" in empty.output or "没有登记" in empty.output,
-              f"零命中的措辞：{empty.output[:120]}")
-
-        def boom(url, payload, **kwargs):
-            raise http_module.ToolError("模拟 502")
-
-        http_module.post_json = boom
-        failed = await tool.execute({"accession": "P00001"}, context=ledger)
-        check(failed.failed and "这次没查成" in failed.output,
-              f"接口挂了时明说没查成：{failed.output[:120]}")
-    finally:
-        http_module.post_json = original_post
-        http_module.get_json = original_get
-        http_module.get_text = original_text
-        rsearch_module.search_dir = original_dir
-        survey_module.surveys_dir = original_survey
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 async def check_rsearch() -> None:
@@ -24301,15 +22434,15 @@ async def check_alphafold() -> None:
     structure_module.structure_dir = lambda: store
     try:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        tool = structure_module.FetchAlphafoldTool()
+        tool = structure_module.LoadStructureTool()
 
         # 1. 基因名不是编号：在联网之前就该拦住
-        bad = await tool.execute({"uniprot_id": "EGFR"}, context=ledger)
+        bad = await tool.execute({"source": "alphafold", "uniprot_id": "EGFR"}, context=ledger)
         check(bad.failed and "不是 UniProt 编号" in bad.output, f"基因名被拦下：{bad.output}")
         check(not json_calls, f"格式错不该发请求：{json_calls}")
 
         # 2. 模型编号与 UniProt 编号都收
-        result = await tool.execute({"uniprot_id": "AF-P00533-F1"}, context=ledger)
+        result = await tool.execute({"source": "alphafold", "uniprot_id": "AF-P00533-F1"}, context=ledger)
         check(not result.failed, f"按模型编号取模型成功：{result.output.splitlines()[0]}")
         check(
             "AlphaFold AF-P00533-F1 · AlphaFold 预测模型 v6" in result.output,
@@ -24347,14 +22480,14 @@ async def check_alphafold() -> None:
 
         # 3. 第二次：坐标不再下载，元数据仍问一次（版本可能变）
         downloads = len(text_calls)
-        again = await tool.execute({"uniprot_id": "P00533"}, context=ledger)
+        again = await tool.execute({"source": "alphafold", "uniprot_id": "P00533"}, context=ledger)
         check(not again.failed, "按 UniProt 编号再取一次成功")
         check(len(text_calls) == downloads, f"坐标不重下：新增 {len(text_calls) - downloads} 次")
         check(len(json_calls) == 2, f"元数据每次问一次：{len(json_calls)} 次")
         check(len(ledger.entries()) == 1, "同一份坐标不重复登记")
 
         # 4. refresh 强制重下
-        refreshed = await tool.execute({"uniprot_id": "P00533", "refresh": True}, context=ledger)
+        refreshed = await tool.execute({"source": "alphafold", "uniprot_id": "P00533", "refresh": True}, context=ledger)
         check(not refreshed.failed, "refresh 成功")
         check(len(text_calls) == downloads + 1, f"refresh 真的重下：新增 {len(text_calls) - downloads} 次")
 
@@ -24363,7 +22496,7 @@ async def check_alphafold() -> None:
         # 而那条的 source_format 是 PDB——断言就看不见这一次的结果了。
         payload[:] = _af_payload(pdbUrl="")
         structure_module._cif_to_pdb = lambda _text: _af_model_pdb(low=5, high=8)
-        converted = await tool.execute({"uniprot_id": "P00533", "refresh": True}, context=ledger)
+        converted = await tool.execute({"source": "alphafold", "uniprot_id": "P00533", "refresh": True}, context=ledger)
         check(not converted.failed, f"只有 mmCIF 时能转换：{converted.output.splitlines()[0]}")
         check(
             any(entry.meta.get("source_format") == "mmCIF" for entry in ledger.entries()),
@@ -24373,14 +22506,14 @@ async def check_alphafold() -> None:
 
         # 6. 接口说「没有模型」时给可走的路
         payload[:] = []
-        missing = await tool.execute({"uniprot_id": "P69905"}, context=ledger)
+        missing = await tool.execute({"source": "alphafold", "uniprot_id": "P69905"}, context=ledger)
         check(missing.failed and "没有可用模型" in missing.output, f"空结果照实说：{missing.output}")
 
         # 7. 超长蛋白被切片时要说出来
         payload[:] = _af_payload() + [
             {**_af_payload()[0], "entryId": "AF-P00533-F2", "uniprotStart": 21, "uniprotEnd": 40}
         ]
-        sliced = await tool.execute({"uniprot_id": "P00533", "refresh": True}, context=ledger)
+        sliced = await tool.execute({"source": "alphafold", "uniprot_id": "P00533", "refresh": True}, context=ledger)
         check(not sliced.failed, "有片段时仍成功")
         check("切成 2 段" in sliced.output, f"切片说清了：{sliced.output.splitlines()[-1]}")
     finally:
@@ -24513,9 +22646,9 @@ async def check_structure_tools() -> None:
     structure_module.structure_dir = lambda: store
     try:
         ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-        fetch = structure_module.FetchStructureTool()
+        fetch = structure_module.LoadStructureTool()
 
-        result = await fetch.execute({"pdb_id": "1m17"}, context=ledger)
+        result = await fetch.execute({"source": "pdb", "pdb_id": "1m17"}, context=ledger)
         check(not result.failed, f"取结构成功：{result.output.splitlines()[0]}")
         check("PDB 1M17" in result.output, "摘要首行报出编号")
         check(
@@ -24555,7 +22688,7 @@ async def check_structure_tools() -> None:
 
         # 核心不变量：同一编号第二次调用直接读盘、一次都不联网。
         before = len(calls)
-        again = await fetch.execute({"pdb_id": "1M17"}, context=ledger)
+        again = await fetch.execute({"source": "pdb", "pdb_id": "1M17"}, context=ledger)
         check(not again.failed, "第二次取同一个编号成功")
         check(
             len(calls) == before,
@@ -24570,7 +22703,7 @@ async def check_structure_tools() -> None:
 
         # refresh=true 才重新联网。
         calls.clear()
-        refreshed = await fetch.execute({"pdb_id": "1M17", "refresh": True}, context=ledger)
+        refreshed = await fetch.execute({"source": "pdb", "pdb_id": "1M17", "refresh": True}, context=ledger)
         check(
             len([item for item in calls if item[0] == "GET"]) == 1,
             f"refresh=true 时重新下载一次：{calls}",
@@ -24579,7 +22712,7 @@ async def check_structure_tools() -> None:
         check(len(ledger.entries()) == 1, "重新下载仍不重复登记")
 
         # 编号不存在：两个格式都没有 → 一档错，不重试。
-        missing = await fetch.execute({"pdb_id": "9ZZZ"}, context=ledger)
+        missing = await fetch.execute({"source": "pdb", "pdb_id": "9ZZZ"}, context=ledger)
         check(missing.failed, "不存在的编号失败")
         check("没有编号为 9ZZZ 的条目" in missing.output, f"说清是编号不存在：{missing.output}")
         check(
@@ -24597,7 +22730,7 @@ async def check_structure_tools() -> None:
             raise ImportError("No module named 'gemmi'")
 
         structure_module._cif_to_pdb = no_gemmi
-        huge = await fetch.execute({"pdb_id": "6VXX"}, context=ledger)
+        huge = await fetch.execute({"source": "pdb", "pdb_id": "6VXX"}, context=ledger)
         check(huge.failed, "超出 PDB 上限且没有 gemmi 时失败")
         check(
             "超出了 PDB 格式的上限" in huge.output and "mmCIF" in huge.output,
@@ -24623,12 +22756,12 @@ async def check_structure_tools() -> None:
 
         # 参数校验失败时一次请求都不发。
         calls.clear()
-        bad_id = await fetch.execute({"pdb_id": "P00533"}, context=ledger)
+        bad_id = await fetch.execute({"source": "pdb", "pdb_id": "P00533"}, context=ledger)
         check(bad_id.failed and "四位" in bad_id.output, "非 PDB 编号被拦下")
         check(calls == [], f"编号非法时一次请求都不发：{calls}")
 
         # 没拿到登记表时是装配问题，不是参数错。
-        unassigned = await fetch.execute({"pdb_id": "1M17"})
+        unassigned = await fetch.execute({"source": "pdb", "pdb_id": "1M17"})
         check(
             unassigned.failed and "内核装配问题" in unassigned.output,
             "没拿到登记表时报装配问题",
@@ -24643,10 +22776,10 @@ async def check_structure_tools() -> None:
         imported.write_text(
             _pdb_fixture() + "REMARK 999 LOCAL IMPORT COPY\n", encoding="utf-8"
         )
-        importer = structure_module.ImportStructureTool()
+        importer = structure_module.LoadStructureTool()
 
         calls.clear()
-        first = await importer.execute({"path": str(imported)}, context=ledger)
+        first = await importer.execute({"source": "file", "path": str(imported)}, context=ledger)
         check(not first.failed, f"导入成功：{first.output.splitlines()[0]}")
         check(calls == [], f"导入一次网络请求都不发：{calls}")
         check("已复制进结构目录" in first.output, "摘要说明复制了一份")
@@ -24686,7 +22819,7 @@ async def check_structure_tools() -> None:
         )
 
         # 同一个文件再导一次：不重复登记、不在磁盘上留第二份。
-        second = await importer.execute({"path": str(imported)}, context=ledger)
+        second = await importer.execute({"source": "file", "path": str(imported)}, context=ledger)
         check(not second.failed, "重复导入成功")
         check("未复制、未重复登记" in second.output, f"明说没复制、没重复登记：{second.output.splitlines()[-3]}")
         check(
@@ -24702,7 +22835,7 @@ async def check_structure_tools() -> None:
         other = work / "copy" / "1M17.pdb"
         other.parent.mkdir(parents=True, exist_ok=True)
         other.write_text(_pdb_fixture().replace("GLY", "SER"), encoding="utf-8")
-        third = await importer.execute({"path": str(other)}, context=ledger)
+        third = await importer.execute({"source": "file", "path": str(other)}, context=ledger)
         check(not third.failed, "同名不同内容也能导进来")
         check(
             (store / "1M17-2.pdb").is_file(),
@@ -24716,7 +22849,7 @@ async def check_structure_tools() -> None:
         # 扩展名与格式的准入：mmCIF 单独一档错，其余列出能收的。
         mmcif = work / "big.cif"
         mmcif.write_text("data_x\n", encoding="utf-8")
-        mm_result = await importer.execute({"path": str(mmcif)}, context=ledger)
+        mm_result = await importer.execute({"source": "file", "path": str(mmcif)}, context=ledger)
         check(mm_result.failed, "mmCIF 被拒收")
         check(
             "读不了 mmCIF" in mm_result.output and "转成 .pdb" in mm_result.output,
@@ -24725,17 +22858,17 @@ async def check_structure_tools() -> None:
 
         wrong_ext = work / "notes.txt"
         wrong_ext.write_text("hello\n", encoding="utf-8")
-        ext_result = await importer.execute({"path": str(wrong_ext)}, context=ledger)
+        ext_result = await importer.execute({"source": "file", "path": str(wrong_ext)}, context=ledger)
         check(
             ext_result.failed and ".pdb" in ext_result.output,
             f"不认识的扩展名列清能收的：{ext_result.output}",
         )
 
         # 目录、不存在、只有杂原子、空文件、超限：五种都要在解析之前（或刚解析完）挡住。
-        dir_result = await importer.execute({"path": str(store)}, context=ledger)
+        dir_result = await importer.execute({"source": "file", "path": str(store)}, context=ledger)
         check(dir_result.failed and "目录" in dir_result.output, "目录被拦下")
 
-        gone_result = await importer.execute({"path": str(work / "nope.pdb")}, context=ledger)
+        gone_result = await importer.execute({"source": "file", "path": str(work / "nope.pdb")}, context=ledger)
         check(
             gone_result.failed and "绝对路径" in gone_result.output,
             "不存在的路径给出可读的提示",
@@ -24746,7 +22879,7 @@ async def check_structure_tools() -> None:
             "".join([_pdb_atom(1, "C1", "NAG", "C", 1, 1.0, 1.0, 1.0, kind="HETATM")]),
             encoding="utf-8",
         )
-        lig_result = await importer.execute({"path": str(ligand_only)}, context=ledger)
+        lig_result = await importer.execute({"source": "file", "path": str(ligand_only)}, context=ledger)
         check(
             lig_result.failed and "没有聚合物链" in lig_result.output,
             f"只有杂原子的文件被拦下并指出它该去哪：{lig_result.output}",
@@ -24754,25 +22887,26 @@ async def check_structure_tools() -> None:
 
         empty_file = work / "empty.pdb"
         empty_file.write_text("   \n", encoding="utf-8")
-        empty_result = await importer.execute({"path": str(empty_file)}, context=ledger)
+        empty_result = await importer.execute({"source": "file", "path": str(empty_file)}, context=ledger)
         check(empty_result.failed and "空文件" in empty_result.output, "空文件被拦下")
 
         text_file = work / "page.pdb"
         text_file.write_text("<html>下载页</html>\n", encoding="utf-8")
-        page_result = await importer.execute({"path": str(text_file)}, context=ledger)
+        page_result = await importer.execute({"source": "file", "path": str(text_file)}, context=ledger)
         check(
             page_result.failed and "没有 ATOM" in page_result.output,
             f"HTML 下载页改了后缀被拦下：{page_result.output.splitlines()[0]}",
         )
 
-        unassigned_import = await importer.execute({"path": str(imported)})
+        unassigned_import = await importer.execute({"source": "file", "path": str(imported)})
         check(
             unassigned_import.failed and "内核装配问题" in unassigned_import.output,
             "导入没拿到登记表时报装配问题",
         )
 
-        # 收路径的动作只有三个：其余工具的参数里不该出现 path。
+        # 收路径的动作限于允许的入口：其余工具的参数里不该出现 path。
         from vsagent.core.agent.domain import corpus as corpus_tools
+        from vsagent.core.agent.domain import registration as registration_tools
 
         path_takers = [
             tool.spec.name
@@ -24781,12 +22915,13 @@ async def check_structure_tools() -> None:
                 *structure_module.domain_tools(),
                 *ligand_module.domain_tools(),
                 *corpus_tools.domain_tools(),
+                *registration_tools.domain_tools(),
             )
             if "path" in (tool.spec.parameters.get("properties") or {})
         ]
         check(
-            path_takers == ["load_structure", "import_ligandset", "corpus"],
-            f"全库只有三个动作收路径（其余一律收 handle 或引用号）：{path_takers}",
+            path_takers == ["load_structure", "corpus", "register_product"],
+            f"收路径的领域入口符合当前角色边界：{path_takers}",
         )
 
         # 纯查询/取结构的工具都收登记表，且参数模式里不列它。
@@ -26424,103 +24559,39 @@ def check_chemistry_gate() -> None:
         "安装指令指的就是这个文件",
     )
     # 反向的那一条**刻意不成立**：plip 在这份文件里，但不在 CHEM_DEPS 里。
-    # CHEM_DEPS 管的是「准备受体、准备配体」那条链，把 plip 加进去会让没装它的人
-    # 连 prepare_receptor 都调不了——两件事没有关系。这里写成断言是为了挡住
-    # 后来「看见两份清单不一致就顺手对齐」的改动。
+    # plip 不属于化学制备依赖：它只服务相互作用分析，不能因缺它拖垮制备接口。
     check(
         "plip" in listed and "plip" not in chemistry_module.CHEM_DEPS,
-        "plip 在依赖文件里但不在 CHEM_DEPS 里（prepare_receptor 不该因它失败）",
+        "plip 在依赖文件里但不在 CHEM_DEPS 里",
     )
 
-    # ---- 四、工具照常出现在清单里，只是调用时报错 ----
-    # 这是设计的一部分：缺依赖就让工具从清单里消失的话，模型面对的是一个它无从解释的
-    # 缺口——要么编一个工具调用，要么对用户说「我做不到」。而这里它拿到的是可操作的错。
-    tools = receptor_module.domain_tools()
-    check(
-        [tool.spec.name for tool in tools] == ["prepare_receptor"],
-        f"模块导出一个工具：{[t.spec.name for t in tools]}",
-    )
-    tool = tools[0]
-    check(tool.context_argument == "ledger", "准备受体要收登记表")
-    check(
-        "prepared" in tool.spec.description,
-        "描述里说清了产物会登记成 prepared 状态",
-    )
-    check(
-        "顶层的 import" not in tool.spec.description,
-        "描述是给模型看的，不该混进内部实现的话",
-    )
-    check(
-        "ledger" not in (tool.spec.parameters.get("properties") or {}),
-        "参数模式里不列 ledger（那是内核注入的）",
-    )
-    check(
-        "structure" in (tool.spec.parameters.get("required") or []),
-        "定位参数 structure 是必填",
-    )
-
+    # ---- 四、公开制备 API 与保留工具 ----
+    # 六类旧 Tool 已退场；ligand 模块只保留对齐工具，registration 正式登记进入领域注册表。
+    from vsagent.core.agent.domain import registration as registration_module
     ligand_tools = ligand_module.domain_tools()
     check(
-        [item.spec.name for item in ligand_tools]
-        == ["import_ligandset", "ingest_ligand_directory", "prepare_ligands",
-            "curate_ligands", "build_reference_set", "align_ligands"],
-        f"配体模块导出六个工具：{[item.spec.name for item in ligand_tools]}",
+        [item.spec.name for item in ligand_tools] == ["align_ligands"],
+        f"ligand 模块只保留对齐工具：{[item.spec.name for item in ligand_tools]}",
     )
-    for item in ligand_tools:
-        check(
-            item.context_argument == "ledger",
-            f"{item.spec.name} 会登记条目，所以要收登记表",
-        )
-        check(
-            "ledger" not in (item.spec.parameters.get("properties") or {}),
-            f"{item.spec.name} 的参数模式里不列 ledger",
-        )
-    (
-        import_tool,
-        ingest_tool,
-        prepare_tool,
-        curate_tool,
-        reference_tool,
-        align_tool,
-    ) = ligand_tools
+    align_tool = ligand_tools[0]
+    check(align_tool.context_argument == "ledger", "叠合会登记条目，所以要收登记表")
     check(
-        "path" in (import_tool.spec.parameters.get("required") or []),
-        "配体导入的 path 是必填",
-    )
-    check(
-        "source" in (ingest_tool.spec.parameters.get("required") or []),
-        "PDB 目录接入的 source 是必填",
-    )
-    check(
-        ingest_tool.spec.parameters.get("properties", {})
-        .get("confirm", {})
-        .get("type")
-        == "boolean",
-        "PDB 目录接入的 confirm 是布尔（两阶段开关）",
-    )
-    check(
-        "ligands" in (prepare_tool.spec.parameters.get("required") or []),
-        "配体准备的 ligands 是必填",
-    )
-    check(
-        prepare_tool.spec.parameters.get("properties", {})
-        .get("confirm", {})
-        .get("type")
-        == "boolean",
-        "配体准备的 confirm 是布尔（两阶段开关）",
-    )
-    check(
-        "ligands" in (curate_tool.spec.parameters.get("required") or []),
-        "筛库的 ligands 是必填",
-    )
-    check(
-        "actives" in (reference_tool.spec.parameters.get("required") or []),
-        "参考集的 actives 是必填",
+        "ledger" not in (align_tool.spec.parameters.get("properties") or {}),
+        "叠合的参数模式里不列 ledger",
     )
     check(
         "ligands" in (align_tool.spec.parameters.get("required") or []),
         "叠合的 ligands 是必填",
     )
+    registration_tools = registration_module.domain_tools()
+    check(
+        [item.spec.name for item in registration_tools] == ["register_product"],
+        "registration 模块导出正式登记入口",
+    )
+    check(registration_tools[0].context_argument == "ledger", "正式登记要收登记表")
+    from vsagent.core.preparation import receptor as prep_receptor
+    check(callable(prep_receptor.prepare_receptor) and callable(prep_receptor.build_receptor),
+          "受体科学 API 公开可调用")
 
     docking_tools = docking_module.domain_tools()
     check(
@@ -26547,745 +24618,100 @@ def check_chemistry_gate() -> None:
 
 
 async def check_receptor_tool() -> None:
-    """准备受体：依赖闸、编辑计划、两阶段确认、按参数缓存。
+    """受体公开制备 API：参数校验、链/构象/配体选择、依赖错误分类与产物写入。"""
+    from vsagent.core.preparation import products as prep_products
+    from vsagent.core.preparation import receptor as prep_receptor
+    from vsagent.core.preparation import validation as prep_validation
+    from vsagent.core.preparation.types import DependencyError, ValueContractError
 
-    全程用**假的参数化函数**替掉 Meeko（本机没装化学依赖，而且真跑一遍要一分多钟）。
-    替掉的只有「模板匹配 → PDBQT」那一段，其余的文本编辑、算盒子、产物目录、
-    写盘、登记全部是真的——那些才是这个工具自己的逻辑。
-    """
     work = PROBE / "receptor_tool"
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
-
-    original_parameterize = receptor_module.parameterize
-    original_dir = receptor_module.prepared_receptor_dir
-    original_probe = chemistry_module._probe_deps
-
-    calls: list[tuple[str, bool]] = []
-
-    def fake_parameterize(receptor_text: str, *, relax: bool) -> object:
-        calls.append((receptor_text, relax))
-        atom_lines = [line for line in receptor_text.splitlines() if line[:6].strip() in ("ATOM", "HETATM")]
-        if "@BAD@" in receptor_text:
-            raise receptor_module.ChemRejection(
-                "Residues with alternate location: A:1",
-                "Fix them manually.\nOr use relax mode.",
-            )
-        return receptor_module.Parameterization(
-            pdbqt="".join(f"ATOM  {index:>5}  CA  ALA A   1\n" for index in range(1, len(atom_lines) + 1)),
-            atoms=len(atom_lines),
-            monomers=len(atom_lines),
-            ignored=(),
-            residues_with_added_h=len(atom_lines),
-            residues_with_excess_h=(),
-            excess_bonds=(),
-            chosen_by_fewest_missing_h=(),
-        )
-
     try:
-        ledger = SessionLedger(session_id="", snapshot_path=work / "ledger.json")
-
-        # ---- 一、缺依赖时：一条带安装指令的错，什么都不写盘 ----
-        tool = receptor_module.PrepareReceptorTool()
-
-        # 先造一条原始结构条目（不经过 fetch_structure：这里只关心准备受体那一侧）。
         source_pdb = work / "1M17.pdb"
         source_pdb.write_text(_pdb_fixture(), encoding="utf-8")
-        raw_entry = ledger.add(
-            "receptor",
-            path=source_pdb,
-            summary="原始结构 PDB 1M17",
-            fingerprint=fingerprint_text(source_pdb.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
+        for kwargs, text in (
+            ({"padding": 99}, "0 到"),
+            ({"altloc": "AB"}, "单个字符"),
+            ({"chain": "A"}, "交替构象"),
+        ):
+            try:
+                prep_receptor.build_receptor(source_pdb, **kwargs)
+                check(False, f"坏参数应拒绝：{kwargs}")
+            except ValueContractError as error:
+                check(text in str(error), f"参数拒绝说清原因：{error}")
 
-        chemistry_module._probe_deps.cache_clear()
-        chemistry_module._probe_deps = lambda: ("rdkit", "meeko")  # type: ignore[assignment]
-        blocked = await tool.execute({"structure": str(raw_entry.handle)}, context=ledger)
-        check(blocked.failed, "缺依赖时准备受体失败")
-        check(
-            chemistry_module.CHEM_INSTALL_HINT in blocked.output,
-            f"错误里带着安装指令：{blocked.output}",
-        )
-        check(
-            chemistry_module.CHEM_DEPS[0] in blocked.output,
-            f"说清缺的是哪一个：{blocked.output}",
-        )
-        check(
-            not (work / "out").exists(),
-            "缺依赖时一个文件都没写（在写盘之前就停住）",
-        )
-        check(
-            len(ledger.entries()) == 1,
-            f"缺依赖时没有新条目：{len(ledger.entries())}",
-        )
-
-        # ---- 装上依赖之后：整条路走通 ----
-        # 本机真的没装化学依赖，所以这里把探测结果换成「都在场」——
-        # 替掉的是「依赖在不在」这一个读数，工具自己的逻辑一行都没改。
-        chemistry_module._probe_deps = lambda: ()  # type: ignore[assignment]
-        check(chemistry_module.chem_available(), "（测试内）把环境假装成装好了依赖")
-        out_dir = work / "out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        receptor_module.prepared_receptor_dir = lambda: out_dir  # type: ignore[assignment]
-        receptor_module.parameterize = fake_parameterize  # type: ignore[assignment]
-
-        # ---- 二、参数校验 ----
-        bad_padding = await tool.execute(
-            {"structure": str(raw_entry.handle), "padding": 99}, context=ledger
-        )
-        check(
-            bad_padding.failed and "笔误" in bad_padding.output,
-            f"padding 超上限被拦（并说清后果）：{bad_padding.output}",
-        )
-        bad_altloc = await tool.execute(
-            {"structure": str(raw_entry.handle), "altloc": "AB"}, context=ledger
-        )
-        check(bad_altloc.failed and "单个字符" in bad_altloc.output, "altloc 只能一个字符")
-
-        missing_entry = await tool.execute({"structure": "receptor#99"}, context=ledger)
-        check(
-            missing_entry.failed and "receptor#99" in missing_entry.output,
-            f"不存在的 handle 被拦住并指路：{missing_entry.output[:60]}",
-        )
-
-        # 拿错类型：artifact 传给要受体的参数
-        artifact = ledger.add("artifact", path=work / "notes.json", summary="靶点记录")
-        wrong_kind = await tool.execute({"structure": str(artifact.handle)}, context=ledger)
-        check(
-            wrong_kind.failed and "receptor" in wrong_kind.output,
-            f"类型拿错时说清要的是什么：{wrong_kind.output}",
-        )
-
-        # ---- 三、多链且没指定链 → 拒绝并列出清单 ----
-        no_chain = await tool.execute({"structure": str(raw_entry.handle)}, context=ledger)
-        check(
-            no_chain.failed and "必须显式指定" in no_chain.output,
-            f"多链时不给 chain 直接拒绝：{no_chain.output[:80]}",
-        )
-        check(
-            "残基" in no_chain.output,
-            f"拒绝时列出各条链的残基范围（用户据它选链）：{no_chain.output}",
-        )
-
-        # ---- 四、交替构象必须显式选 ----
-        altloc_needed = await tool.execute(
-            {"structure": str(raw_entry.handle), "chain": "A"}, context=ledger
-        )
-        check(
-            altloc_needed.failed and "交替构象" in altloc_needed.output,
-            f"有交替构象而不给 altloc 时拒绝：{altloc_needed.output[:80]}",
-        )
-        check(
-            "不替你做" in altloc_needed.output,
-            f"说明这是刻意的（构象是化学决定）：{altloc_needed.output}",
-        )
-
-        # ---- 五、配体歧义必须显式指定 ----
-        # 造一份「一条链上有两组非水杂原子」的结构：晶体学结构里常有好几张小分子
-        # （缓冲液、离子、冷冻保护剂），挑中体积最大的那个恰好是配体的概率并不高。
         ambiguous_pdb = work / "ambiguous.pdb"
         ambiguous_pdb.write_text(
-            "".join(
-                [
-                    "HEADER    TEST                                    01-JAN-00   9ZYA\n",
-                    _pdb_atom(1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0),
-                    _pdb_atom(100, "O", "HOH", "A", 500, 9.0, 9.0, 9.0, kind="HETATM", element=" O"),
-                    _pdb_atom(200, "C1", "AQ4", "A", 600, 3.0, 3.0, 3.0, kind="HETATM"),
-                    _pdb_atom(201, "C2", "AQ4", "A", 600, 3.5, 3.0, 3.0, kind="HETATM"),
-                    _pdb_atom(210, "P", "PO4", "A", 700, 12.0, 12.0, 12.0, kind="HETATM", element=" P"),
-                    "END\n",
-                ]
-            ),
-            encoding="utf-8",
+            "".join([
+                "HEADER    TEST                                    01-JAN-00   9ZYA\n",
+                _pdb_atom(1, "CA", "ALA", "A", 1, 0.0, 0.0, 0.0),
+                _pdb_atom(100, "O", "HOH", "A", 500, 9.0, 9.0, 9.0, kind="HETATM", element=" O"),
+                _pdb_atom(200, "C1", "AQ4", "A", 600, 3.0, 3.0, 3.0, kind="HETATM"),
+                _pdb_atom(210, "P", "PO4", "A", 700, 12.0, 12.0, 12.0, kind="HETATM", element=" P"),
+                "END\n",
+            ]), encoding="utf-8",
         )
-        ambiguous = ledger.add(
-            "receptor",
-            path=ambiguous_pdb,
-            summary="有两组杂原子的结构",
-            fingerprint=fingerprint_text(ambiguous_pdb.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        ligand_ambiguous = await tool.execute(
-            {"structure": str(ambiguous.handle), "chain": "A"}, context=ledger
-        )
-        check(
-            ligand_ambiguous.failed and "没法自动认定" in ligand_ambiguous.output,
-            f"两组杂原子时要求指定配体：{ligand_ambiguous.output[:100]}",
-        )
-        check(
-            "AQ4" in ligand_ambiguous.output and "PO4" in ligand_ambiguous.output,
-            f"把两组都列出来（用户据它选）：{ligand_ambiguous.output}",
-        )
-        check(
-            "ligand=whole" in ligand_ambiguous.output and "ligand=none" in ligand_ambiguous.output,
-            "拒绝时给出两条可走的路（盲对接 / 不取配体）",
-        )
-        # 指定一个不存在的残基名：要说清「这套结构里有什么」
-        not_found = await tool.execute(
-            {"structure": str(ambiguous.handle), "chain": "A", "ligand": "ZZZ"}, context=ledger
-        )
-        check(
-            not_found.failed and "没找到残基名是 'ZZZ'" in not_found.output,
-            f"不存在的配体名要说清有哪些：{not_found.output[:120]}",
-        )
-
-        # ---- 六、预演：说清要做什么，一个文件都不写，一条条目都不登记 ----
-        entries_before = len(ledger.entries())
-        preview = await tool.execute(
-            {"structure": str(raw_entry.handle), "chain": "A", "altloc": "A"},
-            context=ledger,
-        )
-        check(not preview.failed, f"预演成功：{preview.output.splitlines()[0]}")
-        check(
-            "预演" in preview.output and "什么都没有写盘" in preview.output,
-            f"首行就说清这是预演：{preview.output.splitlines()[0]}",
-        )
-        check("MEKO" not in preview.output.upper()[:20], "首行不是一句英文")
-        check(
-            "去掉的水：1 个残基 / 1 个原子" in preview.output,
-            f"水按残基与原子两个数报出：{preview.output}",
-        )
-        check(
-            "AQ4" in preview.output and "盒子中心" in preview.output,
-            f"配体与盒子都摆出来了：{preview.output}",
-        )
-        check(
-            "盒子边长" in preview.output and "共晶配体" in preview.output,
-            "说清盒子是从哪个配体算的",
-        )
-        check(
-            "交替构象（1 个残基）" in preview.output,
-            f"交替构象的选择逐条列出：{preview.output}",
-        )
-        # 样例里那个残基只有 B 构象（没有 A），所以会退回它自己最小的那个。
-        # **这一条要单独验**：退回是「我指定 A 但实际取了别的」——不让它说出来，
-        # 用户会以为自己拿到的就是 A 构象。
-        check(
-            "A:1→B" in preview.output,
-            f"退回的那个构象也要报出来：{preview.output}",
-        )
-        check(
-            "没有 A 构象，退回了它自己最小的那个" in preview.output,
-            f"并说清是为什么：{preview.output}",
-        )
-        check(
-            "残基 2 个" in preview.output or "受体：2 个残基" in preview.output,
-            f"报出受体规模（链 A 上 ALA 1 与 MSE 3）：{preview.output}",
-        )
-        # 链 C（NAG）与链 B 都被去掉，且要交代
-        check(
-            "去掉的链" in preview.output and "B" in preview.output,
-            f"去掉的链要交代：{preview.output}",
-        )
-        check(
-            "丢掉的多余模型：1 套" in preview.output,
-            f"第二套模型被丢掉并报出：{preview.output}",
-        )
-        check(
-            "Meeko 不做的事" in preview.output,
-            f"每次都带上能力边界（别指望它做没有的事）：{preview.output}",
-        )
-        check(
-            "confirm=true" in preview.output,
-            f"告诉模型下一步要带什么：{preview.output}",
-        )
-        check(
-            len(ledger.entries()) == entries_before,
-            f"预演不登记任何条目：{len(ledger.entries())} == {entries_before}",
-        )
-        check(
-            not list(out_dir.iterdir()),
-            f"预演不写盘：{list(out_dir.iterdir())}",
-        )
-
-        # ---- 七、真做：产出目录齐了，登记成 prepared ----
-        done = await tool.execute(
-            {
-                "structure": str(raw_entry.handle),
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(not done.failed, f"真做成功：{done.output.splitlines()[0]}")
-        check(
-            "受体准备（完成）" in done.output,
-            f"首行说清这是完成（不是预演）：{done.output.splitlines()[0]}",
-        )
-        product = Path(str(done.meta.get("product_dir") or ""))
-        check(product.is_dir(), f"产物目录建出来了：{done.meta.get('product_dir')}")
-        for name in (
-            receptor_module.RECEPTOR_PDB,
-            receptor_module.RECEPTOR_PDBQT,
-            receptor_module.LIGAND_PDB,
-            receptor_module.BOX_FILE,
-            receptor_module.PARAMS_FILE,
-            receptor_module.REPORT_FILE,
-        ):
-            check((product / name).is_file(), f"产物齐了：{name}")
-
-        # 产物内容：receptor.pdb 里没有水、没有配体、没有链 B；ligand.pdb 是抽出来的 AQ4
-        receptor_text = (product / receptor_module.RECEPTOR_PDB).read_text(encoding="utf-8")
-        check("HOH" not in receptor_text, "receptor.pdb 里没有水")
-        check("AQ4" not in receptor_text, "receptor.pdb 里没有共晶配体")
-        check("NAG" not in receptor_text, "receptor.pdb 里没有链 C 的糖")
-        check("MSE" in receptor_text, "修饰残基留在受体里（它属于聚合物）")
-        check("HEADER" in receptor_text, "原文件的表头保留")
-        ligand_text = (product / receptor_module.LIGAND_PDB).read_text(encoding="utf-8")
-        check("AQ4" in ligand_text, "ligand.pdb 是抽出来的那个配体")
-        check(
-            "HETATM" in ligand_text,
-            "ligand.pdb 保持 HETATM 记录（下游的配体准备认这个）",
-        )
-        box_text = (product / receptor_module.BOX_FILE).read_text(encoding="utf-8")
-        check(
-            box_text.count("=") == 6 and "center_x" in box_text,
-            f"盒子文件是六行标准格式：{box_text!r}",
-        )
-        params = json.loads((product / receptor_module.PARAMS_FILE).read_text(encoding="utf-8"))
-        check(params["chains"] == ["A"], f"参数里记着选了哪些链：{params['chains']}")
-        check(params["altloc"] == "A", f"参数里记着交替构象的选择：{params['altloc']}")
-        check(
-            params["source_fingerprint"] == raw_entry.fingerprint,
-            "参数里记着来源指纹（换了来源就不是同一份产物）",
-        )
-        check("box_center" in params and "meeko" in params, "盒子与 Meeko 版本都在参数里")
-        report = json.loads((product / receptor_module.REPORT_FILE).read_text(encoding="utf-8"))
-        check(report["kind"] == "receptor-prep", "体检报告有类型标记")
-        check(
-            report["edited"]["waters_removed"] == 1,
-            f"报告里记着删了几个水：{report['edited']['waters_removed']}",
-        )
-        check(
-            report["box"]["source"].startswith("共晶配体"),
-            f"报告里记着盒子是从哪来的：{report['box']['source']}",
-        )
-        check(
-            report["params_fingerprint"] == fingerprint_parts(params, length=16),
-            "报告里的参数指纹与参数本身对得上",
-        )
-        check(
-            report["source"]["stage"] == "raw" and report["source"]["pdb_id"] == "1M17",
-            f"报告里记着来源的状态与编号：{report['source']}",
-        )
-
-        # 登记：一条新的 receptor，状态 prepared，父项是原始结构
-        prepared = [entry for entry in ledger.entries() if entry.meta.get("stage") == "prepared"]
-        check(len(prepared) == 1, f"新登记一条 prepared 受体：{len(prepared)}")
-        entry = prepared[0]
-        check(
-            isinstance(entry.handle, ReceptorHandle),
-            f"它是受体类型：{type(entry.handle).__name__}",
-        )
-        check(
-            entry.parents == (raw_entry.handle,),
-            f"血缘挂到原始结构上：{entry.parents}",
-        )
-        check(entry.path == product, f"条目的路径就是产物目录：{entry.path}")
-        check(
-            entry.fingerprint == fingerprint_path(product),
-            "指纹按目录算（清单 + 内容）",
-        )
-        check(
-            "prepared" in entry.summary or "准备后的受体" in entry.summary,
-            f"摘要能独立读懂：{entry.summary}",
-        )
-        check(
-            entry.meta.get("chains") == ["A"] and entry.meta.get("params") == params,
-            "条目 meta 里带着链与完整参数（导出时不必回头看消息历史）",
-        )
-        check(
-            entry.meta["ligand_file"] == receptor_module.LIGAND_PDB
-            and "AQ4" in entry.meta["ligand_label"],
-            f"抽了配体就把文件名与残基名写进 meta：{entry.meta.get('ligand_file')}",
-        )
-        check(
-            "盒子来自 AQ4" in entry.meta["prep_summary"]
-            and f"配体另存 {receptor_module.LIGAND_PDB}" in entry.meta["prep_summary"],
-            f"准备摘要写清配体单独成文件：{entry.meta['prep_summary']}",
-        )
-        check(
-            "switch_receptor" in done.output,
-            f"告诉模型下一步怎么让它成为当前受体：{done.output}",
-        )
-
-        # ---- 八、同一组参数第二次调用：命中缓存，不重做 ----
-        parameterize_calls_before = len(calls)
-        again = await tool.execute(
-            {
-                "structure": str(raw_entry.handle),
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(not again.failed, f"第二次调用成功：{again.output.splitlines()[0]}")
-        check(
-            "直接复用，没有重做" in again.output,
-            f"第二次直接复用：{again.output.splitlines()[0]}",
-        )
-        check(
-            len(calls) == parameterize_calls_before,
-            f"复用时不重跑参数化（调用次数没涨）：{len(calls)} == {parameterize_calls_before}",
-        )
-        check(
-            len([e for e in ledger.entries() if e.meta.get("stage") == "prepared"]) == 1,
-            "复用时不重复登记",
-        )
-        check(
-            again.meta.get("reused") is True,
-            f"结果里带出「这次是复用」这个读数：{again.meta}",
-        )
-
-        # ---- 九、换一个参数：另一个目录，绝不覆盖 ----
-        other = await tool.execute(
-            {
-                "structure": str(raw_entry.handle),
-                "chain": "A",
-                "altloc": "A",
-                "box_center": "3.25, 3.0, 3.0",
-                "box_size": "10, 10, 10",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(not other.failed, f"换盒子参数成功：{other.output.splitlines()[0]}")
-        other_dir = Path(str(other.meta.get("product_dir") or ""))
-        check(other_dir != product, f"换参数写到另一个目录：{other_dir.name} != {product.name}")
-        check(other_dir.is_dir(), "另一个目录也建出来了")
-        check(
-            (product / receptor_module.PARAMS_FILE).is_file(),
-            "旧产物没被覆盖（它可能已经派出去做过对接了）",
-        )
-        other_params = json.loads(
-            (other_dir / receptor_module.PARAMS_FILE).read_text(encoding="utf-8")
-        )
-        check(
-            other_params["box_source"] == "显式给出",
-            f"新产物记着盒子是显式给的：{other_params['box_source']}",
-        )
-        check(
-            other_params["box_center"] == [3.25, 3.0, 3.0],
-            f"新产物记着新的盒子中心：{other_params['box_center']}",
-        )
-        check(
-            len([e for e in ledger.entries() if e.meta.get("stage") == "prepared"]) == 2,
-            "两组参数各一条条目（它们是两份不同的产物）",
-        )
-
-        # ---- 十、已经准备过的受体不能再准备一次 ----
-        re_prepare = await tool.execute(
-            {"structure": str(entry.handle), "chain": "A"}, context=ledger
-        )
-        check(
-            re_prepare.failed and "已经准备过" in re_prepare.output,
-            f"prepared 的受体不能再准备：{re_prepare.output[:80]}",
-        )
-        check(
-            "回到原始结构" in re_prepare.output,
-            f"拒绝时指路（换参数要去原始结构上重做）：{re_prepare.output}",
-        )
-
-        # ---- 十一、Meeko 拒绝：可操作的清单，不登记、不写盘 ----
-        bad_source = work / "bad.pdb"
-        bad_source.write_text("@BAD@\n" + _pdb_fixture(), encoding="utf-8")
-        bad_entry = ledger.add(
-            "receptor",
-            path=bad_source,
-            summary="一份 Meeko 会拒收的结构",
-            fingerprint=fingerprint_text(bad_source.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        entries_before_reject = len(ledger.entries())
-        rejected = await tool.execute(
-            {
-                "structure": str(bad_entry.handle),
-                "chain": "A",
-                "altloc": "A",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(rejected.failed, "Meeko 拒绝时算失败（没有产物、没有登记）")
-        check(
-            "Meeko 拒绝了这份输入" in rejected.output,
-            f"说清这不是内部错误：{rejected.output[:60]}",
-        )
-        check(
-            "Residues with alternate location" in rejected.output,
-            "把 Meeko 列的具体问题原样带出来（那是可操作的清单）",
-        )
-        check(
-            "altloc=\"A\"" in rejected.output or 'altloc="A"' in rejected.output,
-            f"给出下一步怎么改：{rejected.output}",
-        )
-        check(
-            "Meeko 不做的事" in rejected.output,
-            "被拒这一条路上最该出现能力边界（模板匹配为什么失败就在那几句里）",
-        )
-        check(
-            len(ledger.entries()) == entries_before_reject,
-            f"被拒时不登记：{len(ledger.entries())} == {entries_before_reject}",
-        )
-        check(
-            rejected.meta.get("rejected") is True,
-            f"结果里带出「被拒」这个读数：{rejected.meta}",
-        )
-
-        # ---- 十二、没有配体可算盒子且没显式给 → 拒绝 ----
-        no_ligand_pdb = work / "naked.pdb"
-        no_ligand_pdb.write_text(
-            "".join(
-                [
-                    "HEADER    TEST                                    01-JAN-00   9ZZZ\n",
-                    _pdb_atom(1, "CA", "ALA", "A", 1, 1.0, 1.0, 1.0),
-                    _pdb_atom(2, "CA", "GLY", "A", 2, 2.0, 1.0, 1.0),
-                    "END\n",
-                ]
-            ),
-            encoding="utf-8",
-        )
-        naked = ledger.add(
-            "receptor",
-            path=no_ligand_pdb,
-            summary="没有配体的结构",
-            fingerprint=fingerprint_text(no_ligand_pdb.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        boxless = await tool.execute({"structure": str(naked.handle)}, context=ledger)
-        check(
-            boxless.failed and "没有盒子可用" in boxless.output,
-            f"没有盒子依据时拒绝：{boxless.output[:80]}",
-        )
-        check(
-            "box_center" in boxless.output,
-            "拒绝时给出两条路（显式给盒子 / ligand=whole）",
-        )
-        # 单链结构可以不写 chain
-        single_ok = await tool.execute(
-            {
-                "structure": str(naked.handle),
-                "ligand": "whole",
-                "confirm": False,
-            },
-            context=ledger,
-        )
-        check(
-            not single_ok.failed,
-            f"单链结构不写 chain 也能走（只有一条链时不必显式指定）：{single_ok.output[:80]}",
-        )
-        check(
-            "整份受体（盲对接）" in single_ok.output,
-            f"盲对接的盒子来源要说清：{single_ok.output}",
-        )
-
-        # ---- 十三、非标准列位：给一条指路的错 ----
-        broken = work / "broken.pdb"
-        broken.write_text("ATOM  1 CA  ALA\n", encoding="utf-8")
-        broken_entry = ledger.add(
-            "receptor",
-            path=broken,
-            summary="读不出来的坐标",
-            fingerprint=fingerprint_text(broken.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        unreadable = await tool.execute(
-            {"structure": str(broken_entry.handle)}, context=ledger
-        )
-        check(unreadable.failed, "读不出来的坐标文件失败")
-        check(
-            "load_structure(source=pdb)" in unreadable.output
-            and "load_structure(source=file)" in unreadable.output,
-            f"指路：重新取一份，或规整后再导入：{unreadable.output[:100]}",
-        )
-
-        # ---- 十四、来源文件不在了 ----
-        gone_pdb = work / "gone.pdb"
-        gone_pdb.write_text(_pdb_fixture(), encoding="utf-8")
-        gone = ledger.add(
-            "receptor",
-            path=gone_pdb,
-            summary="稍后被删掉的结构",
-            fingerprint=fingerprint_text(gone_pdb.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        gone_pdb.unlink()
-        vanished = await tool.execute({"structure": str(gone.handle)}, context=ledger)
-        check(
-            vanished.failed and "不在了" in vanished.output,
-            f"来源文件丢了要说清：{vanished.output[:80]}",
-        )
-        check(
-            "load_structure(source=pdb)" in vanished.output,
-            "并指路（重新取一份）",
-        )
-
-        # ---- 十五、同名配体：按序号定位，歧义时列出完整选择器 ----
-        duplicate_pdb = work / "duplicates.pdb"
-        duplicate_pdb.write_text(_two_ligand_pdb(), encoding="utf-8")
-        duplicate = ledger.add(
-            "receptor",
-            path=duplicate_pdb,
-            summary="两个同名的 LG2 配体",
-            fingerprint=fingerprint_text(duplicate_pdb.read_text(encoding="utf-8")),
-            meta={"stage": "raw"},
-        )
-        ambiguous = await tool.execute(
-            {"structure": str(duplicate.handle), "ligand": "LG2"},
-            context=ledger,
-        )
-        check(
-            ambiguous.failed
-            and "LG2:A:101" in ambiguous.output
-            and "LG2:A:102" in ambiguous.output,
-            f"同名配体不给序号时列出两个完整选择器：{ambiguous.output}",
-        )
-        ambiguous_chain = await tool.execute(
-            {"structure": str(duplicate.handle), "ligand": "LG2:A"},
-            context=ledger,
-        )
-        check(
-            ambiguous_chain.failed and "LG2:A:101" in ambiguous_chain.output,
-            f"只给链仍分不开两个拷贝：{ambiguous_chain.output}",
-        )
-        picked = await tool.execute(
-            {"structure": str(duplicate.handle), "ligand": "LG2:A:101"},
-            context=ledger,
-        )
-        check(not picked.failed, f"序号能选中第一份拷贝：{picked.output[:80]}")
-        check("LG2 A:101" in picked.output, f"预演说清选中的是 101：{picked.output}")
-        missing_number = await tool.execute(
-            {"structure": str(duplicate.handle), "ligand": "LG2:A:999"},
-            context=ledger,
-        )
-        check(
-            missing_number.failed
-            and "LG2:A:101" in missing_number.output
-            and "LG2:A:102" in missing_number.output,
-            f"不存在的序号列出实际选择器：{missing_number.output}",
-        )
-        picked_second = await tool.execute(
-            {
-                "structure": str(duplicate.handle),
-                "ligand": "LG2:A:102",
-                "confirm": True,
-            },
-            context=ledger,
-        )
-        check(
-            not picked_second.failed,
-            f"序号能选中第二份拷贝并写盘：{picked_second.output[:80]}",
-        )
-        duplicate_dir = Path(str(picked_second.meta.get("product_dir") or ""))
-        ligand_doc = pdbtext.parse(
-            (duplicate_dir / receptor_module.LIGAND_PDB).read_text(encoding="utf-8")
-        )
-        check(
-            {atom.key.number for atom in ligand_doc.atoms} == {"102"},
-            "ligand.pdb 只含选中的 102 拷贝",
-        )
-        duplicate_params = json.loads(
-            (duplicate_dir / receptor_module.PARAMS_FILE).read_text(encoding="utf-8")
-        )
-        check(
-            duplicate_params["ligand"] == "LG2 A:102",
-            f"参数里记着完整配体身份：{duplicate_params['ligand']}",
-        )
-        duplicate_receptor = (
-            duplicate_dir / receptor_module.RECEPTOR_PDB
-        ).read_text(encoding="utf-8")
-        check("LG2" not in duplicate_receptor, "选中的配体不会重复留在 receptor.pdb")
-
-        def _icode_group(icode: str) -> pdbtext.HeteroGroup:
-            atom = pdbtext.AtomRecord(
-                index=1,
-                line="",
-                kind="HETATM",
-                serial="1",
-                name="C1",
-                altloc="",
-                resname="LIG",
-                chain="A",
-                number="600",
-                icode=icode,
-                x=0.0,
-                y=0.0,
-                z=0.0,
-                element=" C",
-            )
-            return pdbtext.HeteroGroup(
-                key=pdbtext.ResidueKey("A", "600", icode),
-                resname="LIG",
-                atoms=(atom,),
-            )
-
-        icode_groups = [_icode_group("A"), _icode_group("B")]
-        icode_pick, _ = receptor_module._resolve_ligand(
-            icode_groups, "LIG:A:600:B"
-        )
-        check(icode_pick is icode_groups[1], "插入码能区分同号残基")
         try:
-            receptor_module._resolve_ligand(icode_groups, "LIG:A:600")
-        except ToolError as error:
-            check(
-                "LIG:A:600:A" in str(error) and "LIG:A:600:B" in str(error),
-                f"插入码不唯一时列出完整选择器：{error}",
-            )
-        else:
-            check(False, "同号不同插入码不该被当成一组")
+            prep_receptor.build_receptor(ambiguous_pdb, chain="A")
+            check(False, "多组杂原子应要求指定配体")
+        except ValueContractError as error:
+            check("AQ4" in str(error) and "PO4" in str(error), f"歧义配体列出候选：{error}")
+        built = prep_receptor.build_receptor(
+            source_pdb, chain="A", altloc="A", ligand="AQ4"
+        )
+        check(built.plan.chains == ("A",), "构建保留选定链")
+        check(built.ligand_id.startswith("AQ4"), f"指定配体被提取：{built.ligand_id}")
+        check("盒子来自" in built.plan.box_source or "共晶配体" in built.plan.box_source,
+              f"盒子来源明确：{built.plan.box_source}")
+        check(built.ligand_text != "", "共晶配体单独保留文本")
+        check(any(item.status == "water_removed" for item in built.identity_map),
+              "水分子在身份映射里标出去向")
 
-        from vsagent.core.agent.domain import pockets as pockets_module
+        original_parameterize = prep_receptor.parameterize
+        try:
+            def missing(*_args, **_kwargs):
+                raise DependencyError("缺少 Meeko", missing=("meeko",))
+            prep_receptor.parameterize = missing  # type: ignore[assignment]
+            try:
+                prep_receptor.prepare_receptor(source_pdb, chain="A", altloc="A", ligand="AQ4")
+                check(False, "缺依赖应抛 DependencyError")
+            except DependencyError as error:
+                check("meeko" in str(error).lower(), f"缺依赖错误带名称：{error}")
+        finally:
+            prep_receptor.parameterize = original_parameterize  # type: ignore[assignment]
 
-        def _inserted_line(serial: int, number: int, icode: str) -> str:
-            line = _pdb_atom(serial, "CA", "ALA", "A", number, 0.0, 0.0, 0.0)
-            return line[:26] + icode + line[27:]
-
-        inserted_doc = pdbtext.parse(
-            _inserted_line(1, 315, "A") + _inserted_line(2, 315, "B")
+        fake = prep_receptor.Parameterization(
+            pdbqt="ATOM      1  CA  ALA A   1       0.000   0.000   0.000\nROOT\nENDROOT\nTORSDOF 0\n",
+            atoms=1, monomers=1, ignored=(), residues_with_added_h=0,
+            residues_with_excess_h=(), excess_bonds=(), chosen_by_fewest_missing_h=(),
         )
-        keys, problems = pockets_module._parse_residue_tokens(
-            inserted_doc, ["A:315B"]
+        prep = prep_receptor.prepare_receptor(
+            source_pdb, chain="A", altloc="A", ligand="AQ4",
+            parameterizer=lambda _text, _relax: fake,
         )
-        check(
-            not problems
-            and len(keys) == 1
-            and keys[0].icode == "B"
-            and keys[0].number == "315",
-            f"口袋残基串带插入码时精确匹配：{keys} / {problems}",
+        fingerprint = fingerprint_text(source_pdb.read_text(encoding="utf-8"))
+        params = prep.build.plan.params(source_fingerprint=fingerprint, meeko_version="test-meeko")
+        out_dir, reused = prep_products.product_dir(
+            work / "out", "1m17", prep.build.plan.chains, "abc12345", params
         )
-        keys, problems = pockets_module._parse_residue_tokens(inserted_doc, ["A:315"])
-        check(
-            not keys
-            and problems
-            and "A:315A" in problems[0]
-            and "A:315B" in problems[0],
-            f"同号多个插入码时列出完整候选：{problems}",
+        check(not reused, "首次产物目录不是复用")
+        written = prep_products.write_receptor_product(
+            out_dir, build=prep.build, parameterization=prep.parameterization,
+            source={"handle": "receptor#1", "summary": "1M17", "fingerprint": fingerprint,
+                    "stage": "raw", "frame": "1M17:A"},
+            params=params,
         )
-
-        pocket_built = receptor_module._build(
-            _pdb_fixture(),
-            chain_raw="A",
-            ligand_raw="",
-            keep_raw="",
-            center_raw="",
-            size_raw="",
-            pocket_box=((3.0, 3.0, 3.0), (10.0, 10.0, 10.0)),
-            pocket_label="pocket#1",
-            padding=receptor_module.DEFAULT_PADDING,
-            altloc="A",
-            relax=False,
+        check(written["ok"] and prep_products.has_product(out_dir), "产物文件完整写入")
+        again, reused = prep_products.product_dir(
+            work / "out", "1m17", prep.build.plan.chains, "abc12345", params
         )
-        check(
-            "affinity 需要 ligand.pdb" in pocket_built.plan.ligand_note,
-            f"口袋场景没抽配体时提示 affinity 的前置条件：{pocket_built.plan.ligand_note}",
+        check(again == out_dir and reused, "同参数产物目录复用")
+        validation = prep_validation.validate_receptor_product(
+            out_dir, expected_frame="1M17:A", expected_source_fingerprint=fingerprint
         )
+        check(validation.ok and validation.applicable["docking"].ok, "产物通过公开验证契约")
     finally:
-        receptor_module.parameterize = original_parameterize  # type: ignore[assignment]
-        receptor_module.prepared_receptor_dir = original_dir  # type: ignore[assignment]
-        chemistry_module._probe_deps = original_probe  # type: ignore[assignment]
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -27550,8 +24976,8 @@ async def check_listing_tools() -> None:
         "literature",
         "web",
         "corpus",
-        "import_ligandset",
-        "prepare_ligands",
+        "register_product",
+        "align_ligands",
         "dock",
     ):
         check(expected in names, f"新工具 {expected} 装上了（写了却没装，界面上完全看不出来）")
@@ -29401,9 +26827,9 @@ def check_evidence_ref() -> None:
     # 结构化读数优先：结果里的 handle 比入参更能说明「这次产出了什么」。
     made = Part(
         type=PartType.TOOL,
-        tool_name="prepare_receptor",
+        tool_name="register_product",
         tool_status=ToolStatus.COMPLETED,
-        tool_input={"structure": "4HJO"},
+        tool_input={"path": "prepared", "kind": "receptor", "summary": "4HJO"},
         tool_output="做好了",
         tool_meta={"handle": "receptor#3", "counts": {"water": 12}},
     )
@@ -29640,15 +27066,13 @@ def check_debug_tools() -> None:
         "重对接验证排在对接之后——它读的是对接产物，顺序反了只会读到上一轮",
     )
 
-    # **一条 CALLS 就是一次调用**，同名工具可以出现多次（三次 import_ligandset 各导入
-    # 一份夹具，四次 load_structure 各取/导一套结构）。原先把同名工具从池子里 pop 掉、
-    # 参数按名字查，于是三条合成一条、用的是最后那条的参数：链看起来跑满 42 个，
-    # 实际 ligands.smi 与 actives.csv 一次都没导入，参考集、指纹筛选、pose 分析全建在错的库上。
+    # **一条 CALLS 就是一次调用**，同名工具可以出现多次（如 load_structure 取/导
+    # 多套结构、screen 走不同 action）。参数必须按位置保留，不能按工具名只取最后一条。
     plan = debug_tools._plan(debug_tools._tool_modules())
     check(len(plan) == len(debug_tools.CALLS), f"CALLS 有几条就跑几次：{len(plan)}/{len(debug_tools.CALLS)}")
     repeated = [name for name, _ in debug_tools.CALLS if names.count(name) > 1]
     check(
-        len(repeated) == 41
+        len(repeated) == 33
         and set(repeated)
         == {
             "registry",
@@ -29661,24 +27085,15 @@ def check_debug_tools() -> None:
             "pubchem",
             "screen",
             "sar",
-            "import_ligandset",
             "load_structure",
-            "compare_pockets",
             "pose",
         },
-        "同名的那几条都还在计划里（查表、查靶点与靶点档案、三种文献动作、"
-        "三种语料动作、两种网页动作、两种 ChEMBL、三种 PubChem、三种排序与挑选、"
-        "四种构效关系、三次导入、四种取结构、两种口袋比较、四种位姿读法）：{repeated}",
+        f"同名的那几条都还在计划里：{repeated}",
     )
-    by_position = [arguments for _label, tool, arguments in plan if tool.spec.name == "import_ligandset"]
+    by_position = [arguments for _label, tool, arguments in plan if tool.spec.name == "load_structure"]
     check(
-        [item["path"] for item in by_position]
-        == [
-            "tests/fixtures/ligands.smi",
-            "tests/fixtures/actives.csv",
-            "tests/fixtures/series.csv",
-        ],
-        f"参数按位置取，不是按工具名取最后一条：{[i['path'] for i in by_position]}",
+        [item.get("source") for item in by_position] == ["pdb", "file", "alphafold"],
+        f"参数按位置取，不是按工具名取最后一条：{[i.get('source') for i in by_position]}",
     )
     check(
         all(arguments is not None for _label, _tool, arguments in plan),
@@ -29734,13 +27149,23 @@ async def check_catalog() -> None:
 
     check(catalog.validate() == [], f"角色目录自身一致：{catalog.validate()}")
     check(validate() == [], f"说明书与目录一致：{validate()}")
+    # PR-04A：能力字段改为「只有 None 才继承角色目录；显式空列表是取消」。
+    # 包内 agents.toml 对 Prepare 显式写了空列表，因此这里按「写了的用配置、
+    # 没写的用目录」核对，而不是无条件相等。
     for role in catalog.AGENTS:
         expected = catalog.ROLE_CAPABILITIES.get(role, {})
+        item = agents.entry(role, ROOT)
         got = agents.capability(role, ROOT)
         for key in ("inputs", "outputs", "prerequisites", "limits"):
+            configured = getattr(item, key)
+            want = (
+                tuple(expected.get(key, ()))
+                if configured is None
+                else tuple(configured)
+            )
             check(
-                got[key] == tuple(expected.get(key, ())),
-                f"{role} 的能力字段 {key} 与目录一致：{got[key]} != {expected.get(key, ())}",
+                got[key] == want,
+                f"{role} 的能力字段 {key} 与配置/目录一致：{got[key]} != {want}",
             )
     check(len(catalog.AGENTS) == 8, f"八个专业角色：{catalog.AGENTS}")
     check(len(catalog.ROLES) == 9 and catalog.ROLES[0] == "principal", "主控加八个角色")
@@ -29769,7 +27194,8 @@ async def check_catalog() -> None:
     analysis = set(agents.role_tools("analysis", ROOT))
     mechanism = set(agents.role_tools("mechanism", ROOT))
     check("pose" not in pocket, f"口袋角色不再分析对接位姿：{pocket}")
-    check("align_structures" not in pocket and "define_pocket" in pocket, "口袋默认保留定义并隐藏高层叠合")
+    retired = {"survey_structures", "assess_structure", "align_structures", "detect_pockets", "compare_pockets"}
+    check(not (retired & pocket) and "define_pocket" in pocket, "口袋默认只保留正式定义，旧高层入口全部退出")
     check(
         "pose" in analysis and "pose" in mechanism,
         "位姿分析留给分析与机制角色",
@@ -30213,7 +27639,7 @@ def check_acceptance() -> None:
                 },
                 {
                     "kind": "approval_recorded",
-                    "target": "受体准备确认",
+                    "target": "受体结构确认",
                     "output": "PreparedReceptor",
                 },
                 {
@@ -30244,7 +27670,7 @@ def check_acceptance() -> None:
     message.add_part(
         Part(
             type=PartType.TOOL,
-            tool_name="prepare_receptor",
+            tool_name="switch_receptor",
             tool_status=ToolStatus.COMPLETED,
             tool_output="已经准备好",
             permission="用户允许",
@@ -30367,9 +27793,9 @@ def check_acceptance() -> None:
     silent_message.add_part(
         Part(
             type=PartType.TOOL,
-            tool_name="prepare_receptor",
+            tool_name="register_product",
             tool_status=ToolStatus.COMPLETED,
-            tool_output="已经准备好",
+            tool_output="已经登记",
         )
     )
     check(
@@ -30593,44 +28019,38 @@ async def check_reports() -> None:
 
 
 async def check_worker_guard() -> None:
-    """准备类动作按角色开放：不再对子 agent 一刀切，改成「问一次」。"""
-    from vsagent.core.agent.domain.ligand import (
-        IngestLigandDirectoryTool,
-        PrepareLigandsTool,
-    )
+    """共享写入边界：正式登记与状态变更默认询问，角色配置决定可见入口。"""
     from vsagent.core.agent.domain.listing import SwitchReceptorTool
-    from vsagent.core.agent.domain.receptor import PrepareReceptorTool
-    from vsagent.core.agent.permission import DEFAULT_ASK
+    from vsagent.core.agent.domain.all_tools import domain_tools
+    from vsagent.core.agent.roles import agents
+    from vsagent.core.agent.permission import DEFAULT_ASK, PLAN_DENY
 
-    # 2026-11-13：主 agent 纯编排之后，这三个动作如果继续对 worker DENY，
-    # 就没有任何会话能做。改成按角色开放：三个都按 DEFAULT_ASK 问一次
-    # （换当前受体改的是整个家族共享的状态，P-83 起也要点头）。
+    tools = {tool.spec.name: tool for tool in domain_tools()}
     policy = PermissionPolicy(default_ask=DEFAULT_ASK)
-    for name, tool in (
-        ("prepare_receptor", PrepareReceptorTool()),
-        ("prepare_ligands", PrepareLigandsTool()),
-        ("ingest_ligand_directory", IngestLigandDirectoryTool()),
+    for name in (
+        "register_product",
+        "invalidate_artifact",
+        "supersede_artifact",
+        "archive_artifact",
+        "revalidate_artifact",
     ):
-        worker = policy.check(tool, {}, "Build", worker=True)
-        check(
-            worker.verdict is Verdict.ASK,
-            f"子 agent 准备类动作要问一次（{name}）：{worker.note()}",
-        )
+        check(name in tools, f"受控工具真实注册：{name}")
         check(name in DEFAULT_ASK, f"{name} 在默认询问清单里")
+        decision = policy.check(tools[name], {}, "Build", worker=True)
+        check(decision.verdict is Verdict.ASK, f"{name} 默认询问一次：{decision.note()}")
     switched = policy.check(
         SwitchReceptorTool(), {"receptor": "receptor#1"}, "Build", worker=True
     )
-    check(
-        switched.verdict is Verdict.ASK,
-        f"换当前受体要问一次：{switched.note()}",
-    )
-    check("switch_receptor" in DEFAULT_ASK, "switch_receptor 在默认询问清单里")
-
-    # 只读工具照旧直接放行，别把「按角色开放」做成全放开或全拦死。
-    from vsagent.core.agent.tools import ReadTool
-
-    allowed = policy.check(ReadTool(cwd=ROOT), {"path": "AGENTS.md"}, "Build", worker=True)
-    check(allowed.verdict is Verdict.ALLOW, f"子 agent 仍能读文件：{allowed.note()}")
+    check(switched.verdict is Verdict.ASK, f"换当前受体要问一次：{switched.note()}")
+    for name in (
+        "prepare_receptor", "prepare_ligands", "ingest_ligand_directory",
+        "curate_ligands", "import_ligandset", "build_reference_set",
+    ):
+        check(name not in DEFAULT_ASK and name not in tools, f"旧入口不在默认询问或注册表：{name}")
+    prep = set(agents.role_tools("prepare", ROOT))
+    check("register_product" in prep and "bash" in prep, "Prepare 通过 shell/API 处理并登记")
+    for name in ("invalidate_artifact", "supersede_artifact", "archive_artifact", "revalidate_artifact"):
+        check(name not in prep and name in PLAN_DENY, f"状态工具归主控且 Plan 拒绝：{name}")
 
 
 async def check_rules_split() -> None:
@@ -30696,7 +28116,7 @@ async def check_core_tools_profile() -> None:
         for tool in tools
     }
     check(len(names) == len(set(names)), "常驻工具没有重名")
-    check(len(names) == 22, f"常驻工具按清单装配：{len(names)} 个")
+    check(len(names) == 21, f"常驻工具按清单装配：{len(names)} 个")
     check(names[0] == "bash", "装配顺序从 bash 开始（顺序就是请求体里的顺序）")
     check(
         names[-3:] == [
@@ -32672,16 +30092,22 @@ def check_plan_deny() -> None:
     def judge(name: str, arguments: dict[str, object], agent_name: str = "Plan") -> object:
         return policy.check(registry.get(name), arguments, agent_name)  # type: ignore[arg-type]
 
-    # 会往磁盘写一组产物的那一个：Plan 下拒绝。
-    decision = judge("prepare_receptor", {"structure": "receptor#1"})
-    check(
-        decision.verdict is Verdict.DENY and "Plan" in decision.reason,
-        f"Plan 方式下 prepare_receptor 被拒：{decision.reason}",
-    )
-    check(
-        "prepare_receptor" in PLAN_DENY,
-        "它确实在计划拒绝那一档里（不是碰巧被别的规则挡住的）",
-    )
+    # 正式登记与共享状态变更：Plan 下拒绝。
+    for name in (
+        "register_product",
+        "invalidate_artifact",
+        "supersede_artifact",
+        "archive_artifact",
+        "revalidate_artifact",
+    ):
+        args = ({"path": "model.pdb", "kind": "receptor", "summary": "s"}
+                if name == "register_product" else {"handle": "artifact#1", "reason": "r", "basis": "b"})
+        decision = judge(name, args)
+        check(
+            decision.verdict is Verdict.DENY and "Plan" in decision.reason,
+            f"Plan 方式下 {name} 被拒：{decision.reason}",
+        )
+        check(name in PLAN_DENY, f"{name} 确实在计划拒绝那一档里")
 
     # 只读 / 只取的照常放行——挡掉它们会让 Plan 方式连查资料都做不到。
     for name, arguments in (
@@ -32714,11 +30140,14 @@ def check_plan_deny() -> None:
         )
         check(name in PLAN_DENY, f"{name} 确实在计划拒绝那一档里")
 
-    # Build 方式下 prepare_receptor 不额外拦（它本来要走默认判定）。
-    build = judge("prepare_receptor", {"structure": "receptor#1"}, agent_name="Build")
+    # Build 方式下正式登记不因 Plan 档被拒，仍按默认策略询问。
+    build = judge(
+        "register_product", {"path": "model.pdb", "kind": "receptor", "summary": "s"},
+        agent_name="Build",
+    )
     check(
         build.verdict is not Verdict.DENY,
-        f"Build 方式下 prepare_receptor 不因方式被拒：{build.verdict}",
+        f"Build 方式下 register_product 不因方式被拒：{build.verdict}",
     )
 
     # switch_receptor 会改变后续工具的默认作用对象，但不写文件也不删东西，
@@ -32740,6 +30169,10 @@ async def check_dispatch() -> None:
         def __init__(self) -> None:
             self.children: list[Session] = []
             self.calls: list[dict[str, Any]] = []
+            self.ledger = None
+
+        def ledger_for(self, session: Session) -> Any:
+            return self.ledger
 
         def spawn(self, session: Session, **kwargs: Any) -> Session:
             self.calls.append(kwargs)
@@ -32768,14 +30201,22 @@ async def check_dispatch() -> None:
         Message(role="user", session_id=parent.id)
     )
     host = _Host()
+    dispatch_ledger_dir = tempfile.mkdtemp(prefix="dispatch-ledger-")
+    host.ledger = SessionLedger(
+        session_id="ses_dispatch", snapshot_path=Path(dispatch_ledger_dir) / "ledger.json"
+    )
+    host.ledger.add("receptor", summary="PDB 4HJO", fingerprint="dispatch-r1")
     dispatcher = AgentDispatcher(host)
     task = AgentTask(
         task_id="task_pocket",
         role="pocket",
         objective="找出 4HJO 的口袋，并按体积排序",
         campaign_id="camp_1",
-        dependencies=("prepare_receptor",),
-        input_refs={"receptor": "receptor#1", "结构": "PDB 4HJO"},
+        dependencies=("prepare_inputs",),
+        input_refs={"receptor": "receptor#1"},
+        input_specs={"receptor": {
+            "description": "PDB 4HJO", "assets": None, "required": True,
+        }},
         required_outputs=("PocketCatalog",),
         constraints=("只报体积最大的三个",),
     )
@@ -32786,7 +30227,7 @@ async def check_dispatch() -> None:
         first.session.agent_role == "pocket"
         and first.session.task_id == "task_pocket"
         and first.session.campaign_id == "camp_1"
-        and first.session.task_dependencies == ["prepare_receptor"],
+        and first.session.task_dependencies == ["prepare_inputs"],
         f"角色、任务号与依赖写在子会话上：{first.session.agent_role}/{first.session.task_id}/{first.session.task_dependencies}",
     )
     # 标题断言不用 `_title_for` 的同一套拆法自证：这里写死目录里的当前标题，
@@ -32794,7 +30235,7 @@ async def check_dispatch() -> None:
     from vsagent.core.agent.roles import catalog as _catalog
 
     check(
-        first.session.title == "结构与口袋自主分析"
+        first.session.title == "计算结构生物学研究员"
         and _catalog.TITLES["pocket"].startswith(first.session.title),
         f"默认标题取说明书：{first.session.title}",
     )
@@ -32802,7 +30243,11 @@ async def check_dispatch() -> None:
     book = str(host.calls[0]["task"])
     for wanted in ("4HJO", "receptor#1", "只报体积最大的三个", "按任务与限制直接作答"):
         check(wanted in book, f"任务书里有 {wanted}：{book[:80]}…")
-    for unwanted in ("PocketCatalog", "工具：", "要交的东西", "验收条件", "报告里不能空"):
+    check(
+        "需要交付的结果" in book and "PocketCatalog" in book,
+        f"任务书按当前模板带交付目标：{book[:200]}",
+    )
+    for unwanted in ("工具：", "要交的东西", "验收条件", "报告里不能空"):
         check(unwanted not in book, f"任务书不再写 {unwanted}：{book[:120]}")
     check(
         host.calls[0]["start"] == host.calls[0]["end"] == len(parent.messages),
@@ -33122,7 +30567,7 @@ async def check_scheduler() -> None:
         def ledger_for(self, session: Session) -> "_Host":
             return self
 
-        def entries(self) -> list[Any]:
+        def entries(self, **_kwargs: Any) -> list[Any]:
             return self.ledger_entries
 
         def spawn(self, session: Session, **kwargs: Any) -> Session:
@@ -33165,6 +30610,13 @@ async def check_scheduler() -> None:
                 return
             if child.task_id not in self.thin:
                 self.handles += 1
+                from types import SimpleNamespace
+
+                self.ledger_entries.append(SimpleNamespace(
+                    handle=f"artifact#{self.handles}", status="active",
+                    file_state="ok", path=None, meta={}, fingerprint="",
+                    content_fingerprint="",
+                ))
                 message.add_part(
                     Part(
                         type=PartType.TOOL,
@@ -35559,7 +33011,11 @@ async def check_subagent() -> None:
     check("receptor#1" in book and "只核实验结构" in book, f"任务书保留输入与限制：{book}")
     check("按任务与限制直接作答" in book, "任务书按目标与限制驱动")
     check("已有结果足够就停止" in book, "任务书允许直接停，不必为了调用而调用")
-    for unwanted in ("Research Dossier", "runs/ha2.md", "要交的东西", "验收条件", "工具："):
+    check(
+        "需要交付的结果\nResearch Dossier" in book,
+        f"任务书按当前模板带交付目标：{book}",
+    )
+    for unwanted in ("runs/ha2.md", "要交的东西", "验收条件", "工具："):
         check(unwanted not in book, f"任务书不再写 {unwanted}：{book}")
 
     # fresh（一条历史都不复制）时把工作区索引交过去：子会话没有别的途径知道
@@ -35898,8 +33354,13 @@ async def check_subagent_ui() -> None:
         )
         check(
             chat._belongs({"session_id": session.id})
-            and not chat._belongs({"session_id": child.id}),
-            "父屏只认自己的 session_id",
+            and not chat._belongs({"session_id": child.id})
+            and not chat._belongs({}),
+            "父屏只认自己的 session_id，缺少编号的事件不猜测",
+        )
+        check(
+            not hasattr(ChatScreen, "rebuild"),
+            "旧 rebuild 别名已删除，统一使用 rebuild_session",
         )
 
         # 父会话里的派发标记可点，直接进那个子 agent
@@ -40112,19 +37573,16 @@ async def check_pocket_references() -> None:
     home.mkdir(parents=True, exist_ok=True)
     for name in names:
         item = home / name
-        if not item.exists():
-            item.write_bytes((source / name).read_bytes())
+        item.write_bytes((source / name).read_bytes())
         check(item.read_bytes() == (source / name).read_bytes(), f"隔离正文仍与项目资料相同：{name}")
     other = home / "campaign_methods.md"
-    if not other.exists():
-        other.write_bytes((source / "campaign_methods.md").read_bytes())
+    other.write_bytes((source / "campaign_methods.md").read_bytes())
     missing = work / "missing-one" / "rules" / "references"
     missing.mkdir(parents=True, exist_ok=True)
     for name in names:
         if name != "pocket_geometry.md":
             item = missing / name
-            if not item.exists():
-                item.write_bytes((source / name).read_bytes())
+            item.write_bytes((source / name).read_bytes())
             check(item.read_bytes() == (source / name).read_bytes(), f"缺项场景原件未改变：{name}")
     check(not (missing / "pocket_geometry.md").exists(), "缺项场景没有目标文件")
     empty = work / "empty"
@@ -40144,8 +37602,7 @@ async def check_pocket_references() -> None:
             check(link.resolve() == external, "越界链接保持指向本次隔离文件")
         else:
             item = link_home / name
-            if not item.exists():
-                item.write_bytes((source / name).read_bytes())
+            item.write_bytes((source / name).read_bytes())
             check(item.read_bytes() == (source / name).read_bytes(), f"链接场景原件未改变：{name}")
 
     config = ProviderConfig(base_url="http://127.0.0.1:1", api_key="", model="offline")
@@ -40286,7 +37743,6 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("pose-profile", check_pose_profile),
     ("compare-poses", check_compare_poses),
     ("compare-poses-batch", check_compare_poses_batch),
-    ("align-structures", check_align_structures),
     ("hydrophobic", check_hydrophobic),
     ("efficiency", check_efficiency),
     ("curate-ligands", check_curate_ligands),
@@ -40297,7 +37753,6 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("docking-setup", check_docking_setup),
     ("batch-offset", check_batch_offset),
     ("mmcif", check_mmcif),
-    ("assess-structure", check_assess_structure),
     ("admet", check_admet),
     ("sar", check_sar),
     ("hypothesis", check_hypothesis),
@@ -40311,7 +37766,6 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("align-prior", check_align_and_prior),
     ("write-run", check_write_run),
     ("write-run-docking", check_write_run_docking),
-    ("survey", check_survey),
     ("rsearch", check_rsearch),
     ("literature", check_literature),
     ("europepmc", check_europepmc),

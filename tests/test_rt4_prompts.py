@@ -116,7 +116,8 @@ async def s01_existing_answer_no_forced_dispatch() -> None:
     principal = stable_prefix(Workspace("ses_s01_root", root=ROOT), root("ses_s01_root"))
     check("根据问题的复杂程度决定是否制定计划" in principal, "S01 principal can decide not to plan")
     check("必须先" not in principal and "固定流水线" not in principal, "S01 no fixed mandatory pipeline")
-    check("简单解释、格式调整和已有结果的追问可以直接处理" in principal, "S01 direct answer is allowed")
+    check("先判断已有结论是否足以回答当前问题" in principal, "S01 direct answer is allowed")
+    check("简短追问优先复用已有信息" in principal, "S01 follow-up reuses existing information")
 
     server = FakeModelServer()
     server.start()
@@ -177,7 +178,7 @@ def s03_subagent_delivery_and_review() -> None:
     check("先给出对委派问题的回答" in child_prefix, "S03 returned answer is directly usable")
     check("直接整合交付" in return_prompt("completed"), "S03 completed result is consumed without forced re-read")
     principal = agent_rules(ROOT, "principal")
-    check("用户要求审查" in principal and "补读" in principal, "S03 explicit review still permits minimal re-read")
+    check("用户明确要求审查" in principal and "补读" in principal, "S03 explicit review still permits minimal re-read")
 
 
 def s04_text_vs_file_and_complete_scope() -> None:
@@ -185,7 +186,7 @@ def s04_text_vs_file_and_complete_scope() -> None:
         goal="Explain the existing comparison",
         constraints="Answer as plain text; do not create a file",
     )
-    check("用户期望的交付" not in prompt, "S04 blank deliverable section is omitted")
+    check("需要交付的结果" not in prompt, "S04 blank deliverable section is omitted")
     check("Explain the existing comparison" in prompt and "Answer as plain text" in prompt,
           "S04 user goal and text-only constraint survive")
     check("PocketAtlas" not in prompt and "ResearchDossier" not in prompt,
@@ -196,7 +197,7 @@ def s04_text_vs_file_and_complete_scope() -> None:
         constraints="Cover every item in the user's list",
         deliverables="A complete table for the requested set",
     )
-    check("用户期望的交付" in full and "complete table" in full, "S04 explicit complete delivery is preserved")
+    check("需要交付的结果" in full and "complete table" in full, "S04 explicit complete delivery is preserved")
     check("do not create a file" not in full.lower(), "S04 template does not add a file ban")
 
     check(outputs_for("pocket", declared=("PocketAtlas",)) == ("PocketAtlas",),
@@ -221,14 +222,15 @@ def s05_prompt_uniqueness_and_capabilities() -> None:
     principal_supplement = next(
         (text for text in supplements if text.startswith("核对本次回答对应的对象")), ""
     )
-    pocket_supplement = next(
-        (text for text in supplements if text.startswith("用户问已有结果意味着什么")), ""
-    )
+    pocket_rule = (ROOT / "dist/rules/agents/pocket.md").read_text(encoding="utf-8").strip()
     check(principal_supplement and root_prefix.count(principal_supplement) == 1,
           "S05 Principal result supplement appears once")
     child_prefix = stable_prefix(Workspace("ses_s05_child", root=ROOT), child("ses_s05_child", "pocket"))
-    check(pocket_supplement and child_prefix.count(pocket_supplement) == 1,
-          "S05 Pocket judgment supplement appears once")
+    check(pocket_rule.startswith("# Pocket｜计算结构生物学研究员")
+          and child_prefix.count(pocket_rule) == 1,
+          "S05 Pocket rule appears once")
+    check("用户问已有结果意味着什么" not in child_prefix,
+          "S05 retired Pocket work supplement is absent")
     check(child_prefix.count(EXECUTION_DISCIPLINE) == 1, "S05 child execution discipline appears once")
     check(child_prefix.count(SUBAGENT_IDENTITY) == 1, "S05 child identity appears once")
     check(child_prefix.count(agent_rules(ROOT, "pocket")) == 1, "S05 Pocket role rule appears once")

@@ -79,13 +79,22 @@ async def ask_then_decide(loop: AgentLoop, session: Session, name: str, argument
         unsubscribe()
 
 
-async def main() -> None:
+async def _run() -> None:
     root = ROOT
     ref = root / "dist/rules/references/pocket_geometry.md"
     expected = ref.read_bytes()
     session = pocket("ses_pk303_default")
     tools = agents.allowed_tools(session, root)
-    check(len(tools) == 15 and {"read", "grep", "write", "patch", "bash", "register_artifact", "finish_task"} <= set(tools), "默认 Pocket 十五工具并保留文件登记")
+    pocket_business = {
+        "read", "write", "patch", "bash", "registry",
+        "search_pdb", "load_structure", "define_pocket", "register_artifact",
+    }
+    check(
+        len(tools) == 10
+        and set(tools) == pocket_business | {"finish_task"}
+        and "register_artifact" in tools,
+        "默认 Pocket 九项业务工具加结束协议并保留文件登记",
+    )
     principal = Session(id="ses_principal", agent_role="principal")
     check(len(agents.allowed_tools(principal, root)) == 14, "Principal 清单不变")
     research = Session(id="ses_research", depth=1, agent_role="research")
@@ -182,6 +191,7 @@ async def main() -> None:
           "获准文件工具创建程序副本")
     first_digest = hashlib.sha256(script.read_bytes()).hexdigest()
     command = f"{sys.executable} {script} {copied} {scope.writable / 'report.csv'}"
+    sandbox_command = f"python {script} {copied} {scope.writable / 'report.csv'}"
     first = await items.get("bash").run({"command": command})
     check(first.failed and first.meta["exit_code"] != 0 and "KeyError" in first.output and "amount" in first.output, "字段错误合并流可见")
     revised = program.replace("r['amount']", "r['value']")
@@ -199,14 +209,14 @@ async def main() -> None:
           "直接 BashTool 只报告进程状态，产物仍需循环层核验")
     check([row["value"] for row in rows] == [">10000", "120", "35.5", "n/a"], "缺失标记与原始取值保留")
     check(hashlib.sha256(source.read_bytes()).hexdigest() == source_digest, "输入摘要保持")
-    observed = await ask_then_decide(loop, session, "bash", {"command": command}, Verdict.ALLOW)
+    observed = await ask_then_decide(loop, session, "bash", {"command": sandbox_command}, Verdict.ALLOW)
     check(observed.tool_status is ToolStatus.COMPLETED and observed.tool_meta["modified_files"] == []
           and "没有新增或修改文件" in observed.tool_output, "循环层识别相同内容的旧目标文件没有变化")
     next_version = 1
     while (scope.writable / f"new_report_pk303_{next_version}.csv").exists():
         next_version += 1
     new_target = scope.writable / f"new_report_pk303_{next_version}.csv"
-    new_command = f"{sys.executable} {script} {copied} {new_target}"
+    new_command = f"python {script} {copied} {new_target}"
     created = await ask_then_decide(loop, session, "bash", {"command": new_command}, Verdict.ALLOW)
     check(created.tool_status is ToolStatus.COMPLETED and new_target.name in created.tool_meta["created_files"]
           and new_target.name in created.tool_output, "循环层向模型报告本次真实新文件")
@@ -244,6 +254,24 @@ async def main() -> None:
     print(f"通过 {len(CHECKS)} 项检查：")
     for label in CHECKS:
         print("  - " + label)
+
+
+async def main() -> None:
+    """Use a fresh temporary workspace root; never delete historical probe data."""
+    import shutil
+    import tempfile
+
+    previous = os.environ.get("VSA_WORKSPACES_ROOT")
+    temp_root = Path(tempfile.mkdtemp(prefix="pk3-runtime-", dir=ROOT / ".probe"))
+    os.environ["VSA_WORKSPACES_ROOT"] = str(temp_root / "workspaces")
+    try:
+        await _run()
+    finally:
+        if previous is None:
+            os.environ.pop("VSA_WORKSPACES_ROOT", None)
+        else:
+            os.environ["VSA_WORKSPACES_ROOT"] = previous
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

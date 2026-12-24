@@ -138,8 +138,8 @@ async def main() -> None:
 
     # T01：简单咨询按规则直接回答；默认 Pocket 规则里已有这条，不需要再加提示。
     rules_text = (root / "dist/rules/agents/pocket.md").read_text(encoding="utf-8")
-    check("已有证据足够时直接回答" in rules_text, "Pocket 规则允许已有证据时直接回答")
-    check("用户只问概念或可行性时直接解释" in rules_text, "概念问题不强制运行工具")
+    check("概念问题和已有证据足够的问题可以直接回答" in rules_text, "Pocket 规则允许已有证据时直接回答")
+    check("需要新增计算时，优先编写和执行可复核的 Python 程序" in rules_text, "计算任务优先考虑可复核程序")
     prefix = stable_prefix(Workspace("ses_pk5_prefix", root), pocket("ses_pk5_prefix"))
     check("全局规则" in prefix and "Pocket" in prefix, "稳定前缀按角色装配")
 
@@ -213,8 +213,6 @@ async def main() -> None:
             residues = await define.execute({"receptor": str(receptor.handle), "residues": "A:315,A:318"}, context=ledger)
             check(not residues.failed, f"残基路径完成定义：{residues.output[:60]}")
             check(not calls, f"残基定义路径没有调用画像：{len(calls)} 次")
-            found = await pockets.DetectPocketsTool().execute({"receptor": str(receptor.handle), "sources": "ligand"}, context=ledger)
-            check(bool(calls), "检测路径仍会计算画像（计数器有效）")
         finally:
             pockets.build_profile = original_profile
         residue_file = pockets.products.read_json(ledger.get(residues.meta["handle"]).path / pockets.POCKET_FILE)
@@ -222,10 +220,26 @@ async def main() -> None:
         centered = await define.execute({"receptor": str(receptor.handle), "center": "1,2,3", "size": "12,12,12"}, context=ledger)
         check(not centered.failed and ledger.get(centered.meta["handle"]).meta["kind"] == "pocket", "中心与尺寸路径完成登记")
         check("盒子 12×12×12" in centered.output, f"局部尺寸带单位口径：{centered.output.splitlines()[1]}")
-        check(not found.failed and found.meta.get("count", 0) > 0, "检测路径仍可产出集合")
-        picked = await define.execute({"pockets": str(found.meta["handle"]), "index": 1}, context=ledger)
+        # 当前格式的既有口袋集（带旧画像）仍可读出，不要求重新计算。
+        from vsagent.core.agent.state.ledger import fingerprint_path as _fingerprint_path
+        existing_dir = work / "existing-set"
+        existing_dir.mkdir(parents=True, exist_ok=True)
+        pockets.products.write_json_atomic(existing_dir / pockets.POCKET_SET_FILE, {
+            "kind": "pockets", "receptor": {"handle": str(receptor.handle)},
+            "pockets": [{
+                "index": 1, "center": [1, 2, 3], "radius": 5.0, "source": "ligand",
+                "layer": "ligand", "residues": [], "box": {"center": [1, 2, 3], "size": [12, 12, 12], "source": "radius"},
+                "profile": {"residues": 1, "walls": {"named": 1}, "verdict": "保持原样"},
+            }],
+        })
+        existing = ledger.add(
+            "artifact", path=existing_dir, summary="既有口袋集",
+            fingerprint=_fingerprint_path(existing_dir), parents=[receptor.handle],
+            meta={"kind": "pockets", "receptor": str(receptor.handle)},
+        )
+        picked = await define.execute({"pockets": str(existing.handle), "index": 1}, context=ledger)
         picked_json = pockets.products.read_json(ledger.get(picked.meta["handle"]).path / pockets.POCKET_FILE)
-        check(not picked.failed and picked_json.get("profile"), "已有画像的旧对象仍可读出")
+        check(not picked.failed and picked_json.get("profile"), "已有画像的当前格式对象仍可读出")
     finally:
         pockets.pockets_dir = original_pockets_dir
 
@@ -275,7 +289,7 @@ async def main() -> None:
     override = work / "override-root"
     (override / ".vsagent").mkdir(parents=True, exist_ok=True)
     (override / ".vsagent/agents.toml").write_text(
-        '[core.scientific_worker]\ntools = ["read"]\n\n[agents.pocket]\ncore = "scientific_worker"\ntools = ["register_artifact"]\n',
+        '[core.python_worker]\ntools = ["read"]\n\n[agents.pocket]\ncore = "python_worker"\ntools = ["register_artifact"]\n',
         encoding="utf-8",
     )
     overridden = agents.role_tools("pocket", override)
@@ -311,18 +325,17 @@ async def main() -> None:
         rsearch.search_entries = original_search
         rsearch.fetch_ligands = original_fetch
 
-    # T17：旧入口仍在注册表里，新名单没有它们，说明文字也不再推荐。
-    baseline = tomllib.loads((ROOT / ".probe/pk3-04/baseline/agents.toml").read_text(encoding="utf-8"))
-    core_before = list(baseline["core"]["scientific_worker"]["tools"])
-    before = core_before + [name for name in baseline["agents"]["pocket"]["tools"] if name not in core_before]
+    # T17：五个旧入口已全局退役；默认 Pocket 只保留正式定义能力。
     after = list(agents.role_tools("pocket", root))
-    hidden = ["survey_structures", "assess_structure", "detect_pockets", "compare_pockets", "align_structures"]
-    check(len(before) == 18 and len(after) == 14, f"清单从 18 收到 14：{len(before)}→{len(after)}")
-    registered = set(all_names()) | {item.spec.name for item in domain_tools()}
-    check(all(name in registered for name in hidden if name != "survey_structures"), "隐藏的领域入口实现仍在注册表")
-    check("detect_pockets" not in after and "define_pocket" in after, "定义入口保留、检测入口退出")
+    retired = {"survey_structures", "assess_structure", "detect_pockets", "compare_pockets", "align_structures"}
+    from vsagent.core.agent.coretools import build_core_tools
+    registered = set(all_names()) | {item.spec.name for item in domain_tools()} | {
+        tool.spec.name for tool in build_core_tools(root=root, memory=None, sessions=None, bash_timeout=120)
+    }
+    check(not (retired & registered), f"五个旧入口均从全局注册表消失：{sorted(retired & registered)}")
+    check(not (retired & set(after)) and "define_pocket" in after, "定义入口保留、旧高层入口退出默认名单")
     visible = json.dumps(visible_specs(session, root), ensure_ascii=False)
-    check("detect_pockets" not in visible and "compare_pockets" not in visible, "默认 Pocket 的工具说明不提隐藏入口")
+    check(all(name not in visible for name in retired), "默认 Pocket 的工具定义不含任何旧入口")
 
     # T18：源码运行的参考按需读取；打包启动需要另一次真实构建才能声称通过。
     reader = pocket("ses_pk5_reference", "task_pk5_reference")

@@ -37,12 +37,13 @@ async def main() -> None:
     check(source.is_file(), "真实受体夹具存在")
     receptor = ledger.add("receptor", path=source, summary="隔离受体", fingerprint=fingerprint_text(source.read_text()), meta={"stage":"raw", "chains":[{"chain_id":"A"}]})
     session = Session(id="ses_pk4_baseline", depth=1, agent_role="pocket")
-    check(len(agents.allowed_tools(session, ROOT)) == 15, "三路交付与结束声明后 Pocket 默认十五项")
+    check(len(agents.allowed_tools(session, ROOT)) == 10, "业务九项加结束声明后 Pocket 默认十项")
     check("register_artifact" in all_names(), "普通文件登记入口已经进入注册表")
     from vsagent.core.agent.execution.loop import closing_tools
 
-    check("register_artifact" in closing_tools(session, ROOT) and "detect_pockets" not in closing_tools(session, ROOT),
-          "收尾仍可登记文件且不能重新检测")
+    check("register_artifact" in closing_tools(session, ROOT)
+          and not ({"detect_pockets", "survey_structures", "assess_structure", "align_structures", "compare_pockets"} & closing_tools(session, ROOT)),
+          "收尾仍可登记文件且退役入口不在收尾放行名单")
     result_file = root / "summary.txt"
     if not result_file.exists():
         result_file.write_text("基线已生成文件\n", encoding="utf-8")
@@ -212,14 +213,12 @@ async def main() -> None:
         defined = await pockets.DefinePocketTool().execute({"receptor":str(receptor.handle), "center":"1,2,3", "size":"12,12,12"}, context=ledger)
         check(not defined.failed and ledger.get(defined.meta["handle"]).meta["kind"] == "pocket", "单对象中心与尺寸路径完成登记")
         check((ledger.get(defined.meta["handle"]).path / pockets.POCKET_FILE).is_file(), "单个对象文件可回读")
-        found = await pockets.DetectPocketsTool().execute({"receptor":str(receptor.handle), "sources":"ligand"}, context=ledger)
-        check(not found.failed and found.meta.get("count",0) > 0, "检测工具生成完整集合")
-        collection = ledger.get(found.meta["handle"])
-        check(collection.meta["kind"] == "pockets" and (collection.path / pockets.POCKET_SET_FILE).is_file(), "完整集合有独立类型及文件")
+        collection = ledger.get(direct.meta["handle"])
+        check(collection.meta["kind"] == "pockets" and (collection.path / pockets.POCKET_SET_FILE).is_file(), "正式集合有独立类型及文件")
         selected = await pockets.DefinePocketTool().execute({"pockets":str(collection.handle), "index":1},context=ledger)
         check(not selected.failed, "集合第一项可选取为单个对象")
         report = Session(id="ses_pk4_report", depth=1, agent_role="pocket")
-        report.add_message(Message(role="assistant", parts=[Part(type=PartType.TEXT,text="已完成集合与单项交付"), Part(type=PartType.TOOL,tool_name="detect_pockets",tool_status=ToolStatus.COMPLETED,tool_output=found.output,tool_meta=found.meta)]))
+        report.add_message(Message(role="assistant", parts=[Part(type=PartType.TEXT,text="已完成集合与单项交付"), Part(type=PartType.TOOL,tool_name="define_pocket",tool_status=ToolStatus.COMPLETED,tool_output=direct.output,tool_meta=direct.meta)]))
         built=build(report,profile("pocket"))
         refs=returned_refs_for(report,built,ledger)
         check(str(collection.handle) in refs, "报告返回的集合引用可用")

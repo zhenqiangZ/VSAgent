@@ -644,7 +644,7 @@ async def run_rail_checks() -> None:
         assistant = Message(role="assistant")
         assistant.add_part(Part(type=PartType.TEXT, text="先取 4HJO 的结构。"))
         first.messages.append(assistant)
-        chat.rebuild()
+        chat.rebuild_session()
         await pilot.pause()
         topics = list(chat.query_one("#chat-topics").query(TopicRow))
         check(len(topics) == 1, f"主题列表跟着会话长出主题：{len(topics)} 行")
@@ -784,7 +784,7 @@ async def run_narrow_checks() -> None:
         user = Message(role="user")
         user.add_part(Part(type=PartType.TEXT, text="窄屏里也要有主题"))
         first.messages.append(user)
-        chat.rebuild()
+        chat.rebuild_session()
         await pilot.pause(0.3)
         topic_rows = list(chat.query_one("#chat-topics").query(TopicRow))
         check(
@@ -1622,7 +1622,7 @@ async def run_async_persistence_checks() -> None:
     manager = SessionManager(path)
     first = manager.create_session("first")
     second = manager.create_session("second")
-    first.task_dependencies = ["prepare_receptor"]
+    first.task_dependencies = ["prepare_inputs"]
     manager.current_session_id = first.id
     manager.save_to_toml()
 
@@ -1675,7 +1675,7 @@ async def run_async_persistence_checks() -> None:
     check(final.load_from_toml(), "并发保存之后状态文件仍可读")
     check(final.get_session(first.id).title == "newer sync snapshot", "旧后台快照不会覆盖更新的同步保存")
     check(
-        final.get_session(first.id).task_dependencies == ["prepare_receptor"],
+        final.get_session(first.id).task_dependencies == ["prepare_inputs"],
         "结构化派发的前置任务关系随会话持久化",
     )
     path.unlink(missing_ok=True)
@@ -5525,7 +5525,7 @@ async def run_interface_checks(server: FakeModelServer) -> None:
                     )
                 )
             session.messages.append(message)
-        chat.rebuild()
+        chat.rebuild_session()
         await pilot.pause(0.3)
 
         pane = chat.query_one(MessagesPane)

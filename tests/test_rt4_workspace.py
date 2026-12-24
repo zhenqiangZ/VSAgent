@@ -337,31 +337,37 @@ async def check_w06_sandbox() -> None:
         if caps.network:
             check("eth0" not in result.output and "enp" not in result.output, "网络命名空间已隔离")
 
-    # 超时：整棵进程树（含后台 sleep）被收掉。
+    # 超时：整棵进程树（含后台 sleep）被收掉，延迟写入标记不会出现。
     timeout_tool = BashTool(timeout=0.3)
     pid_file = ws.work / "child-pid.txt"
+    late_timeout = ws.work / "timeout-late.txt"
     try:
         await timeout_tool.execute(
-            {"command": f"sleep 30 & echo $! > {pid_file}; wait"}, session=session
+            {
+                "command": (
+                    f"sleep 30 & echo $! > {pid_file}; "
+                    f"sleep 0.5; echo late > {late_timeout}; wait"
+                )
+            },
+            session=session,
         )
     except Exception:
         pass
-    await asyncio.sleep(0.1)
-    if pid_file.is_file():
-        pid = int(pid_file.read_text(encoding="utf-8").strip() or "0")
-        if pid:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                check(False, f"超时后后台进程仍存活：{pid}")
+    await asyncio.sleep(0.6)
+    check(not late_timeout.exists(), "超时后整棵进程树被回收，没有迟到输出")
 
     # 取消：取消等待协程后，关联进程退出。
     pid_file2 = ws.work / "cancel-pid.txt"
+    late_cancel = ws.work / "cancel-late.txt"
     task = asyncio.create_task(
         BashTool(timeout=30).execute(
-            {"command": f"sleep 30 & echo $! > {pid_file2}; wait"}, session=session
+            {
+                "command": (
+                    f"sleep 30 & echo $! > {pid_file2}; "
+                    f"sleep 0.4; echo late > {late_cancel}; wait"
+                )
+            },
+            session=session,
         )
     )
     for _ in range(50):
@@ -373,16 +379,8 @@ async def check_w06_sandbox() -> None:
         await task
     except asyncio.CancelledError:
         pass
-    await asyncio.sleep(0.1)
-    if pid_file2.is_file():
-        pid = int(pid_file2.read_text(encoding="utf-8").strip() or "0")
-        if pid:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                pass
-            else:
-                check(False, f"取消后后台进程仍存活：{pid}")
+    await asyncio.sleep(0.5)
+    check(not late_cancel.exists(), "取消后整棵进程树被回收，没有迟到输出")
 
     # 后端不可用：明确未隔离，审批规则仍在。
     original = sandbox_module.probe
@@ -426,11 +424,14 @@ def check_prompt_and_env() -> None:
     ws = workspace_for(with_input)
     text = ws.env_text()
     check(str(ws.work) in text and str(ws.outputs) in text, "模板写真实工作与交付目录")
-    check(str(ws.input_paths()[0]) in text, "模板写真实输入副本")
-    check("references" not in text or "无" in text or ws.reference_names(), "参考主题只列真实项")
+    manifest_row = next(row for row in ws.manifest()["inputs"] if row["state"] == "ready")
+    check(manifest_row["path"] in text, "模板写真实输入清单路径")
+    check(str(source) not in text, "模板不泄露宿主源路径")
+    for label in ("本次输入清单版本", "可直接使用的文件", "仅可参考的登记信息", "缺少或受限的资源及影响"):
+        check(label in text, f"资源视图保留产品原文标签：{label}")
     empty = workspace_for(child("ses_ws_empty", task="empty"))
     empty_text = empty.env_text()
-    check("无（没有收到附件）" in empty_text, "无输入时明确说明")
+    check("可直接使用的文件　无" in empty_text, "无输入时明确说明为空")
     check(str(ROOT / "vsagent") not in empty_text and str(ROOT / "README.md") not in empty_text, "模板不注入项目目录树")
 
 

@@ -268,7 +268,7 @@ async def check_d03_blocked_stops_downstream() -> None:
         session.status = "done"
         session.add_message(
             _assistant(
-                _tool("prepare_receptor", "'3IKA' 不是合法的 handle", failed=True),
+                _tool("register_product", "缺少有效产物路径或类型不符", failed=True),
                 _text("任务被阻塞：缺少 raw receptor handle，未生成受体对象。"),
             )
         )

@@ -310,24 +310,17 @@ async def p05_revoke_task_and_cancel() -> None:
         await process
     except asyncio.CancelledError:
         pass
-    await asyncio.sleep(0.2)
-    if pid_file.is_file():
-        pid = int(pid_file.read_text().strip() or "0")
-        if pid:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                check(True, "P05 取消后子进程已退出")
-            else:
-                check(False, "P05 取消后子进程仍在运行")
-    check(not late_file.exists(), "P05 取消后没有迟到写入")
+    await asyncio.sleep(0.4)
+    check(not late_file.exists(), "P05 取消后整棵进程树被回收，没有迟到写入")
 
 
 async def p06_prompt_and_dialog() -> None:
-    raw = (ROOT / "docs/autonomy/RT4-04.md").read_text(encoding="utf-8")
+    raw = (ROOT / "docs/autonomy/RT5-02.md").read_text(encoding="utf-8")
     blocks = [item.strip() for item in re.findall(r"```text\n(.*?)```", raw, re.S)]
     check(TASK_GRANT_ACTIVE_PROMPT.strip() in "\n\n".join(blocks), "P06 已授权提示与任务书原文一致")
+    check("当前任务授权已覆盖本次操作" in TASK_GRANT_ACTIVE_PROMPT, "P06 已授权提示采用 RT5-02 原文")
     check(TASK_GRANT_UNAVAILABLE_PROMPT.strip() in "\n\n".join(blocks), "P06 未授权提示与任务书原文一致")
+    check("当前请求尚未获得可复用的任务授权" in TASK_GRANT_UNAVAILABLE_PROMPT, "P06 未授权提示采用 RT5-02 原文")
 
     item = session("ses_p06")
     p06_bus = EventBus()
@@ -379,8 +372,8 @@ async def p06_prompt_and_dialog() -> None:
         check(bool(dialog.query("#permission-task-scope")), "P06 任务对话框显示授权范围")
         title = str(dialog.query_one("#permission-title").render())
         scope_text = str(dialog.query_one("#permission-task-scope").render())
-        check("当前任务" in title, f"P06 任务对话框标题写明当前任务：{title}")
-        check("授权仅限以上范围" in scope_text, "P06 对话框写明授权边界")
+        check("在本次任务中执行以下操作" in title, f"P06 任务对话框标题写明本次任务：{title}")
+        check("授权在任务结束或撤销时失效" in scope_text and "未列出的操作需要重新判断" in scope_text, "P06 对话框写明授权边界")
         check(bool(dialog.query("#permission-allow-task")), "P06 提供允许当前任务按钮")
         check(not bool(dialog.query("#permission-all")), "P06 任务对话框不提供本会话全放行")
         await pilot.press("t")

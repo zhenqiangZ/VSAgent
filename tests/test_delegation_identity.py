@@ -251,7 +251,7 @@ async def main() -> None:
         host,
         root,
         "root/outputs/prt_0001",
-        requested_outputs=["活性小分子候选表（含实测活性数据）"],
+        requested_outputs=["PocketAtlas"],
     )
     check(not result.failed, f"带交付要求时委派正常结束：{result.output}")
     check("已结束" in result.output, f"结果写明已结束：{result.output}")

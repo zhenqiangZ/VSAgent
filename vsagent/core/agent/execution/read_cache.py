@@ -185,6 +185,7 @@ class CacheAnswer:
     denied: bool = False
     stale: bool = False
     version: str = ""
+    reason: str = ""
 
 
 @dataclass
@@ -206,6 +207,7 @@ class ReadCache:
         self._chars = 0
         self._inflight: dict[str, _Flight] = {}
         self._visible: frozenset[str] = frozenset()
+        self._result_visible: dict[str, tuple[list[list[int]], str]] = {}
         self._recorder: Callable[[dict[str, Any]], None] | None = None
         self._stats: dict[str, int] = {
             "loads": 0,
@@ -226,6 +228,63 @@ class ReadCache:
     def set_visible(self, parts: Iterable[str]) -> None:
         """这一步真正发给模型的 Part。装配器每步更新一次。"""
         self._visible = frozenset(str(item) for item in parts or ())
+
+    def set_result_visible(
+        self, result_id: str, ranges: Iterable[Iterable[int]], version: str = ""
+    ) -> None:
+        """记录某个 result_id 当前在模型上下文中的可见区间。"""
+        cleaned = [
+            [int(item[0]), int(item[1])]
+            for item in ranges or ()
+            if isinstance(item, (list, tuple)) and len(item) >= 2
+        ]
+        self._result_visible[str(result_id)] = (cleaned, str(version or ""))
+
+    def clear_result_visible(self, result_id: str | None = None) -> None:
+        if result_id is None:
+            self._result_visible.clear()
+        else:
+            self._result_visible.pop(str(result_id), None)
+
+    def _ranges_visible(
+        self, result_id: str, ranges: Iterable[Iterable[int]], version: str
+    ) -> bool:
+        entry = self._result_visible.get(str(result_id))
+        if not entry:
+            return False
+        visible, visible_version = entry
+        if visible_version and version and visible_version != version:
+            return False
+        merged: list[list[int]] = []
+        for start, end in sorted((int(a), int(b)) for a, b in visible):
+            if end <= start:
+                continue
+            if merged and start <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        requested = [
+            (int(item[0]), int(item[1]))
+            for item in ranges or ()
+            if isinstance(item, (list, tuple)) and len(item) >= 2
+        ]
+        if not requested:
+            return False
+        return all(
+            any(start <= a and b <= end for start, end in merged)
+            for a, b in requested
+            if b > a
+        )
+
+    @staticmethod
+    def _result_locator(result_id: str, ranges: Iterable[Iterable[int]]) -> str:
+        text = "、".join(
+            f"[{int(a)},{int(b)})" for a, b in ranges or () if int(b) > int(a)
+        ) or "无"
+        return (
+            f"result_id={result_id} 的该范围仍在当前上下文中（可见范围 {text}），"
+            "未重复展开。"
+        )
 
     def set_recorder(self, recorder: Callable[[dict[str, Any]], None] | None) -> None:
         self._recorder = recorder
@@ -306,7 +365,7 @@ class ReadCache:
             elif not valid():
                 self._drop(key, "revoked")
                 self._note("revoked", where=where, version=version, reason="permission")
-                return CacheAnswer(denied=True, version=version)
+                return CacheAnswer(denied=True, version=version, reason="permission")
             else:
                 self._entries.move_to_end(key)
                 self._stats["hits"] += 1
@@ -341,6 +400,90 @@ class ReadCache:
         self._inflight[key] = flight
         return await self._wait(flight, key=key, valid=valid, where=where, version=version)
 
+    async def fetch_result(
+        self,
+        key: str,
+        *,
+        result_id: str,
+        version: str,
+        ranges: Iterable[Iterable[int]],
+        loader: Callable[[], Awaitable[str]],
+        valid: Callable[[], bool],
+        version_now: Callable[[], str],
+        where: str,
+        summary: str = "",
+        refresh: bool = False,
+        denied_reason: str = "permission",
+        reason_now: Callable[[], str] | None = None,
+    ) -> CacheAnswer:
+        """结果片段读取：先核验权限/版本，再按范围缓存。
+
+        请求范围仍在当前模型上下文中时只返回定位，不重复展开；已折叠时从
+        缓存或加载器恢复必要片段。
+        """
+        if refresh:
+            self._drop(key, "refresh")
+        if not valid():
+            self._drop(key, "revoked")
+            reason = reason_now() if callable(reason_now) else denied_reason
+            self._note("revoked", where=where, version=version, reason=reason or denied_reason)
+            return CacheAnswer(
+                denied=True, version=version, reason=reason or denied_reason
+            )
+        if version_now() != version:
+            self._drop(key, "version")
+            self._note("stale", where=where, version=version, reason="version")
+            return CacheAnswer(stale=True, version=version, reason="stale_version")
+        if self._ranges_visible(result_id, ranges, version):
+            self._stats["locators"] += 1
+            self._note("hit", where=where, version=version, replay="locator")
+            return CacheAnswer(
+                self._result_locator(result_id, ranges),
+                hit=True,
+                replay="locator",
+                version=version,
+            )
+        entry = self._entries.get(key)
+        if entry is not None:
+            if entry.version != version:
+                self._drop(key, "version")
+            elif not valid():
+                self._drop(key, "revoked")
+                reason = reason_now() if callable(reason_now) else denied_reason
+                self._note("revoked", where=where, version=version, reason=reason or denied_reason)
+                return CacheAnswer(
+                    denied=True, version=version, reason=reason or denied_reason
+                )
+            else:
+                self._entries.move_to_end(key)
+                self._stats["hits"] += 1
+                self._stats["replays"] += 1
+                self._note("hit", where=where, version=version, replay="full")
+                return CacheAnswer(entry.output, hit=True, replay="full", version=version)
+        flight = self._inflight.get(key)
+        if flight is not None and flight.version == version:
+            return await self._wait(
+                flight, key=key, valid=valid, where=where, version=version
+            )
+        task = asyncio.create_task(
+            self._load(
+                key,
+                version=version,
+                loader=loader,
+                valid=valid,
+                version_now=version_now,
+                where=where,
+                summary=summary,
+                source_parts=frozenset(),
+                invocation="",
+            )
+        )
+        flight = _Flight(task=task, version=version)
+        self._inflight[key] = flight
+        return await self._wait(
+            flight, key=key, valid=valid, where=where, version=version
+        )
+
     async def _wait(
         self,
         flight: _Flight,
@@ -364,7 +507,7 @@ class ReadCache:
         if not valid():
             self._drop(key, "revoked")
             self._note("revoked", where=where, version=version, reason="permission")
-            return CacheAnswer(denied=True, version=version)
+            return CacheAnswer(denied=True, version=version, reason="permission")
         return answer
 
     async def _load(
@@ -397,12 +540,12 @@ class ReadCache:
             self._stats["invalidations"] += 1
             self._note("revoked", where=where, version=version, reason="permission")
             self._inflight.pop(key, None)
-            return CacheAnswer(denied=True, version=version)
+            return CacheAnswer(denied=True, version=version, reason="permission")
         if version_now() != version:
             self._stats["stale"] += 1
             self._note("stale", where=where, version=version, reason="version")
             self._inflight.pop(key, None)
-            return CacheAnswer(stale=True, version=version)
+            return CacheAnswer(stale=True, version=version, reason="stale_version")
         entry = CacheEntry(
             version=version,
             output=output,
@@ -447,3 +590,197 @@ def tool_scope(session: Any, tool_name: str) -> tuple[str, ...]:
 
 def tool_allowed(session: Any, tool_name: str) -> bool:
     return tool_name in tool_scope(session, tool_name)
+
+
+class ResultReadService:
+    """通用结果读取入口：按 result_id 与选择器取回，先核验再按范围缓存。"""
+
+    def __init__(self, store: Any, cache: ReadCache | None = None, *, read_entry: str = "read") -> None:
+        self.store = store
+        self.cache = cache or ReadCache()
+        self.read_entry = read_entry
+
+    def note_visible(self, result_id: str, ranges: Iterable[Iterable[int]], version: str = "") -> None:
+        self.cache.set_result_visible(result_id, ranges, version)
+
+    def clear_visible(self, result_id: str | None = None) -> None:
+        self.cache.clear_result_visible(result_id)
+
+    async def read(
+        self,
+        result_id: str,
+        selector: dict[str, Any],
+        *,
+        caller_session_id: str | None = None,
+        caller_task_id: str | None = None,
+        attempt: int | None = None,
+        expected_version: str = "",
+        authorized: bool = True,
+        cancelled: bool = False,
+        now: Any = None,
+        budget: int = 4000,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
+        from vsagent.core.agent.execution.result_projection import SelectorError
+
+        access = self.store.access(
+            result_id,
+            caller_session_id=caller_session_id,
+            caller_task_id=caller_task_id,
+            attempt=attempt,
+            expected_version=expected_version,
+            authorized=authorized,
+            cancelled=cancelled,
+            now=now,
+        )
+        if not access.get("allowed"):
+            return {
+                "status": "denied",
+                "reason": access.get("reason", "denied"),
+                "result_id": result_id,
+                "content": "",
+                "recoverable": False,
+                "visible_ranges": [],
+                "omitted_ranges": [],
+                "complete": False,
+            }
+        try:
+            ranges = self.store.selector_ranges(result_id, selector, budget=budget, now=now)
+        except SelectorError as error:
+            return {
+                "status": "error",
+                "reason": error.reason,
+                "result_id": result_id,
+                "content": "",
+                "recoverable": False,
+            }
+        version = str(access.get("version") or "")
+        key = request_key(
+            caller_id=str(caller_session_id or ""),
+            target_id=str(result_id),
+            task_id=str(caller_task_id or ""),
+            attempt=int(attempt or 0),
+            auth=(self.read_entry, bool(authorized), bool(cancelled)),
+            tool="read_result",
+            params={
+                "result_id": result_id,
+                "selector": selector,
+                "version": version,
+                "budget": int(budget),
+            },
+        )
+
+        async def loader() -> str:
+            response = self.store.read(
+                result_id,
+                selector,
+                caller_session_id=caller_session_id,
+                caller_task_id=caller_task_id,
+                attempt=attempt,
+                expected_version=expected_version,
+                authorized=authorized,
+                cancelled=cancelled,
+                now=now,
+                budget=budget,
+                read_entry=self.read_entry,
+            )
+            return json.dumps(response, ensure_ascii=False)
+
+        def valid() -> bool:
+            return bool(
+                self.store.access(
+                    result_id,
+                    caller_session_id=caller_session_id,
+                    caller_task_id=caller_task_id,
+                    attempt=attempt,
+                    expected_version=expected_version,
+                    authorized=authorized,
+                    cancelled=cancelled,
+                    now=now,
+                ).get("allowed")
+            )
+
+        def reason_now() -> str:
+            return str(
+                self.store.access(
+                    result_id,
+                    caller_session_id=caller_session_id,
+                    caller_task_id=caller_task_id,
+                    attempt=attempt,
+                    expected_version=expected_version,
+                    authorized=authorized,
+                    cancelled=cancelled,
+                    now=now,
+                ).get("reason")
+                or "permission"
+            )
+
+        answer = await self.cache.fetch_result(
+            key,
+            result_id=result_id,
+            version=version,
+            ranges=ranges,
+            loader=loader,
+            valid=valid,
+            version_now=lambda: self.store.current_version(result_id),
+            where=f"read_result result_id={result_id}",
+            summary="",
+            refresh=refresh,
+            reason_now=reason_now,
+        )
+        if answer.denied or answer.stale:
+            return {
+                "status": "denied" if answer.denied else "error",
+                "reason": answer.reason or ("revoked" if answer.denied else "stale_version"),
+                "result_id": result_id,
+                "content": "",
+                "recoverable": False,
+                "visible_ranges": [],
+                "omitted_ranges": [],
+                "complete": False,
+            }
+        if answer.replay == "locator":
+            return {
+                "status": "ok",
+                "result_id": result_id,
+                "content": answer.output,
+                "locator": answer.output,
+                "replay": "locator",
+                "content_suppressed": True,
+                "visible_ranges": [list(item) for item in ranges],
+                "visible_chars": sum(int(b) - int(a) for a, b in ranges),
+                "complete": False,
+                "recoverable": bool(self.store.access(result_id, now=now).get("recoverable")),
+            }
+        try:
+            response = json.loads(answer.output)
+        except (TypeError, ValueError):
+            response = {"status": "ok", "result_id": result_id, "content": answer.output}
+        response["replay"] = "full"
+        response["cache_hit"] = bool(answer.hit)
+        return response
+
+    async def read_full(
+        self,
+        result_id: str,
+        *,
+        page_chars: int = 2000,
+        caller_session_id: str | None = None,
+        caller_task_id: str | None = None,
+        attempt: int | None = None,
+        expected_version: str = "",
+        authorized: bool = True,
+        cancelled: bool = False,
+        now: Any = None,
+    ) -> dict[str, Any]:
+        return self.store.read_full(
+            result_id,
+            page_chars=page_chars,
+            caller_session_id=caller_session_id,
+            caller_task_id=caller_task_id,
+            attempt=attempt,
+            expected_version=expected_version,
+            authorized=authorized,
+            cancelled=cancelled,
+            now=now,
+        )

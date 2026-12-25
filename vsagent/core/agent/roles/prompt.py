@@ -12,11 +12,16 @@ from vsagent.core.file_log import record as log_read
 from vsagent.core.models import Message, Part, PartType, Session, ToolStatus
 from vsagent.core.paths import project_root
 from vsagent.core.agent.research.workspace import Workspace
+from vsagent.core.agent.execution.result_projection import (
+    DEFAULT_READ_ENTRY,
+    Projection,
+    ResultMeta,
+    project_text,
+)
 
 # 单个工具输出发给模型的那一份总长度，超过就压。按字符卡是个上界：
 # 汉字大约一字一个 token，其余字符更少，所以字符数不超，token 数就不会超。
 MODEL_OUTPUT_LIMIT = 4000
-MODEL_OUTPUT_HALF = 2000
 # 手动压缩（`/compact`）时保留的最近消息条数。与装配器的 `RECENT` 软配额无关：
 # 这一条是用户按出来的，管的是会话上那个压缩位置推到哪里。
 KEEP_MESSAGES = 6
@@ -174,193 +179,31 @@ def _is_wide(char: str) -> bool:
     )
 
 
-# ---- 选择性压缩 ----
+# ---- 内容分类与统一结果投影 ----
 #
-# 压缩按**内容类型**挑着丢，不按字符位置截。位置截断有两个毛病：报错原文可能正好
-# 在被削掉的那一段里，结论所在的那一行也可能被留在省略号之外——削掉的正是要看的。
-# 这里先按行分类，把关键行挑出来逐字留下，再用首尾几行补回上下文。
-#
-# 压缩工具输出时，正文短于这个 token 数就不再动它——再压也省不下多少。
-COMPRESS_FLOOR = 64
-# 非深度那一档留下的首尾行数，用来把关键行周围的上下文补回来。
-COMPRESS_HEAD = 2
-COMPRESS_TAIL = 2
-# 中间段每 N 行再留一行。
-#
-# 只留关键行有个盲区：**结构化输出**（口袋清单、逐条比对表、逐文件统计）里
-# 一行都匹配不上「报错 / 结论」，整段被压成一句「省略 N 行」。实测一次 11.4K
-# 字符的口袋清单被压到 161 字符，20 个口袋的中心全丢，模型下一句就是
-# 「The output got compressed」，然后重跑一遍命令——多花一整步（约 14K token）
-# 换回它本来已经拿到手的数据。
-#
-# 按窗口抽样保留骨架：同样那 158 行中间段留下 59 行（约 2K 字符），
-# 20 个口袋的 id / center / radius 都在，仍远小于重跑一步。过程日志那一类会被
-# 压得更狠（超过 4000 字符还会进深档），所以抽样不会让「成片的进度行」回到上下文里。
-COMPRESS_SAMPLE = 8
-# 每个抽样窗口留几行。留 1 行会和「每 8 行一条记录」的格式**正好对齐**：
-# 那次口袋清单每个口袋 8 行，单行抽样把 20 个口袋的 id 全留下了、中心一个没留。
-# 留 3 行能带出记录的头几个字段（id / center / radius），代价是压缩率从 12.5% 降到 37.5%
-# ——超过 4000 字符的日志会在下一档（深档）被压到只剩关键行，所以这一档放宽不吃亏。
-COMPRESS_KEEP = 3
-# 省略的行数到这个量级才值得在省略说明里带上「怎么取回」：说明本身也有长度，
-# 只省下三四行时加上它反而让正文变长。
-COMPRESS_HINT_MIN = 8
-# 压过的正文里带这一行，见它就知道这一档已经压过了，不必再试。
+# 旧的二次裁剪（按行抽样、两档压缩标记、按字符位置留首尾）已删除，统一改走
+# `execution/result_projection.py`：按格式生成合法子集并记录原始区间。
+# 下面只保留证据层仍在使用的关键行分类，以及 `context.py` 临时调用的适配器。
 OMISSION_MARK = "… 压缩掉"
-# 更狠那一档留下的标记，与上一档分开，免得两档互相把对方当成「已压过」。
-DEEP_MARK = "… 只留要点"
-# 输出被压短后，省略说明里那句「怎么取回」的提示上限。
-#
-# 提示放在省略说明那一行里、不追加到正文末尾：正文有 4000 字符的硬上限，
-# 追加会把刚压好的内容重新顶破。这句自己也要有上限，否则说明倒把额度吃回去。
-COMPRESSION_HINT_LIMIT = 200
-
-# 工具输出里必须逐字留下的两类行。
-#
-# 报错按「行里含」判定：这些词在正常输出里几乎不出现，不会误伤。
 ERROR_MARKERS: tuple[str, ...] = (
     "error", "traceback", "exception", "failed", "failure", "fatal",
     "denied", "refused", "not found", "no such file", "cannot", "unable",
     "错误", "失败", "异常", "报错", "拒绝", "找不到", "无法",
 )
-# 结论按「行首是」判定，不按「行里含」。差别是有原因的：「处理第 12 个配体完成」
-# 这种过程行里也含「完成」，按含判定等于没压——而过程行正是要丢掉的那一大片。
 RESULT_MARKERS: tuple[str, ...] = (
     "结论", "结果", "总计", "合计", "摘要", "命中", "最优", "最终",
     "score", "rmsd", "summary", "total", "result",
 )
-# 报错的调用链也是报错原文的一部分，不能只留最后一行。
 TRACEBACK_PREFIXES: tuple[str, ...] = ('file "', "at ", "caused by")
 
 
 def is_key_line(line: str) -> bool:
-    """这一行是不是关键行：报错原文，或者结论行。关键行压缩时逐字留下。"""
+    """这一行是不是关键行：报错原文，或者结论行（证据层仍在用）。"""
     stripped = line.strip().lstrip("-*#·> \t")
     lowered = stripped.lower()
     if any(marker in lowered for marker in ERROR_MARKERS):
         return True
     return any(lowered.startswith(marker) for marker in (*RESULT_MARKERS, *TRACEBACK_PREFIXES))
-
-
-def compression_hint(
-    tool_name: str = "",
-    tool_input: dict[str, Any] | None = None,
-    step_no: int = 0,
-) -> str:
-    """工具输出被压短后，写清三件事：压过、完整内容还在、用哪条更窄的命令取回。
-
-    这句进的是省略说明那一行，不是正文末尾：正文有 4000 字符的硬上限，
-    追加到末尾会把刚压好的内容重新顶破。整句还有字数上限，免得说明把额度吃回去。
-
-    只说「省略了多少」而不说怎么取回，模型会以为数据没了，换着法子重跑同一条
-    命令（实测同一份 meta.json 用 bash+python3 读了四次）。前两句是通用写法，
-    `check_output_limit` 认那几处命令字样，照实留着；拿得到这次的工具与参数时，
-    再点出读的是哪个文件、原来那一步怎么取回，让模型不必猜要重跑哪条命令。
-    """
-    parts = [
-        "这段输出的中间被压短了，完整内容还留在会话记录里，没有删除。",
-        "要全文：read <path> offset=1 limit=2000 分段读，或 grep 定位关键行。"
-        f"单次最多给 {MODEL_OUTPUT_LIMIT} 字符——重读同一个文件也一样。",
-    ]
-    target = ""
-    if isinstance(tool_input, dict):
-        for key in ("path", "file", "command"):
-            value = tool_input.get(key)
-            if isinstance(value, str) and value.strip():
-                target = value.strip()
-                break
-    if target:
-        source = f"（来自 {tool_name}）" if tool_name else ""
-        parts.append(f"这次读的是 {target[:60]}{source}。")
-    if step_no:
-        parts.append(f"要看原来那一步，用 read_turn step={step_no} 取回。")
-    return "".join(parts)[:COMPRESSION_HINT_LIMIT]
-
-
-def compress_tool_output(text: str, deep: bool = False, hint: str = "") -> str | None:
-    """把一段工具输出按内容挑着留。改短了返回新正文，没什么可改返回 None。
-
-    先保住关键行（报错原文、结论行），中间段再均匀抽样留下骨架，首尾几行补回上下文，
-    剩下的换成一行省略说明。`deep=True` 是更狠的一档：连首尾与抽样都不要，只留关键行。
-
-    返回 None 而不是原串，是为了让调用方分得清「压过了」与「已经没得压」——
-    降级链靠这个判断停下来。压过的正文带标记，同一档不会重复压。
-    """
-    if estimate_tokens(text) <= COMPRESS_FLOOR:
-        return None
-    if DEEP_MARK in text or (not deep and OMISSION_MARK in text):
-        return None
-    lines = text.splitlines()
-    if len(lines) <= COMPRESS_HEAD + COMPRESS_TAIL + 1:
-        # 行数太少，按行分不出哪一段是过程输出。**不动它**，交给调用方按位置兜底——
-        # 没有行结构就没有内容可挑，硬按字符切反而会把唯一那点信息切碎。
-        return None
-    head = [] if deep else lines[:COMPRESS_HEAD]
-    tail = [] if deep else lines[-COMPRESS_TAIL:]
-    middle = lines if deep else lines[COMPRESS_HEAD : len(lines) - COMPRESS_TAIL]
-    keep = {index for index, line in enumerate(middle) if is_key_line(line)}
-    if not deep:
-        # 按**原始位置**开窗，不按关键行之后的序号：关键行一多，抽样点会被挤掉，
-        # 剩下的就全是关键行，等于没有骨架。深档不抽样——它是最后一档，
-        # 只在非深档仍然超限时才用。
-        for start in range(0, len(middle), COMPRESS_SAMPLE):
-            keep.update(range(start, min(start + COMPRESS_KEEP, len(middle))))
-    kept = [middle[index] for index in sorted(keep)]
-    omitted = len(middle) - len(kept)
-    blocks = [*head, *kept]
-    if omitted > 0:
-        mark = DEEP_MARK if deep else OMISSION_MARK
-        note = f"{mark} {omitted} 行"
-        # 只写「省略 N 行」时，模型会以为数据没了，转头重跑一遍命令（实测过一次：
-        # 它下一句就是「The output got compressed」）。省得少的时候不加这句——
-        # 说明本身也有长度，加了反而不划算。`hint` 由翻译层传进来：把「压了什么、
-        # 怎么取回」写全，两条压缩路径用同一句话；装配器那一路不传，保持原样。
-        if hint:
-            note += f"；{hint}"
-        elif omitted >= COMPRESS_HINT_MIN:
-            note += "（原文可用 read_turn 取回）"
-        blocks.append(note)
-    blocks.extend(tail)
-    result = "\n".join(blocks)
-    # 按字符比而不是按 token 比：省略说明本身也有长度，用 token 比时
-    # 「只省下几行 + 一句说明」会被判成没省，白白退化成不压。
-    if result == text or len(result) >= len(text):
-        return None
-    return result
-
-
-def truncate_for_model(
-    text: str,
-    *,
-    tool_name: str = "",
-    tool_input: dict[str, Any] | None = None,
-    step_no: int = 0,
-) -> str:
-    """把工具输出裁成发给模型的那一份。
-
-    给模型看的那一份与给人看的那一份要求不同：人要看结论，模型要能接上下一句。
-    先按内容挑着留（保报错原文与结论行）；挑完仍超长才按位置兜底，
-    兜底那一档只保证不超上限，正常走不到。会话里那条 Part 存的是完整原文，
-    不受这里影响。
-
-    被压短的那一份，无论走「按内容挑着留」还是「按位置留首尾」，省略说明里
-    都带同一句 `compression_hint`：写清压过、完整内容还在、用哪条更窄的命令取回。
-    只报「省略多少」不说怎么取回，模型会以为数据没了、换着法子重跑同一条命令
-    （实测同一份 meta.json 用 bash+python3 读了四次）。三个参数都带默认值，
-    装配器与旧调用点直接调用时行为不变。
-    """
-    original = len(text)
-    if original <= MODEL_OUTPUT_LIMIT:
-        return text
-    hint = compression_hint(tool_name, tool_input, step_no)
-    for deep in (False, True):
-        shrunk = compress_tool_output(text, deep=deep, hint=hint)
-        if shrunk is None:
-            continue
-        text = shrunk
-        if len(text) <= MODEL_OUTPUT_LIMIT:
-            return text
-    return _cut_middle(text, MODEL_OUTPUT_HALF, total=original, hint=hint)
 
 
 def rules_directory(root: Path | None = None) -> Path:
@@ -940,9 +783,13 @@ def summary_messages(session: Session, upto: int) -> list[dict[str, Any]]:
     start = session.summary_upto if session.summary else 0
     transcript = _transcript(session, upto, start)
     if len(transcript) > SUMMARY_INPUT_LIMIT:
-        # 正常不会走到这里：一次压缩只推进几步。只有单条消息本身超长时才会，
-        # 那时保留开头与结尾仍然好过整份发不出去。
-        transcript = _cut_middle(transcript, SUMMARY_INPUT_LIMIT // 2)
+        # 摘要输入也走统一投影：按行分页并明确省略范围，不做字符硬切。
+        transcript = project_text(
+            transcript,
+            format="text",
+            budget=SUMMARY_INPUT_LIMIT,
+            meta=ResultMeta(recoverable=False, read_interface_available=False),
+        ).text
     messages: list[dict[str, Any]] = [{"role": "system", "content": SUMMARY_INSTRUCTION}]
     if session.summary:
         messages.append(
@@ -980,22 +827,6 @@ def _transcript(session: Session, upto: int, start: int = 0) -> str:
     return "\n\n".join(blocks)
 
 
-def _cut_middle(
-    text: str, half: int, *, total: int | None = None, hint: str = ""
-) -> str:
-    """留开头与结尾，中间写一行省略说明。
-
-    `total` 是**压缩之前**的长度：模型看到的是压缩后的那一份，只报它的话
-    「原文到底多长」就没有答案。`hint` 是给模型的下一步动作——摘要那条路
-    不需要它（那里没有人会去 `read` 一个文件），所以默认空。
-    """
-    omitted = len(text) - 2 * half
-    note = f"… 省略 {omitted} 字符（原文 {total or len(text)} 字符）"
-    if hint:
-        note = f"{note}\n   {hint}"
-    return f"{text[:half]}\n{note}\n{text[-half:]}"
-
-
 def item_tokens(item: dict[str, Any]) -> int:
     """估算一条模型消息占多少 token，只数要发出去的那些字段。"""
     total = 0
@@ -1017,11 +848,11 @@ def translate_message(message: Message) -> list[dict[str, Any]]:
 
 
 def model_tool_output(part: Part) -> str:
-    """工具结果进入模型上下文的那一份正文。
+    """工具结果进入模型上下文的那一份原文（未投影）。
 
     检索结果被 SAR 单通道接走之后，原文留在 Part 上给界面与 `read_turn`，
     模型只看到一句「已整理为证据、原文按步号取回」的提示。数据库与计算
-    结果没有这个标记，照原样进入上下文。
+    结果没有这个标记，照原样进入上下文；投影由 `project_tool_part` 统一做。
     """
     meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
     if meta.get("sar_suppressed"):
@@ -1029,24 +860,79 @@ def model_tool_output(part: Part) -> str:
     return part.tool_output
 
 
+def _result_meta_for_part(part: Part) -> ResultMeta:
+    """从 Part 的已登记结果引用或采集元数据整理投影所需状态。"""
+    meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    ref = meta.get("result") if isinstance(meta.get("result"), dict) else None
+    raw = part.tool_output if isinstance(part.tool_output, str) else ""
+    if ref is not None:
+        return ResultMeta(
+            result_id=str(ref.get("result_id") or ""),
+            version=str(ref.get("version") or ""),
+            source_complete=bool(ref.get("source_complete", True)),
+            recoverable=bool(ref.get("recoverable", False)),
+            expiry=str(ref.get("expiry") or ""),
+            read_entry=str(meta.get("result_read_entry") or DEFAULT_READ_ENTRY),
+            read_interface_available=bool(ref.get("read_handle")) or bool(ref.get("result_id")),
+            unavailable_reason=str(meta.get("result_unavailable_reason") or ""),
+            status=str(ref.get("status") or "success"),
+        )
+    observed = meta.get("observed_chars")
+    observed_int = (
+        observed if isinstance(observed, int) and not isinstance(observed, bool) else None
+    )
+    source_complete = True
+    if meta.get("truncated") is True or meta.get("original_locatable") is False:
+        source_complete = False
+    reason = str(meta.get("truncation_reason") or "").strip()
+    if reason and reason != "model_output_limit":
+        source_complete = False
+    if observed_int is not None and observed_int > len(raw):
+        source_complete = False
+    return ResultMeta(
+        result_id=str(meta.get("result_id") or ""),
+        version=str(meta.get("result_version") or ""),
+        source_complete=source_complete,
+        recoverable=False,
+        expiry=str(meta.get("result_expiry") or ""),
+        read_entry=str(meta.get("result_read_entry") or DEFAULT_READ_ENTRY),
+        read_interface_available=False,
+        unavailable_reason="" if source_complete else "source_incomplete",
+        observed_chars=observed_int,
+    )
+
+
+def project_tool_part(part: Part, *, budget: int = MODEL_OUTPUT_LIMIT) -> Projection:
+    """按统一投影生成模型可见文本；省略说明只在有省略时出现。"""
+    content = model_tool_output(part)
+    if not isinstance(content, str):
+        content = ""
+    meta = _result_meta_for_part(part)
+    fmt = None
+    ref = part.tool_meta.get("result") if isinstance(part.tool_meta, dict) else None
+    if isinstance(ref, dict) and ref.get("format") in ("json", "csv", "table", "log", "text"):
+        fmt = str(ref.get("format"))
+    return project_text(
+        content,
+        format=fmt,
+        budget=budget,
+        meta=meta,
+        tool_name=str(part.tool_name or ""),
+    )
+
+
 def tool_output_observation(part: Part, *, step_no: int = 0) -> dict[str, Any]:
     """非敏感工具输出观测：截断前可观测量、给模型文本估算、截断原因、是否可定位。
 
     只读 Part 的结构化元数据与长度，不返回正文；未知量保留 None，不写成 0。
     生成端已经把原始输出截掉的工具（Bash）从 ``observed_chars`` 与
-    ``original_locatable`` 标记原始量是否仍可定位；上下文层的压缩另记。
+    ``original_locatable`` 标记原始量是否仍可定位；统一投影的省略另记。
     """
     meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
     raw = part.tool_output if isinstance(part.tool_output, str) else None
     model_base = model_tool_output(part) if raw is not None else None
-    model_text = None
-    if model_base is not None:
-        model_text = truncate_for_model(
-            model_base,
-            tool_name=part.tool_name,
-            tool_input=part.tool_input,
-            step_no=step_no,
-        )
+    projection = project_tool_part(part) if model_base is not None else None
+    model_text = projection.text if projection is not None else None
     observed_chars = meta.get("observed_chars")
     if isinstance(observed_chars, bool) or not isinstance(observed_chars, int):
         observed_chars = len(raw) if raw is not None else None
@@ -1054,12 +940,19 @@ def tool_output_observation(part: Part, *, step_no: int = 0) -> dict[str, Any]:
     source_reason = str(meta.get("truncation_reason") or meta.get("truncation") or "").strip()
     if source_reason:
         reasons.append(source_reason)
-    if model_base is not None and model_text is not None and len(model_text) < len(model_base):
+    if projection is not None and projection.omitted_ranges:
+        if "model_output_limit" not in reasons:
+            reasons.append("model_output_limit")
+    elif model_base is not None and model_text is not None and len(model_text) < len(model_base):
         if "model_output_limit" not in reasons:
             reasons.append("model_output_limit")
     locatable = meta.get("original_locatable")
     if not isinstance(locatable, bool):
         locatable = raw is not None
+        if meta.get("truncated") is True:
+            locatable = False
+        if isinstance(observed_chars, int) and raw is not None and observed_chars > len(raw):
+            locatable = False
     return {
         "observed_chars": observed_chars,
         "model_chars": len(model_text) if model_text is not None else None,
@@ -1140,11 +1033,7 @@ def _translate_assistant(parts: list[Part]) -> list[dict[str, Any]]:
                     {
                         "role": "tool",
                         "tool_call_id": part.id,
-                        "content": truncate_for_model(
-                            model_tool_output(part),
-                            tool_name=part.tool_name,
-                            tool_input=part.tool_input,
-                        ),
+                        "content": project_tool_part(part, budget=MODEL_OUTPUT_LIMIT).text,
                     }
                 )
         elif content:

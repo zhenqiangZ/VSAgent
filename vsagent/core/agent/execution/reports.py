@@ -212,17 +212,13 @@ MENTION_ONLY_TOOLS = frozenset(
 
 
 def _meta_handle(part: Part) -> str:
-    meta = part.tool_meta or {}
-    for key in ("handle", "ref", "artifact"):
-        value = str(meta.get(key) or "").strip()
-        if HANDLE_RE.fullmatch(value):
-            return value
-    return ""
+    """只认工具登记的规范 handle；不再接受 ref / artifact 旧字段别名。"""
+    value = str((part.tool_meta or {}).get("handle") or "").strip()
+    return value if HANDLE_RE.fullmatch(value) else ""
 
 
 def _tool_reused(part: Part) -> bool:
-    meta = part.tool_meta or {}
-    return bool(meta.get("reused") is True or meta.get("used") is True)
+    return (part.tool_meta or {}).get("reused") is True
 
 
 def _reused_handles(session: Session) -> list[str]:
@@ -549,10 +545,21 @@ def _deliverables(session: Session, refs: list[str], ledger: object) -> list[dic
 
 @dataclass(frozen=True)
 class Built:
-    """报告与它的判据结果。判据不通过时调用方应当退回重做，而不是照样收下。"""
+    """报告与它的判据结果。判据不通过时调用方应当退回重做，而不是照样收下。
+
+    `fact_store` / `validation` 是 RT5-S05 事实绑定结果：调用方传入已确认事实时，
+    报告、正式回答与主控摘要共用同一来源；校验失败会进入 problems 并降级状态。
+    """
 
     report: AgentReport
     problems: tuple[str, ...] = ()
+    fact_store: object = None
+    validation: dict | None = None
+
+    @property
+    def facts(self) -> tuple:
+        store = self.fact_store
+        return tuple(getattr(store, "facts", ()) or ())
 
     @property
     def acceptable(self) -> bool:
@@ -587,6 +594,42 @@ def _task_input_rows(session: Session) -> list[dict]:
         return []
 
 
+def _session_fact_check(
+    session: Session, answer_text: str, deliverables: list[dict], facts: object
+):
+    """把会话的正式回答/交付物与已确认事实对照；失败时给出可发布的阻断结论。"""
+    from vsagent.core.agent.execution import fact_binding
+
+    try:
+        store = fact_binding.coerce_store(facts)
+    except fact_binding.FactError as error:
+        result = fact_binding.ConsistencyResult(scope="report")
+        result.add_issue(
+            fact_binding.Issue(
+                code="schema_error",
+                message=str(error),
+                location="facts",
+            )
+        )
+        result.schema_state = "failed"
+        result.consistency_state = "failed"
+        check = fact_binding.DeliveryCheck(
+            result=result,
+            status="blocked",
+            has_result=bool(answer_text.strip() or deliverables),
+        )
+        return None, check
+    check = fact_binding.validate_delivery(
+        store,
+        text=answer_text,
+        files=deliverables,
+        required_outputs=tuple(getattr(session, "required_outputs", ()) or ()),
+        current_task_id=str(getattr(session, "task_id", "") or ""),
+        current_attempt=int(getattr(session, "task_attempt", 0) or 0) or None,
+    )
+    return store, check
+
+
 def build(
     session: Session,
     profile: AgentProfile,
@@ -594,8 +637,13 @@ def build(
     task_id: str = "",
     campaign_id: str = "",
     ledger: object = None,
+    facts: object = None,
 ) -> Built:
-    """把一份跑完的子会话转成报告，并按角色说明书判一遍。"""
+    """把一份跑完的子会话转成报告，并按角色说明书判一遍。
+
+    传入 ``facts``（FactStore 或 FactRecord 序列）时，还会把正式回答与交付物
+    对照已确认事实；对象/数值/单位失配会阻断完成状态并写入 problems。
+    """
     ans = answer(session)
     produced, findings = _handles(session)
     inputs = set(_input_handles(session))
@@ -720,6 +768,43 @@ def build(
     if not blocked_reason and outcome.task_status == "blocked":
         blocked_reason = "；".join(outcome.reasons) or "没有正式回答，也没有可核对的交付"
 
+    fact_store = None
+    validation = None
+    fact_check = None
+    if facts is not None:
+        fact_store, fact_check = _session_fact_check(
+            session, ans.text, deliverables, facts
+        )
+        validation = fact_check.to_dict()
+        if (
+            fact_check.status in ("blocked", "partial")
+            and str(outcome.task_status) != "cancelled"
+        ):
+            if fact_check.status == "blocked":
+                outcome = replace(outcome, task_status="blocked")
+            elif outcome.task_status == "completed":
+                outcome = replace(outcome, task_status="partial")
+            for issue in fact_check.result.errors[:5]:
+                line = f"事实一致性校验失败：{issue.message}"
+                if line not in limitations:
+                    limitations.append(line)
+            for item in fact_check.result.review_required[:3]:
+                detail = str(item.get("detail") or item.get("kind") or "")
+                line = f"交付事实待复核：{detail}"
+                if line not in limitations:
+                    limitations.append(line)
+            for missing_item in fact_check.missing_required[:5]:
+                line = f"缺少必交项：{missing_item}"
+                if line not in limitations:
+                    limitations.append(line)
+            if fact_check.status == "blocked":
+                first = (
+                    fact_check.result.errors[0].message
+                    if fact_check.result.errors
+                    else "事实一致性未通过"
+                )
+                blocked_reason = f"交付未通过事实一致性校验：{first}"
+
     report = AgentReport(
         task_id=task_id or session.task_id or session.id,
         campaign_id=campaign_id or session.campaign_id,
@@ -740,7 +825,24 @@ def build(
         blocked_reason=blocked_reason,
         next_action=next_action,
     )
-    return Built(report=report, problems=tuple(profile.check_report(report)))
+    problems = list(profile.check_report(report))
+    if fact_check is not None and fact_check.status != "available":
+        for issue in fact_check.result.errors[:3]:
+            message = f"交付校验失败：{issue.message}"
+            if message not in problems:
+                problems.append(message)
+        if fact_check.status == "partial":
+            for item in fact_check.result.review_required[:2]:
+                detail = str(item.get("detail") or item.get("kind") or "")
+                message = f"交付待复核：{detail}"
+                if message not in problems:
+                    problems.append(message)
+    return Built(
+        report=report,
+        problems=tuple(problems),
+        fact_store=fact_store,
+        validation=validation,
+    )
 
 
 def _trim_answer(text: str, budget: int, report: AgentReport) -> str:
@@ -776,21 +878,95 @@ def _trim_answer(text: str, budget: int, report: AgentReport) -> str:
     return "\n".join(kept).rstrip() + note
 
 
-def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
+def _fact_digest_context(
+    report: AgentReport, facts: object
+) -> tuple[str, list[str], bool]:
+    """主控摘要的事实来源：同一 FactStore 生成清单，并复核回答与概要。"""
+    from vsagent.core.agent.execution import fact_binding
+
+    try:
+        store = fact_binding.coerce_store(facts)
+    except fact_binding.FactError as error:
+        return "", [str(error)], False
+    if store is None:
+        return "", [], False
+    problems: list[str] = []
+    if report.answer.strip():
+        check = fact_binding.validate_text_bindings(
+            report.answer, store, scope="digest_answer"
+        )
+        problems.extend(issue.message for issue in check.errors)
+    summary_allowed = True
+    if report.summary.strip():
+        summary_check = fact_binding.validate_text_bindings(
+            report.summary, store, scope="digest_summary"
+        )
+        if summary_check.errors:
+            summary_allowed = False
+            problems.extend(issue.message for issue in summary_check.errors)
+    header = (
+        f"已确认事实（来源：{store.source or '未记录'}；"
+        f"版本：{store.version or '未记录'}）："
+    )
+    snippets = "\n".join(
+        f"- {line}" for line in fact_binding.fact_snippets(store)
+    )
+    return f"{header}\n{snippets}", problems, summary_allowed
+
+
+def digest(
+    report: AgentReport, *, limit: int = DIGEST_LIMIT, facts: object = None
+) -> str:
     """父会话读的那一段：正式回答完整优先，其次子任务给的概要。
 
     不固定取前五行；只按实际剩余预算裁剪正文，产物、证据、缺口与全文位置
     先留出位置。裁剪按整行，表格不切半。正文超预算时先换概要，再按行省略。
+
+    传入 ``facts`` 时，主控摘要从同一份确认后的事实生成“已确认事实”段，并再次
+    复核报告正文/概要中的关键数值；失配时直接给出阻断结论与来源事实，不把
+    错误转写交给主控继续传播。
     """
-    text = _compose_digest(report, limit)
+    facts_block = ""
+    summary_allowed = True
+    if facts is not None:
+        facts_block, fact_problems, summary_allowed = _fact_digest_context(
+            report, facts
+        )
+        if fact_problems:
+            head = (
+                f"角色：{report.agent_role}　任务：blocked（事实一致性未通过）"
+                f"　运行：{report.execution_status}"
+            )
+            lines = [head, "事实一致性校验失败，受影响版本不得作为完整交付："]
+            lines.extend(f"- {message}" for message in fact_problems[:3])
+            if facts_block:
+                lines.append(facts_block)
+            if report.limitations:
+                lines.append(f"局限：{'；'.join(report.limitations[:3])}")
+            if report.report_ref:
+                lines.append(f"报告：{report.report_ref}")
+            blocked_digest = "\n".join(lines)
+            if len(blocked_digest) > limit:
+                blocked_digest = blocked_digest[: max(0, limit - 1)].rstrip() + "…"
+            return blocked_digest
+    text = _compose_digest(
+        report, limit, facts_block=facts_block, summary_allowed=summary_allowed
+    )
     if estimate_tokens(text) <= DIGEST_TOKENS:
         return text
     # 按字符预算二分，找到能放进 token 上限的最大正文；尾部信息始终保留。
     low, high = 0, limit
-    best = _compose_digest(report, 0)
+    best = _compose_digest(
+        report, 0, facts_block=facts_block, summary_allowed=summary_allowed
+    )
     for _ in range(10):
         mid = (low + high) // 2
-        candidate = _compose_digest(report, mid)
+        candidate = _compose_digest(
+            report,
+            mid,
+            facts_block=facts_block,
+            summary_allowed=summary_allowed,
+        )
         if estimate_tokens(candidate) <= DIGEST_TOKENS:
             best = candidate
             low = mid + 1
@@ -799,7 +975,13 @@ def digest(report: AgentReport, *, limit: int = DIGEST_LIMIT) -> str:
     return best
 
 
-def _compose_digest(report: AgentReport, limit: int) -> str:
+def _compose_digest(
+    report: AgentReport,
+    limit: int,
+    *,
+    facts_block: str = "",
+    summary_allowed: bool = True,
+) -> str:
     head = f"角色：{report.agent_role}　任务：{report.task_status}　运行：{report.execution_status}"
     tail: list[str] = []
     if report.produced_refs:
@@ -831,6 +1013,8 @@ def _compose_digest(report: AgentReport, limit: int) -> str:
         tail.append(f"下一步：{report.next_action}")
     if report.report_ref:
         tail.append(f"报告：{report.report_ref}")
+    if facts_block:
+        tail.append(facts_block)
 
     if limit < 800:
         # 预算很紧时先保住正文的省略说明与全文位置，别把额度花在逐项清单上。
@@ -839,7 +1023,7 @@ def _compose_digest(report: AgentReport, limit: int) -> str:
     body_budget = limit - len(head) - len(tail_text) - 2
     body = report.answer.strip()
     if len(body) > max(0, body_budget):
-        summary = report.summary.strip()
+        summary = report.summary.strip() if summary_allowed else ""
         if summary and len(summary) <= max(0, body_budget):
             omitted = len(report.answer) - len(summary)
             body = summary
@@ -858,6 +1042,27 @@ def _compose_digest(report: AgentReport, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
+def validate_answer(
+    session: Session,
+    facts: object,
+    *,
+    invocation_id: str = "",
+    attempt: int = 0,
+):
+    """正式回答的发布前复核：按当前来源事实核对可定位绑定。"""
+    from vsagent.core.agent.execution import fact_binding
+
+    ans = answer(session, invocation_id=invocation_id, attempt=attempt)
+    return fact_binding.validate_formal_answer(ans.text, facts)
+
+
+def recheck_principal_summary(text: str, facts: object):
+    """主控重新组织后再次核对关键事实；一次校验通过不等于全链路通过。"""
+    from vsagent.core.agent.execution import fact_binding
+
+    return fact_binding.recheck_principal_summary(text, facts)
+
+
 def save_report(
     parent: Session,
     child: Session,
@@ -865,11 +1070,37 @@ def save_report(
     *,
     ledger: object = None,
     built: object = None,
+    facts: object = None,
 ) -> str:
-    """写一份完整报告，作者冲突时另起文件，返回给模型看的绝对路径。"""
+    """写一份完整报告，作者冲突时另起文件，返回给模型看的绝对路径。
+
+    传入 ``facts``（或 built.fact_store）时先做事实一致性校验：失配版本不落地，
+    失败记录写到报告目录的 failures/ 下并抛出 FactConsistencyError。
+    """
     path = _free_report_path(parent, child)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    if facts is None and built is not None:
+        facts = getattr(built, "fact_store", None)
+    if facts is not None:
+        from vsagent.core.agent.execution import fact_binding
+
+        store = fact_binding.coerce_store(facts)
+        outcome = fact_binding.publish_checked(
+            path,
+            text,
+            facts=store,
+            failure_dir=path.parent / "failures",
+            version=store.version or "",
+            attempt=int(getattr(child, "task_attempt", 0) or 1),
+            allow_partial=True,
+        )
+        if not outcome.published:
+            raise fact_binding.FactConsistencyError(
+                "报告未通过事实一致性校验，受影响版本未发布："
+                f"{outcome.reason}（失败记录：{outcome.failure_record}）"
+            )
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
     child.report_ref = str(path)
     report = getattr(built, "report", None)
     if report is not None:

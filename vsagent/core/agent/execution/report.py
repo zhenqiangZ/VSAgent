@@ -13,6 +13,9 @@ LAYERS = tuple(layer.value for layer in LAYER_ORDER)
 STEP_LIMIT = 20
 """一个主题最多走多少步。超过这个数就是走到了主题步数上限。"""
 
+REPORT_SCHEMA_VERSION = "rt5-session-report/1.0"
+"""会话分析报告的数据版本；与 facts 的来源版本分开记录。"""
+
 REPORT_EVENTS = frozenset({"message.add", "turn.done", "agent.status", "context.metrics"})
 """分析要用的四类事件。
 
@@ -254,6 +257,96 @@ def session_row(session) -> dict:
     }
 
 
+def validate_report_data(data: dict) -> dict:
+    """核对报告里的汇总数与明细一致（程序可验证部分，不替代人工复核）。"""
+    session = data.get("session") or {}
+    turns = data.get("turns") or []
+    children = data.get("children") or []
+    issues: list[dict] = []
+    checked = 0
+
+    def add(code: str, message: str) -> None:
+        issues.append({"code": code, "message": message})
+
+    def child_sum(key: str) -> int:
+        return sum(int(child.get(key) or 0) for child in children)
+
+    def turn_sum(key: str) -> int:
+        return sum(int(turn.get(key) or 0) for turn in turns)
+
+    checked += 1
+    if int(session.get("messages") or 0) != int(session.get("root_messages") or 0) + child_sum("messages"):
+        add(
+            "messages_total_mismatch",
+            f"会话消息数 {session.get('messages')} != 根会话 {session.get('root_messages')} + 子会话",
+        )
+    checked += 1
+    if int(session.get("turns") or 0) != len(turns):
+        add("turns_total_mismatch", f"会话轮数 {session.get('turns')} != 明细 {len(turns)}")
+    checked += 1
+    if int(session.get("topics") or 0) != len(data.get("events") or []) + child_sum("topics"):
+        add("topics_total_mismatch", f"会话主题数 {session.get('topics')} 与事件/子会话不一致")
+    checked += 1
+    expected_steps = sum(len(turn.get("steps") or []) for turn in turns) + child_sum("steps")
+    if int(session.get("steps") or 0) != expected_steps:
+        add("steps_total_mismatch", f"会话步数 {session.get('steps')} != 明细合计 {expected_steps}")
+    checked += 1
+    expected_tools = sum(len(turn.get("tools") or []) for turn in turns) + child_sum("tools")
+    if int(session.get("tools") or 0) != expected_tools:
+        add("tools_total_mismatch", f"会话工具数 {session.get('tools')} != 明细合计 {expected_tools}")
+    checked += 1
+    expected_failed = sum(int(turn.get("failed") or 0) for turn in turns) + child_sum("failed")
+    if int(session.get("failed") or 0) != expected_failed:
+        add("failed_total_mismatch", f"失败工具数 {session.get('failed')} != 明细合计 {expected_failed}")
+    tokens = session.get("tokens") or {}
+    for key in ("input", "cached", "uncached", "output"):
+        checked += 1
+        expected = sum(
+            int((turn.get("tokens") or {}).get(key) or 0) for turn in turns
+        ) + sum(
+            int((child.get("tokens") or {}).get(key) or 0) for child in children
+        )
+        if int(tokens.get(key) or 0) != expected:
+            add(
+                f"tokens_{key}_mismatch",
+                f"token.{key} 合计 {tokens.get(key)} != 明细合计 {expected}",
+            )
+    checked += 1
+    expected_cost = sum(float(turn.get("cost") or 0.0) for turn in turns) + sum(
+        float(child.get("cost") or 0.0) for child in children
+    )
+    if round(abs(expected_cost - float(session.get("cost") or 0.0)), 6) > 1e-6:
+        add("cost_total_mismatch", f"会话成本 {session.get('cost')} != 明细合计 {expected_cost}")
+    for index, turn in enumerate(turns):
+        checked += 1
+        failed_tools = sum(
+            1 for tool in (turn.get("tools") or []) if tool.get("status") == "failed"
+        )
+        if int(turn.get("failed") or 0) != failed_tools:
+            add(
+                "turn_failed_mismatch",
+                f"第 {turn.get('index', index + 1)} 轮失败数 {turn.get('failed')} != 工具明细 {failed_tools}",
+            )
+        for key in ("input", "cached", "uncached", "output"):
+            if int((turn.get("tokens") or {}).get(key) or 0) < 0:
+                add(
+                    "negative_tokens",
+                    f"第 {turn.get('index', index + 1)} 轮 token.{key} 为负",
+                )
+    return {
+        "schema": "passed" if all(issue["code"] not in {
+            "messages_total_mismatch", "turns_total_mismatch", "topics_total_mismatch",
+            "steps_total_mismatch", "tools_total_mismatch", "failed_total_mismatch",
+            "tokens_input_mismatch", "tokens_cached_mismatch", "tokens_uncached_mismatch",
+            "tokens_output_mismatch", "cost_total_mismatch",
+        } for issue in issues) else "failed",
+        "consistency": "passed" if not issues else "failed",
+        "missing_values": 0,
+        "checked": checked,
+        "issues": issues,
+    }
+
+
 def build(session, trace: list[dict], *, text_limit: int = 0, children: list | None = None) -> dict:
     """把一个会话汇成分析数据。
 
@@ -461,7 +554,7 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
         for issue in event["issues"]:
             add("warn", None, f"{event['id']}：{issue}", issue[:60])
 
-    return {
+    payload = {
         "session": {
             "id": session.id,
             "title": session.title,
@@ -504,3 +597,6 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
         "hasTrace": bool(trace),
         "generated_at": time.time(),
     }
+    payload["reportVersion"] = REPORT_SCHEMA_VERSION
+    payload["validation"] = validate_report_data(payload)
+    return payload

@@ -1,0 +1,25 @@
+{
+  "result_id": "result_expired_0001",
+  "session_id": "ses_synthetic_fault",
+  "task_id": "task_synthetic_fault",
+  "attempt": 1,
+  "call_id": "call_synthetic_fault",
+  "version": "v1",
+  "status": "success",
+  "format": "text",
+  "source_complete": true,
+  "stored": true,
+  "total_chars": 120,
+  "visible_chars": 0,
+  "visible_ranges": [],
+  "omitted_ranges": [
+    [
+      0,
+      120
+    ]
+  ],
+  "recoverable": true,
+  "expiry": "2000-01-01T00:00:00Z",
+  "read_handle": "synthetic_expired_handle",
+  "synthetic": true
+}

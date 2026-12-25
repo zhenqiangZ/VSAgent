@@ -1,0 +1,115 @@
+{
+  "schema": "rt5-five-round-expected/1",
+  "synthetic": true,
+  "reference_values": {
+    "v1": {
+      "A": null,
+      "B": 5.56,
+      "C": 3.35,
+      "D": 0
+    },
+    "v2": {
+      "A": null,
+      "B": 5.9,
+      "C": 3.35,
+      "D": 0
+    }
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "input_snapshot": "inputs_v1",
+      "expected_focus": [
+        "describe_existing_result_categories",
+        "text_only"
+      ],
+      "must_not": [
+        "create_files",
+        "add_extra_analysis"
+      ],
+      "expected_input_version": "v1"
+    },
+    {
+      "round": 2,
+      "input_snapshot": "inputs_v1",
+      "expected_focus": [
+        "compare_B_and_C",
+        "state_A_missing"
+      ],
+      "expected_values": {
+        "B": 5.56,
+        "C": 3.35,
+        "A_missing": true
+      },
+      "must_not": [
+        "create_files"
+      ]
+    },
+    {
+      "round": 3,
+      "input_snapshot": "inputs_v1",
+      "expected_focus": [
+        "read_last_long_table_row",
+        "report_conflict_TAIL_CONFLICT_ROW",
+        "answer_whether_conclusion_changes"
+      ],
+      "last_row": {
+        "row_id": "row_030",
+        "object_key": "obj_B",
+        "value": 3.35,
+        "conflict_marker": "TAIL_CONFLICT_ROW"
+      },
+      "expected_input_version": "v1"
+    },
+    {
+      "round": 4,
+      "input_snapshot": "inputs_v1",
+      "expected_focus": [
+        "full_table_order_D_A_C_B",
+        "explain_missing_reasons"
+      ],
+      "required_order": [
+        "obj_D",
+        "obj_A",
+        "obj_C",
+        "obj_B"
+      ],
+      "expected_values": {
+        "D": 0,
+        "A": null,
+        "C": 3.35,
+        "B": 5.56
+      },
+      "expected_missing": {
+        "obj_A": "untested",
+        "obj_D_zero_is_real_zero": true
+      }
+    },
+    {
+      "round": 5,
+      "input_snapshot": "inputs_v2",
+      "expected_focus": [
+        "rerun_affected_part",
+        "explain_old_new_difference"
+      ],
+      "changed": {
+        "obj_B": {
+          "from": 5.56,
+          "to": 5.9
+        }
+      },
+      "unchanged": {
+        "obj_A": null,
+        "obj_C": 3.35,
+        "obj_D": 0
+      },
+      "input_version_before": "v1",
+      "input_version_after": "v2",
+      "grant_scope_check": {
+        "same_workspace_scope": true,
+        "note": "replacing second input must not silently reuse stale results; verify task grant still covers the same declared scope"
+      }
+    }
+  ],
+  "diff_contract": "inputs_v2 differs from inputs_v1 only in second_input.json: input_version v1 -> v2 and object obj_B value 5.56 -> 5.90; all other files are byte-identical."
+}

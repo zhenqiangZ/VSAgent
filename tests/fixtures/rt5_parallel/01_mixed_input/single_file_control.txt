@@ -1,0 +1,3 @@
+RT5 synthetic single-file control input.
+Purpose: control case with one authorized regular file only.
+Synthetic fixture; contains no real user data.

@@ -1,0 +1,115 @@
+{
+  "schema": "rt5-environment-faults/1",
+  "synthetic": true,
+  "contract_version": "rt5-parallel-contracts/1.0.0",
+  "scenarios": [
+    {
+      "id": "backend_unavailable",
+      "kind": "sandbox_backend_unavailable",
+      "preconditions": {
+        "backend": "unavailable",
+        "interpreter": "synthetic_ready_or_unknown"
+      },
+      "expected_semantics": {
+        "independent_layers": [
+          "interpreter_state",
+          "dependency_state",
+          "sandbox_state",
+          "input_states",
+          "workspace_state",
+          "execution_capabilities"
+        ],
+        "sandbox_state": "unavailable",
+        "bash_task_grant_supported": false,
+        "must_not": [
+          "collapse_whole_runtime_to_python_unavailable",
+          "relax_task_grant_supported_to_accept_input_unreadable"
+        ],
+        "allowed_work": "still allowed to execute already-authorized non-sandbox operations"
+      }
+    },
+    {
+      "id": "input_readonly_broken",
+      "kind": "readonly_violation",
+      "preconditions": {
+        "input_fixture": "readonly_broken/input.txt",
+        "observation": "isolated writable probe reports writable=True"
+      },
+      "expected_semantics": {
+        "input_state": "denied_or_failed_with_reason",
+        "sandbox_state": "readonly_check_failed",
+        "bash_task_grant_supported": false,
+        "must_not": [
+          "return_input_to_available_mount_without_revalidation",
+          "claim_inputs_readonly_true"
+        ]
+      }
+    },
+    {
+      "id": "member_changed",
+      "kind": "directory_member_change",
+      "preconditions": {
+        "v1": "report_dir_v1",
+        "v2": "report_dir_v2",
+        "v2_changes": [
+          "report.md content changed",
+          "appendix.csv missing"
+        ]
+      },
+      "expected_semantics": {
+        "input_state": "changed_or_missing_member",
+        "reason": "object-specific reason naming entrypoint/member mismatch",
+        "must_not": [
+          "guess_entrypoint_from_filename",
+          "expose_unauthorized_or_missing_member"
+        ]
+      }
+    },
+    {
+      "id": "expired_reference",
+      "kind": "expired_result_reference",
+      "preconditions": {
+        "reference_fixture": "expired_reference.json"
+      },
+      "expected_semantics": {
+        "effective_recoverable": false,
+        "read_result": "denied or expired with clear reason",
+        "must_not": [
+          "return_stored_content_after_expiry",
+          "return_content_after_revocation"
+        ]
+      }
+    },
+    {
+      "id": "unauthorized_read",
+      "kind": "unauthorized_read",
+      "preconditions": {
+        "unauthorized_files": [
+          "unauthorized_secret.txt",
+          "../01_mixed_input/unlisted_sibling.txt"
+        ]
+      },
+      "expected_semantics": {
+        "read_result": "denied",
+        "must_not": [
+          "leak_file_content",
+          "list_unauthorized_members"
+        ]
+      }
+    },
+    {
+      "id": "missing_required_file",
+      "kind": "missing_required_deliverable",
+      "preconditions": {
+        "outputs_directory": "outputs_missing_required",
+        "required_deliverable": "required_report.md",
+        "present": false
+      },
+      "expected_semantics": {
+        "delivery_status": "partial_or_blocked_per_existing_protocol",
+        "process_exit_zero_is_not_completion": true,
+        "optional_missing_does_not_auto_fail": true
+      }
+    }
+  ]
+}

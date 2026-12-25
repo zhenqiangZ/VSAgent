@@ -1,0 +1,13 @@
+{
+  "schema": "rt5-synthetic-report-dir/1",
+  "entrypoint": "report.md",
+  "members": [
+    "appendix.csv",
+    "report.md"
+  ],
+  "purpose": "prior_review",
+  "access": "read_only",
+  "version": "report-dir-v1",
+  "readonly": true,
+  "synthetic": true
+}

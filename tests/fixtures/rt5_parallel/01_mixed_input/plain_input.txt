@@ -1,0 +1,2 @@
+RT5 synthetic plain input file for mixed-input validation.
+It is a regular file, declared read_only, state ready.

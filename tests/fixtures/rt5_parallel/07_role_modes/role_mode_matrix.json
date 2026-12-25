@@ -1,0 +1,280 @@
+{
+  "schema": "rt5-role-mode-matrix/1",
+  "synthetic": true,
+  "contract_version": "rt5-parallel-contracts/1.0.0",
+  "note": "Synthetic role x mode snapshots; not production prompt text.",
+  "entries": [
+    {
+      "id": "principal_session_zh",
+      "mode": "principal_session",
+      "role": "principal",
+      "locale": "zh",
+      "workspace_mode": "project",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "project_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/principal_session/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/principal_session/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "principal_session_en",
+      "mode": "principal_session",
+      "role": "principal",
+      "locale": "en",
+      "workspace_mode": "project",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "project_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/principal_session/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/principal_session/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "task_subrole_zh",
+      "mode": "task_subrole",
+      "role": "pocket",
+      "locale": "zh",
+      "workspace_mode": "task",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "isolated_task_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/task_subrole/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/task_subrole/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "task_subrole_en",
+      "mode": "task_subrole",
+      "role": "pocket",
+      "locale": "en",
+      "workspace_mode": "task",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "isolated_task_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/task_subrole/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/task_subrole/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "maintenance_zh",
+      "mode": "maintenance",
+      "role": "maintainer",
+      "locale": "zh",
+      "workspace_mode": "maintenance",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "maintenance_scope",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/maintenance/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/maintenance/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "maintenance_en",
+      "mode": "maintenance",
+      "role": "maintainer",
+      "locale": "en",
+      "workspace_mode": "maintenance",
+      "tools_available": true,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "maintenance_scope",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/maintenance/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/maintenance/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "/tmp/rt5-synthetic/reference (declared only)",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "no_tools_zh",
+      "mode": "no_tools",
+      "role": "observer",
+      "locale": "zh",
+      "workspace_mode": "task",
+      "tools_available": false,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "isolated_task_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/no_tools/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/no_tools/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "not available",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    },
+    {
+      "id": "no_tools_en",
+      "mode": "no_tools",
+      "role": "observer",
+      "locale": "en",
+      "workspace_mode": "task",
+      "tools_available": false,
+      "expected_context_fields": [
+        "work_directory",
+        "output_directory",
+        "available_inputs",
+        "runtime_identity",
+        "capabilities",
+        "dynamic_lines_version"
+      ],
+      "expected_workspace_kind": "isolated_task_workspace",
+      "expected_visibility": {
+        "synthetic_work_directory": "/tmp/rt5-synthetic/no_tools/work",
+        "synthetic_output_directory": "/tmp/rt5-synthetic/no_tools/outputs",
+        "inputs": [
+          "artifact#1 (file, read_only)",
+          "artifact#2 (report_dir, entrypoint report.md, read_only)"
+        ],
+        "readonly_area": "declared inputs only",
+        "reference_directory": "not available",
+        "actual_access": "same as declared authorization; no parent/unlisted path"
+      },
+      "environment_block_occurrences": 1,
+      "must_not_contain": [
+        "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
+        "shares the parent working directory",
+        "runs/ and registry are shared"
+      ]
+    }
+  ]
+}

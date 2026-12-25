@@ -1,0 +1,69 @@
+{
+  "contract_version": "rt5-parallel-contracts/1.0.0",
+  "fixture_id": "01_mixed_input",
+  "synthetic": true,
+  "inputs": [
+    {
+      "ref": "artifact#1",
+      "kind": "file",
+      "purpose": "mixed_input_plain",
+      "access": "read_only",
+      "members": [],
+      "entrypoint": "",
+      "version": "plain-input-v1",
+      "readonly": true,
+      "state": "ready",
+      "reason": "",
+      "impact": ""
+    },
+    {
+      "ref": "artifact#2",
+      "kind": "report_dir",
+      "purpose": "prior_review",
+      "access": "read_only",
+      "members": [
+        "appendix.csv",
+        "report.md"
+      ],
+      "entrypoint": "report.md",
+      "version": "report-dir-v1",
+      "readonly": true,
+      "state": "ready",
+      "reason": "",
+      "impact": ""
+    },
+    {
+      "ref": "artifact#3",
+      "kind": "dir",
+      "purpose": "reference_notes",
+      "access": "read_only",
+      "members": [
+        "notes.txt"
+      ],
+      "entrypoint": "",
+      "version": "plain-dir-v1",
+      "readonly": true,
+      "state": "ready",
+      "reason": "",
+      "impact": ""
+    },
+    {
+      "ref": "artifact#4",
+      "kind": "file",
+      "purpose": "single_file_control",
+      "access": "read_only",
+      "members": [],
+      "entrypoint": "",
+      "version": "single-file-v1",
+      "readonly": true,
+      "state": "ready",
+      "reason": "",
+      "impact": ""
+    }
+  ],
+  "not_authorized": [
+    "unlisted_sibling.txt",
+    "report_dir/unlisted_notes.txt"
+  ],
+  "note": "C1-shaped declarations for synthetic mixed inputs; report_dir members and entrypoint match report_manifest.json."
+}

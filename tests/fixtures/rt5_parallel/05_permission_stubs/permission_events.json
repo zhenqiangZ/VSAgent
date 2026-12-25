@@ -1,0 +1,286 @@
+{
+  "schema": "rt5-permission-events/1",
+  "synthetic": true,
+  "choice_values": [
+    "once",
+    "task",
+    "deny"
+  ],
+  "note": "Synthetic event script for permission.ask / permission.displayed / user-choice / grant-hit doubles. Not production logic.",
+  "events": [
+    {
+      "seq": 1,
+      "scenario": "task_grant_same_scope",
+      "event": "permission.ask",
+      "request_id": "req_001",
+      "tool": "bash",
+      "scope_id": "scope_ws_1",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 2,
+      "scenario": "task_grant_same_scope",
+      "event": "permission.displayed",
+      "request_id": "req_001",
+      "sequence": 1,
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 3,
+      "scenario": "task_grant_same_scope",
+      "event": "permission.choice",
+      "request_id": "req_001",
+      "selected": "task",
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 4,
+      "scenario": "task_grant_same_scope",
+      "event": "permission.grant.created",
+      "request_id": "req_001",
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 5,
+      "scenario": "task_grant_same_scope",
+      "event": "bash.execute",
+      "request_id": "req_001",
+      "sequence": 1,
+      "grant_hit": true,
+      "allowed": true,
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 6,
+      "scenario": "task_grant_same_scope",
+      "event": "bash.execute",
+      "request_id": "req_001",
+      "sequence": 2,
+      "grant_hit": true,
+      "allowed": true,
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 7,
+      "scenario": "task_grant_same_scope",
+      "event": "bash.execute",
+      "request_id": "req_001",
+      "sequence": 3,
+      "grant_hit": true,
+      "allowed": true,
+      "scope_id": "scope_ws_1"
+    },
+    {
+      "seq": 8,
+      "scenario": "once_not_reused",
+      "event": "permission.ask",
+      "request_id": "req_002",
+      "tool": "write",
+      "scope_id": "scope_ws_3",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 9,
+      "scenario": "once_not_reused",
+      "event": "permission.displayed",
+      "request_id": "req_002",
+      "sequence": 1,
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 10,
+      "scenario": "once_not_reused",
+      "event": "permission.choice",
+      "request_id": "req_002",
+      "selected": "once",
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 11,
+      "scenario": "once_not_reused",
+      "event": "write.execute",
+      "request_id": "req_002",
+      "sequence": 1,
+      "grant_hit": false,
+      "allowed": true,
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 12,
+      "scenario": "once_not_reused",
+      "event": "permission.ask",
+      "request_id": "req_003",
+      "tool": "write",
+      "scope_id": "scope_ws_3",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 13,
+      "scenario": "once_not_reused",
+      "event": "permission.displayed",
+      "request_id": "req_003",
+      "sequence": 2,
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 14,
+      "scenario": "once_not_reused",
+      "event": "permission.choice",
+      "request_id": "req_003",
+      "selected": "once",
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 15,
+      "scenario": "once_not_reused",
+      "event": "write.execute",
+      "request_id": "req_003",
+      "sequence": 1,
+      "grant_hit": false,
+      "allowed": true,
+      "scope_id": "scope_ws_3"
+    },
+    {
+      "seq": 16,
+      "scenario": "deny_no_grant",
+      "event": "permission.ask",
+      "request_id": "req_004",
+      "tool": "bash",
+      "scope_id": "scope_ws_4",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 17,
+      "scenario": "deny_no_grant",
+      "event": "permission.displayed",
+      "request_id": "req_004",
+      "sequence": 1,
+      "scope_id": "scope_ws_4"
+    },
+    {
+      "seq": 18,
+      "scenario": "deny_no_grant",
+      "event": "permission.choice",
+      "request_id": "req_004",
+      "selected": "deny",
+      "scope_id": "scope_ws_4"
+    },
+    {
+      "seq": 19,
+      "scenario": "deny_no_grant",
+      "event": "bash.execute",
+      "request_id": "req_004",
+      "sequence": 1,
+      "grant_hit": false,
+      "allowed": false,
+      "scope_id": "scope_ws_4"
+    },
+    {
+      "seq": 20,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.ask",
+      "request_id": "req_005",
+      "tool": "bash",
+      "scope_id": "scope_ws_2",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 21,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.displayed",
+      "request_id": "req_005",
+      "sequence": 1,
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 22,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.choice",
+      "request_id": "req_005",
+      "selected": "task",
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 23,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.grant.created",
+      "request_id": "req_005",
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 24,
+      "scenario": "revoke_clears_grant",
+      "event": "bash.execute",
+      "request_id": "req_005",
+      "sequence": 1,
+      "grant_hit": true,
+      "allowed": true,
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 25,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.grant.revoked",
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 26,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.ask",
+      "request_id": "req_006",
+      "tool": "bash",
+      "scope_id": "scope_ws_2",
+      "choices": [
+        "once",
+        "task",
+        "deny"
+      ]
+    },
+    {
+      "seq": 27,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.displayed",
+      "request_id": "req_006",
+      "sequence": 2,
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 28,
+      "scenario": "revoke_clears_grant",
+      "event": "permission.choice",
+      "request_id": "req_006",
+      "selected": "deny",
+      "scope_id": "scope_ws_2"
+    },
+    {
+      "seq": 29,
+      "scenario": "revoke_clears_grant",
+      "event": "bash.execute",
+      "request_id": "req_006",
+      "sequence": 2,
+      "grant_hit": false,
+      "allowed": false,
+      "scope_id": "scope_ws_2"
+    }
+  ]
+}

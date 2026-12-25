@@ -1,0 +1,54 @@
+{
+  "schema": "rt5-abcd-fixture-manifest/1",
+  "synthetic": true,
+  "contract_version": "rt5-parallel-contracts/1.0.0",
+  "canonical_values_v1": {
+    "obj_A": null,
+    "obj_B": 5.56,
+    "obj_C": 3.35,
+    "obj_D": 3.13
+  },
+  "canonical_values_v2": {
+    "obj_A": null,
+    "obj_B": 5.62,
+    "obj_C": 3.35,
+    "obj_D": 3.13
+  },
+  "missing_kinds": {
+    "obj_A": "unknown",
+    "obj_B": null,
+    "obj_C": null,
+    "obj_D": null
+  },
+  "duplicate_display_name": {
+    "display_name": "Synthetic Shared Site",
+    "object_keys": [
+      "obj_B",
+      "obj_C"
+    ],
+    "rule": "bind by stable object_key, never by display_name or array position"
+  },
+  "reorder_fixture": "results_v1_reordered.json",
+  "version_replacement_fixture": "results_v2.json",
+  "defect_fixture": {
+    "report": "report_bad_v1.md",
+    "wrong_object_key": "obj_B",
+    "wrong_value": 3.35,
+    "expected_detection": "must_fail_consistency_check"
+  },
+  "fixed_fixture": {
+    "report": "report_good_v1.md",
+    "expected_check": "should_pass_when_bound_correctly"
+  },
+  "long_table": {
+    "path": "long_table.csv",
+    "data_rows": 40,
+    "last_row_id": "row_040",
+    "tail_conflict_marker": "TAIL_CONFLICT_ROW",
+    "tail_row": {
+      "object_key": "obj_B",
+      "value": 3.35,
+      "conflicts_with": 5.56
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "schema": "rt5-five-round-prompts/1",
+  "synthetic": true,
+  "warning": "Offline replay fixture only; prompts must never be injected into product rules.",
+  "rounds": [
+    {
+      "round": 1,
+      "prompt": "第一轮　请根据给定的资料和报告目录，简要说明已有的几类结果，只要文字。"
+    },
+    {
+      "round": 2,
+      "prompt": "第二轮　只比较 B 和 C，说明缺失信息，不增加文件。"
+    },
+    {
+      "round": 3,
+      "prompt": "第三轮　请核对长表最后一条原始记录，并说明是否改变结论。"
+    },
+    {
+      "round": 4,
+      "prompt": "第四轮　按 D、A、C、B 的顺序生成完整表格，正文说明每项缺失的原因。"
+    },
+    {
+      "round": 5,
+      "prompt": "第五轮　我替换了第二份输入，请重新执行受影响的部分，说明新旧差异。"
+    }
+  ]
+}

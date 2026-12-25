@@ -1,0 +1,63 @@
+{
+  "schema": "rt5-permission-trace-expected/1",
+  "synthetic": true,
+  "scenarios": {
+    "task_grant_same_scope": {
+      "asks": 1,
+      "displayed": 1,
+      "selections": {
+        "task": 1
+      },
+      "grants_created": 1,
+      "executions": 3,
+      "grant_hits": 3,
+      "allowed": 3,
+      "same_scope_extra_asks": 0
+    },
+    "once_not_reused": {
+      "asks": 2,
+      "displayed": 2,
+      "selections": {
+        "once": 2
+      },
+      "grants_created": 0,
+      "executions": 2,
+      "grant_hits": 0,
+      "allowed": 2
+    },
+    "deny_no_grant": {
+      "asks": 1,
+      "displayed": 1,
+      "selections": {
+        "deny": 1
+      },
+      "grants_created": 0,
+      "executions": 1,
+      "grant_hits": 0,
+      "allowed": 0,
+      "denied": 1
+    },
+    "revoke_clears_grant": {
+      "asks": 2,
+      "displayed": 2,
+      "selections": {
+        "task": 1,
+        "deny": 1
+      },
+      "grants_created": 1,
+      "grants_revoked": 1,
+      "executions": 2,
+      "grant_hits": 1,
+      "allowed": 1,
+      "denied": 1,
+      "post_revoke_asks": 1,
+      "post_revoke_grant_hits": 0
+    }
+  },
+  "acceptance_notes": [
+    "task grant: three same-scope executions after one task approval -> one ask/displayed event, three grant hits",
+    "once: approval applies only to the selected request; a new same-scope request triggers a new ask",
+    "deny: no execution succeeds and no grant is created",
+    "revoke: grant is cleared; the next same-scope request asks again and does not hit the old grant"
+  ]
+}

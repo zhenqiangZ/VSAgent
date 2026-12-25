@@ -1,0 +1,58 @@
+{
+  "schema": "rt5-synthetic-five-round/1",
+  "dataset": "04_five_round_replay",
+  "synthetic": true,
+  "input_version": "v2",
+  "unit": "angstrom",
+  "condition": "synthetic_replay_condition",
+  "objects": [
+    {
+      "object_key": "obj_A",
+      "display_name": "Synthetic Replay Site A",
+      "field": "distance",
+      "value": null,
+      "unit": "angstrom",
+      "condition": "synthetic_replay_condition",
+      "missing_kind": "untested",
+      "missing_reason": "synthetic replay fixture: A was not measured",
+      "display_precision": 2,
+      "result_id": "result_replay_0001"
+    },
+    {
+      "object_key": "obj_B",
+      "display_name": "Synthetic Replay Site B",
+      "field": "distance",
+      "value": 5.9,
+      "unit": "angstrom",
+      "condition": "synthetic_replay_condition",
+      "missing_kind": null,
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_replay_0001"
+    },
+    {
+      "object_key": "obj_C",
+      "display_name": "Synthetic Replay Site C",
+      "field": "distance",
+      "value": 3.35,
+      "unit": "angstrom",
+      "condition": "synthetic_replay_condition",
+      "missing_kind": null,
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_replay_0001"
+    },
+    {
+      "object_key": "obj_D",
+      "display_name": "Synthetic Replay Site D",
+      "field": "distance",
+      "value": 0,
+      "unit": "angstrom",
+      "condition": "synthetic_replay_condition",
+      "missing_kind": "zero",
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_replay_0001"
+    }
+  ]
+}

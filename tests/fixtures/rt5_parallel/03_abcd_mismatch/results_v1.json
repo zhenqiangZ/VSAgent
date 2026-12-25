@@ -1,0 +1,58 @@
+{
+  "schema": "rt5-synthetic-abcd/1",
+  "dataset": "03_abcd_mismatch",
+  "synthetic": true,
+  "unit": "angstrom",
+  "condition": "synthetic_condition_a",
+  "version": "v1",
+  "objects": [
+    {
+      "object_key": "obj_A",
+      "display_name": "Synthetic Site A",
+      "field": "distance",
+      "value": null,
+      "unit": "angstrom",
+      "condition": "synthetic_condition_a",
+      "missing_kind": "unknown",
+      "missing_reason": "synthetic fixture: value was not recorded",
+      "display_precision": 2,
+      "result_id": "result_abcd_0001"
+    },
+    {
+      "object_key": "obj_B",
+      "display_name": "Synthetic Shared Site",
+      "field": "distance",
+      "value": 5.56,
+      "unit": "angstrom",
+      "condition": "synthetic_condition_a",
+      "missing_kind": null,
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_abcd_0001"
+    },
+    {
+      "object_key": "obj_C",
+      "display_name": "Synthetic Shared Site",
+      "field": "distance",
+      "value": 3.35,
+      "unit": "angstrom",
+      "condition": "synthetic_condition_a",
+      "missing_kind": null,
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_abcd_0001"
+    },
+    {
+      "object_key": "obj_D",
+      "display_name": "Synthetic Site D",
+      "field": "distance",
+      "value": 3.13,
+      "unit": "angstrom",
+      "condition": "synthetic_condition_a",
+      "missing_kind": null,
+      "missing_reason": "",
+      "display_precision": 2,
+      "result_id": "result_abcd_0001"
+    }
+  ]
+}

@@ -135,9 +135,11 @@ def task_preamble(
     写成用户消息而不是系统提示：它只该在子会话的第一轮出现，
     进稳定前缀的话会一直跟着这个子 agent 的每一次请求。
 
-    `digest` 是父会话的工作区索引（`SessionLedger.digest()`），**只在没复制历史
-    时才给**：fork 过来的子会话在历史里已经见过那些 handle，再列一遍是重复；
-    而 fresh 的只带着任务书，不给它就得自己调一次 `registry`，白烧一步。
+    `digest` 是父会话登记表当前可解析的引用索引（`SessionLedger.digest()`），**只在
+    没复制历史时才给**，且只作定位，不代表文件可读取或共享状态可修改。
+    工作目录、获准输入、交付位置与运行能力由统一动态环境生成器
+    `environment_context.render_environment_for` 在运行时环境中渲染一次，
+    本函数不再手写第二份工作目录或共享目录说明。
     """
     stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime())
     lines = [
@@ -150,14 +152,16 @@ def task_preamble(
     else:
         lines.append("没有复制父会话的历史，你只带着这份任务书开始。")
         if digest.strip():
-            lines.append("父会话现在的工作区（handle 可以直接用）：")
+            lines.append(
+                "父会话登记表当前可解析的引用（仅用于定位；"
+                "文件能否读取、共享状态能否修改以本次任务授权为准）："
+            )
             lines.append(digest.strip())
     if dropped:
         lines.append(f"其中更早的 {dropped} 条消息因上下文预算没有复制。")
     lines.extend(
         [
             "你不能再创建新的子 agent；需要拆分时把建议写进结论。",
-            "你与父会话共享工作目录、runs/ 与登记表，handle 可以直接引用。",
             "完成后给出结论；有产物与来源就写清楚，没做到的部分如实说明。",
         ]
     )

@@ -114,7 +114,6 @@ from vsagent.core.agent.planning.context import (  # noqa: E402
     FOCUS_LIMIT,
     HISTORY_MAX,
     REFS_TURN_LIMIT,
-    TOOL_ARCHIVE_MARK,
     ContextAssembler,
     ContextAssemblyError,
     Evidence,
@@ -161,7 +160,6 @@ from vsagent.core.connection import (  # noqa: E402
 )
 from vsagent.core.session_manager import SessionManager  # noqa: E402
 from vsagent.core.agent.roles.prompt import (  # noqa: E402
-    DEEP_MARK,
     EMPTY_REASONING,
     EVENT_DISCIPLINE,
     KEEP_MESSAGES,
@@ -174,7 +172,6 @@ from vsagent.core.agent.roles.prompt import (  # noqa: E402
     SUMMARY_INSTRUCTION,
     SUMMARY_NOTICE,
     EVENT_NOTICE,
-    compress_tool_output,
     environment_block,
     estimate_tokens,
     is_key_line,
@@ -185,7 +182,6 @@ from vsagent.core.agent.roles.prompt import (  # noqa: E402
     stable_prefix,
     summary_messages,
     translate_message,
-    truncate_for_model,
 )
 from vsagent.core.agent.provider import (  # noqa: E402
     BUILTIN_MODELS,
@@ -212,7 +208,6 @@ from vsagent.core.agent.tools import (  # noqa: E402
     GrepTool,
     PatchTool,
     ReadTool,
-    ReadTurnTool,
     RetryableToolError,
     Tool,
     ToolError,
@@ -905,7 +900,7 @@ async def check_file_tools() -> None:
         f"read 输出按字符预算分页且不超限：{len(first_page.output)}",
     )
     check(
-        DEEP_MARK not in first_page.output and OMISSION_MARK not in first_page.output,
+        OMISSION_MARK not in first_page.output and "… 只留要点" not in first_page.output,
         "分页由 read 自己完成，不依赖压缩",
     )
     next_offset = int(first_page.meta.get("next_offset") or 0)
@@ -2957,14 +2952,6 @@ def check_prompt() -> None:
     else:
         check(False, "窗口装不下时明确报错，不静默截断")
 
-    long_output = "甲" * 3000 + "乙" * 2000 + "丙" * 3000
-    truncated = truncate_for_model(long_output)
-    check(len(truncated) < len(long_output), "超长输出被裁短")
-    check(truncated.startswith("甲" * 2000), "留住了开头 2000 个字符")
-    check(truncated.endswith("丙" * 2000), "留住了结尾 2000 个字符")
-    check("… 省略 4000 字符" in truncated, "中间写明省掉了多少字符")
-    check(truncate_for_model("短输出") == "短输出", "不超限的输出原样返回")
-
     # 常驻记忆（MEMORY 层）：紧接稳定前缀之后单独成一条，且计入预算。
     memory_text = "- 受体结构在 receptor.pdb（receptor.pdb）"
     with_memory = ContextAssembler(context_window=200_000).build(
@@ -3053,32 +3040,6 @@ def check_principal_entry() -> None:
         else:
             os.environ["VSA_TOOLSET"] = saved_toolset
         shutil.rmtree(base, ignore_errors=True)
-
-
-def check_output_limit() -> None:
-    """截断文案要能让模型自己找到全文（P2-3）。
-
-    实测模型第一次自己写了 `[:300]`，只看到前半段，以为「输出被压缩了」，
-    于是同一个 `meta.json` 用 bash + python3 读了四次（11.4K / 6.4K / 2.9K / 1.4K
-    字符）。原来的文案只说「省略多少」，不说原文多长、不说怎么翻页——
-    模型能做的只有换个写法再读一遍。
-    """
-    # 三行、一万二千字符：行数太少，按内容挑不出东西，必然走按位置兜底那一档。
-    single = "甲" * 5000 + "\n" + "乙" * 5000 + "\n" + "丙" * 2000
-    check(len(single) > MODEL_OUTPUT_LIMIT, f"样本确实超限：{len(single)}")
-    cut = truncate_for_model(single)
-    check(f"原文 {len(single)} 字符" in cut, f"写明原文多长：{cut[2000:2300]}")
-    check("read <path> offset=1 limit=2000" in cut, "给出拿全文的具体写法")
-    check("grep" in cut, "也给了定位关键行的那条路")
-    check(
-        "重读同一个文件也一样" in cut,
-        "点明重读不会变长（那次连读四次的起因就是不知道这一点）",
-    )
-    check(
-        len(cut) <= MODEL_OUTPUT_LIMIT + 300,
-        f"说明文字本身不把额度吃回去：{len(cut)}",
-    )
-    check(truncate_for_model("短输出") == "短输出", "没超上限时一个字都不加")
 
 
 def delayed_command(seconds: float, marker: Path) -> str:
@@ -26189,269 +26150,6 @@ async def check_task_state() -> None:
     shutil.rmtree(root, ignore_errors=True)
 
 
-async def check_selective_compression() -> None:
-    """选择性压缩：按内容挑着丢，报错与结论逐字留下；降级顺序与软配额可观测。
-
-    着眼点全是「压缩之后什么还在」，不是「压短了多少」——按字符位置截也能压短，
-    那正是这一期要换掉的做法。
-    """
-    mid_error = "Error: 第 150 个配体打分中途失败"
-    conclusion = "结论：只得到 3 个候选"
-    progress = "过程行 {} 正在处理第 {} 个配体，参数用 --exhaustiveness 8 处理中"
-
-    def long_output(rows: int) -> str:
-        """超长工具输出：中段藏一条报错，末尾一条结论，其余都是过程行。"""
-        lines = [progress.format(index, index) for index in range(rows)]
-        lines[rows // 2] = mid_error
-        lines.append(conclusion)
-        return "\n".join(lines)
-
-    # ---- 一、关键行判定 ----
-    for line in (
-        "Error: 打分失败",
-        "Traceback (most recent call last):",
-        '  File "run.py", line 3, in <module>',
-        "错误：找不到受体",
-        "ValueError: 参数不合法",
-        "caused by: 上游超时",
-        "  - Error: 带项目符号的报错",
-    ):
-        check(is_key_line(line), f"报错行被认成关键行：{line}")
-    for line in ("结论：命中 12 个", "结果：只得到 3 个", "score: -7.3", "总计 40 个配体", "RMSD 1.2"):
-        check(is_key_line(line), f"结论行被认成关键行：{line}")
-    for line in (progress.format(12, 12), "过程行 7 正在处理中", "Reading input file...", "  第 3 行内容"):
-        check(not is_key_line(line), f"过程行没被认成关键行：{line}")
-
-    # ---- 二、翻译层：报错在中段也不被切掉 ----
-    #
-    # 这是本期最实际的收益：旧写法按字符留首尾，报错正好出现在被削掉的那一段里，
-    # 装配器连见都没见到它，后面再怎么按内容挑也救不回来。
-    text = long_output(300)
-    fed = truncate_for_model(text)
-    check(len(text) > MODEL_OUTPUT_LIMIT, f"造的样例确实超限：{len(text)}")
-    check(len(fed) <= MODEL_OUTPUT_LIMIT, f"给模型的那一份没超限：{len(fed)}")
-    check(mid_error in fed, "中段的报错原文保住了")
-    check(conclusion in fed, "结论行保住了")
-    # 中间段改成「关键行 + 每 8 行留 1 行」之后，过程行不会再被一条不留地扫掉；
-    # 判据换成「压掉绝大部分」——留 1/8 是骨架的代价，全丢会把结构化输出一起吃掉。
-    kept_progress = sum(1 for index in range(300) if progress.format(index, index) in fed)
-    check(kept_progress <= 60, f"成片的过程行被压掉大半：留了 {kept_progress}/300")
-    check(truncate_for_model("短输出") == "短输出", "不超限的输出原样返回")
-
-    # 整段只有一行时没有行结构可挑，退回按位置留首尾——不能因为换了压缩就把信息丢掉。
-    single = "甲" * 3000 + "乙" * 2000 + "丙" * 3000
-    cut = truncate_for_model(single)
-    check(cut.startswith("甲" * 2000) and cut.endswith("丙" * 2000), "没有行结构时按位置留首尾")
-
-    # ---- 三、两档压缩 ----
-    mixed = "\n".join(
-        [f"过程行 {index} 正在处理中" for index in range(30)]
-        + [f"Error: 第 {index} 条记录不合法" for index in range(3)]
-        + [conclusion]
-        + [f"过程行 尾 {index} 正在处理中" for index in range(30)]
-    )
-    first = compress_tool_output(mixed)
-    check(first is not None, "非深档该压的时候压了")
-    assert first is not None
-    check(len(first) < len(mixed), f"非深档确实压短了：{len(mixed)} -> {len(first)}")
-    check("过程行 0 正在处理中" in first, "非深档把开头补了回来")
-    check("过程行 尾 29 正在处理中" in first, "非深档把结尾补了回来")
-    check("过程行 15 正在处理中" not in first, "非深档丢掉了成片的过程行")
-    for index in range(3):
-        check(f"Error: 第 {index} 条记录不合法" in first, f"非深档保住了第 {index} 条报错")
-    check(conclusion in first, "非深档保住了结论行")
-    check(OMISSION_MARK in first, f"压过的地方写明了省略：{OMISSION_MARK}")
-    check(compress_tool_output(first) is None, "非深档压过之后不再压（同一档不空转）")
-
-    # 中间整段都是关键行时非深档压不动（首尾加上去正好等于原文），只有深档能压下来。
-    allkey = "\n".join(
-        ["过程行 甲", "过程行 乙"]
-        + [f"Error: 第 {index} 条记录不合法" for index in range(20)]
-        + ["过程行 丙", "过程行 丁"]
-    )
-    check(compress_tool_output(allkey) is None, "整段关键行时非深档不动它")
-    deeper = compress_tool_output(allkey, deep=True)
-    check(deeper is not None, "深档把这一档压下来了")
-    assert deeper is not None
-    check("过程行 甲" not in deeper and "过程行 丁" not in deeper, "深档连首尾也不要了")
-    check(
-        all(f"Error: 第 {index} 条记录不合法" in deeper for index in range(20)),
-        "深档一条报错都没丢",
-    )
-    check(DEEP_MARK in deeper, f"深档有自己的标记：{DEEP_MARK}")
-    check(compress_tool_output(deeper, deep=True) is None, "深档压过之后不再压")
-    check(compress_tool_output(deeper) is None, "深档压过之后非深档也不会再动它")
-    check(compress_tool_output("很短") is None, "短到不值一压的正文不动它")
-
-    # ---- 三之二、结构化清单不能被整段吃掉 ----
-    #
-    # 实测：20 个口袋的清单（11.4K 字符）里没有一行匹配「报错 / 结论」，
-    # 旧写法把它压成 161 字符（4 行），模型下一句是「The output got compressed」，
-    # 然后重跑了一遍命令——多花一整步换回它已经拿到手的数据。
-    dump = "\n".join(
-        f"--- {index}\n   center : [{index}.0, 2.0, 3.0]\n   radius : 5.0\n"
-        f"   source : ligand\n   residues : 12 个"
-        for index in range(20)
-    )
-    packed = compress_tool_output(dump)
-    check(packed is not None, "结构化清单该压还是要压")
-    assert packed is not None
-    check(len(packed) < len(dump), f"压短了：{len(dump)} -> {len(packed)}")
-    check(len(packed) >= len(dump) * 0.1, f"但没压成一句省略：留了 {len(packed)}/{len(dump)} 字符")
-    heads = sum(1 for index in range(20) if f"--- {index}" in packed)
-    check(heads >= 5, f"每条记录至少留了个头：{heads}/20")
-    check(OMISSION_MARK in packed, "省略的行数写明了")
-
-    # ---- 四、装配器：只动推理与工具输出正文 ----
-    #
-    # 助手正文是决策与结论、tool_calls 是调用记录，两者都不在可压的两类里。
-    # 判据不是「压缩函数没碰它们」，而是**装配结果里逐字还在**。
-    session = Session(title="选择性压缩")
-    session.add_message(
-        Message(role="user", parts=[Part(type=PartType.TEXT, text="跑一轮打分")])
-    )
-    assistant = Message(role="assistant")
-    assistant.add_part(Part(type=PartType.STEP_START, text="1 · fake"))
-    assistant.add_part(Part(type=PartType.REASONING, text="先定参数再跑。" * 6))
-    assistant.add_part(
-        Part(
-            type=PartType.TOOL,
-            tool_name="bash",
-            tool_status=ToolStatus.COMPLETED,
-            tool_input={"command": "vina --config conf.txt"},
-            tool_output=long_output(85),
-        )
-    )
-    assistant.add_part(Part(type=PartType.TEXT, text=conclusion))
-    session.add_message(assistant)
-
-    # 这一段必须**压在翻译层上限之下**：超了就先被翻译层压掉，装配器看到的
-    # 已经是一小段，再也压不出东西，下面那几条断言会变成空转。
-    check(
-        len(long_output(85)) <= MODEL_OUTPUT_LIMIT,
-        f"装配那一段的样例压在翻译层上限之下：{len(long_output(85))}",
-    )
-    source = [item for message in session.messages for item in translate_message(message)]
-    source_texts = [
-        item["content"]
-        for item in source
-        if item.get("role") == "assistant" and item.get("content")
-    ]
-    source_calls = [call["id"] for item in source for call in item.get("tool_calls") or []]
-    check(len(source_calls) == 1, f"样例里有一次工具调用：{source_calls}")
-
-    prefix = "系统提示。" * 20
-    levels: set[str] = set()
-    squeezed = 0
-    seen_texts: set[str] = set()
-    seen_calls: set[str] = set()
-    for window in range(2_500, 30_000, 250):
-        try:
-            built = ContextAssembler(window).build(session, prefix)
-        except ContextAssemblyError:
-            continue
-        levels.update(built.degraded)
-        if "recent_output" in built.degraded or "recent_output_body" in built.degraded:
-            squeezed += 1
-        body = "\n".join(
-            str(item.get(key) or "")
-            for item in built.messages
-            for key in ("content", "reasoning_content")
-        )
-        seen_texts.update(item for item in source_texts if item in body)
-        for item in built.messages:
-            for call in item.get("tool_calls") or []:
-                seen_calls.add(call["id"])
-        check(
-            built.degraded == ordered_degraded(built.degraded),
-            f"窗口 {window} 下降级级别按降级链的顺序排：{built.degraded}",
-        )
-        check(
-            all(level in DEGRADE_ORDER for level in built.degraded),
-            f"窗口 {window} 下的级别名都在降级链表里：{built.degraded}",
-        )
-        if "recent_reasoning" in built.degraded and "recent_output" in built.degraded:
-            check(
-                built.degraded.index("recent_reasoning") < built.degraded.index("recent_output"),
-                f"窗口 {window} 下先丢推理、后压输出：{built.degraded}",
-            )
-    check("recent_reasoning" in levels, f"量到了「丢中间推理」这一级：{sorted(levels)}")
-    check("recent_output" in levels, f"量到了「压工具输出」这一级：{sorted(levels)}")
-    check(squeezed > 0, "至少有一个窗口真的压过工具输出，否则上面那几条是空转的")
-    check(
-        seen_texts == set(source_texts),
-        f"助手正文一字不动：{sorted(set(source_texts) - seen_texts)}",
-    )
-    check(
-        seen_calls == set(source_calls),
-        f"调用记录一条不少：{sorted(set(source_calls) - seen_calls)}",
-    )
-
-    # ---- 五、封顶与剩余额度：摘要与证据各有限额，剩下的都归 RECENT ----
-    budget = ContextAssembler(200_000).budget()
-    check(budget.available == ContextAssembler(200_000).available(), "available 与 budget 是同一个口径")
-    check(budget.cap(Layer.EVIDENCE) == EVIDENCE_MAX, "证据层有封顶")
-    check(budget.cap(Layer.HISTORY) == HISTORY_MAX, "历史层有封顶")
-    check(budget.cap(Layer.RECENT) == 0, "RECENT 不封顶：剩余额度都给它")
-    check(budget.cap(Layer.PREFIX) == 0, "前缀不参与封顶")
-
-    evidence = [Evidence("receptor#1", "一行摘要", "正文" * 4000)]
-    capped = ContextAssembler(12_000).build(session, prefix, evidence=evidence)
-    capped_body = "\n".join(str(item.get("content") or "") for item in capped.messages)
-    check(
-        "evidence_detail" in capped.degraded,
-        f"证据正文被软配额削过，也记进 degraded：{capped.degraded}",
-    )
-    check("receptor#1" in capped_body, "证据摘要还在（正文收了，索引不能一起收）")
-    check("一行摘要" in capped_body, "证据摘要那一行也还在")
-
-    # ---- 六、装配失败：消息里带各层用量 ----
-    huge = Session(title="装不下")
-    huge.add_message(
-        Message(role="user", parts=[Part(type=PartType.TEXT, text="甲" * 200_000)])
-    )
-    try:
-        ContextAssembler(8_000).build(huge, "前缀")
-    except ContextAssemblyError as error:
-        check("各层用量" in str(error), f"装配失败的消息里带各层用量：{str(error)[:60]}")
-        check(bool(error.usage), "装配失败带上 usage")
-        check(
-            error.reason and "各层用量" not in error.reason,
-            "reason 存的是没加用量那一段原文，另加的一行不算进去",
-        )
-    else:
-        check(False, "窗口装不下时没有报错")
-
-    # ---- 七、降级可观测：削过就发一条事件，没削就不发 ----
-    bus = EventBus()
-    published: list[dict[str, object]] = []
-    bus.subscribe("context.assembled", lambda data: published.append(dict(data)))
-
-    class Publisher:
-        """`_trace_context` 只用得上 `bus`。为验一条事件去装一整个循环层不划算。"""
-
-        def __init__(self, bus: EventBus) -> None:
-            self.bus = bus
-
-    clean = ContextAssembler(200_000).build(session, prefix)
-    check(not clean.degraded and not clean.dropped, "宽窗口下这一份什么都没削")
-    AgentLoop._trace_context(Publisher(bus), session, clean)  # type: ignore[arg-type]
-    check(published == [], f"没削过就不发事件：{published}")
-
-    tight = ContextAssembler(3_000).build(session, prefix)
-    AgentLoop._trace_context(Publisher(bus), session, tight)  # type: ignore[arg-type]
-    check(len(published) == 1, f"削过就发一条：{len(published)}")
-    payload = published[0]
-    check(payload["degraded"] == tight.degraded, "事件里的降级级别与装配结果一致")
-    check(payload["dropped"] == tight.dropped, "事件里的移出组数一致")
-    check(payload["dropped_upto"] == tight.dropped_upto, "事件里的覆盖位置一致")
-    check(payload["session_id"] == session.id, "事件带上会话编号")
-    check(
-        set(payload["usage"]) == {layer.value for layer in tight.usage},  # type: ignore[arg-type]
-        "事件里的各层用量齐全",
-    )
-
-
 def check_context_budget() -> None:
     """预算口径与装配度量：算得对、字段齐全、能原样写进日志。
 
@@ -26940,110 +26638,6 @@ def check_evidence_dedupe() -> None:
     check("结尾29" in body, "剩下的额度先给最新的")
     check("结尾5" not in body, "最旧的一批普通证据拿不到正文")
     check(15 <= body.count("结尾") < 30, f"只有一部分拿得到：{body.count('结尾')} 条")
-
-
-async def check_tool_clear() -> None:
-    """旧工具结果清理：清几条、失败不清、占位可读、原文能取回。"""
-    session = Session(id="ses_clear", title="清理")
-    parts: list[Part] = []
-    for index in range(8):
-        message = session.add_message(Message(role="user"))
-        message.add_part(Part(type=PartType.TEXT, text=f"第 {index} 步"))
-        assistant = session.add_message(Message(role="assistant"))
-        part = Part(
-            type=PartType.TOOL,
-            tool_name="bash",
-            tool_status=ToolStatus.FAILED if index == 2 else ToolStatus.COMPLETED,
-            tool_input={"command": f"cmd{index}"},
-            tool_output=f"原文标记{index}" + "输出内容" * 250,
-        )
-        assistant.add_part(part)
-        parts.append(part)
-
-    turns = split_turns(session.messages)
-    assembler = ContextAssembler(128_000)
-    # 一次清一批：清一条就返回的话，每清一条都会击穿一次缓存。
-    cleared = assembler._clear_tool_outputs(turns)
-    check(cleared == 3, f"8 条里保留最近 4 条、失败 1 条不清：清了 {cleared}")
-
-    items = [item for turn in turns for item in turn.tool_outputs()]
-    archived = [item for item in items if item["content"].startswith(TOOL_ARCHIVE_MARK)]
-    check(len(archived) == 3, f"占位条数对得上：{len(archived)}")
-    check(
-        all("read_turn step=" in item["content"] for item in archived),
-        "占位行写明怎么取回",
-    )
-    failed_item = next(item for item in items if item["tool_call_id"] == parts[2].id)
-    check(
-        failed_item["content"].startswith("原文标记2"),
-        "失败的结果不清理：原文就是下一步的输入",
-    )
-    newest = next(item for item in items if item["tool_call_id"] == parts[-1].id)
-    check(newest["content"].startswith("原文标记7"), "最近一条不动")
-
-    target = next(
-        turn
-        for turn in turns
-        if turn.tool_outputs() and turn.tool_outputs()[0]["content"].startswith(TOOL_ARCHIVE_MARK)
-    )
-    restored = await ReadTurnTool().execute({"step": target.step_no}, session=session)
-    check(not restored.failed, f"read_turn 能按步号取回：{restored.output[:40]}")
-    check("原文标记" in restored.output, "取回的是原文，不是占位")
-    check(len(restored.output) > 500, "原文长度回来了（不是只剩一行占位）")
-
-    page = await ReadTurnTool().execute(
-        {"step": target.step_no, "offset": 0, "limit": 1}, session=session
-    )
-    check("还有" in page.output, f"分页时写明还剩多少行怎么继续：{page.output}")
-
-    missing = await ReadTurnTool().execute({"step": 999}, session=session)
-    check(missing.failed and "1–" in missing.output, f"步号不存在时给出范围：{missing.output}")
-
-    # ---- 装不下时先清正文，而不是整组丢 ----
-    #
-    # 先前「整组装不下就不要」，等到降级链里的 recent_tool_clear 时那一组早就
-    # 不在了，那一步永远轮不到。现在清旧正文腾地方，能多留好几组。
-    packed = Session(id="ses_packed", title="先清后丢")
-    packed_parts: list[Part] = []
-    for index in range(8):
-        message = packed.add_message(Message(role="user"))
-        message.add_part(Part(type=PartType.TEXT, text=f"第 {index} 步"))
-        assistant = packed.add_message(Message(role="assistant"))
-        for slot in range(2):
-            part = Part(
-                type=PartType.TOOL,
-                tool_name="bash",
-                tool_status=ToolStatus.COMPLETED,
-                tool_input={"command": f"c{index}{slot}"},
-                tool_output=f"输出{index}{slot}" + "甲" * 500,
-            )
-            assistant.add_part(part)
-            packed_parts.append(part)
-
-    built = ContextAssembler(8_000).build(packed, "系统提示。" * 20)
-    check(built.dropped == 0, f"清正文之后一组都不用丢：移出 {built.dropped}")
-    check("recent_tool_clear" in built.degraded, f"降级级别里有它：{built.degraded}")
-    tool_items = {
-        item.get("tool_call_id"): item.get("content") or ""
-        for item in built.messages
-        if item.get("role") == "tool"
-    }
-    newest = [part.id for part in packed_parts[-4:]]
-    check(
-        all(not tool_items[pid].startswith(TOOL_ARCHIVE_MARK) for pid in newest),
-        "最近 4 条工具结果不动",
-    )
-    archived_count = sum(
-        1 for content in tool_items.values() if content.startswith(TOOL_ARCHIVE_MARK)
-    )
-    check(5 <= archived_count < 16, f"旧正文被收成占位：{archived_count} 条")
-    first_tool_turn = next(
-        turn
-        for turn in split_turns(packed.messages)
-        if any(part.id == packed_parts[0].id for part in turn.tool_parts)
-    )
-    restored = await ReadTurnTool().execute({"step": first_tool_turn.step_no}, session=packed)
-    check("输出00" in restored.output, "被收成占位的那条仍能取回原文")
 
 
 def check_debug_tools() -> None:
@@ -33018,12 +32612,13 @@ async def check_subagent() -> None:
     for unwanted in ("runs/ha2.md", "要交的东西", "验收条件", "工具："):
         check(unwanted not in book, f"任务书不再写 {unwanted}：{book}")
 
-    # fresh（一条历史都不复制）时把工作区索引交过去：子会话没有别的途径知道
-    # 父会话手上有哪些 handle，而它要接着用那些东西。
+    # fresh（一条历史都不复制）时把可解析引用交过去：只作定位，
+    # 文件能否读取、共享状态能否修改以本次任务授权为准。
     fresh = task_preamble(parent, 4, 4, 0, "（工作区索引）\n当前受体：receptor#1 · 4HJO")
     check("没有复制父会话的历史" in fresh, "fresh 的任务书明说没有上文")
-    check("receptor#1" in fresh, "fresh 的任务书带着父会话的 handle")
-    check("handle 可以直接用" in fresh, "并说明这些 handle 是能直接用的")
+    check("receptor#1" in fresh, "fresh 的任务书带着可解析引用")
+    check("仅用于定位" in fresh and "共享工作目录" not in fresh,
+          "引用只用于定位，不再声称与父会话共享工作目录")
     forked = task_preamble(parent, 0, 4, 0, "（工作区索引）\n当前受体：receptor#1 · 4HJO")
     check(
         "receptor#1" not in forked,
@@ -37813,13 +37408,10 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("task-state", check_task_state),
     ("subagent", check_subagent),
     ("subagent-ui", check_subagent_ui),
-    ("selective-compression", check_selective_compression),
     ("context-budget", check_context_budget),
     ("reasoning", check_reasoning),
-    ("output-limit", check_output_limit),
     ("evidence-ref", check_evidence_ref),
     ("evidence-dedupe", check_evidence_dedupe),
-    ("tool-clear", check_tool_clear),
     ("catalog", check_catalog),
     ("profiles", check_profiles),
     ("reports", check_reports),

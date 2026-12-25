@@ -195,7 +195,7 @@ def s04_text_vs_file_and_complete_scope() -> None:
     full = delegation_prompt(
         goal="Review the complete requested set",
         constraints="Cover every item in the user's list",
-        deliverables="A complete table for the requested set",
+        required_outputs="A complete table for the requested set",
     )
     check("需要交付的结果" in full and "complete table" in full, "S04 explicit complete delivery is preserved")
     check("do not create a file" not in full.lower(), "S04 template does not add a file ban")

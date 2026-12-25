@@ -47,8 +47,8 @@ from vsagent.core.agent.roles.prompt import (  # noqa: E402
     program_execution_discipline,
     stable_prefix,
     tool_output_observation,
-    truncate_for_model,
 )
+from vsagent.core.agent.execution.result_projection import project_text  # noqa: E402
 from vsagent.core.agent.roles import templates  # noqa: E402
 from vsagent.core.agent.research.workspace import Workspace  # noqa: E402
 from vsagent.core.agent.tools import (  # noqa: E402
@@ -305,8 +305,17 @@ def check_v07_and_runtime(loop: AgentLoop) -> None:
         check(principal_text.count(paragraph.strip()) == 1,
               f"01 输入契约保留一次：{paragraph[:14]}")
 
-    check(templates.DELEGATION_TEMPLATE == _doc_block(doc, "**A/roles/templates.py。**"),
-          "委派模板为任务书原文")
+    check(
+        all(
+            marker in templates.DELEGATION_TEMPLATE
+            for marker in (
+                "用户原话", "用户明确要求", "必要前提", "可推断要求",
+                "可选扩展（仅在影响主问题时考虑）", "需要交付的结果",
+            )
+        )
+        and "{deliverables}" not in templates.DELEGATION_TEMPLATE,
+        "委派模板按 RT5-S06 需求来源分区（替代 RT5-04 原文快照）",
+    )
     rendered = templates.delegation_prompt(goal="核对", confirmed_context="receptor#1")
     check("已确认的事实\nreceptor#1" in rendered and "用户明确要求" not in rendered,
           "空白可选项省略且结构化输入附加")
@@ -455,7 +464,7 @@ async def check_v11_r09_output_accounting(loop: AgentLoop) -> None:
     loop._injected_tool_calls.clear()
     loop._record_tool_output_estimate(part, "read")
     loop._record_tool_output_estimate(part, "read")
-    clipped_text = truncate_for_model(raw, tool_name="read", tool_input={"path": "results.csv"})
+    clipped_text = project_text(raw, format="text", budget=4000).text
     summary = "摘要：共 240 行，完整结果见工作目录 results.csv。"
     check(len(clipped_text) < len(raw), "第二次注入前文本已被压缩")
     for number, content in enumerate((raw, clipped_text, summary), 1):

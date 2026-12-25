@@ -91,12 +91,24 @@ def _runtime_fields(session: Session | None) -> dict[str, Any]:
     from vsagent.core.agent.execution import scientific_runtime
 
     state = scientific_runtime.runtime_state(workspace)
+    grant = state.execution_capabilities.get("bash_task_grant") or {}
+    supported = bool(grant.get("supported"))
     return {
         "runtime_code": state.code,
         "runtime_verified": bool(
             state.interpreter_ready
-            and state.code in {scientific_runtime.OK, scientific_runtime.LIBRARY_UNAVAILABLE}
+            and state.sandbox_state.get("ready")
+            and supported
+            and state.code in {
+                scientific_runtime.OK, scientific_runtime.LIBRARY_UNAVAILABLE
+            }
         ),
+        "interpreter_ready": bool(
+            state.interpreter_state.get("ready", state.interpreter_ready)
+        ),
+        "bash_supported": supported,
+        "bash_reason": str(grant.get("reason") or ""),
+        "runtime_scope_revision": str(grant.get("scope_revision") or ""),
         "python": state.interpreter if state.interpreter_ready else "",
         "python_version": state.python_version,
         "verified_packages": sorted(state.verified_packages),
@@ -139,8 +151,13 @@ def capability_text(capabilities: dict[str, Any]) -> str:
         notes.append("资源限制未实施")
     if backend == "bwrap" and capabilities.get("runtime_verified"):
         notes.append("Python 运行时已验证")
+    elif backend == "bwrap" and capabilities.get("interpreter_ready"):
+        if capabilities.get("bash_supported") is False:
+            notes.append("Python 可用；任务级授权当前不可用（必需输入或隔离验证未满足）")
+        else:
+            notes.append("Python 可用；任务级授权条件未满足")
     elif backend == "bwrap" and capabilities.get("runtime_code"):
-        notes.append(f"Python 不可用（{capabilities.get('runtime_code')}）")
+        notes.append(f"运行能力未就绪（{capabilities.get('runtime_code')}）")
     core = "、".join(flags) if flags else "未验证隔离能力"
     return f"{backend}（{core}" + (f"；{'；'.join(notes)}" if notes else "") + "）"
 
@@ -162,9 +179,12 @@ def _supported(session: Session, tool: str) -> bool:
         from vsagent.core.agent.execution import scientific_runtime
 
         state = scientific_runtime.runtime_state(workspace)
+        grant = state.execution_capabilities.get("bash_task_grant") or {}
+        # 只消费按层推导的能力；不把 input_unreadable 直接放宽为可授权。
         return bool(
             state.interpreter_ready
             and state.code in {scientific_runtime.OK, scientific_runtime.LIBRARY_UNAVAILABLE}
+            and grant.get("supported")
         )
     return True
 
@@ -218,7 +238,9 @@ def request_for(session: Session, tool: str, arguments: dict[str, Any]) -> dict[
             "capabilities": {
                 key: capabilities.get(key)
                 for key in ("backend", "directory", "network", "process", "resources",
-                            "runtime_verified", "runtime_build_id", "python")
+                            "runtime_verified", "runtime_build_id", "python",
+                            "runtime_scope_revision", "interpreter_ready",
+                            "bash_supported")
             },
         },
         ensure_ascii=False,
@@ -500,7 +522,9 @@ def current(
             return False, "当前后端没有可靠的目录/网络/进程隔离"
         if not live.get("runtime_verified"):
             return False, "当前后端没有已验证的 Python 运行时"
-    for field in ("python", "runtime_build_id"):
+    if grant.capabilities.get("runtime_scope_revision") != live.get("runtime_scope_revision"):
+        return False, "任务执行范围已经变化"
+    for field in ("python", "runtime_build_id", "bash_supported"):
         if grant.capabilities.get(field) != live.get(field):
             return False, "执行环境已经变化"
     return True, license_text(grant)

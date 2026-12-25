@@ -3,15 +3,16 @@
 把上下文从「会话历史的裁剪器」改成「面向当前一步的装配器」：完整历史是档案，
 发给模型的那一份是为这一步选出来的工作材料，两者不再追求一致。
 
-预算、装配与降级都在这里。压缩按**内容类型**挑着丢，不按字符位置截：
-位置截断会把报错切掉一半，或者把结论所在的那一行留在省略号之外，
-而削掉的正是要看的那部分。哪一类先丢由 Part 类型决定，见 `_degrade_recent`。
+预算、装配与降级都在这里。已解决或已被替代的内容按状态生命周期折叠（见
+`planning.context_lifecycle`），不按容量阈值裁剪；容量机制只在窗口仍装不下时
+负责整组移出与推理占位兜底，绝不按字符位置截断尚未交付的事实。
 
 设计见 `docs/design.md` §4，决策过程见 `docs/history.md` §1。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -45,11 +46,21 @@ from vsagent.core.agent.roles.prompt import (
     REASONING_PLACEHOLDER,
     REPLY_NOTICE,
     SUMMARY_NOTICE,
-    compress_tool_output,
     estimate_tokens,
     item_tokens,
     translate_message,
     translate_parts,
+)
+from vsagent.core.agent.planning.context_lifecycle import (
+    CONTEXT_LIFECYCLE_NOTICE,
+    FOLD_MARK,
+    FoldPlan,
+    LifecycleContext,
+    RecoveryGate,
+    fold_tool_arguments,
+    pinned_block,
+    prepare_context_lifecycle,
+    verify_visibility,
 )
 
 
@@ -166,15 +177,9 @@ CONTEXT_RATIO = 0.8
 # 条数上限与摘要长度在 `knowledge/evidence.py`，那边是证据自己的家。
 EVIDENCE_DETAIL_MAX = 600
 
-# 旧工具结果清理：保留最近这么多条不动，超过这个 token 的才换占位。
-#
-# 4 条是「模型正在用的那几步」的量级：一次调用、它的结果、紧接着的一次修正。
-# 再往前的结果，原文用 `read_turn` 一条就能取回，留着占地不如腾出来。
-RECENT_TOOL_KEEP = 4
-RECENT_TOOL_CLEAR_MIN = 400
-# 被归档的工具结果正文换成这个标记开头的一行。装配层靠它认出「这条已经清过」，
-# 证据层靠它判断「原文已经不在了，该展开正文」。
-TOOL_ARCHIVE_MARK = "（输出已归档："
+# 状态生命周期折叠后的工具结果正文以这个标记开头。装配层与请求注入计量
+# 靠它认出「这条已折叠」；原文在会话 Part 或 C3 结果存储中按恢复入口取回。
+TOOL_ARCHIVE_MARK = FOLD_MARK
 
 # FOCUS 复述的 token 上限。
 #
@@ -201,14 +206,11 @@ _EXIT_TEXT = {
 DEGRADE_ORDER: tuple[str, ...] = (
     "evidence_detail",     # 证据层收掉正文，只留 ref 与摘要
     "history_summary",     # 摘要缩一档
-    "recent_tool_clear",   # 旧工具结果正文换成一行占位（可用 read_turn 取回）
     "event_step_detail",   # 主题流水压成一主题一行（标题与结论还在）
     "event_layer",         # 丢掉最旧的事件（可用 recall_event 取回）
     "memory",              # 常驻记忆缩一档
     "recent_turns",        # 整组移出最旧的交互组
     "recent_reasoning",    # 丢中间推理（REASONING 那一类）
-    "recent_output",       # 压工具输出正文，保报错原文与结论行（TOOL 那一类）
-    "recent_output_body",  # 再压一档：工具输出只留关键行
 )
 
 
@@ -693,6 +695,26 @@ def tools_tokens_of(tools: list[dict[str, Any]] | None) -> int:
     return estimate_tokens(json.dumps(tools, ensure_ascii=False))
 
 
+def _prefix_version(prefix: str) -> str:
+    """脱敏前缀版本：只记内容哈希，不落前缀正文。"""
+    return "sha256:" + hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:16]
+
+
+def _segment_map(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """最终消息的脱敏段哈希列表，用于对照逐请求动态段变化位置。"""
+    rows: list[dict[str, Any]] = []
+    for index, item in enumerate(messages):
+        encoded = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        rows.append(
+            {
+                "i": index,
+                "role": str(item.get("role") or ""),
+                "h": hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:12],
+            }
+        )
+    return rows
+
+
 BUDGET_ENV = "VSA_CONTEXT_BUDGET"
 
 
@@ -939,6 +961,10 @@ class ContextAssembler:
         env_text: str = "",
         evidence: list[Evidence] | None = None,
         steps_left: int | None = None,
+        lifecycle: LifecycleContext | Any = None,
+        result_store: Any = None,
+        inputs: list[dict[str, Any]] | None = None,
+        now: float | None = None,
     ) -> ContextBundle:
         """装配这一轮发给模型的消息。
 
@@ -979,6 +1005,23 @@ class ContextAssembler:
         compacted = [turn for turn in turns if turn_position(turn) < cut]
         live = [turn for turn in turns if turn_position(turn) >= cut]
         archived = list(session.events)
+        # 任务内状态生命周期：在按容量装配之前先按证据折叠已解决/被替代项。
+        if isinstance(lifecycle, LifecycleContext):
+            lifecycle_context = lifecycle
+        else:
+            lifecycle_context = prepare_context_lifecycle(
+                session,
+                lifecycle=lifecycle,
+                result_store=result_store,
+                inputs=inputs,
+                now=now,
+            )
+        live = self._apply_lifecycle(live, lifecycle_context)
+        notice_text = lifecycle_context.notice()
+        pinned_text = pinned_block(
+            lifecycle_context.pinned,
+            include_unresolved=lifecycle_context.has_activity,
+        )
 
         # 各层先按软配额取一份。软配额只决定「先给谁」，装不下由降级链兜。
         # 被配额削过的层一样记进 `degraded`——削了就是削了，不能因为
@@ -1021,10 +1064,12 @@ class ContextAssembler:
             + estimate_tokens(profile)
             + estimate_tokens(memory)
             + estimate_tokens(task_text)
+            + estimate_tokens(pinned_text)
             + estimate_tokens(digest_text)
             + estimate_tokens(env_text)
             + estimate_tokens(focus_text)
             + estimate_tokens(event_block)
+            + estimate_tokens(notice_text)
             + (estimate_tokens(f"{REPLY_NOTICE}\n{reply_text}") if reply_text else 0)
         )
         remaining = max(0, available - fixed)
@@ -1040,12 +1085,9 @@ class ContextAssembler:
             estimate_tokens(self._evidence_block(evidence)), budget.cap(Layer.EVIDENCE)
         )
         recent_quota = max(0, remaining - estimate_tokens(summary) - evidence_need)
-        recent, trimmed = self._take_recent(live, recent_quota)
+        recent = self._take_recent(live, recent_quota)
 
         degraded: list[str] = []
-        if trimmed:
-            # 旧工具正文在装 RECENT 时就被收成占位了：那一步同样算削过。
-            degraded.append("recent_tool_clear")
         if memory != raw_memory:
             degraded.append("memory")
         if summary != session.summary:
@@ -1078,6 +1120,8 @@ class ContextAssembler:
                 bool(session.events),
                 progress_text=progress,
                 reply_text=reply_text,
+                pinned_text=pinned_text,
+                lifecycle_notice=notice_text,
             )
 
         messages, usage = compose()
@@ -1090,14 +1134,6 @@ class ContextAssembler:
         if total > available and estimate_tokens(summary) > SUMMARY_SHRINK_MIN:
             summary = _cap_text(summary, max(1, estimate_tokens(summary) // 2))
             degraded.append("history_summary")
-            messages, usage = compose()
-            total = sum(usage.values())
-        # 旧工具结果换成一行占位：**可逆**（read_turn 按序号取回原文），
-        # 比缩记忆、移出整组都便宜，所以排在它们前面。
-        while total > available:
-            if not self._clear_tool_outputs(recent):
-                break
-            degraded.append("recent_tool_clear")
             messages, usage = compose()
             total = sum(usage.values())
         # 主题流水先压成「一主题一行」：标题与结论还在，丢的是过程。
@@ -1130,7 +1166,7 @@ class ContextAssembler:
             messages, usage = compose()
             total = sum(usage.values())
         while total > available:
-            level = self._degrade_recent(recent)
+            level = self._degrade_reasoning(recent)
             if level is None:
                 break
             degraded.append(level)
@@ -1169,6 +1205,7 @@ class ContextAssembler:
         dropped_now = len(moved)
         dropped_upto = max((turn.message_index for turn in out), default=-1) + 1
         levels = ordered_degraded(degraded)
+        visibility = verify_visibility(messages, lifecycle_context=lifecycle_context)
         visible_parts = frozenset(
             part.id
             for turn in recent
@@ -1205,28 +1242,23 @@ class ContextAssembler:
                 "evidence_entries": len(evidence),
                 "events": len(events),
                 "reasoning_placeholder": reasoning_placeholder,
+                "prefix_version": _prefix_version(stable_prefix),
+                "segments": _segment_map(messages),
+                "lifecycle": lifecycle_context.metrics(),
+                "lifecycle_notice": bool(notice_text),
+                "lifecycle_visibility": {
+                    "ok": bool(visibility["ok"]),
+                    "failures": list(visibility["failures"]),
+                },
             },
         )
 
-    def _take_recent(self, turns: list[Turn], quota: int) -> tuple[list[Turn], bool]:
-        """从最近往前取交互组；装不下时先清旧工具正文，腾出地方再装。
+    def _take_recent(self, turns: list[Turn], quota: int) -> list[Turn]:
+        """从最近往前取交互组；装不下时整组移出（可用 read_turn 取回）。
 
-        返回取到的组，以及这一次有没有收过正文。
-
-        先前是「装不下就整组不要」：等到降级链里的 `recent_tool_clear` 时，
-        那一组早就不在 RECENT 里了，于是那一步实际上永远轮不到——实测的长会话里
-        它一次都没触发，一直在整组往外丢。
-
-        现在按「新 → 旧」一组组往下走，装不下就把「最近 keep 条之外」的旧正文
-        **一次清一批**，再算一次大小：先轮到这一组自己的（它还没进来，清完变小
-        才可能挤进来），再轮到已装下的。代价是模型看不到旧输出的原文
-        （`read_turn` 取得回来），换来的是它还知道「那一步调过什么」。
-
-        为什么成批：清掉的集合稳定下来之后，相邻两次请求只在 RECENT 边界处不同，
-        前缀命中最高（复算 82.3% 对逐条清的 74.2%）。
-
-        最近 `RECENT_TOOL_KEEP` 条工具结果始终不动：那是模型正在用的几步，
-        把眼前的输出抽走比少一组历史更糟。
+        旧工具正文的折叠由状态生命周期按证据完成，不再在容量阈值上按条数
+        批次清理；容量机制只负责整组进出，避免把尚未交付的唯一事实按长度
+        截掉。
         """
         taken: list[Turn] = []
         total = 0
@@ -1235,16 +1267,6 @@ class ContextAssembler:
             turn = turns[index]
             size = turn.tokens()
             if taken and total + size > quota:
-                # 一次清一批「最近 keep 条之外」的旧正文。
-                #
-                # 离线复算（同一份会话、三种策略）显示成批明显更稳：
-                # 前缀命中 82.3%，逐条清 74.2%，清不动就丢组 68.1%。
-                # 原因是从旧到新一次清完，之后每一趟装配清掉的还是同一批，
-                # 请求内容只在 RECENT 的边界处变；逐条清则「已清的边界」每步都在挪。
-                if self._clear_tool_outputs([turn, *reversed(taken)]):
-                    total = sum(item.tokens() for item in taken)
-                    size = turn.tokens()
-            if taken and total + size > quota:
                 break
             taken.append(turn)
             total += size
@@ -1252,65 +1274,70 @@ class ContextAssembler:
         while len(taken) < min(MIN_RECENT_TURNS, len(turns)):
             taken.append(turns[len(turns) - len(taken) - 1])
         taken.reverse()
-        # 只有**最终留在 RECENT 里**的占位才算真清过：上面可能清了一个
-        # 后来又没装下的组，那是白清，不该在 `degraded` 里报成一步。
-        trimmed = any(
-            str(item.get("content") or "").startswith(TOOL_ARCHIVE_MARK)
-            for turn in taken
-            for item in turn.tool_outputs()
-        )
-        return taken, trimmed
+        return taken
 
-    def _archive_tool_item(self, turn: Turn, item: dict[str, Any], name: str) -> bool:
-        """把一条工具结果正文换成占位。已经换过、或者不够长时返回 False。"""
-        body = item.get("content") or ""
-        if body.startswith(TOOL_ARCHIVE_MARK):
-            return False
-        if estimate_tokens(body) <= RECENT_TOOL_CLEAR_MIN:
-            return False
-        label = name or "工具"
-        item["content"] = (
-            f"{TOOL_ARCHIVE_MARK}step {turn.step_no} 的 {label}；"
-            f"原文用 read_turn step={turn.step_no} 取回）"
-        )
-        return True
-
-    def _clear_tool_outputs(self, recent: list[Turn], keep: int = RECENT_TOOL_KEEP) -> int:
-        """把旧的、较大的工具输出换成一行占位，返回清掉的条数。
-
-        **一次清一批**：从旧到新，把「最近 `keep` 条之外」的正文全部换掉。
-        逐条清会让「已清的边界」每一步都往后挪一点，相邻两次请求到处都不一样；
-        一批清完之后，清掉的集合就固定了，请求只在 RECENT 的边界处变。
-        离线复算：成批 82.3% 的前缀命中，逐条 74.2%，不清 68.1%。
-
-        只清**成功**且**够长**的那些：
-
-        - 失败结果的原文就是下一步的输入，清掉等于把线索删了；
-        - 短输出清不出多少额度，反而多一行占位。
-
-        最近 `keep` 条一律不动——那是模型正在用的几步。清掉的原文仍在
-        `Session.messages` 里，`read_turn` 按 turn 序号能原样取回。
-
-        `recent` 必须是**时间顺序**：它从列表开头开始清、把末尾 `keep` 条留住。
-        """
-        entries: list[tuple[Turn, dict[str, Any], str]] = []
-        for turn in recent:
-            names = {
-                call["id"]: call["function"]["name"]
-                for item in turn.messages
-                for call in item.get("tool_calls") or []
-            }
-            failed = turn.failed_tool_ids()
-            for item in turn.tool_outputs():
-                call_id = item.get("tool_call_id") or ""
-                if call_id in failed:
+    def _apply_lifecycle(
+        self, turns: list[Turn], context: LifecycleContext
+    ) -> list[Turn]:
+        """把状态驱动的折叠/撤权应用到本步模型消息；保持调用/返回配对。"""
+        folded = context.fold_by_part_id
+        removed = context.remove_part_ids
+        if not folded and not removed:
+            return turns
+        kept: list[Turn] = []
+        for turn in turns:
+            parts_by_id = {part.id: part for part in turn.tool_parts}
+            drop_turn = False
+            for part_id in list(parts_by_id):
+                plan = folded.get(part_id)
+                if plan is not None:
+                    for item in turn.messages:
+                        if (
+                            item.get("role") == "tool"
+                            and item.get("tool_call_id") == part_id
+                        ):
+                            item["content"] = plan.content_line
+                        if item.get("role") == "assistant" and item.get("tool_calls"):
+                            for call in item["tool_calls"]:
+                                if str(call.get("id") or "") != part_id:
+                                    continue
+                                if plan.fold_call_args:
+                                    part = parts_by_id.get(part_id)
+                                    arguments = (
+                                        fold_tool_arguments(part, plan)
+                                        if part is not None
+                                        else None
+                                    )
+                                    if arguments is not None:
+                                        call["function"]["arguments"] = arguments
                     continue
-                entries.append((turn, item, names.get(call_id, "")))
-        cleared = 0
-        for turn, item, name in entries[: max(0, len(entries) - keep)]:
-            if self._archive_tool_item(turn, item, name):
-                cleared += 1
-        return cleared
+                if part_id in removed:
+                    fresh: list[dict[str, Any]] = []
+                    for item in turn.messages:
+                        if (
+                            item.get("role") == "tool"
+                            and item.get("tool_call_id") == part_id
+                        ):
+                            continue
+                        if item.get("role") == "assistant" and item.get("tool_calls"):
+                            calls = [
+                                call
+                                for call in item["tool_calls"]
+                                if str(call.get("id") or "") != part_id
+                            ]
+                            if calls:
+                                item["tool_calls"] = calls
+                            else:
+                                item.pop("tool_calls", None)
+                                if not item.get("content"):
+                                    continue
+                        fresh.append(item)
+                    turn.messages = fresh
+                    if not turn.messages:
+                        drop_turn = True
+            if not drop_turn and turn.messages:
+                kept.append(turn)
+        return kept
 
     def _progress_block(self, session: Session, steps_left: int | None = None) -> str:
         """当前主题走到哪儿——够长了才提示收口。
@@ -1460,6 +1487,8 @@ class ContextAssembler:
         has_events: bool = False,
         progress_text: str = "",
         reply_text: str = "",
+        pinned_text: str = "",
+        lifecycle_notice: str = "",
     ) -> tuple[list[dict[str, Any]], dict[Layer, int]]:
         """按固定布局把各层拼成消息，并给出每层的估算用量。"""
         header, header_usage = self._task_header(
@@ -1470,6 +1499,7 @@ class ContextAssembler:
             moved,
             summary,
             has_events,
+            pinned_text=pinned_text,
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": stable_prefix}]
         # 用户习惯紧跟在系统提示之后：它只在记忆台账变化时才变，
@@ -1516,6 +1546,10 @@ class ContextAssembler:
         # 放进 header 就等于每步把第 1 条消息改一遍，整条前缀缓存作废
         # （§4.13 量过：那正是长会话命中率掉下来的原因）。放在尾部是纯追加，
         # 前面一个字节都不动；而它是模型做决定的最后一屏，位置反而最对。
+        # 生命周期提示只在确实发生折叠/替代时出现，放在尾部纯追加，
+        # 不改变前面的前缀字节；无折叠时不注入多余文字。
+        if lifecycle_notice:
+            messages.append({"role": "user", "content": lifecycle_notice})
         if progress_text:
             messages.append({"role": "user", "content": progress_text})
 
@@ -1532,6 +1566,7 @@ class ContextAssembler:
             + estimate_tokens(hint_text)
             + estimate_tokens(progress_text)
             + estimate_tokens(reply_block)
+            + estimate_tokens(lifecycle_notice)
         )
         usage = {
             Layer.PREFIX: estimate_tokens(stable_prefix),
@@ -1554,6 +1589,8 @@ class ContextAssembler:
         moved: list[Turn],
         summary: str,
         has_events: bool = False,
+        *,
+        pinned_text: str = "",
     ) -> tuple[str, dict[Layer, int]]:
         """运行环境 + 常驻记忆 + 任务状态 + 工作区索引 + 摘要 + 引用清单。
 
@@ -1578,6 +1615,8 @@ class ContextAssembler:
             add(Layer.PROJECT_MEMORY, memory)
         if task_text.strip():
             add(Layer.TASK, task_text.strip())
+        if pinned_text.strip():
+            add(Layer.TASK, pinned_text.strip())
         # 索引排在任务状态之后、摘要之前：它和任务状态一样是「这一步的工作前提」，
         # 而摘要与引用清单是「前面发生过什么」，两类的读法不同，不该夹在一起。
         if digest_text.strip():
@@ -1830,15 +1869,11 @@ class ContextAssembler:
                 blocks.append(item.detail)
         return "\n".join(blocks)
 
-    def _degrade_recent(self, recent: list[Turn]) -> str | None:
-        """按 Part 类型从最该丢的那类开始压，一次压一处。压到了返回级别名。
+    def _degrade_reasoning(self, recent: list[Turn]) -> str | None:
+        """容量兜底只压当前轮的中间推理，不再按字符位置二次裁剪工具输出。
 
-        顺序是刻意的：**中间推理（REASONING）先丢，工具输出正文（TOOL）后压**。
-        推理是过程，答案在助手正文里；工具输出里则可能夹着报错原文，压之前要先
-        把关键行挑出来。助手正文是决策与结论、`tool_calls` 是调用记录，
-        两者都不在可压的两类里，所以一条都不会被动到——这不是靠自觉，
-        是这一节只认那两处字段。
-
+        工具输出的摘要/折叠由状态生命周期按证据完成，并由统一投影（S03）
+        处理展示范围；这里只在窗口仍装不下时把推理换成占位符。
         一处都压不动时返回 None，降级链据此走到「报装配失败」。
         """
         for turn in recent:
@@ -1849,12 +1884,5 @@ class ContextAssembler:
                 if reasoning and reasoning != REASONING_PLACEHOLDER:
                     item["reasoning_content"] = REASONING_PLACEHOLDER
                     return "recent_reasoning"
-        for deep, level in ((False, "recent_output"), (True, "recent_output_body")):
-            for turn in recent:
-                for item in turn.tool_outputs():
-                    shrunk = compress_tool_output(item.get("content") or "", deep=deep)
-                    if shrunk is not None:
-                        item["content"] = shrunk
-                        return level
         return None
 

@@ -79,6 +79,23 @@ class ReadRecord:
 
 
 @dataclass(frozen=True)
+class LifecycleRecord:
+    """一次上下文生命周期动作的事实（只记标识/状态，不抄正文）。"""
+
+    action: str
+    source_id: str
+    version: str = ""
+    kind: str = ""
+    status: str = ""
+    relevance: str = ""
+    recoverable: bool | None = None
+    superseded_by: str | None = None
+    reason: str = ""
+    request_id: str = ""
+    outcome: str = ""
+
+
+@dataclass(frozen=True)
 class ConfirmationRecord:
     """用户真正做出的确认；模型传入的 `confirm=true` 不算。"""
 
@@ -108,6 +125,7 @@ class TurnRecord:
     artifacts: list[ArtifactRecord] = field(default_factory=list)
     confirmations: list[ConfirmationRecord] = field(default_factory=list)
     reads: list[ReadRecord] = field(default_factory=list)
+    context_events: list[LifecycleRecord] = field(default_factory=list)
     exit_reason: str = ""
     finished_at: float = 0.0
 
@@ -204,6 +222,26 @@ class TurnRecord:
                 f"回读：{len(self.reads)} 次，命中 {hits} 次，定位 {replays} 次"
             )
 
+        if self.context_events:
+            folded = sum(1 for item in self.context_events if item.action == "fold")
+            superseded = sum(
+                1
+                for item in self.context_events
+                if item.action == "fold" and item.status == "superseded"
+            )
+            recovered = sum(1 for item in self.context_events if item.action == "recover")
+            revoked = sum(
+                1
+                for item in self.context_events
+                if item.action in ("revoke", "revoked")
+                or item.status == "invalidated" and "permission" in item.reason
+            )
+            conflicts = sum(1 for item in self.context_events if item.action == "conflict")
+            lines.append(
+                f"上下文生命周期：折叠 {folded} 项，替代 {superseded} 项，"
+                f"恢复 {recovered} 次，撤权 {revoked} 项，冲突 {conflicts} 项"
+            )
+
         if self.confirmations:
             lines.append("用户确认：")
             for item in self.confirmations[:FACTS_CONFIRMATION_LIMIT]:
@@ -249,3 +287,35 @@ class TurnRecord:
     def add_read(self, record: ReadRecord) -> None:
         if len(self.reads) < 32:
             self.reads.append(record)
+
+    def add_context_event(self, record: LifecycleRecord) -> None:
+        """写入上下文生命周期事实；同一 action/来源/版本/请求只留一条。"""
+        if len(self.context_events) >= 64:
+            return
+        for known in self.context_events:
+            if (
+                known.action == record.action
+                and known.source_id == record.source_id
+                and known.version == record.version
+                and known.request_id == record.request_id
+            ):
+                return
+        self.context_events.append(record)
+
+    def lifecycle_summary(self) -> dict[str, int]:
+        folded = sum(1 for item in self.context_events if item.action == "fold")
+        superseded = sum(
+            1
+            for item in self.context_events
+            if item.action == "fold" and item.status == "superseded"
+        )
+        recovered = sum(1 for item in self.context_events if item.action == "recover")
+        revoked = sum(1 for item in self.context_events if item.action == "revoke")
+        conflicts = sum(1 for item in self.context_events if item.action == "conflict")
+        return {
+            "folded": folded,
+            "superseded": superseded,
+            "recovered": recovered,
+            "revoked": revoked,
+            "conflicts": conflicts,
+        }

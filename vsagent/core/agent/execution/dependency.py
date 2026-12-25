@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
 from vsagent.core.agent.roles.contracts import AgentTask
+from vsagent.core.agent.roles.delegation_scope import DelegationScope, scope_of
 
 
 @dataclass(frozen=True)
@@ -103,19 +104,24 @@ def ready(
     *,
     failed: set[str] | frozenset[str] = frozenset(),
     running: set[str] | frozenset[str] = frozenset(),
+    optional_failed: set[str] | frozenset[str] = frozenset(),
 ) -> list[AgentTask]:
     """现在可以派发的任务，按输入顺序。
 
     三个集合之外还有一件事：依赖已经失败的任务不算就绪，也不算"还在等"，
-    它由 `blocked()` 报出来。
+    它由 `blocked()` 报出来。可选扩展对应的上游失败不阻塞下游。
     """
+    optional = set(optional_failed)
     out: list[AgentTask] = []
     for task in graph.tasks:
         if task.task_id in done or task.task_id in failed or task.task_id in running:
             continue
-        if any(dep in failed for dep in task.dependencies):
+        if any(dep in failed and dep not in optional for dep in task.dependencies):
             continue
-        if all(dep in done for dep in task.dependencies):
+        if all(
+            dep in done or dep in optional
+            for dep in task.dependencies
+        ):
             out.append(task)
     return out
 
@@ -236,17 +242,72 @@ def missing_dependencies(
     ))
 
 
+def _as_scope(value: DelegationScope | AgentTask) -> DelegationScope:
+    return value if isinstance(value, DelegationScope) else scope_of(value)
+
+
+def required_conditions(value: DelegationScope | AgentTask) -> tuple[str, ...]:
+    """必须满足的条件：可追溯的必交输出与必要前提。"""
+    scope = _as_scope(value)
+    return tuple(dict.fromkeys((*scope.required_outputs, *scope.necessary_preconditions)))
+
+
+def scope_gaps(
+    value: DelegationScope | AgentTask,
+    *,
+    delivered_outputs: Iterable[str] = (),
+    satisfied_preconditions: Iterable[str] = (),
+    role: str = "",
+) -> tuple[Gap, ...]:
+    """按委派范围判断还缺什么；推断与可选扩展不进入缺口清单。"""
+    scope = _as_scope(value)
+    delivered = {str(item).strip() for item in delivered_outputs if str(item).strip()}
+    satisfied = {
+        str(item).strip() for item in satisfied_preconditions if str(item).strip()
+    }
+    owner = role or str(getattr(value, "role", "") or "task")
+    gaps: list[Gap] = []
+    for output in scope.required_outputs:
+        if output not in delivered:
+            gaps.append(Gap(output, owner, "必交输出尚未交付"))
+    for item in scope.necessary_preconditions:
+        if item not in satisfied and item not in delivered:
+            gaps.append(Gap(item, owner, "必要前提尚未满足"))
+    return tuple(gaps)
+
+
+def optional_notes(
+    value: DelegationScope | AgentTask,
+    *,
+    attempted: Iterable[str] = (),
+    failed: Iterable[str] = (),
+) -> tuple[str, ...]:
+    """可选扩展的状态提示；它们不进入阻塞或完成门槛。"""
+    scope = _as_scope(value)
+    known = {str(item).strip() for item in attempted if str(item).strip()}
+    known |= {str(item).strip() for item in failed if str(item).strip()}
+    return tuple(
+        f"{item}（仅在影响主问题时考虑）"
+        for item in scope.optional_extensions
+        if item not in known
+    )
+
+
 def blocked(
     graph: Graph,
     done: set[str] | frozenset[str] = frozenset(),
     failed: set[str] | frozenset[str] = frozenset(),
+    *,
+    optional_failed: set[str] | frozenset[str] = frozenset(),
 ) -> list[str]:
     """永远不会再跑的任务号：依赖链上有一个失败了。
 
     按层往外传：第一轮找出直接依赖失败节点的，第二轮找出依赖这些的，直到不再增加。
     不能只判直接依赖——A 失败时 B 被卡住，C 只依赖 B，C 也不会再跑。
+    可选扩展对应的上游失败不进入阻塞链。
     """
-    dead = set(failed)
+    optional = set(optional_failed)
+    dead = {item for item in failed if item not in optional}
     out: list[str] = []
     changed = True
     while changed:

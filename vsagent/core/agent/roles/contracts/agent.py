@@ -70,6 +70,14 @@ class AgentTask:
     objective: str
     # 父任务的目标。只作背景：子 agent 不该把它当成自己的交付物再完成一遍。
     background: str = ""
+    # 需求来源：用户原话、已确认事实、明确要求、必要前提、可推断要求与可选扩展。
+    # 只有 explicit_requirements 与 necessary_preconditions 能支撑必交输出。
+    user_request: str = ""
+    confirmed_context: dict[str, Any] = field(default_factory=dict)
+    explicit_requirements: tuple[str, ...] = ()
+    necessary_preconditions: tuple[str, ...] = ()
+    inferred_requirements: tuple[str, ...] = ()
+    optional_extensions: tuple[str, ...] = ()
     campaign_id: str = ""
     parent_task_id: str = ""
     # 逻辑委派编号与本次调用标识分开：前者按内容稳定，后者按持久化的
@@ -94,6 +102,24 @@ class AgentTask:
         self.objective = text(self.objective, "AgentTask.objective")
         self.background = text(
             self.background, "AgentTask.background", allow_empty=True
+        )
+        self.user_request = text(
+            self.user_request, "AgentTask.user_request", allow_empty=True
+        )
+        self.confirmed_context = mapping(
+            self.confirmed_context, "AgentTask.confirmed_context"
+        )
+        self.explicit_requirements = texts(
+            self.explicit_requirements, "AgentTask.explicit_requirements"
+        )
+        self.necessary_preconditions = texts(
+            self.necessary_preconditions, "AgentTask.necessary_preconditions"
+        )
+        self.inferred_requirements = texts(
+            self.inferred_requirements, "AgentTask.inferred_requirements"
+        )
+        self.optional_extensions = texts(
+            self.optional_extensions, "AgentTask.optional_extensions"
         )
         self.campaign_id = text(self.campaign_id, "AgentTask.campaign_id", allow_empty=True)
         self.parent_task_id = text(
@@ -189,6 +215,12 @@ class AgentTask:
             "role": self.role,
             "objective": self.objective,
             "background": self.background,
+            "user_request": self.user_request,
+            "confirmed_context": dict(self.confirmed_context),
+            "explicit_requirements": list(self.explicit_requirements),
+            "necessary_preconditions": list(self.necessary_preconditions),
+            "inferred_requirements": list(self.inferred_requirements),
+            "optional_extensions": list(self.optional_extensions),
             "input_refs": dict(self.input_refs),
             "input_specs": {
                 str(key): dict(value) for key, value in self.input_specs.items()
@@ -215,6 +247,12 @@ class AgentTask:
                 "role",
                 "objective",
                 "background",
+                "user_request",
+                "confirmed_context",
+                "explicit_requirements",
+                "necessary_preconditions",
+                "inferred_requirements",
+                "optional_extensions",
                 "input_refs",
                 "input_specs",
                 "constraints",
@@ -231,6 +269,12 @@ class AgentTask:
             role=data.get("role"),
             objective=data.get("objective"),
             background=data.get("background", ""),
+            user_request=data.get("user_request", ""),
+            confirmed_context=data.get("confirmed_context") or {},
+            explicit_requirements=tuple(data.get("explicit_requirements") or ()),
+            necessary_preconditions=tuple(data.get("necessary_preconditions") or ()),
+            inferred_requirements=tuple(data.get("inferred_requirements") or ()),
+            optional_extensions=tuple(data.get("optional_extensions") or ()),
             campaign_id=data.get("campaign_id", ""),
             parent_task_id=data.get("parent_task_id", ""),
             logical_task_id=data.get("logical_task_id", ""),
@@ -245,6 +289,12 @@ class AgentTask:
             status=data.get("status", "pending"),
             schema_version=check_version(data.get("schema_version"), name="AgentTask"),
         )
+
+    def scope(self):
+        """按 C6 字段读出本次委派的范围；空项在渲染时省略。"""
+        from vsagent.core.agent.roles.delegation_scope import scope_of
+
+        return scope_of(self)
 
 
 @dataclass

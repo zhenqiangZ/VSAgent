@@ -34,6 +34,12 @@ from vsagent.core.agent.execution.projection import (
 )
 from vsagent.core.agent.roles.profiles import AgentProfile, profile
 from vsagent.core.agent.roles.templates import delegation_prompt
+from vsagent.core.agent.roles.delegation_scope import (
+    combine_fingerprint,
+    has_declared_scope,
+    scope_of,
+    validate_scope,
+)
 from vsagent.core.agent.execution.dependency import role_gaps
 from vsagent.core.agent.execution.reports import Built, build, failed_calls
 from vsagent.core.agent.validators import inputs as input_checks
@@ -124,15 +130,27 @@ def _prior_failures(
     return lines
 
 
+def _context_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    import json
+
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _requirement_lines(items: Iterable[str]) -> str:
+    return "\n".join(str(item).strip() for item in items if str(item).strip())
+
+
 def _task_book(
     task: AgentTask, spec: AgentProfile, *, prior: Iterable[str] = ()
 ) -> str:
     """Render the current delegation template; blank optional sections disappear.
 
     The task book carries the goal, user request/context, input references,
-    constraints and the requested delivery targets.  Acceptance criteria stay
-    with the principal: a worker cannot be asked to stop on fields it never
-    sees.
+    requirement sources, constraints and the required delivery targets.
+    Acceptance criteria stay with the principal: a worker cannot be asked to
+    stop on fields it never sees.
     """
     lines: list[str] = []
     for key, value in task.input_refs.items():
@@ -148,20 +166,26 @@ def _task_book(
             lines.append(f"  需要资源：{listed}")
         if "required" in meta:
             lines.append(f"  必要性：{'必需' if meta.get('required') else '可选'}")
+    for key, value in task.confirmed_context.items():
+        if key in task.input_refs:
+            continue
+        lines.append(f"- {key}：{_context_text(value)}")
     inputs = "\n".join(lines)
     constraints = list(task.constraints)
     if prior:
         constraints.append("同角色此前的失败（当作约束，先避开同样的调用方式）：")
         constraints.extend(prior)
-    deliverables = "\n".join(
-        str(item).strip() for item in (task.required_outputs or ()) if str(item).strip()
-    )
     book = delegation_prompt(
         goal=task.objective,
-        user_request=task.background,
+        user_request=task.user_request,
+        background=task.background,
         confirmed_context=inputs,
+        explicit_requirements=_requirement_lines(task.explicit_requirements),
+        necessary_preconditions=_requirement_lines(task.necessary_preconditions),
+        inferred_requirements=_requirement_lines(task.inferred_requirements),
+        optional_extensions=_requirement_lines(task.optional_extensions),
         constraints="\n".join(constraints),
-        deliverables=deliverables,
+        required_outputs=_requirement_lines(task.required_outputs),
     )
     return (
         book
@@ -257,6 +281,11 @@ class AgentDispatcher:
             raise DispatcherError("子 agent 内不能再派发：把建议写进结论交回父会话")
         if task.role == "principal":
             raise DispatcherError("主 Agent 不向自己派发：它负责拆解与汇总")
+        scope = scope_of(task)
+        if has_declared_scope(task):
+            scope_problems = validate_scope(scope)
+            if scope_problems:
+                raise DispatcherError("；".join(scope_problems))
 
         ledger = self._ledger_for(parent)
         declared = input_checks.specs_from_session(task.input_refs, task.input_specs)
@@ -320,6 +349,8 @@ class AgentDispatcher:
             input_versions=input_checks.versions(task.input_refs.values(), ledger),
             environment=environment_fingerprint(),
         )
+        if has_declared_scope(task):
+            fingerprint = combine_fingerprint(fingerprint, scope)
         base_task_id, _ = split_task_attempt(task.task_id)
         existing = self.find(parent, task.task_id)
         run_task_id = task.task_id

@@ -39,8 +39,23 @@ APPROVAL_TOOLS: dict[str, tuple[str, ...]] = {
 DELEGATION_TEMPLATE = """请解决以下问题
 {goal}
 
-用户明确要求
+用户原话
 {user_request}
+
+背景
+{background}
+
+用户明确要求
+{explicit_requirements}
+
+必要前提
+{necessary_preconditions}
+
+可推断要求
+{inferred_requirements}
+
+可选扩展（仅在影响主问题时考虑）
+{optional_extensions}
 
 已确认的事实
 {confirmed_context}
@@ -49,18 +64,33 @@ DELEGATION_TEMPLATE = """请解决以下问题
 {constraints}
 
 需要交付的结果
-{deliverables}
+{required_outputs}
+
+{scope_note}
 
 在当前范围内自主选择方法。返回主控可以直接采用的正式答复与必要证据。部分完成时说明缺口、原因和实际影响。"""
+
+DELEGATION_SCOPE_NOTE = (
+    "本次委派分为用户明确要求、必要前提、可推断要求和可选扩展。"
+    "只有用户明确要求或保证结果正确所必需的条件才作为必交项；"
+    "可选扩展标注为“仅在影响主问题时考虑”，不得写成完成门槛。"
+    "专业角色可以根据实际输入选择方法；"
+    "不要为了展示能力而执行额外计算或生成额外文件。"
+)
 
 
 def delegation_prompt(
     *,
     goal: str,
     user_request: str = "",
+    background: str = "",
     confirmed_context: str = "",
+    explicit_requirements: str = "",
+    necessary_preconditions: str = "",
+    inferred_requirements: str = "",
+    optional_extensions: str = "",
     constraints: str = "",
-    deliverables: str = "",
+    required_outputs: str = "",
 ) -> str:
     """Render the delegation template, omitting blank optional sections.
 
@@ -69,12 +99,29 @@ def delegation_prompt(
     """
     import re
 
+    scoped = any(
+        str(value or "").strip()
+        for value in (
+            user_request,
+            explicit_requirements,
+            necessary_preconditions,
+            inferred_requirements,
+            optional_extensions,
+            required_outputs,
+        )
+    )
     values = {
         "goal": goal,
         "user_request": user_request,
+        "background": background,
         "confirmed_context": confirmed_context,
+        "explicit_requirements": explicit_requirements,
+        "necessary_preconditions": necessary_preconditions,
+        "inferred_requirements": inferred_requirements,
+        "optional_extensions": optional_extensions,
         "constraints": constraints,
-        "deliverables": deliverables,
+        "required_outputs": required_outputs,
+        "scope_note": DELEGATION_SCOPE_NOTE if scoped else "",
     }
     blocks: list[str] = []
     for block in DELEGATION_TEMPLATE.strip().split("\n\n"):

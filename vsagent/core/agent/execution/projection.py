@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping
 
@@ -161,6 +162,62 @@ def _unique(items: Iterable[str]) -> tuple[str, ...]:
     return tuple(out)
 
 
+_OUTPUT_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]*$")
+EXPECTATION_PREFIX = "期望交付："
+
+
+def classify_requested_outputs(
+    role: str, outputs: Iterable[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """区分正式交付物、登记句柄与自然语言期望说明。
+
+    角色支持的正式交付名和已登记句柄保留在必交输出里；其余纯英文标识符
+    视为拼错的交付物名并报错；其他文字作为期望说明，由调用方写入任务约束。
+    """
+    from vsagent.core.agent.roles.templates import supported_outputs_for
+    from vsagent.core.agent.validators import inputs as input_checks
+
+    supported = tuple(supported_outputs_for(role))
+    supported_set = set(supported)
+    required: list[str] = []
+    expectations: list[str] = []
+    unknown: list[str] = []
+    for raw in outputs:
+        text = str(raw).strip()
+        if not text:
+            continue
+        if text in supported_set:
+            if text not in required:
+                required.append(text)
+        elif input_checks.handle_like(text):
+            token = input_checks.parse_ref(text)
+            if token not in required:
+                required.append(token)
+        elif _OUTPUT_NAME.fullmatch(text):
+            if text not in unknown:
+                unknown.append(text)
+        elif text not in expectations:
+            expectations.append(text)
+    if unknown:
+        raise ValueError(
+            f"{role} 不支持的交付物：{'、'.join(unknown)}；"
+            f"它支持的只有：{'、'.join(supported) or '无'}"
+        )
+    return tuple(required), tuple(expectations)
+
+
+def expectation_constraints(
+    constraints: Iterable[str], expectations: Iterable[str]
+) -> tuple[str, ...]:
+    """把自然语言期望说明并入任务约束，避免被当成正式交付物核对。"""
+    items = [str(item).strip() for item in constraints if str(item).strip()]
+    for expectation in expectations:
+        text = f"{EXPECTATION_PREFIX}{str(expectation).strip()}"
+        if text not in items:
+            items.append(text)
+    return tuple(items)
+
+
 @dataclass(frozen=True)
 class Delegation:
     """本次调用要派给一个角色的一段工作。不是计划，只是参数集合。"""
@@ -179,22 +236,17 @@ class Delegation:
         """生成可调度的任务；编号与调用标识绑定，内容只进逻辑编号。"""
         role = self.role.strip()
         # 未知交付名在组装任务前就报错，不静默丢掉（roles/templates.py 同口径）。
-        from vsagent.core.agent.roles.templates import supported_outputs_for
-
-        supported = supported_outputs_for(role)
-        unknown = [name for name in self.required_outputs if str(name).strip() not in supported]
-        if unknown:
-            raise ValueError(
-                f"{role} 不支持的交付物：{'、'.join(str(n) for n in unknown)}；"
-                f"它支持的只有：{'、'.join(supported) or '无'}"
-            )
+        required_outputs, expectations = classify_requested_outputs(
+            role, self.required_outputs
+        )
+        constraints = expectation_constraints(self.constraints, expectations)
         fingerprint = self.fingerprint or task_fingerprint(
             role,
             self.objective,
             input_refs=self.input_refs,
             input_specs=self.input_specs,
-            required_outputs=self.required_outputs,
-            constraints=self.constraints,
+            required_outputs=required_outputs,
+            constraints=constraints,
             goals=(self.objective,),
         )
         logical = logical_task_id(role, fingerprint)
@@ -209,8 +261,8 @@ class Delegation:
             parent_task_id=self.parent_task_id,
             input_refs=dict(self.input_refs),
             input_specs={str(key): dict(value) for key, value in self.input_specs.items()},
-            constraints=_unique(self.constraints),
-            required_outputs=_unique(self.required_outputs),
+            constraints=_unique(constraints),
+            required_outputs=_unique(required_outputs),
             # 权限只从角色说明书来，调用参数不能补也不能减。
             permissions=profile(role).permissions,
         )
@@ -218,7 +270,10 @@ class Delegation:
 
 __all__ = [
     "Delegation",
+    "EXPECTATION_PREFIX",
     "campaign_id_for",
+    "classify_requested_outputs",
+    "expectation_constraints",
     "invocation_task_id",
     "logical_task_id",
     "split_task_attempt",

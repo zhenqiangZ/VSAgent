@@ -221,7 +221,7 @@ class DispatchCampaignTool(Tool):
                 "requested_outputs": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "交付要求；已登记句柄按必须返回的产物核对，其他文字作为期望说明；留空为纯文字咨询",
+                    "description": "交付要求；正式交付物名取自能力目录，已登记句柄（如 receptor#1）按必须返回的产物核对，其他文字作为期望说明写入约束；留空为纯文字咨询",
                 },
             },
             "required": ["agent", "task"],
@@ -294,6 +294,8 @@ async def _light_delegation(
     from vsagent.core.agent.execution.dispatcher import AgentDispatcher
     from vsagent.core.agent.execution.projection import (
         Delegation,
+        classify_requested_outputs,
+        expectation_constraints,
         logical_task_id,
         task_fingerprint,
         task_fingerprint_for,
@@ -341,6 +343,11 @@ async def _light_delegation(
         for item in (getattr(session.task_state, "constraints", ()) or ())
         if str(item).strip()
     )
+    try:
+        outputs, expectations = classify_requested_outputs(role, outputs)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
+    constraints = expectation_constraints(constraints, expectations)
     from vsagent.core.agent.execution import workspace as workspace_module
     from vsagent.core.agent.execution.projection import environment_fingerprint
 
@@ -368,16 +375,19 @@ async def _light_delegation(
         environment=environment_fingerprint(),
     )
     logical = logical_task_id(role, fingerprint)
-    task = Delegation(
-        role=role,
-        objective=objective,
-        input_refs=input_refs,
-        input_specs=input_specs,
-        required_outputs=outputs,
-        constraints=constraints,
-        parent_task_id=_light_parent_task_id(session),
-        fingerprint=fingerprint,
-    ).build(invocation_id=invocation, session_id=session.id)
+    try:
+        task = Delegation(
+            role=role,
+            objective=objective,
+            input_refs=input_refs,
+            input_specs=input_specs,
+            required_outputs=outputs,
+            constraints=constraints,
+            parent_task_id=_light_parent_task_id(session),
+            fingerprint=fingerprint,
+        ).build(invocation_id=invocation, session_id=session.id)
+    except ValueError as error:
+        raise ToolError(str(error)) from error
     from vsagent.core.agent.execution.dependency import role_gaps
 
     gaps = role_gaps(

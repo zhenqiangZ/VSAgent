@@ -13,7 +13,11 @@ sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.execution import reports as reports_module
 from vsagent.core.agent.execution.host import AgentHost
-from vsagent.core.agent.execution.projection import invocation_task_id
+from vsagent.core.agent.execution.projection import (
+    Delegation,
+    classify_requested_outputs,
+    invocation_task_id,
+)
 from vsagent.core.agent.execution.spawn import DispatchCampaignTool
 from vsagent.core.agent.tools import ToolError, argument_error
 from vsagent.core.event_bus import EventBus
@@ -255,6 +259,68 @@ async def main() -> None:
     )
     check(not result.failed, f"带交付要求时委派正常结束：{result.output}")
     check("已结束" in result.output, f"结果写明已结束：{result.output}")
+    await _close(host)
+
+    # 10. 自然语言期望说明不当作必交交付物；拼错的交付名按参数错误返回。
+    required, expectations = classify_requested_outputs(
+        "research",
+        [
+            "ResearchDossier",
+            "artifact #7",
+            "结构化中文调研报告：EGFR 口袋概览",
+        ],
+    )
+    check(required == ("ResearchDossier", "artifact#7"), "正式交付名与登记句柄进入必交输出")
+    check(expectations == ("结构化中文调研报告：EGFR 口袋概览",), "自然语言说明单独归类")
+    direct = Delegation(
+        role="research",
+        objective="调研 EGFR 的口袋",
+        input_refs={},
+        required_outputs=("结构化中文调研报告：EGFR 口袋概览",),
+    ).build(invocation_id="root/direct/prt_0001", session_id="ses_root")
+    check(not direct.required_outputs, "自然语言说明不进入 required_outputs")
+    check(
+        "期望交付：结构化中文调研报告：EGFR 口袋概览" in direct.constraints,
+        "自然语言说明并入任务约束",
+    )
+
+    host = _host(PROBE / "prose_outputs")
+    root = host.manager.new_session("期望说明根")
+    prose = await _call(
+        host,
+        root,
+        "root/prose/prt_0001",
+        agent="research",
+        task="调研 EGFR 的口袋",
+        requested_outputs=["结构化中文调研报告：EGFR 口袋概览（正构/变构/成药性）"],
+    )
+    check(not prose.failed, f"自然语言交付说明可正常派发：{prose.output}")
+    prose_children = host.children_of(root.id)
+    check(len(prose_children) == 1, "自然语言说明派发新建一个子会话")
+    prose_child = prose_children[0]
+    check(not prose_child.required_outputs, "子会话不把说明文字当正式交付物")
+    check(
+        any(
+            item.startswith("期望交付：") and "EGFR 口袋概览" in item
+            for item in prose_child.task_state.constraints
+        ),
+        "子会话约束里保留期望说明",
+    )
+    before_reject = len(host.children_of(root.id))
+    try:
+        await _call(
+            host,
+            root,
+            "root/prose/prt_0002",
+            agent="research",
+            task="调研 EGFR 的口袋",
+            requested_outputs=["UnknownDeliverable"],
+        )
+    except ToolError as error:
+        check("不支持的交付物" in str(error), f"拼错的交付名明确报错：{error}")
+    else:
+        raise AssertionError("未知英文交付名应当报错")
+    check(len(host.children_of(root.id)) == before_reject, "参数被拒后不新建子会话")
     await _close(host)
 
 

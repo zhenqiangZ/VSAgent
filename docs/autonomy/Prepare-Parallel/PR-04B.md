@@ -173,6 +173,11 @@ PR-03 的工作区、授权和登记联合测试通过。04A 与 04B 分别准�
 
 临时文件、探索过程和普通咨询不需要逐一登记。
 
+需要正式登记时，先按 preparation_methods.md 的产物登记契约准备产物目录：
+prepared_receptor 要有 receptor.pdb、receptor.pdbqt、box.txt，
+prepared_ligand_set 要有含完整字段的 manifest.json 与 ligands/*.pdbqt。
+登记路径的相对路径以任务 work/ 目录为根，写绝对路径最稳妥。
+
 不得直接修改共享登记表、伪造科研对象引用、
 擅自切换当前受体或使已有产物失效。
 
@@ -455,6 +460,26 @@ Open Babel 和项目已有计算函数。
 自定义脚本应尽可能保存关键参数、
 输入来源以及影响结果的随机种子。
 重要科研结果应能够根据已有文件和程序重新计算。
+
+## 产物登记
+
+`register_product` 只登记已经生成并核对过的产物。
+相对路径以任务 work/ 目录为根，不是任务根目录；写绝对路径最稳妥。
+
+- `kind="receptor"`、`purpose="prepared_receptor"`：登记一个产物目录，内含
+  `receptor.pdb`、`receptor.pdbqt`、`box.txt`（`center_x/y/z` 与 `size_x/y/z`），
+  可带 `manifest.json`、`report.json`、`params.json`。
+  `parents` 要带原始受体句柄，有口袋时加实际使用的口袋句柄（最多一个）。
+- `kind="ligandset"`、`purpose="prepared_ligand_set"`：登记含 `manifest.json` 的产物目录。
+  manifest 需要 `kind="ligandset"`、`stage="prepared"`、`schema_version`、`engine`、
+  `params`、`params_fingerprint`、`counts`、`records`；`records` 每条有 `id` 与 `status`，
+  `status="ok"` 的记录要有指向目录内真实文件的 `pdbqt` 相对路径（如 `ligands/x.pdbqt`）。
+  `parents` 要带已有配体集的句柄。
+- 其他交付文件用 `kind="artifact"`、`purpose="file"`。
+
+`purpose` 只写上面的简短标识，不写整句描述。
+`VSAgent --prepare` 的批处理与 `vsagent.core.preparation` 的产物写入函数
+会生成符合契约的产物目录，能复用就不自行拼装。
 ```
 
 ### roles/prompt.py · 仅在 Prepare 且相应能力实际可见时加入一次

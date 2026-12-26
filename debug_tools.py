@@ -405,6 +405,7 @@ CALLS: tuple[tuple[str, dict[str, Any]], ...] = (
     ("invalidate_artifact", {"handle": "{artifact}", "reason": "调试失效", "cascade": False}),
     # 普通文件登记：这一条用的是仓库原件，会照实被拒——原始输入不能冒充本任务交付。
     # 成功那一半要有任务目录里的文件，放在 tests/test_pk4_delivery.py 里跑。
+    ("product_contract", {"kind": "receptor", "purpose": "prepared_receptor"}),
     ("register_product", {"path": "tests/fixtures/1iep.pdb", "kind": "receptor", "summary": "调试：原始输入不得冒充正式产物"}),
     ("register_artifact", {"path": "tests/fixtures/1iep.pdb", "summary": "调试：原始输入不得冒充交付"}),
     ("save_report", {

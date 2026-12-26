@@ -51,7 +51,7 @@ D/ligand.py:1091–1114 未传 parents，3337、3691、4057 已传。D/receptor.
 ### RegisterProductTool.description 原文
 
 ```text
-将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。
+将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。path 的相对路径以任务 work/ 目录为根（不是任务根目录），建议直接写绝对路径。purpose 只写简短标识：receptor 用 prepared_receptor / raw_receptor；ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 等简短名，不能写整句描述。prepared_receptor 要登记产物目录：含 receptor.pdb、receptor.pdbqt、box.txt（可带 manifest.json、params.json、report.json），parents 带原始 receptor 句柄（有口袋时加实际使用的口袋句柄）；prepared_ligand_set 要登记含 manifest.json 的产物目录：manifest 有 kind=ligandset、stage=prepared、schema_version、engine、params、params_fingerprint、counts、records（status=ok 的记录带 pdbqt 相对路径），parents 带配体集句柄。
 ```
 
 

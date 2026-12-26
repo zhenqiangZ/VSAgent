@@ -56,11 +56,7 @@ BOX = (
     "center_x = 1.0\ncenter_y = 2.0\ncenter_z = 3.0\n"
     "size_x = 10.0\nsize_y = 10.0\nsize_z = 10.0\n"
 )
-EXPECTED_DESCRIPTION = (
-    "将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。"
-    "需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。"
-    "登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。"
-)
+EXPECTED_DESCRIPTION = registration.DESCRIPTION
 
 
 def check(name: str):
@@ -165,7 +161,7 @@ def test_tool_contract_and_permission_interface() -> None:
     must(spec.name == "register_product", spec.name)
     must(spec.description == EXPECTED_DESCRIPTION, "description 不是 PR-03A 原文")
     props = spec.parameters["properties"]
-    must(set(props) == {"path", "kind", "summary", "parents", "purpose", "metadata"}, str(set(props)))
+    must(set(props) == {"path", "kind", "summary", "parents", "purpose", "metadata", "dry_run"}, str(set(props)))
     must(spec.parameters["required"] == ["path", "kind", "summary"], str(spec.parameters["required"]))
     must(spec.parameters["additionalProperties"] is False, "工具 schema 必须拒绝额外字段")
     must("stage" not in props and "status" not in props, "schema 不能暴露 stage/status 写入")

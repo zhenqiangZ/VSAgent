@@ -54,7 +54,7 @@ limits = ["structure_and_pocket_only"]
 
 [agents.prepare]
 core = "python_worker"
-tools = ["grep", "job", "register_product"]
+tools = ["grep", "job", "register_product", "product_contract"]
 inputs = []
 outputs = ["prepared_receptor", "prepared_ligand_set"]
 prerequisites = []

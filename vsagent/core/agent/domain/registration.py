@@ -25,7 +25,7 @@ import stat
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -52,6 +52,14 @@ DESCRIPTION = (
     "将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。"
     "需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。"
     "登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。"
+    "path 的相对路径以任务 work/ 目录为根（不是任务根目录），建议直接写绝对路径。"
+    "purpose 只写简短标识：receptor 用 prepared_receptor / raw_receptor；"
+    "ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 等简短名，不能写整句描述。"
+    "prepared_receptor 要登记产物目录：含 receptor.pdb、receptor.pdbqt、box.txt（可带 manifest.json、params.json、report.json），"
+    "parents 带原始 receptor 句柄（有口袋时加实际使用的口袋句柄）；"
+    "prepared_ligand_set 要登记含 manifest.json 的产物目录：manifest 有 kind=ligandset、stage=prepared、"
+    "schema_version、engine、params、params_fingerprint、counts、records（status=ok 的记录带 pdbqt 相对路径），"
+    "parents 带配体集句柄。"
 )
 VALIDATOR_VERSION = "1"
 REGISTRATION_MANIFEST = ".vsagent-registration.json"
@@ -120,14 +128,295 @@ ALLOWED_LIGANDSET_STAGES = frozenset(
 _PURPOSE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 
 
+@dataclass(frozen=True)
+class RequiredFile:
+    path: str
+    description: str = ""
+    required: bool = True
+
+
+@dataclass(frozen=True)
+class ManifestContract:
+    kind: str
+    required_fields: dict[str, str] = field(default_factory=dict)
+    optional_fields: dict[str, str] = field(default_factory=dict)
+    template: dict[str, Any] = field(default_factory=dict)
+    rules: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ParentRule:
+    required: bool = False
+    allowed_kinds: tuple[str, ...] = ()
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class ProductContract:
+    kind: str
+    purpose: str
+    stage: str
+    required_files: tuple[RequiredFile, ...] = ()
+    optional_files: tuple[RequiredFile, ...] = ()
+    manifest: ManifestContract | None = None
+    parents: ParentRule = field(default_factory=ParentRule)
+    checklist: tuple[str, ...] = ()
+    summary: str = ""
+
+
+_MANIFEST_LIGAND_REQUIRED: dict[str, str] = {
+    "kind": "固定为 ligandset",
+    "stage": "固定为 prepared",
+    "schema_version": "整数，至少为 1",
+    "engine": "对象，记录制备引擎与版本",
+    "params": "对象，记录实际处理参数",
+    "params_fingerprint": "非空字符串，参数指纹",
+    "counts": "对象，prepared/ok 与实际可用记录数一致",
+    "records": "非空数组；每条含 id、status、pdbqt 相对路径",
+    "source": "对象；有来源时含 handle=科研来源句柄",
+}
+
+_CONTRACT_LIST: tuple[ProductContract, ...] = (
+    ProductContract(
+        kind="receptor",
+        purpose="prepared_receptor",
+        stage="prepared",
+        summary="准备后的受体产物目录",
+        required_files=(
+            RequiredFile("receptor.pdb", "受体结构"),
+            RequiredFile("receptor.pdbqt", "可对接受体 PDBQT"),
+            RequiredFile("box.txt", "搜索空间/box"),
+        ),
+        optional_files=(
+            RequiredFile("manifest.json", "可选清单", False),
+            RequiredFile("params.json", "制备参数", False),
+            RequiredFile("report.json", "制备报告", False),
+            RequiredFile("ligand.pdb", "可选共晶配体", False),
+        ),
+        parents=ParentRule(
+            required=True,
+            allowed_kinds=("receptor", "pocket"),
+            description="parents 带原始 receptor 句柄；有口袋时加实际使用的 pocket 句柄",
+        ),
+        checklist=(
+            "登记 prepared_receptor 时 path 指向产物目录",
+            "目录含 receptor.pdb、receptor.pdbqt、box.txt",
+            "manifest.json 若存在：kind=receptor、stage=prepared",
+            "report.json 若声明来源，source.handle 必须在 parents 中",
+            "parents 至少含一个 receptor 句柄；最多一个 pocket 句柄",
+        ),
+    ),
+    ProductContract(
+        kind="receptor",
+        purpose="raw_receptor",
+        stage="raw",
+        summary="原始受体结构文件或目录",
+        required_files=(RequiredFile("receptor.pdb|receptor.cif", "PDB/mmCIF 结构文件；目录内只能一份"),),
+        optional_files=(),
+        parents=ParentRule(required=False, allowed_kinds=("receptor",), description="可选：结构来源句柄"),
+        checklist=(
+            "原始受体登记 PDB/mmCIF 结构文件或目录",
+            "结构文件能读出 ATOM/HETATM 记录",
+            "多来源时坐标参照必须一致",
+        ),
+    ),
+    ProductContract(
+        kind="ligandset",
+        purpose="prepared_ligand_set",
+        stage="prepared",
+        summary="准备后的配体集产物目录",
+        required_files=(
+            RequiredFile("manifest.json", "配体集清单"),
+            RequiredFile("ligands/*.pdbqt", "records 中 status=ok 的 PDBQT 文件"),
+        ),
+        optional_files=(RequiredFile("params.json", "可选参数文件", False),),
+        manifest=ManifestContract(
+            kind="ligandset",
+            required_fields=dict(_MANIFEST_LIGAND_REQUIRED),
+            template={
+                "kind": "ligandset",
+                "stage": "prepared",
+                "schema_version": 1,
+                "engine": {"name": "prepare_ligands", "version": "1"},
+                "params": {},
+                "params_fingerprint": "...",
+                "counts": {"total": 1, "prepared": 1, "ok": 1, "failed": 0},
+                "records": [
+                    {"id": "lig_0001", "status": "ok", "pdbqt": "ligands/lig_0001.pdbqt"}
+                ],
+                "source": {"handle": "ligandset#1"},
+            },
+            rules=(
+                "records 每条含 id、status；status=ok 时必须有可读的 pdbqt 相对路径",
+                "counts.prepared/ok 必须与实际可用记录数一致",
+                "params_fingerprint 由实际 params 生成，不能编造",
+            ),
+        ),
+        parents=ParentRule(
+            required=True,
+            allowed_kinds=("ligandset",),
+            description="parents 带配体集句柄；manifest.source.handle 若声明必须在 parents 中",
+        ),
+        checklist=(
+            "登记 prepared_ligand_set 时 path 指向含 manifest.json 的产物目录",
+            "manifest.json 含 kind=ligandset、stage=prepared、schema_version、engine、params、params_fingerprint、counts、records",
+            "records 中 status=ok 的记录带可读的 pdbqt 相对路径",
+            "counts.prepared/ok 与实际可用记录数一致",
+            "parents 含已有配体集句柄，且 manifest.source.handle 若声明必须匹配",
+        ),
+    ),
+    ProductContract(
+        kind="ligandset",
+        purpose="ligand_set",
+        stage="raw",
+        summary="原始/整理后的配体集目录或 CSV",
+        required_files=(RequiredFile("ligands.csv 或配体目录", "含 id/name/smiles 等列"),),
+        optional_files=(RequiredFile("manifest.json", "可选清单", False),),
+        manifest=ManifestContract(
+            kind="ligandset",
+            required_fields={},
+            optional_fields={"stage": "raw/curated/reference/aligned/selected/filtered", "records": "与 CSV 行数一致", "source": "来源句柄"},
+            rules=("manifest.stage 不能是 prepared；prepared 请使用 prepared_ligand_set",),
+        ),
+        parents=ParentRule(required=False, allowed_kinds=("ligandset",), description="整理/筛选/叠合后的配体集需来源"),
+        checklist=(
+            "配体集可以是含 ligands.csv 的目录，或单个 CSV 文件",
+            "CSV 至少含 id、name、smiles 与有效记录",
+            "manifest.stage 不能是 prepared；prepared 产物用 prepared_ligand_set",
+            "筛选/参考/叠合后的配体集需要来源 parents",
+        ),
+    ),
+    ProductContract(
+        kind="artifact",
+        purpose="file",
+        stage="file",
+        summary="普通可复用文件或目录",
+        required_files=(),
+        optional_files=(RequiredFile("params.json", "可选参数", False),),
+        parents=ParentRule(required=False, allowed_kinds=(), description="可选：实际使用的来源 handle"),
+        checklist=("artifact 用 file 或短标识符（如 report、ligand_reference），不能写整句描述", "空目录或全空文件不能登记"),
+    ),
+)
+
+_CONTRACT_MAP: dict[tuple[str, str], ProductContract] = {
+    (item.kind, item.purpose): item for item in _CONTRACT_LIST
+}
+_PURPOSE_CHOICES = {
+    "receptor": ("prepared_receptor", "raw_receptor"),
+    "ligandset": ("prepared_ligand_set", "ligand_set"),
+    "artifact": ("file", "report", "ligand_reference 等短标识符"),
+}
+
+
+def contract_for(kind: str, purpose: str) -> ProductContract:
+    """按规范化 kind/purpose 返回唯一契约；未知用途报错。"""
+    canonical_kind = _normalize_kind(kind)
+    canonical_purpose = _normalize_purpose(canonical_kind, purpose, ())
+    found = _CONTRACT_MAP.get((canonical_kind, canonical_purpose))
+    if found is not None:
+        return found
+    if canonical_kind == "artifact":
+        base = _CONTRACT_MAP[("artifact", "file")]
+        return ProductContract(
+            kind="artifact",
+            purpose=canonical_purpose,
+            stage="file" if canonical_purpose == "file" else "artifact",
+            required_files=base.required_files,
+            optional_files=base.optional_files,
+            manifest=base.manifest,
+            parents=base.parents,
+            checklist=base.checklist,
+            summary=f"普通可复用 artifact（用途 {canonical_purpose}）",
+        )
+    raise RegistrationError(
+        "invalid_argument",
+        f"{canonical_kind} 的 purpose 不支持 {purpose!r}；可用 "
+        + " / ".join(_PURPOSE_CHOICES.get(canonical_kind, ())),
+        missing=(f"{canonical_kind} 用途不支持：{purpose}",),
+    )
+
+
+def contract_payload(contract: ProductContract) -> dict[str, Any]:
+    """只读工具与 dry_run 共用的结构化契约文本。"""
+    return {
+        "kind": contract.kind,
+        "purpose": contract.purpose,
+        "stage": contract.stage,
+        "summary": contract.summary,
+        "required_files": [
+            {"path": item.path, "description": item.description, "required": bool(item.required)}
+            for item in contract.required_files
+        ],
+        "optional_files": [
+            {"path": item.path, "description": item.description, "required": bool(item.required)}
+            for item in contract.optional_files
+        ],
+        "manifest": (
+            {
+                "kind": contract.manifest.kind,
+                "required_fields": dict(contract.manifest.required_fields),
+                "optional_fields": dict(contract.manifest.optional_fields),
+                "template": json.loads(json.dumps(contract.manifest.template, ensure_ascii=False)),
+                "rules": list(contract.manifest.rules),
+            }
+            if contract.manifest is not None
+            else None
+        ),
+        "parents": {
+            "required": bool(contract.parents.required),
+            "allowed_kinds": list(contract.parents.allowed_kinds),
+            "description": contract.parents.description,
+        },
+        "checklist": list(contract.checklist),
+        "minimal_example": (
+            contract.manifest.template if contract.manifest is not None else {}
+        ),
+    }
+
+
+def _build_description() -> str:
+    lines = [
+        "将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源；"
+        "需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项；"
+        "登记不执行制备、不切换当前对象、不覆盖文件；可用 dry_run=true 预检。",
+        "path 相对路径按任务语义解析：work/、outputs/、tmp/ 分别映射对应目录，"
+        "未命中时依次尝试 work → outputs → tmp → 任务根，也可写绝对路径。",
+        "purpose 只写简短标识，不写整句描述：receptor 用 prepared_receptor / raw_receptor；"
+        "ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 或 report 等短标识符。",
+    ]
+    for contract in _CONTRACT_LIST:
+        files = "、".join(item.path for item in contract.required_files) or "无固定必需文件"
+        parent = contract.parents.description or "parents 可选"
+        lines.append(
+            f"{contract.kind}/{contract.purpose}（{contract.stage}）：需 {files}；{parent}。"
+        )
+    return "\n".join(lines)
+
+
+DESCRIPTION = _build_description()
+PUBLIC_KEYS = frozenset({"path", "kind", "summary", "parents", "purpose", "metadata", "dry_run"})
+
+
 class RegistrationError(ValueError):
     """一次登记被拒；code 是稳定类别，missing 是给模型看的缺项。"""
 
-    def __init__(self, code: str, message: str, *, missing: Sequence[str] = ()) -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        missing: Sequence[str] = (),
+        issues: Sequence[dict[str, Any]] | None = None,
+        checklist: Sequence[str] = (),
+        resolved_path: str = "",
+    ) -> None:
         super().__init__(message)
         self.code = str(code)
         self.message = str(message)
         self.missing = tuple(str(item) for item in missing)
+        self.issues = tuple(dict(item) for item in (issues or ()))
+        self.checklist = tuple(str(item) for item in checklist)
+        self.resolved_path = str(resolved_path)
 
 
 class RegistrationCancelled(Exception):
@@ -196,6 +485,7 @@ class PreparedRegistration:
     reuse_key: str
     publication: dict[str, Any]
     staged_root: Path
+    resolved_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -211,9 +501,13 @@ class RegistrationResult:
     limitations: tuple[str, ...] = ()
     content_sha256: str = ""
     path: str = ""
+    resolved_path: str = ""
     error_code: str = ""
     message: str = ""
     missing: tuple[str, ...] = ()
+    issues: tuple[dict[str, Any], ...] = ()
+    checklist: tuple[str, ...] = ()
+    dry_run: bool = False
 
     def meta(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -224,6 +518,14 @@ class RegistrationResult:
             "validation": dict(self.validation),
             "limitations": list(self.limitations),
         }
+        if self.resolved_path:
+            data["resolved_path"] = self.resolved_path
+        if self.issues:
+            data["issues"] = [dict(item) for item in self.issues]
+        if self.checklist:
+            data["checklist"] = list(self.checklist)
+        if self.dry_run:
+            data["dry_run"] = True
         if self.ok:
             data.update(
                 {
@@ -1231,14 +1533,17 @@ def _validate_prepared_ligand(
     root = snapshot.payload_path
     available = {item.relative for item in snapshot.files}
     missing: list[str] = []
+    manifest: dict[str, Any] = {}
     if "manifest.json" not in available:
-        _fail_validation(title, ["缺少 manifest.json"])
-    payload, error = _read_json(root / "manifest.json")
-    if error:
-        _fail_validation(title, [error])
-    if not isinstance(payload, dict):
-        _fail_validation(title, ["manifest.json 不是对象"])
-    manifest = payload
+        missing.append("缺少 manifest.json")
+    else:
+        payload, error = _read_json(root / "manifest.json")
+        if error:
+            missing.append(error)
+        elif not isinstance(payload, dict):
+            missing.append("manifest.json 不是对象")
+        else:
+            manifest = payload
     if str(manifest.get("kind") or "") != "ligandset":
         missing.append("manifest.json 的 kind 不是 ligandset")
     if str(manifest.get("stage") or "") != "prepared":
@@ -1822,15 +2127,41 @@ def _validate(
     parents: Sequence[str],
     entries: Sequence[Any],
 ) -> Validated:
-    if kind == "receptor":
-        if purpose == "prepared_receptor":
-            return _validate_prepared_receptor(snapshot, parents, entries)
-        return _validate_raw_receptor(snapshot, entries)
-    if kind == "ligandset":
-        if purpose == "prepared_ligand_set":
-            return _validate_prepared_ligand(snapshot, parents, entries)
-        return _validate_ligand_set(snapshot, parents, entries)
-    return _validate_artifact(snapshot, purpose, parents, entries)
+    try:
+        if kind == "receptor":
+            if purpose == "prepared_receptor":
+                return _validate_prepared_receptor(snapshot, parents, entries)
+            return _validate_raw_receptor(snapshot, entries)
+        if kind == "ligandset":
+            if purpose == "prepared_ligand_set":
+                return _validate_prepared_ligand(snapshot, parents, entries)
+            return _validate_ligand_set(snapshot, parents, entries)
+        return _validate_artifact(snapshot, purpose, parents, entries)
+    except RegistrationError as error:
+        if error.code != "validation_failed":
+            raise
+        try:
+            contract = contract_for(kind, purpose)
+        except RegistrationError:
+            raise error
+        checklist = contract.checklist
+        issues = [
+            {"code": "validation_failed", "field": "artifact", "message": item}
+            for item in error.missing
+        ]
+        suffix = "；checklist：" + "；".join(checklist) if checklist else ""
+        if contract.manifest is not None:
+            suffix += "；最小示例：" + json.dumps(
+                contract.manifest.template, ensure_ascii=False
+            )
+        raise RegistrationError(
+            error.code,
+            error.message + suffix,
+            missing=error.missing,
+            issues=issues,
+            checklist=checklist,
+            resolved_path=error.resolved_path,
+        ) from error
 
 
 def _lookup_existing(
@@ -1947,30 +2278,147 @@ def _lookup_existing(
 def _validate_public_arguments(arguments: Any) -> dict[str, Any]:
     if not isinstance(arguments, Mapping):
         raise RegistrationError("invalid_argument", "参数应当是对象", missing=("参数格式不对",))
-    extra = sorted(str(key) for key in arguments if key not in PUBLIC_KEYS)
-    if extra:
-        raise RegistrationError(
-            "invalid_argument",
-            "登记参数包含未允许的字段：" + "、".join(extra),
-            missing=("参数包含未允许字段：" + "、".join(extra),),
-        )
+    issues: list[dict[str, Any]] = []
+    missing: list[str] = []
+
+    def add(field: str, message: str) -> None:
+        issues.append({"field": field, "message": message})
+        if message not in missing:
+            missing.append(message)
+
+    for key in sorted(str(item) for item in arguments if item not in PUBLIC_KEYS):
+        add("arguments", "参数包含未允许字段：" + key)
     raw_path = arguments.get("path")
     if not isinstance(raw_path, str) or not raw_path.strip():
-        raise RegistrationError("invalid_argument", "请提供本任务产物路径", missing=("path 必填",))
-    summary_raw = arguments.get("summary")
-    if not isinstance(summary_raw, str) or not summary_raw.strip():
-        raise RegistrationError("invalid_argument", "请提供非空内容摘要 summary", missing=("summary 必填",))
-    summary = summary_raw.strip()
-    if len(summary) > 1000:
-        raise RegistrationError("invalid_argument", "summary 过长（上限 1000 字）", missing=("summary 过长",))
+        add("path", "path 必填")
+        path_value = ""
+    else:
+        path_value = raw_path.strip()
+    raw_summary = arguments.get("summary")
+    if not isinstance(raw_summary, str) or not raw_summary.strip():
+        add("summary", "summary 必填")
+        summary = ""
+    else:
+        summary = raw_summary.strip()
+        if len(summary) > 1000:
+            add("summary", "summary 过长（上限 1000 字）")
+    kind: str | None = None
+    try:
+        kind = _normalize_kind(arguments.get("kind"))
+    except RegistrationError as error:
+        add("kind", error.message)
+    raw_parents = arguments.get("parents")
+    parents: tuple[str, ...] = ()
+    try:
+        parents = _parse_parents(raw_parents)
+    except RegistrationError as error:
+        for item in error.missing or (error.message,):
+            add("parents", item)
+    purpose_raw = arguments.get("purpose")
+    if kind is not None:
+        try:
+            _normalize_purpose(kind, purpose_raw, parents)
+        except RegistrationError as error:
+            for item in error.missing or (error.message,):
+                add("purpose", item)
+            choices = _PURPOSE_CHOICES.get(kind, ())
+            if choices:
+                add("purpose", "purpose 可用：" + " / ".join(choices))
+    elif purpose_raw is not None and not isinstance(purpose_raw, str):
+        add("purpose", "purpose 应当是字符串")
+    metadata_missing: tuple[str, ...] = ()
+    try:
+        _meta, metadata_missing = _metadata_errors(arguments.get("metadata"))
+    except Exception as error:
+        metadata_missing = (f"metadata 格式不对：{error}",)
+    for item in metadata_missing:
+        add("metadata", item)
+    raw_dry = arguments.get("dry_run", False)
+    if not isinstance(raw_dry, bool):
+        add("dry_run", "dry_run 应当是布尔值")
+        dry_run = False
+    else:
+        dry_run = raw_dry
+    if issues:
+        only_metadata = all(item.get("field") == "metadata" for item in issues)
+        checklist: list[str] = []
+        if kind is not None:
+            for contract in _CONTRACT_LIST:
+                if contract.kind == kind:
+                    for item in contract.checklist:
+                        if item not in checklist:
+                            checklist.append(item)
+        raise RegistrationError(
+            "invalid_metadata" if only_metadata else "invalid_argument",
+            "登记参数不合格：" + "；".join(missing),
+            missing=missing,
+            issues=issues,
+            checklist=checklist,
+        )
     return {
-        "path": raw_path.strip(),
-        "kind": _normalize_kind(arguments.get("kind")),
+        "path": path_value,
+        "kind": kind or "",
         "summary": summary,
-        "parents_raw": arguments.get("parents"),
-        "purpose_raw": arguments.get("purpose"),
+        "parents_raw": raw_parents,
+        "purpose_raw": purpose_raw,
         "metadata_raw": arguments.get("metadata"),
+        "dry_run": dry_run,
     }
+
+
+def resolve_registration_path(scope: Any, raw: str) -> tuple[Path | None, list[dict[str, Any]]]:
+    """按任务语义解析登记路径：work -> outputs -> tmp -> 任务根。
+
+    显式前缀 work/、outputs/、tmp/ 先映射到对应目录；无前缀的相对路径依次
+    在上述目录中查找。返回选中的路径（找不到时为 None）与每个候选的存在/
+    允许状态，供报错一次列出全部候选。
+    """
+    text = str(raw or "").strip()
+    given = Path(text).expanduser()
+    roots: list[tuple[Path, str]] = []
+    if given.is_absolute():
+        roots.append((given, ""))
+    else:
+        normalized = text.replace("\\", "/")
+        if normalized == "work" or normalized.startswith("work/"):
+            rel = normalized[5:] if normalized.startswith("work/") else ""
+            roots.append((scope.writable, rel))
+        elif normalized == "outputs" or normalized.startswith("outputs/"):
+            base = scope.outputs if scope.outputs is not None else scope.workspace / "outputs"
+            rel = normalized[8:] if normalized.startswith("outputs/") else ""
+            roots.append((base, rel))
+        elif normalized == "tmp" or normalized.startswith("tmp/"):
+            base = scope.tmp if scope.tmp is not None else scope.workspace / "tmp"
+            rel = normalized[4:] if normalized.startswith("tmp/") else ""
+            roots.append((base, rel))
+        else:
+            roots.append((scope.writable, normalized))
+            if scope.outputs is not None:
+                roots.append((scope.outputs, normalized))
+            if scope.tmp is not None:
+                roots.append((scope.tmp, normalized))
+            roots.append((scope.workspace, normalized))
+    attempts: list[dict[str, Any]] = []
+    selected: Path | None = None
+    for base, rel in roots:
+        candidate = Path(os.path.normpath(str(base / rel if rel else base)))
+        kind = _lstat_kind(candidate)
+        try:
+            allowed, reason = scope.permitted("write", {"path": str(candidate)})
+        except Exception as error:
+            allowed, reason = False, str(error)
+        attempts.append(
+            {
+                "path": str(candidate),
+                "exists": kind != "missing",
+                "kind": kind,
+                "allowed": bool(allowed),
+                "reason": "" if allowed else str(reason),
+            }
+        )
+        if kind != "missing" and allowed and selected is None:
+            selected = candidate
+    return selected, attempts
 
 
 def _target_context(session: Any, path_raw: str, root: Path, ledger: Any) -> tuple[Any, Path]:
@@ -1978,12 +2426,48 @@ def _target_context(session: Any, path_raw: str, root: Path, ledger: Any) -> tup
         raise RegistrationError("out_of_scope", "只有当前任务工作区可以登记正式产物", missing=("不是任务工作区",))
     try:
         scope = scope_for(session, Path(root), ledger=ledger)
-        permitted, reason = scope.permitted("write", {"path": path_raw})
-        if not permitted:
-            raise RegistrationError("out_of_scope", f"路径不在本次任务获准范围：{reason}", missing=(f"路径未获准：{reason}",))
-        source = scope.write_path(path_raw)
+        selected, attempts = resolve_registration_path(scope, path_raw)
     except RegistrationError:
         raise
+    except Exception as error:
+        raise RegistrationError("out_of_scope", f"路径未获准：{error}", missing=(str(error),)) from error
+    attempted = "；".join(
+        f"{item['path']}（{ '存在' if item['exists'] else '不存在' }"
+        + ("" if item["allowed"] else f"，{item['reason']}")
+        + "）"
+        for item in attempts
+    )
+    if selected is None:
+        existing = [item for item in attempts if item["exists"]]
+        if attempts and not any(item["allowed"] for item in attempts) and not existing:
+            reason = str(attempts[0].get("reason") or "不在本次任务可写范围")
+            raise RegistrationError(
+                "out_of_scope",
+                f"路径不在本次任务获准范围：{reason}；候选：{attempted}",
+                missing=(f"路径未获准：{reason}",),
+                issues=[{"code": "path_not_allowed", "message": reason, "candidates": attempts}],
+                resolved_path=str(attempts[0]["path"]),
+            )
+        if existing:
+            reason = existing[0].get("reason") or "不在本次任务可写范围"
+            raise RegistrationError(
+                "out_of_scope",
+                f"路径不在本次任务获准范围：{reason}；候选：{attempted}",
+                missing=(f"路径未获准：{reason}",),
+                issues=[{"code": "path_not_allowed", "message": str(reason), "candidates": attempts}],
+                resolved_path=str(existing[0]["path"]),
+            )
+        first = attempts[0]["path"] if attempts else str(path_raw)
+        raise RegistrationError(
+            "missing",
+            f"目标路径不存在：{first}（按任务语义依次尝试 work → outputs → tmp → 任务根；"
+            f"候选：{attempted}）",
+            missing=("目标不存在",),
+            issues=[{"code": "path_missing", "message": "目标路径不存在", "candidates": attempts}],
+            resolved_path=first,
+        )
+    try:
+        source = scope.write_path(str(selected))
     except Exception as error:
         raise RegistrationError("out_of_scope", f"路径未获准：{error}", missing=(str(error),)) from error
     roots = [
@@ -1992,14 +2476,34 @@ def _target_context(session: Any, path_raw: str, root: Path, ledger: Any) -> tup
         if item is not None
     ]
     if not any(source == item or item in source.parents for item in roots):
-        raise RegistrationError("out_of_scope", "目标不在本次任务的可写范围", missing=("目标不在任务可写目录",))
+        raise RegistrationError(
+            "out_of_scope",
+            "目标不在本次任务的可写范围",
+            missing=("目标不在任务可写目录",),
+            resolved_path=str(source),
+        )
     if source == scope.workspace.resolve():
-        raise RegistrationError("out_of_scope", "不能登记整个任务工作区根目录", missing=("目标不能是任务工作区根",))
+        raise RegistrationError(
+            "out_of_scope",
+            "不能登记整个任务工作区根目录",
+            missing=("目标不能是任务工作区根",),
+            resolved_path=str(source),
+        )
     kind = _lstat_kind(source)
     if kind == "missing":
-        raise RegistrationError("missing", "目标路径不存在", missing=("目标不存在",))
+        raise RegistrationError(
+            "missing",
+            f"目标路径不存在：{source}（候选：{attempted}）",
+            missing=("目标不存在",),
+            resolved_path=str(source),
+        )
     if kind not in ("file", "dir"):
-        raise RegistrationError("denied", "只接受普通文件或目录（不能是符号链接或特殊文件）", missing=("目标不是普通文件或目录",))
+        raise RegistrationError(
+            "denied",
+            "只接受普通文件或目录（不能是符号链接或特殊文件）",
+            missing=("目标不是普通文件或目录",),
+            resolved_path=str(source),
+        )
     return scope, source
 
 
@@ -2123,10 +2627,15 @@ class RegistrationService:
             snapshot = _snapshot_source(source, staged, self.limits)
             if cancel is not None and cancel.is_set():
                 raise RegistrationCancelled()
-            validated = _validate(
-                kind=kind, purpose=purpose, snapshot=snapshot,
-                parents=parents, entries=parent_entries,
-            )
+            try:
+                validated = _validate(
+                    kind=kind, purpose=purpose, snapshot=snapshot,
+                    parents=parents, entries=parent_entries,
+                )
+            except RegistrationError as error:
+                if not error.resolved_path:
+                    error.resolved_path = str(source)
+                raise
             if cancel is not None and cancel.is_set():
                 raise RegistrationCancelled()
             source_input: dict[str, Any] | None = None
@@ -2241,6 +2750,7 @@ class RegistrationService:
                     "method": method,
                 },
                 staged_root=staged,
+                resolved_path=str(source),
             )
         except BaseException:
             self._discard(staged)
@@ -2443,6 +2953,7 @@ class RegistrationService:
         root: Path | None = None,
         cancel: threading.Event | None = None,
     ) -> RegistrationResult:
+        dry_run = isinstance(arguments, Mapping) and arguments.get("dry_run") is True
         try:
             if session is None or ledger is None or root is None:
                 raise RegistrationError("internal", "登记缺少运行时会话、登记表或任务工作目录", missing=("缺少运行时上下文",))
@@ -2451,17 +2962,66 @@ class RegistrationService:
                 root=Path(root), cancel=cancel,
             )
             if isinstance(prepared, RegistrationResult):
+                if dry_run:
+                    return replace(prepared, dry_run=True)
                 return prepared
+            if dry_run:
+                validated = prepared.validated
+                contract = contract_for(validated.kind, validated.purpose)
+                validation = {
+                    "ok": True,
+                    "dry_run": True,
+                    "stage": validated.stage,
+                    "reused": False,
+                    "resolved_path": prepared.resolved_path,
+                    "content_sha256": prepared.snapshot.content_sha256,
+                    "coverage": dict(validated.coverage),
+                    "limitations": list(validated.limitations),
+                    "issues": [],
+                    "checklist": list(contract.checklist),
+                    "contract": contract_payload(contract),
+                }
+                self.discard_staging(prepared)
+                return RegistrationResult(
+                    ok=True,
+                    kind=validated.kind,
+                    purpose=validated.purpose,
+                    stage=validated.stage,
+                    reused=False,
+                    summary=prepared.summary,
+                    validation=validation,
+                    limitations=tuple(validated.limitations),
+                    content_sha256=prepared.snapshot.content_sha256,
+                    path=prepared.resolved_path,
+                    resolved_path=prepared.resolved_path,
+                    checklist=contract.checklist,
+                    dry_run=True,
+                )
             return self.commit(prepared, ledger, cancel=cancel)
         except RegistrationError as error:
+            checklist = error.checklist
+            if not checklist:
+                try:
+                    kind = _normalize_kind(arguments.get("kind") if isinstance(arguments, Mapping) else None)
+                    purpose = _normalize_purpose(
+                        kind,
+                        arguments.get("purpose") if isinstance(arguments, Mapping) else None,
+                        (),
+                    )
+                    checklist = contract_for(kind, purpose).checklist
+                except Exception:
+                    checklist = ()
             return RegistrationResult(
                 ok=False, error_code=error.code, message=error.message,
-                missing=error.missing,
+                missing=error.missing, issues=error.issues,
+                checklist=checklist, resolved_path=error.resolved_path,
+                dry_run=dry_run,
             )
         except RegistrationCancelled:
             return RegistrationResult(
                 ok=False, error_code="cancelled",
                 message="登记已取消，没有发布引用", missing=("登记已取消",),
+                dry_run=dry_run,
             )
         except Exception as error:
             return RegistrationResult(
@@ -2487,7 +3047,21 @@ class RegistrationService:
 def _outcome_text(result: RegistrationResult) -> str:
     if not result.ok:
         detail = "；".join(result.missing) if result.missing else result.message
-        return f"未登记：{detail}"
+        head = "预检未通过" if result.dry_run else "未登记"
+        line = f"{head}：{detail}"
+        if result.resolved_path:
+            line += f"；解析路径：{result.resolved_path}"
+        if result.checklist:
+            line += "；checklist：" + "；".join(result.checklist[:8])
+        return line
+    if result.dry_run:
+        line = (
+            f"预检通过（可登记为 {result.kind}，用途 {result.purpose}，状态 {result.stage}）"
+            f"；解析路径：{result.resolved_path or result.path}"
+        )
+        if result.checklist:
+            line += "；checklist：" + "；".join(result.checklist[:8])
+        return line
     if result.reused:
         head = f"已复用 {result.handle}（{result.kind}，用途 {result.purpose}，状态 {result.stage}）"
     else:
@@ -2519,7 +3093,7 @@ class RegisterProductTool(Tool):
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "当前任务工作区里已经生成的文件或目录路径"},
+                "path": {"type": "string", "description": "当前任务工作区里已经生成的文件或目录路径；相对路径以任务 work/ 目录为根，建议写绝对路径"},
                 "kind": {"type": "string", "enum": list(KINDS), "description": "对象类型：receptor / ligandset / artifact"},
                 "summary": {"type": "string", "description": "非空的内容摘要"},
                 "parents": {
@@ -2528,11 +3102,15 @@ class RegisterProductTool(Tool):
                 },
                 "purpose": {
                     "type": "string",
-                    "description": "下游用途；正式产物必须提供（如 prepared_receptor、prepared_ligand_set、file）",
+                    "description": "下游用途的简短标识：receptor 用 prepared_receptor / raw_receptor；ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 等；不能写整句描述",
                 },
                 "metadata": {
                     "type": "object",
                     "description": "可选描述项白名单：label / title / description / notes / note / tags；不能指定 stage、状态、授权根、指纹或当前对象",
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "true 时只校验并返回解析路径、issues 与 checklist，不发布、不写登记表",
                 },
             },
             "required": ["path", "kind", "summary"],
@@ -2597,9 +3175,55 @@ class RegisterProductTool(Tool):
         )
 
 
+class ProductContractTool(Tool):
+    """只读契约查询：返回 kind/purpose 的目录结构、manifest 模板与 checklist。"""
+
+    spec = ToolSpec(
+        name="product_contract",
+        description=(
+            "查询科研产物的登记契约：规范化 kind/purpose、必需目录结构、manifest 模板、"
+            "parents 要求与 checklist。只读，不访问文件、不写登记表。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": list(KINDS),
+                    "description": "receptor / ligandset / artifact",
+                },
+                "purpose": {
+                    "type": "string",
+                    "description": "prepared_receptor / raw_receptor / prepared_ligand_set / ligand_set / file 或短标识符",
+                },
+            },
+            "required": ["kind", "purpose"],
+            "additionalProperties": False,
+        },
+    )
+
+    async def run(self, arguments: dict[str, Any]) -> ToolResult:
+        try:
+            contract = contract_for(
+                str(arguments.get("kind") or ""),
+                str(arguments.get("purpose") or ""),
+            )
+        except RegistrationError as error:
+            return ToolResult(
+                output=error.message,
+                failed=True,
+                failure_kind=FailureKind.ARGUMENT,
+                meta={"error_code": error.code, "missing": list(error.missing)},
+            )
+        return ToolResult(
+            output=json.dumps(contract_payload(contract), ensure_ascii=False, indent=2),
+            meta={"kind": contract.kind, "purpose": contract.purpose},
+        )
+
+
 def domain_tools() -> list[Tool]:
     """本模块登记的工具。"""
-    return [RegisterProductTool()]
+    return [RegisterProductTool(), ProductContractTool()]
 
 
 registration_permission_check = check_registration_path
@@ -2608,7 +3232,7 @@ __all__ = [
     "TOOL_NAME", "DESCRIPTION", "REGISTRATION_MANIFEST", "VALIDATOR_VERSION",
     "RegistrationLimits", "RegistrationError", "RegistrationCancelled",
     "SourceChanged", "RegistrationResult", "PreparedRegistration",
-    "RegistrationService", "RegisterProductTool", "product_root",
+    "RegistrationService", "RegisterProductTool", "ProductContractTool", "product_root",
     "staging_root", "recovery_root", "publish_file_copy", "discard_staging",
     "check_registration_path", "registration_permission_check", "domain_tools",
 ]

@@ -509,11 +509,63 @@ def _file_state_note(state: str) -> str:
     return _FILE_STATE_NOTES.get(state, state)
 
 
+def _entry_path_display(entry: Entry, session: Any = None) -> str:
+    """登记路径在任务环境里是否可直接读取。
+
+    任务会话的沙箱只挂载本次工作空间；登记表里的宿主路径多数读不到。
+    已在任务输入清单里的引用改显示输入副本的位置，其余路径明确标成
+    「仅登记信息」，避免模型拿着宿主路径反复尝试。
+    """
+    path = entry.path
+    if path is None or session is None:
+        return path_display(path)
+    try:
+        from vsagent.core.agent.execution import reports as reports_module
+        from vsagent.core.agent.execution.workspace import (
+            is_task_workspace,
+            read_manifest,
+            workspace_path_for,
+        )
+    except Exception:
+        return path_display(path)
+    if not is_task_workspace(session):
+        return path_display(path)
+    root = workspace_path_for(session)
+    if root is None:
+        return path_display(path)
+    try:
+        resolved = path.resolve()
+        roots = [
+            (root / name).resolve() for name in ("inputs", "work", "outputs", "tmp")
+        ]
+        family = str(getattr(session, "family_id", "") or "").strip()
+        if family and not getattr(session, "is_subagent", False):
+            roots.append((reports_module.report_root() / family).resolve())
+        if any(resolved.is_relative_to(base) for base in roots):
+            return path_display(path)
+        try:
+            manifest = read_manifest(root) or {}
+        except Exception:
+            manifest = {}
+        for row in manifest.get("inputs") or ():
+            if not isinstance(row, dict):
+                continue
+            if (
+                str(row.get("ref") or "") == str(entry.handle)
+                and str(row.get("path") or "").strip()
+            ):
+                return f"{str(row['path']).strip()}（本次输入副本，只读）"
+        return f"{path_display(path)}（登记信息，当前任务环境不可直接读取；可读文件以本次输入清单和任务目录为准）"
+    except OSError:
+        return path_display(path)
+
+
 def render_entry_detail(
     entry: Entry,
     ledger: SessionLedger,
     *,
     include_lineage: bool = True,
+    session: Any = None,
 ) -> str:
     """把一个条目展开成几行完整信息：编号、摘要、路径、状态、指纹、血缘、附带字段。
 
@@ -524,7 +576,7 @@ def render_entry_detail(
     lines = [
         f"{entry.handle}",
         f"  摘要：{entry.summary or '（无）'}",
-        f"  路径：{path_display(entry.path)}",
+        f"  路径：{_entry_path_display(entry, session)}",
         # 正常也明说：单条详查就是要「一眼确认能不能用」，
         # 而缺字段与状态正常在输出里长得一样
         f"  逻辑状态：{entry.status}",
@@ -621,6 +673,8 @@ class RegistryTool(Tool):
         },
     )
     context_argument = "ledger"
+    session_argument = "session"
+    session_optional = True
 
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
         ledger = arguments.get("ledger")
@@ -644,7 +698,9 @@ class RegistryTool(Tool):
                     output=f"参数 detail 只认 {' / '.join(DETAIL_MODES)}，收到 {detail!r}。",
                     failed=True,
                 )
-            return await asyncio.to_thread(self._detail, ledger, wanted, arguments)
+            return await asyncio.to_thread(
+                self._detail, ledger, wanted, arguments, arguments.get("session")
+            )
         return await asyncio.to_thread(self._list, ledger, arguments)
 
     def _detail(
@@ -652,6 +708,7 @@ class RegistryTool(Tool):
         ledger: SessionLedger,
         wanted: list[str],
         arguments: dict[str, Any],
+        session: Any = None,
     ) -> ToolResult:
         include_lineage = arguments.get("include_lineage")
         include_lineage = True if include_lineage is None else bool(include_lineage)
@@ -675,7 +732,9 @@ class RegistryTool(Tool):
             if len(chunks) >= MAX_LOOKUP_ENTRIES:
                 overflow.append(value)
                 continue
-            chunk = render_entry_detail(entry, ledger, include_lineage=include_lineage)
+            chunk = render_entry_detail(
+                entry, ledger, include_lineage=include_lineage, session=session
+            )
             if entry.file_state != "ok":
                 reason = (
                     "登记后文件内容被改写"

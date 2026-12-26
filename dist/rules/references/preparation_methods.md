@@ -86,3 +86,19 @@ Open Babel 和项目已有计算函数。
 自定义脚本应尽可能保存关键参数、
 输入来源以及影响结果的随机种子。
 重要科研结果应能够根据已有文件和程序重新计算。
+
+## 产物登记
+
+`register_product` 只登记已经生成并核对过的产物。
+相对路径按任务语义解析：`work/` 指向任务 work 目录、`outputs/` 指向交付目录、
+`tmp/` 指向临时目录；未命中时依次尝试 work → outputs → tmp → 任务根。
+正式登记前可用 `register_product(..., dry_run=true)` 自查。
+
+字段清单与最小示例以只读工具 `product_contract(kind, purpose)` 返回的契约为唯一来源：
+- `kind="receptor"`、`purpose="prepared_receptor"` / `raw_receptor`；
+- `kind="ligandset"`、`purpose="prepared_ligand_set"` / `ligand_set`；
+- 其他交付文件用 `kind="artifact"`、`purpose="file"` 或短标识符。
+
+`purpose` 只写简短标识，不写整句描述。校验失败时按返回的 issues 与 checklist
+一次修正全部缺项。`VSAgent --prepare` 的批处理与 `vsagent.core.preparation`
+的产物写入函数会生成符合契约的产物目录，能复用就不自行拼装。

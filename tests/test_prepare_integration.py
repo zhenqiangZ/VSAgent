@@ -50,7 +50,7 @@ def t01_registry_and_roles() -> None:
     core = build_core_tools(root=ROOT, memory=None, sessions=None, bash_timeout=120)
     domain = domain_tools()
     registered = {tool.spec.name for tool in [*core, *domain]}
-    check(len(registered) == 70, f"当前装配 70 个工具：{len(registered)}")
+    check(len(registered) == 71, f"当前装配 71 个工具：{len(registered)}")
     check(set(all_names()) == {tool.spec.name for tool in domain}, "all_names 与领域注册表一致")
     check(not (OLD_TOOLS & registered), "六个旧 Prepare 工具均不在注册表")
 
@@ -69,7 +69,7 @@ def t01_registry_and_roles() -> None:
     check(
         prepare_tools == {
             "read", "write", "patch", "bash", "registry",
-            "grep", "job", "register_product",
+            "grep", "job", "register_product", "product_contract",
         },
         f"Prepare 真实角色清单：{sorted(prepare_tools)}",
     )
@@ -128,7 +128,7 @@ def t03_prompt_and_generated_docs() -> None:
     check("preparation_methods.md" in topics and (ROOT / "dist/rules/references" / "preparation_methods.md").is_file(),
           "Prepare 参考资料入口存在")
     rendered, core_count, domain_count = render()
-    check((core_count, domain_count) == (21, 49), f"生成器计数：{core_count}+{domain_count}")
+    check((core_count, domain_count) == (21, 50), f"生成器计数：{core_count}+{domain_count}")
     check(rendered == (ROOT / "docs" / "tools.md").read_text(encoding="utf-8"), "docs/tools.md 与注册表逐字节一致")
     check("#### register_product" in rendered and not any(name in rendered for name in OLD_TOOLS),
           "生成文档含登记工具且无旧工具名")

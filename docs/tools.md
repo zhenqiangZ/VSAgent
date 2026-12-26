@@ -4,7 +4,7 @@
 
 本文列出 VSAgent 当前装配的全部工具，按「常驻」与「领域」两层分开写。每一条给出用途、参数与关键限制。
 
-数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **70 个**：常驻 21 个，领域 49 个（30 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
+数据来源是 `vsagent/core/agent/coretools.py` 的 `build_core_tools()` 与 `vsagent/core/agent/domain/all_tools.py` 的 `domain_tools()`，共 **71 个**：常驻 21 个，领域 50 个（30 个模块）。模型实际能看见哪些，由 `roles/agents.toml` 里的角色名单决定。
 
 ---
 
@@ -363,7 +363,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 
 ---
 
-## 2. 领域工具（30 个模块，49 个）
+## 2. 领域工具（30 个模块，50 个）
 
 领域工具按模块列，模块顺序与装配顺序一致。
 
@@ -472,20 +472,44 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `basis` | string | 是 | 恢复依据，必须写清检查了什么 |
 | `by` | string | 否 | 操作者或角色名，可选 |
 
-### 2.3 `registration` 正式产物登记（1 个）
+### 2.3 `registration` 正式产物登记（2 个）
 
 #### register_product
 
-将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源。需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项。登记不会执行制备、切换当前对象、覆盖已有文件或替代旧产物。临时文件和无需复用的普通交付文件不必登记。
+将已经生成并检查过的文件或目录登记为可复用科研对象。提供实际路径、对象类型、内容摘要及已有输入来源；需要交给其他 Agent 使用时说明下游用途。系统核查文件、来源和适用性，计算指纹并返回正式引用或具体缺项；登记不执行制备、不切换当前对象、不覆盖文件；可用 dry_run=true 预检。
+
+path 相对路径按任务语义解析：work/、outputs/、tmp/ 分别映射对应目录，未命中时依次尝试 work → outputs → tmp → 任务根，也可写绝对路径。
+
+purpose 只写简短标识，不写整句描述：receptor 用 prepared_receptor / raw_receptor；ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 或 report 等短标识符。
+
+receptor/prepared_receptor（prepared）：需 receptor.pdb、receptor.pdbqt、box.txt；parents 带原始 receptor 句柄；有口袋时加实际使用的 pocket 句柄。
+
+receptor/raw_receptor（raw）：需 receptor.pdb|receptor.cif；可选：结构来源句柄。
+
+ligandset/prepared_ligand_set（prepared）：需 manifest.json、ligands/*.pdbqt；parents 带配体集句柄；manifest.source.handle 若声明必须在 parents 中。
+
+ligandset/ligand_set（raw）：需 ligands.csv 或配体目录；整理/筛选/叠合后的配体集需来源。
+
+artifact/file（file）：需 无固定必需文件；可选：实际使用的来源 handle。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | 当前任务工作区里已经生成的文件或目录路径 |
+| `path` | string | 是 | 当前任务工作区里已经生成的文件或目录路径；相对路径以任务 work/ 目录为根，建议写绝对路径 |
 | `kind` | string | 是 | 可选值：`receptor` / `ligandset` / `artifact`。对象类型：receptor / ligandset / artifact |
 | `summary` | string | 是 | 非空的内容摘要 |
 | `parents` | array[string] | 否 | 实际使用的科研来源 handle；有科研来源时必填 |
-| `purpose` | string | 否 | 下游用途；正式产物必须提供（如 prepared_receptor、prepared_ligand_set、file） |
+| `purpose` | string | 否 | 下游用途的简短标识：receptor 用 prepared_receptor / raw_receptor；ligandset 用 prepared_ligand_set / ligand_set；artifact 用 file 等；不能写整句描述 |
 | `metadata` | object | 否 | 可选描述项白名单：label / title / description / notes / note / tags；不能指定 stage、状态、授权根、指纹或当前对象 |
+| `dry_run` | boolean | 否 | true 时只校验并返回解析路径、issues 与 checklist，不发布、不写登记表 |
+
+#### product_contract
+
+查询科研产物的登记契约：规范化 kind/purpose、必需目录结构、manifest 模板、parents 要求与 checklist。只读，不访问文件、不写登记表。
+
+| 参数 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `kind` | string | 是 | 可选值：`receptor` / `ligandset` / `artifact`。receptor / ligandset / artifact |
+| `purpose` | string | 是 | prepared_receptor / raw_receptor / prepared_ligand_set / ligand_set / file 或短标识符 |
 
 ### 2.4 `uniprot` 靶点信息（1 个）
 
@@ -1395,7 +1419,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 |---|---|---|
 | `listing` | 2 | `registry`、`switch_receptor` |
 | `artifacts` | 4 | `invalidate_artifact`、`supersede_artifact`、`archive_artifact`、`revalidate_artifact` |
-| `registration` | 1 | `register_product` |
+| `registration` | 2 | `register_product`、`product_contract` |
 | `uniprot` | 1 | `target_lookup` |
 | `rsearch` | 1 | `search_pdb` |
 | `structure` | 1 | `load_structure` |
@@ -1424,7 +1448,7 @@ ChEMBL 里这个靶点有哪些已知活性分子，或者和某个分子结构�
 | `candidate_evaluation` | 1 | `submit_candidate_evaluation` |
 | `reporting` | 3 | `save_report`、`read_report`、`search_reports` |
 
-常驻 21 个，领域 49 个，合计 70 个。
+常驻 21 个，领域 50 个，合计 71 个。
 
 ### 3.2 按任务找工具
 

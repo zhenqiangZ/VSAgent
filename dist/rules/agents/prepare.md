@@ -139,6 +139,11 @@
 
 临时文件、探索过程和普通咨询不需要逐一登记。
 
+需要正式登记时，先按 preparation_methods.md 的产物登记契约准备产物目录：
+prepared_receptor 要有 receptor.pdb、receptor.pdbqt、box.txt，
+prepared_ligand_set 要有含完整字段的 manifest.json 与 ligands/*.pdbqt。
+登记路径的相对路径以任务 work/ 目录为根，写绝对路径最稳妥。
+
 不得直接修改共享登记表、伪造科研对象引用、
 擅自切换当前受体或使已有产物失效。
 

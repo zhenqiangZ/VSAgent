@@ -12,6 +12,7 @@ os.environ.setdefault("VSA_WORKSPACES_ROOT", str(ROOT / ".probe" / "workspaces")
 sys.path.insert(0, str(ROOT))
 
 from vsagent.core.agent.execution import reports as reports_module
+from vsagent.core.agent.execution.dispatcher import EXECUTION_BOUNDARY_PROMPT
 from vsagent.core.agent.execution.host import AgentHost
 from vsagent.core.agent.execution.projection import (
     Delegation,
@@ -123,6 +124,20 @@ async def main() -> None:
     check(not first.failed, f"轻量委派成功：{first.output}")
     check(len(children) == 1, "只新建一个子会话")
     child = children[0]
+    task_text = "\n".join(
+        part.text
+        for message in child.messages
+        for part in message.parts
+        if part.type is PartType.TEXT
+    )
+    check(
+        EXECUTION_BOUNDARY_PROMPT in task_text,
+        "派发后的子任务书带执行边界提示词",
+    )
+    check(
+        task_text.count("执行边界（必须遵守）") == 1,
+        "执行边界提示词在任务书中只出现一次",
+    )
     check(child.invocation_id == "root/msg_0001/prt_0001", "子会话记下调用标识")
     check(child.task_id == invocation_task_id(child.invocation_id, "pocket"), "运行编号由调用标识生成")
     check(child.parent_task_id == "", "根会话不拿自己的会话号冒充父任务号")

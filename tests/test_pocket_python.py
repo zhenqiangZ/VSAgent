@@ -347,6 +347,16 @@ def check_v07_and_runtime(loop: AgentLoop) -> None:
           "四段程序执行纪律按原文分块")
     check(program_execution_discipline("pocket", bash_available=False, python_available=False) == "",
           "无可用能力时不注入程序纪律")
+    check(
+        PROGRAM_EXECUTION_DISCIPLINE[0]
+        in program_execution_discipline("prepare", bash_available=True, python_available=True),
+        "Prepare 具备 Python 与 Bash 时也注入脚本优先纪律",
+    )
+    check(
+        PROGRAM_EXECUTION_DISCIPLINE[0]
+        not in program_execution_discipline("prepare", bash_available=True, python_available=False),
+        "Prepare 没有可用 Python 时不注入脚本优先纪律",
+    )
 
     tool_block = _doc_block(doc, "**A/tools.py 或角色 schema 装配处。**")
     tool_parts = [part.strip() for part in tool_block.split("\n\n") if part.strip()]

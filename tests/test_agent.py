@@ -29835,7 +29835,7 @@ async def check_dispatch() -> None:
     )
 
     book = str(host.calls[0]["task"])
-    for wanted in ("4HJO", "receptor#1", "只报体积最大的三个", "按任务与限制直接作答"):
+    for wanted in ("4HJO", "receptor#1", "只报体积最大的三个", "执行边界（必须遵守）"):
         check(wanted in book, f"任务书里有 {wanted}：{book[:80]}…")
     check(
         "需要交付的结果" in book and "PocketCatalog" in book,
@@ -32601,10 +32601,10 @@ async def check_subagent() -> None:
         ),
         _profile("research"),
     )
-    check("剩余步数是上限" in book, f"任务书写明步数是上限：{book}")
+    check("剩余步数和工具额度是上限" in book, f"任务书写明步数与额度是上限：{book}")
     check("receptor#1" in book and "只核实验结构" in book, f"任务书保留输入与限制：{book}")
-    check("按任务与限制直接作答" in book, "任务书按目标与限制驱动")
-    check("已有结果足够就停止" in book, "任务书允许直接停，不必为了调用而调用")
+    check("执行边界（必须遵守）" in book, "任务书带执行边界提示词")
+    check("满足本任务书列出的必交输出和交付要求后立即停止" in book, "任务书允许交付后停止，不追加工作")
     check(
         "需要交付的结果\nResearch Dossier" in book,
         f"任务书按当前模板带交付目标：{book}",

@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Iterable
@@ -166,6 +168,69 @@ def task_preamble(
         ]
     )
     return "\n".join(lines)
+
+
+
+
+_HOST_PATH_PATTERNS = (
+    re.compile(r"(?:~|\$HOME|\$\{HOME\})/\.vsagent(?:/[^\s\"'，。；;]*)?", re.I),
+    re.compile(r"(?:^|[\s（(\"'`])(?:/|~|[A-Za-z]:[\\/])[^\s\"'，。；;]*\.vsagent(?:/[^\s\"'，。；;]*)?", re.I),
+    re.compile(r"(?:^|[\s（(\"'`])[^\s\"'，。；;]*workspaces/ses_[A-Za-z0-9_-]*", re.I),
+    re.compile(r"(?:^|[\s（(\"'`])[^\s\"'，。；;]*runs/reports/ses_[A-Za-z0-9_-]*", re.I),
+    re.compile(r"(?<![A-Za-z0-9_])(?:ses_[A-Za-z0-9]{3,}|task_[A-Za-z0-9]{4,})(?![A-Za-z0-9_])"),
+)
+_HOST_PATH_MESSAGE = (
+    "跨任务工作区不可见，也不属于本任务输入。请使用已登记 artifact/输入句柄，"
+    "或先用 register_product / register_artifact 登记，或由平台按授权复制为本次输入。"
+)
+
+
+def host_path_references(text: Any) -> list[str]:
+    """找出自由文本里的宿主工作区/跨任务执行引用；跳过 URL 内的片段。"""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    value = text.strip()
+    found: list[str] = []
+    url_spans = [
+        (m.start(), m.end())
+        for m in re.finditer(r"https?://[^\s，。；;）)]+", value, re.I)
+    ]
+    for pattern in _HOST_PATH_PATTERNS:
+        for match in pattern.finditer(value):
+            token = match.group(0).strip().strip("（(\"'`")
+            if not token or "://" in token or token in found:
+                continue
+            # URL 内的路径段不是宿主路径
+            start = match.start()
+            if any(left <= start < right for left, right in url_spans):
+                continue
+            found.append(token)
+    return found
+
+
+def reject_host_paths(*fields: Any) -> None:
+    hits: list[str] = []
+    for field in fields:
+        if isinstance(field, (list, tuple)):
+            for item in field:
+                if isinstance(item, dict):
+                    for value in item.values():
+                        if isinstance(value, str):
+                            for hit in host_path_references(value):
+                                if hit not in hits:
+                                    hits.append(hit)
+                elif isinstance(item, str):
+                    for hit in host_path_references(item):
+                        if hit not in hits:
+                            hits.append(hit)
+        elif isinstance(field, str):
+            for hit in host_path_references(field):
+                if hit not in hits:
+                    hits.append(hit)
+    if hits:
+        raise ToolError(
+            _HOST_PATH_MESSAGE + "（检测到：" + "、".join(hits[:4]) + "）"
+        )
 
 
 class DispatchCampaignTool(Tool):
@@ -342,6 +407,12 @@ async def _light_delegation(
         str(item).strip()
         for item in (getattr(session.task_state, "constraints", ()) or ())
         if str(item).strip()
+    )
+    reject_host_paths(
+        objective,
+        input_specs,
+        outputs,
+        constraints,
     )
     try:
         outputs, expectations = classify_requested_outputs(role, outputs)
@@ -521,7 +592,7 @@ async def _light_delegation(
     )
     if not started:
         raise ToolError("启动失败：这个会话已经有一场执行在跑。")
-    campaign, error, cancelled = await host.wait_campaign(session.id)
+    campaign, error, cancelled = await _wait_campaign_tracked(host, session)
     children = _campaign_children(session, host, dispatched)
     reused = bool(children) and all(child.id in before for child in children)
     return _delegation_result(
@@ -538,6 +609,104 @@ async def _light_delegation(
         role_label=role_label,
         digest=digest,
     )
+
+
+
+
+def _wait_publish(host: Any, session: Session) -> None:
+    """把等待状态落盘并向界面发一条可读事件。"""
+    autosave = getattr(host, "_request_autosave", None)
+    if callable(autosave):
+        autosave(session.id)
+    bus = getattr(host, "bus", None)
+    if bus is not None:
+        try:
+            bus.publish("wait.state", {"session_id": session.id, **dict(session.wait_state)})
+        except Exception:
+            pass
+
+
+def _session_steps(session: Session | None) -> int:
+    if session is None:
+        return 0
+    return sum(
+        1
+        for message in session.messages
+        for part in message.parts
+        if part.type is PartType.STEP_START
+    )
+
+
+async def _wait_campaign_tracked(host: Any, session: Session) -> tuple[Any, str, bool]:
+    """等待战役结束，期间持久化父会话 wait_state 并定期刷新心跳。"""
+    started = time.time()
+    session.wait_state = {
+        "status": "waiting",
+        "campaign_id": str(getattr(session, "campaign_id", "") or ""),
+        "session_ids": [],
+        "current_session_id": "",
+        "step": 0,
+        "started_at": started,
+        "last_activity_at": started,
+    }
+    _wait_publish(host, session)
+
+    async def heartbeat() -> None:
+        while True:
+            await asyncio.sleep(1.0)
+            try:
+                children = list(host.children_of(session.id))
+            except Exception:
+                children = []
+            active = []
+            for child in children:
+                try:
+                    if str(child.status) == "running" or host.is_running(child.id):
+                        active.append(child)
+                except Exception:
+                    pass
+            current = active[-1] if active else (children[-1] if children else None)
+            state = dict(getattr(session, "wait_state", {}) or {})
+            state.update(
+                {
+                    "status": "waiting",
+                    "session_ids": [child.id for child in children],
+                    "current_session_id": current.id if current is not None else "",
+                    "step": _session_steps(current),
+                    "last_activity_at": time.time(),
+                }
+            )
+            state.setdefault("started_at", started)
+            session.wait_state = state
+            session.touch()
+            _wait_publish(host, session)
+
+    beat = asyncio.create_task(heartbeat())
+
+    def settle(status: str, reason: str = "") -> None:
+        state = dict(getattr(session, "wait_state", {}) or {})
+        state["status"] = status
+        state["ended_at"] = time.time()
+        if reason:
+            state["reason"] = reason
+        session.wait_state = state
+        session.touch()
+        _wait_publish(host, session)
+
+    try:
+        campaign, error, cancelled = await host.wait_campaign(session.id)
+    except BaseException:
+        settle("interrupted", "wait_cancelled")
+        raise
+    finally:
+        beat.cancel()
+    if cancelled:
+        settle("interrupted", "cancelled")
+    elif error:
+        settle("failed", str(error)[:240])
+    else:
+        settle("done")
+    return campaign, error, cancelled
 
 
 def _is_blocked_child(child: Session, ledger: Any) -> bool:

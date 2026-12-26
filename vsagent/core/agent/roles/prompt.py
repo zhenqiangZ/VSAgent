@@ -612,6 +612,13 @@ def pocket_tool_description(role: str, name: str) -> str | None:
     return POCKET_TOOL_DESCRIPTIONS.get(str(name or ""))
 
 
+RESULT_DISPLAY_DISCIPLINE = (
+    "看到工具结果的展示裁剪提示时，先用 read result_id=... 取缺失片段或 JSON 字段；"
+    "不要把单条结果的展示裁剪当作任务上下文折叠；"
+    "只有结果不可恢复或缺少关键字段时才重跑，且不要重新生成整份分析。"
+)
+
+
 def program_execution_discipline(
     role: str,
     *,
@@ -619,17 +626,19 @@ def program_execution_discipline(
     python_available: bool = False,
     file_inputs: bool = False,
     program_delivery: bool = False,
+    read_available: bool = False,
 ) -> str:
     """按真实能力选择程序执行纪律的段落；不读问题文字。
 
-    - 第 1 段：具备编程能力（已验证 Python 且 Bash 可用）的 Pocket；
+    - 第 1 段：具备编程能力（已验证 Python 且 Bash 可用）的任意角色；
     - 第 2 段：任务依赖文件/输入清单；
     - 第 3 段：Bash 可用；
-    - 第 4 段：任务包含程序结果交付。
+    - 第 4 段：任务包含程序结果交付；
+    - 另外在 Bash 与 read 都可用时补一条结果展示裁剪纪律。
     四段分别维护，命中哪些拼哪些，未命中的段落不出现。
     """
     sections: list[str] = []
-    if str(role or "").strip() == "pocket" and bash_available and python_available:
+    if bash_available and python_available:
         sections.append(PROGRAM_EXECUTION_DISCIPLINE[0])
     if file_inputs:
         sections.append(PROGRAM_EXECUTION_DISCIPLINE[1])
@@ -637,6 +646,8 @@ def program_execution_discipline(
         sections.append(PROGRAM_EXECUTION_DISCIPLINE[2])
     if program_delivery:
         sections.append(PROGRAM_EXECUTION_DISCIPLINE[3])
+    if bash_available and read_available:
+        sections.append(RESULT_DISPLAY_DISCIPLINE)
     return "\n\n".join(sections)
 
 

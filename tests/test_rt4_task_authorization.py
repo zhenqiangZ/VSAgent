@@ -369,13 +369,20 @@ async def p06_prompt_and_dialog() -> None:
         await pilot.pause()
         dialog = app.screen
         check(isinstance(dialog, PermissionDialog), "P06 真实 Textual 权限组件被挂载")
-        check(bool(dialog.query("#permission-task-scope")), "P06 任务对话框显示授权范围")
-        title = str(dialog.query_one("#permission-title").render())
-        scope_text = str(dialog.query_one("#permission-task-scope").render())
-        check("在本次任务中执行以下操作" in title, f"P06 任务对话框标题写明本次任务：{title}")
-        check("授权在任务结束或撤销时失效" in scope_text and "未列出的操作需要重新判断" in scope_text, "P06 对话框写明授权边界")
+        shown = " ".join(
+            str(node.render())
+            for selector in ("#permission-label", "#permission-argument-text")
+            for node in dialog.query(selector)
+        )
+        check("路径" in shown and "dialog.txt" in shown,
+              f"P06 任务对话框只展示主参数：{shown}")
+        check("授权在任务结束或撤销时失效" not in shown,
+              "P06 对话框不展示任务范围说明")
+        check(not bool(dialog.query("#permission-task-scope")),
+              "P06 任务对话框不再渲染范围文本")
         check(bool(dialog.query("#permission-allow-task")), "P06 提供允许当前任务按钮")
-        check(not bool(dialog.query("#permission-all")), "P06 任务对话框不提供本会话全放行")
+        check(bool(dialog.query("#permission-all")),
+              "P06 任务对话框提供本会话全部免批")
         await pilot.press("t")
         await pilot.pause()
         check(app.answer is not None and app.answer.task is True, "P06 真实组件选择允许当前任务")

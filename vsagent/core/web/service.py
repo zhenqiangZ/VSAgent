@@ -136,6 +136,7 @@ class WebService:
         submit: Callable[[str, str], dict[str, Any]] | None = None,
         workspace_root: Path | None = None,
         memory_action: Callable[[str, str], dict[str, Any]] | None = None,
+        allow_all: Callable[[str, bool], dict[str, Any]] | None = None,
         reconcile_jobs: bool = True,
     ) -> None:
         self.state_path = Path(state_path)
@@ -152,6 +153,8 @@ class WebService:
         self.submit = submit
         # 记忆的归档与恢复同样只能转交：`MemoryStore` 在应用进程里。
         self.memory_action = memory_action
+        # 会话全部免批同样转交应用进程：判定策略不归网页线程改。
+        self.allow_all = allow_all
         # 只有能起任务的进程才对账任务台账。命令行壳也读同一份台账，
         # 让它去改状态会把应用进程正在跑的那一条标成中断。
         self.reconcile_jobs = reconcile_jobs
@@ -182,6 +185,7 @@ class WebService:
                 submit=self.submit,
                 workspace_root=self.workspace_root,
                 memory_action=self.memory_action,
+                allow_all=self.allow_all,
                 reconcile_jobs=self.reconcile_jobs,
             )
             thread = threading.Thread(

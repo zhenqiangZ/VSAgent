@@ -2244,6 +2244,43 @@ def _create_task(request: "WebHandler", _rest: str) -> dict:
     return {"sessionId": outcome["sessionId"], "created": bool(outcome.get("created"))}
 
 
+def _session_allow_all(request: "WebHandler", rest: str) -> dict:
+    """`POST /api/sessions/<id>/allow-all`：本会话所有工具免批。
+
+    与 `/api/tasks` 一样只转交：判定策略在应用进程里，HTTP 线程不直接改。
+    `includeSubagents` 默认 true，同一任务家族的子 agent 一起免批；独立运行的
+    只读服务没有可转交的对象，明确回 503。
+    """
+    _guard_write(request)
+    segments = [item for item in rest.split("/") if item]
+    if len(segments) != 2 or segments[1] != "allow-all":
+        raise HttpError(404, f"没有这条接口：/api/sessions/{rest}")
+    session_id = segments[0]
+    server = request.server
+    if server.allow_all is None:
+        raise HttpError(
+            503,
+            "这个进程不负责会话审批：用 python -m vsagent 启动应用之后再从网页上调用。",
+        )
+    payload: dict[str, Any] = {}
+    if (request.headers.get("Content-Length") or "0").strip() not in ("", "0"):
+        payload = _json_body(request)
+    include_subagents = payload.get("includeSubagents", True)
+    if not isinstance(include_subagents, bool):
+        raise HttpError(400, "includeSubagents 要是 true 或 false")
+    outcome = server.allow_all(session_id, include_subagents)
+    status = int(outcome.get("status") or 200)
+    if status != 200:
+        raise HttpError(status, str(outcome.get("error") or "操作失败"))
+    return {
+        "ok": True,
+        "sessionId": str(outcome.get("sessionId") or session_id),
+        "familyId": str(outcome.get("familyId") or ""),
+        "includeSubagents": include_subagents,
+        "sessions": list(outcome.get("sessions") or []),
+    }
+
+
 SPEC = RouteSpec(
     json_routes=(
         JsonRoute("/api/sessions/", _session_detail, prefix=True),
@@ -2326,6 +2363,13 @@ SPEC = RouteSpec(
             writes=True,
         ),
         JsonRoute("/api/tasks", _create_task, method="POST", writes=True),
+        JsonRoute(
+            "/api/sessions/",
+            _session_allow_all,
+            prefix=True,
+            method="POST",
+            writes=True,
+        ),
     ),
     raw_routes=(
         RawRoute(LIVE_STREAM_PATTERN, serve_live_stream),
@@ -2362,6 +2406,7 @@ class WebServer(ThreadingHTTPServer):
         submit: Callable[[str, str], dict[str, Any]] | None = None,
         workspace_root: Path | None = None,
         memory_action: Callable[[str, str], dict[str, Any]] | None = None,
+        allow_all: Callable[[str, bool], dict[str, Any]] | None = None,
         reconcile_jobs: bool = True,
     ) -> None:
         super().__init__(address, WebHandler)
@@ -2399,6 +2444,8 @@ class WebServer(ThreadingHTTPServer):
         # 记忆的归档与恢复要改 `entries.json`，而那个 `MemoryStore` 在应用进程里。
         # 网页只把动作交过去，独立运行时没有可交的对象，回 503。
         self.memory_action = memory_action
+        # 会话全部免批：策略对象在应用进程里，网页只把会话编号交过去。
+        self.allow_all = allow_all
         self.ingest_lock = threading.Lock()
         self.ingest_state: dict[str, Any] = {
             "running": False,

@@ -596,22 +596,29 @@ async def run_app_task_sequence(
                 rendered = " ".join(
                     str(node.render())
                     for selector in (
-                        "#permission-title",
-                        "#permission-task-scope",
+                        "#permission-label",
+                        "#permission-argument-text",
                     )
                     for node in dialog.query(selector)
                 )
                 check(
-                    "允许当前任务" in rendered or bool(dialog.query("#permission-allow-task")),
-                    "V08 任务弹窗展示允许当前任务",
+                    "命令" in rendered and "echo ui1 >> ui.txt" in rendered,
+                    f"V08 任务弹窗只展示要执行的命令：{rendered}",
                 )
+                check(
+                    not bool(dialog.query("#permission-task-scope"))
+                    and not bool(dialog.query("#permission-reason")),
+                    "V08 任务弹窗不展示范围与原因等额外内容",
+                )
+                check(bool(dialog.query("#permission-allow-task")),
+                      "V08 任务弹窗展示允许当前任务")
                 check(
                     bool(dialog.query("#permission-allow-once"))
                     and bool(dialog.query("#permission-deny")),
                     "V08 任务弹窗展示仅本次与拒绝",
                 )
-                check(not bool(dialog.query("#permission-all")),
-                      "V08 任务弹窗不展示本会话全部允许")
+                check(bool(dialog.query("#permission-all")),
+                      "V08 任务弹窗提供本会话全部免批")
                 if use_click:
                     clicked = await pilot.click("#permission-allow-task")
                     check(bool(clicked), "V08 点击允许当前任务按钮被真实组件接收")
@@ -738,17 +745,23 @@ async def check_v08_real_frontend_and_text() -> None:
         dialog = demo.screen
         check(isinstance(dialog, PermissionDialog), "V08 单次决策弹窗已挂载")
         shown = " ".join(
-            str(node.render()) for node in dialog.query("#permission-single-scope")
+            str(node.render())
+            for selector in ("#permission-label", "#permission-argument-text")
+            for node in dialog.query(selector)
         )
-        check("涉及对象　echo hi" in shown, f"V08 单次决策展示涉及对象：{shown}")
-        check("需要确认的原因　该命令需要改变工作区之外的状态" in shown,
-              "V08 单次决策展示真实原因")
-        check("可能影响　只会影响本次任务的授权目录" in shown,
-              "V08 单次决策展示可能影响")
+        check("命令" in shown and "echo hi" in shown,
+              f"V08 单次决策只展示执行命令：{shown}")
+        check("涉及对象" not in shown and "需要确认的原因" not in shown
+              and "可能影响" not in shown,
+              "V08 单次决策不展示原因与影响")
         check(not bool(dialog.query("#permission-allow-task")),
               "V08 单次决策不展示允许当前任务")
-        check(bool(dialog.query("#permission-allow-once")) and bool(dialog.query("#permission-deny")),
-              "V08 单次决策只展示本次与拒绝")
+        check(
+            bool(dialog.query("#permission-allow-once"))
+            and bool(dialog.query("#permission-deny"))
+            and bool(dialog.query("#permission-all")),
+            "V08 单次决策展示本次、全部免批与拒绝",
+        )
         await pilot.press("enter")
         await pilot.pause()
         check(

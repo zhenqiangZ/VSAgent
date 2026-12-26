@@ -2429,6 +2429,108 @@ def run_task_checks(base, pristine):
         thread.join(timeout=5.0)
 
 
+def run_allow_all_checks(base, pristine):
+    """会话全部免批接口：独立进程 503；带回调时校验参数并转交。"""
+    import threading
+
+    from vsagent.core.web.routes import WebServer
+
+    status, payload = post_json(
+        f"{base}/api/sessions/ses_0001/allow-all", {}, WRITE_HEADER
+    )
+    check(
+        "独立进程不接受会话免批：明确 503",
+        status == 503 and "审批" in str(payload.get("error", "")),
+        f"{status} {payload.get('error', '')}",
+    )
+
+    allow_state = STATE_COPY.parent / "allow-all-state.toml"
+    allow_state.write_bytes(pristine)
+    calls = []
+
+    def fake_allow_all(session_id, include_subagents=True):
+        calls.append((session_id, include_subagents))
+        if session_id == "ses_missing":
+            return {"error": f"没有这个会话：{session_id}", "status": 404}
+        return {
+            "ok": True,
+            "sessionId": session_id,
+            "familyId": "ses_root",
+            "includeSubagents": include_subagents,
+            "sessions": [session_id],
+        }
+
+    port = free_port()
+    server = WebServer(
+        ("127.0.0.1", port),
+        allow_state,
+        FIXTURE_DIR,
+        PROJECT_ROOT / "web",
+        allow_all=fake_allow_all,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    local = f"http://127.0.0.1:{port}"
+    try:
+        status, payload = post_json(
+            f"{local}/api/sessions/ses_0001/allow-all",
+            {"includeSubagents": False},
+            WRITE_HEADER,
+        )
+        check(
+            "会话免批：按请求范围转交并返回结果",
+            status == 200
+            and payload.get("ok") is True
+            and payload.get("sessionId") == "ses_0001"
+            and payload.get("includeSubagents") is False
+            and calls[-1] == ("ses_0001", False),
+            f"{status} {payload} / {calls[-1:] or []}",
+        )
+
+        status, payload = post_json(
+            f"{local}/api/sessions/ses_0002/allow-all", {}, WRITE_HEADER
+        )
+        check(
+            "会话免批：默认包含子 agent",
+            status == 200 and payload.get("includeSubagents") is True
+            and calls[-1] == ("ses_0002", True),
+            f"{status} {payload} / {calls[-1:] or []}",
+        )
+
+        status, payload = post_json(
+            f"{local}/api/sessions/ses_0001/allow-all",
+            {"includeSubagents": "yes"},
+            WRITE_HEADER,
+        )
+        check(
+            "会话免批：includeSubagents 不是布尔值时回 400",
+            status == 400,
+            f"{status} {payload.get('error', '')}",
+        )
+
+        status, payload = post_json(
+            f"{local}/api/sessions/ses_missing/allow-all", {}, WRITE_HEADER
+        )
+        check(
+            "会话免批：不存在的会话回 404",
+            status == 404,
+            f"{status} {payload.get('error', '')}",
+        )
+
+        status, payload = post_json(
+            f"{local}/api/sessions/ses_0001/other", {}, WRITE_HEADER
+        )
+        check(
+            "会话免批：不认识的动作回 404",
+            status == 404,
+            f"{status} {payload.get('error', '')}",
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
 def main():
     parser = argparse.ArgumentParser(description="网页端接口判据")
     parser.add_argument("--keep", action="store_true", help="跑完不关服务，便于手工查看")
@@ -2485,6 +2587,7 @@ def main():
         run_concurrency_check(base, state_path, pristine)
         run_broken_state_check(base, state_path, pristine)
         run_task_checks(base, pristine)
+        run_allow_all_checks(base, pristine)
     finally:
         if not args.keep:
             process.terminate()

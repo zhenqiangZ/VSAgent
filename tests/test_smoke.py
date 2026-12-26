@@ -2635,7 +2635,7 @@ async def wait_for_screen(app: VSAgentApp, pilot, kind: type, timeout: float = 8
     `App._push_screen` 先把屏幕同步放进 `_screen_stack`，再等挂载完成
     （`textual/app.py:3022` 是那一次放进，`await await_mount()` 在它后面）。
     所以 `app.screen` 变成弹窗的那一刻，弹窗里的组件还没建出来，
-    这时候去 `query_one("#permission-title")` 会抛 `NoMatches`。
+    这时候去 `query_one("#permission-label")` 会抛 `NoMatches`。
     要连组件建出来一起等，只看 `isinstance` 会偶发失败。
     """
     waited = 0.0
@@ -2651,18 +2651,10 @@ async def wait_for_screen(app: VSAgentApp, pilot, kind: type, timeout: float = 8
 
 
 def dialog_text(dialog: PermissionDialog) -> str:
-    """把弹窗上的文字拼成一段，便于断言。
-
-    原因那一行是条件渲染的（没有原因就不出），用 `query` 而不是 `query_one`，
-    少一个组件时这里不会先抛 NoMatches。
-    """
+    """把弹窗上的文字拼成一段，便于断言。"""
     selectors = (
-        "#permission-title",
-        "#permission-detail",
         "#permission-label",
         "#permission-argument-text",
-        "#permission-reason",
-        "#permission-hint",
     )
     return " ".join(
         str(node.render()) for selector in selectors for node in dialog.query(selector)
@@ -2692,14 +2684,16 @@ async def run_permission_round(server: FakeModelServer, key: str) -> tuple[ToolS
         dialog = await wait_for_screen(app, pilot, PermissionDialog)
         assert isinstance(dialog, PermissionDialog)
         shown = dialog_text(dialog)
-        check("bash" in shown, f"弹窗里写着要调用哪个工具：{shown}")
-        check(TOOL_MARK in shown, f"弹窗里写着这次调用的参数：{shown}")
-        check("原因" in shown, f"弹窗里写着被拦下来的原因：{shown}")
-        hint = str(dialog.query_one("#permission-hint").render())
-        # a 键的授权范围是整个会话，提示行要如实写出来：越界与计费都包括在内。
+        check("命令" in shown, f"弹窗里标出要执行的命令：{shown}")
+        check(TOOL_MARK in shown, f"弹窗里写着这次要执行的命令：{shown}")
         check(
-            "不再询问" in hint and "越界" in hint and "切换会话" in hint,
-            f"提示行写明 a 键的真实范围与恢复方式：{hint}",
+            "bash" not in shown and "原因" not in shown,
+            f"弹窗只展示执行命令，不展示工具名与原因：{shown}",
+        )
+        check(
+            not bool(dialog.query("#permission-reason"))
+            and not bool(dialog.query("#permission-hint")),
+            "弹窗不展示原因行与提示行",
         )
         preview = dialog.query_one("#permission-argument")
         check(preview.region.height >= 3, f"参数单独放在一块可滚动的预览里：{preview.region}")
@@ -2713,8 +2707,8 @@ async def run_permission_round(server: FakeModelServer, key: str) -> tuple[ToolS
             "预览框里是这次要执行的那条命令",
         )
         check(
-            dialog.query_one("#permission-hint").region.height >= 1,
-            "提示行完整显示",
+            bool(dialog.query("#permission-all")),
+            "弹窗提供本会话全部免批按钮",
         )
         await pilot.press(key)
         await wait_idle(app, pilot)

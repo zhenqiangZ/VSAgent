@@ -188,6 +188,10 @@ class VSAgentApp(App[None]):
         # 判定规则读一次，每个循环层各拿一份新策略：本会话的「全部允许」
         # 不能顺着共享对象漏到子 agent 头上。
         self._policy_rules: tuple[dict, dict] | None = None
+        # 本会话全部免批的运行期记录：按会话 id 与任务家族 id 各记一份，
+        # 新装配的循环层在 _policy_for 里继承；只作用于本会话，不影响其他会话。
+        self._allow_all_sessions: set[str] = set()
+        self._allow_all_families: set[str] = set()
         # 网页端提交任务时要回到这个循环里执行（状态管理器不是线程安全的）。
         # `on_mount` 里才拿得到，构造期还没有循环在跑。
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -262,6 +266,8 @@ class VSAgentApp(App[None]):
             # 记忆的归档与恢复：`MemoryStore` 在这个进程里，网页不能直接改。
             workspace_root=self.root,
             memory_action=self._memory_action,
+            # 会话全部免批同样转交事件循环线程：策略对象在应用进程里。
+            allow_all=self._allow_all_from_web,
         )
 
     def _build_loop(self, session: Session, ledger: SessionLedger) -> AgentLoop:
@@ -336,8 +342,11 @@ class VSAgentApp(App[None]):
         规则来自同一份配置，但「本会话全部允许」这种运行期状态必须各自一份：
         共享对象会让父会话的一次放行悄悄作用到后台子 agent 上。
         测试注入的那份照旧共用，它本来就是拿来断言调用的。
+        显式调用 `allow_all_tools` 时按会话/任务家族记录，新建的循环层在这里继承。
         """
         if self._policy is not None:
+            if self._session_allows_all(session):
+                self._policy.allow_all()
             return self._policy
         if self._policy_rules is None:
             project_path, user_path = default_permission_paths(self.root)
@@ -346,11 +355,61 @@ class VSAgentApp(App[None]):
                 load_permissions(user_path, "用户配置"),
             )
         project_rules, user_rules = self._policy_rules
-        return PermissionPolicy(
+        policy = PermissionPolicy(
             project_rules=project_rules,
             user_rules=user_rules,
             workspace_root=self.root,
         )
+        if self._session_allows_all(session):
+            policy.allow_all()
+        return policy
+
+    def _session_allows_all(self, session: Session) -> bool:
+        """这个会话是否已被显式设为全部免批。"""
+        return (
+            session.id in self._allow_all_sessions
+            or session.family_id in self._allow_all_families
+        )
+
+    def allow_all_tools(
+        self,
+        session_id: str = "",
+        include_subagents: bool = True,
+    ) -> dict[str, object]:
+        """让本会话的所有工具调用不再询问（默认连同同一任务家族的子 agent）。
+
+        这是会话级「全部免批」的统一接口：斜杠命令 `/allow-all`、
+        `POST /api/sessions/<id>/allow-all` 与弹窗上的「本会话全部免批」都走这里。
+        只影响传入会话所在的家族；其他会话照旧逐次判定。
+        """
+        session = (
+            self.session_manager.get_session(session_id)
+            if session_id
+            else self.active_session
+        )
+        if session is None:
+            return {"error": f"没有这个会话：{session_id}", "status": 404}
+        family = session.family_id
+        if include_subagents:
+            targets = {
+                item.id
+                for item in self.session_manager.sessions.values()
+                if item.family_id == family
+            }
+            self._allow_all_families.add(family)
+        else:
+            targets = {session.id}
+            self._allow_all_sessions.add(session.id)
+        for sid, loop in self.host.items():
+            if sid in targets:
+                loop.policy.allow_all()
+        return {
+            "ok": True,
+            "sessionId": session.id,
+            "familyId": family,
+            "includeSubagents": include_subagents,
+            "sessions": sorted(targets),
+        }
 
     def _build_hooks(self) -> HookRunner:
         """装配钩子层。
@@ -665,6 +724,32 @@ class VSAgentApp(App[None]):
         except Exception as error:  # 转交给 HTTP 线程：不转的话它只会等到超时
             future.set_exception(error)
 
+    def _allow_all_from_web(
+        self, session_id: str, include_subagents: bool = True
+    ) -> dict[str, object]:
+        """网页端开启会话全部免批：转交事件循环线程。"""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return {"error": "应用还没有准备好，稍后再试", "status": 503}
+        future: concurrent.futures.Future[dict[str, object]] = concurrent.futures.Future()
+        loop.call_soon_threadsafe(
+            self._allow_all_in_loop, future, session_id, include_subagents
+        )
+        return future.result(timeout=5.0)
+
+    def _allow_all_in_loop(
+        self,
+        future: concurrent.futures.Future[dict[str, object]],
+        session_id: str,
+        include_subagents: bool,
+    ) -> None:
+        try:
+            future.set_result(
+                self.allow_all_tools(session_id, include_subagents=include_subagents)
+            )
+        except Exception as error:
+            future.set_exception(error)
+
     def _memory_action(self, action: str, entry_id: str) -> dict[str, object]:
         """网页端归档或恢复一条记忆：把动作交回事件循环线程。
 
@@ -759,7 +844,7 @@ class VSAgentApp(App[None]):
         if command is None:
             self.show_toast(f"未知命令：{name}", "error")
             return
-        handler = getattr(self, f"_command_{command.name}", None)
+        handler = getattr(self, f"_command_{command.name.replace('-', '_')}", None)
         if handler is None:
             self.show_toast(f"/{command.name} 尚未接入", "warning")
             return
@@ -1162,6 +1247,17 @@ class VSAgentApp(App[None]):
         else:
             self.show_toast("已压缩，原文全部让位给主题摘要", "success")
 
+    def _command_allow_all(self) -> None:
+        """本会话（含同一任务家族的子 agent）全部工具免批。"""
+        outcome = self.allow_all_tools(include_subagents=True)
+        error = str(outcome.get("error") or "")
+        if error:
+            self.show_toast(error, "error")
+            return
+        self.show_toast(
+            "本会话（含子 agent）所有工具已免批；其他会话不受影响", "success"
+        )
+
     def _command_approve(self) -> None:
         """批准弹窗上选择「先扣住」的那一步，接着把这一轮跑完。"""
         session = self.active_session
@@ -1317,7 +1413,12 @@ class VSAgentApp(App[None]):
             # 弹窗关掉之后界面上什么都不剩，用户没法确认刚才那次按的是「全部允许」。
             # 一条提示把授权范围与恢复方式说出来，免得下一轮静默跑完一批命令。
             if answer.remember and answer.verdict is Verdict.ALLOW:
-                self.show_toast("本会话已开启自动授权，后续工具调用不再询问；切换会话恢复", "info")
+                outcome = self.allow_all_tools(session_id, include_subagents=True)
+                if not outcome.get("error"):
+                    self.show_toast(
+                        "本会话（含子 agent）已开启自动授权，后续工具调用不再询问；其他会话不受影响",
+                        "info",
+                    )
             elif answer.task and answer.verdict is Verdict.ALLOW:
                 self.show_toast(
                     "已允许当前任务的范围；任务结束或撤销后失效", "info"

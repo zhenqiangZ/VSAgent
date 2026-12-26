@@ -35798,6 +35798,128 @@ def check_state_cache() -> None:
         routes.read_settled = original
 
 
+async def check_allow_all() -> None:
+    """会话级全部免批：斜杠命令、应用方法、任务弹窗按钮与家族继承。"""
+    root = ROOT / ".probe" / "allow_all_ui"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True, exist_ok=True)
+    state = root / "state.toml"
+    state.unlink(missing_ok=True)
+    app = VSAgentApp(root=ROOT, state_path=state)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        app.switch_screen(ChatScreen(ROOT))
+        await pilot.pause()
+        current = app.session_manager.current
+        other = app.session_manager.create_session("另一个根")
+        child = app.host.spawn(
+            current, title="同家族子任务", task="", start=0, end=0,
+            origin="user", prompt=False, run=False,
+        )
+        other_child = app.host.spawn(
+            other, title="另一个家族的子任务", task="", start=0, end=0,
+            origin="user", prompt=False, run=False,
+        )
+        current_loop = app.host.loop_for(current.id)
+        child_loop = app.host.loop_for(child.id)
+        other_loop = app.host.loop_for(other.id)
+        other_child_loop = app.host.loop_for(other_child.id)
+        check(not current_loop.policy.allows_all, "默认没有开启全部免批")
+        check(not child_loop.policy.allows_all, "子 agent 默认没有开启全部免批")
+
+        # 斜杠命令：当前会话连同同任务家族的子 agent 一起免批，别的会话不动。
+        app.execute_command("allow-all")
+        await pilot.pause()
+        check(current_loop.policy.allows_all, "斜杠命令让当前会话全部工具免批")
+        check(child_loop.policy.allows_all, "斜杠命令连同子 agent 一起免批")
+        check(not other_loop.policy.allows_all, "另一个根会话不受影响")
+        check(not other_child_loop.policy.allows_all, "另一个家族的子 agent 不受影响")
+
+        # 免批之后新建的同家族循环层也要继承。
+        late_child = app.host.spawn(
+            current, title="稍后派发的子任务", task="", start=0, end=0,
+            origin="user", prompt=False, run=False,
+        )
+        check(
+            app.host.loop_for(late_child.id).policy.allows_all,
+            "免批之后新装配的同家族循环层自动继承",
+        )
+
+        # 显式只作用于一个会话：该会话放行，它的子 agent 不放行。
+        outcome = app.allow_all_tools(other.id, include_subagents=False)
+        check(
+            outcome.get("ok") is True and outcome.get("includeSubagents") is False,
+            f"allow_all_tools 返回成功与范围：{outcome}",
+        )
+        check(other_loop.policy.allows_all, "只作用于当前会话时本会话放行")
+        check(
+            not other_child_loop.policy.allows_all,
+            "只作用于当前会话时子 agent 不跟着放行",
+        )
+        outcome = app.allow_all_tools(other.id, include_subagents=True)
+        check(
+            other_child_loop.policy.allows_all,
+            f"再按家族放行后子 agent 继承：{outcome}",
+        )
+        missing = app.allow_all_tools("ses_not_found")
+        check(missing.get("status") == 404, f"不存在的会话回 404：{missing}")
+
+        # 网页回调从别的线程转交事件循环，返回结果与直接调用一致。
+        web_session = app.session_manager.create_session("网页调用")
+        web_loop = app.host.loop_for(web_session.id)
+        web_outcome = await asyncio.to_thread(
+            app._allow_all_from_web, web_session.id, False
+        )
+        check(
+            web_outcome.get("ok") is True and web_loop.policy.allows_all,
+            f"网页回调转交事件循环并开启免批：{web_outcome}",
+        )
+        alias = app.command_registry.get("yolo")
+        check(alias is not None and alias.name == "allow-all", "/yolo 是 allow-all 的别名")
+        check(
+            app.command_registry.filtered(SubagentChatScreen.allowed_commands).get("allow-all")
+            is not None,
+            "子 agent 界面也能使用 /allow-all",
+        )
+
+        # 任务弹窗上的「本会话全部免批」在任务模式下也必须可用。
+        class DialogDemo(App[None]):
+            def __init__(self) -> None:
+                super().__init__()
+                self.answer = None
+
+            def on_mount(self) -> None:
+                self.push_screen(
+                    PermissionDialog(
+                        "bash", "echo hi", "pocket", "",
+                        task_mode=True,
+                        task_scope={"role": "pocket", "operation_text": "运行命令"},
+                    ),
+                    self._answered,
+                )
+
+            def _answered(self, answer) -> None:
+                self.answer = answer
+
+        demo = DialogDemo()
+        async with demo.run_test(size=(100, 30)) as demo_pilot:
+            await demo_pilot.pause()
+            dialog = demo.screen
+            check(isinstance(dialog, PermissionDialog), "任务弹窗已挂载")
+            check(bool(dialog.query("#permission-all")), "任务弹窗提供本会话全部免批按钮")
+            await demo_pilot.press("a")
+            await demo_pilot.pause()
+            check(
+                demo.answer is not None
+                and demo.answer.verdict is Verdict.ALLOW
+                and demo.answer.remember is True
+                and demo.answer.task is False,
+                f"任务弹窗按 A 返回本会话全部免批：{demo.answer}",
+            )
+    state.unlink(missing_ok=True)
+    shutil.rmtree(root, ignore_errors=True)
+
+
 # 检查组：名字给 `--only` 过滤用，函数一律零参数（同步与异步混着，调用处看返回值）。
 # 名字取函数名里有意义的那一段，`--only permission` 能直接命中。
 async def check_candidate_evaluation() -> None:
@@ -37399,6 +37521,7 @@ GROUPS: tuple[tuple[str, Callable[[], Any]], ...] = (
     ("docs", check_docs),
     ("prefix", check_prefix),
     ("permission", check_permission),
+    ("allow-all", check_allow_all),
     ("authorization", check_authorization),
     ("hooks-config", check_hook_config),
     ("hooks-runner", check_hook_runner),

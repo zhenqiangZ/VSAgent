@@ -183,7 +183,7 @@ TASK_STATUSES: tuple[str, ...] = (
 
 # 这些停因说明「这一轮被提前收住了」，不是请求本身出错。
 _INTERRUPTED_REASONS = frozenset(
-    {"exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle", "awaiting_approval"}
+    {"exhausted", "tool_failed", "repair_exhausted", "topic_full", "idle", "denied", "awaiting_approval"}
 )
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Iterable
 
 from vsagent.core.text import one_line as _clip
@@ -108,6 +109,28 @@ class ConfirmationRecord:
     part_id: str = ""
 
 
+class StepKind(str, Enum):
+    """一步的调用级事实分类，按进度优先级解释。"""
+
+    PROGRESS = "progress"
+    DENIED = "denied"
+    READ_ONLY = "read_only"
+    BLOCKED = "blocked"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class StepOutcome:
+    """一步的结果：调用级事实、计数与当时的收束原因。"""
+
+    step: int
+    kind: StepKind
+    tool_names: tuple[str, ...] = ()
+    counts: dict[str, int] = field(default_factory=dict)
+    reason: str = ""
+    closing_reason: str = ""
+
+
 @dataclass
 class TurnRecord:
     """一轮之内可以核对的事实，收尾答复与事后排错都读这一份。"""
@@ -126,6 +149,9 @@ class TurnRecord:
     confirmations: list[ConfirmationRecord] = field(default_factory=list)
     reads: list[ReadRecord] = field(default_factory=list)
     context_events: list[LifecycleRecord] = field(default_factory=list)
+    steps: list[StepOutcome] = field(default_factory=list)
+    closing_reason: str = ""
+    denied_streak: int = 0
     exit_reason: str = ""
     finished_at: float = 0.0
 
@@ -261,6 +287,18 @@ class TurnRecord:
 
     def add_tool(self, outcome: ToolOutcome) -> None:
         self.tools.append(outcome)
+
+    def add_step(self, outcome: StepOutcome) -> None:
+        self.steps.append(outcome)
+        if outcome.closing_reason:
+            self.closing_reason = outcome.closing_reason
+
+    def step_counts(self) -> dict[str, int]:
+        totals = {kind.value: 0 for kind in StepKind}
+        for step in self.steps:
+            for key, value in step.counts.items():
+                totals[key] = totals.get(key, 0) + int(value)
+        return totals
 
     def add_dispatch(self, outcome: DispatchOutcome) -> None:
         self.dispatches.append(outcome)

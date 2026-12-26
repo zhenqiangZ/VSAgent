@@ -40,14 +40,26 @@
 
 #### read
 
-当你要看一个文件的内容时用它。要看已经移出上下文的会话某一步，用 `read_turn`；要读本地语料原文用 `corpus action=read`；要读论文正文用 `literature action=read`。读取时每行带文件里的绝对行号，默认最多 2000 行；用 offset 与 limit 读其中一段。
+当你要看一个文件的内容时用它。要看已经移出上下文的会话某一步，用 `read_turn`；要读已保存的工具结果（折叠占位或省略提示里的 result_id）时，传 result_id，可用 selector 按行区间、字符区间、记录或 JSON 字段取回片段；要读本地语料原文用 `corpus action=read`；要读论文正文用 `literature action=read`。读取文件时每行带文件里的绝对行号，默认最多 2000 行；用 offset 与 limit 读其中一段。
 
 | 参数 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | 文件路径，相对路径按工作目录 |
+| `path` | string | 否 | 文件路径，相对路径按工作目录；按 result_id 读结果时不填 |
+| `result_id` | string | 否 | 已保存结果的引用编号（如 result_xxxxxxxx）；与 path 二选一 |
+| `version` | string | 否 | 可选：要求读取的结果版本；不匹配会拒绝 |
+| `selector` | object | 否 | 按 result_id 读取时的范围选择器：kind=lines（start/end 行号，1 起）、chars（start/end 字符，0 起）、records/record（index 从 1 起）、field（JSON path 或 column+record）、full；默认 full |
+| `kind` | string | 否 | 等价于 selector.kind：lines / chars / records / record / field / full |
+| `lines` | ['string', 'integer'] | 否 | 行范围简写，如 1 或 1-20；等价于 selector={kind:lines,start/end} |
+| `chars` | string | 否 | 字符范围简写，如 0-4000 或 4000-；等价于 selector={kind:chars,...} |
+| `record` | ['string', 'integer'] | 否 | 记录序号（从 1 起）的简写；与 column 同用时按字段读取 |
+| `field` | string | 否 | JSON 字段路径的简写，如 field=obj.distance |
+| `column` | string | 否 | CSV/表格列名的简写 |
+| `index` | ['string', 'integer'] | 否 | 记录序号的别名（从 1 起） |
+| `start` | ['string', 'integer'] | 否 | 范围起点，与 kind/lines/chars 同用 |
+| `end` | ['string', 'integer'] | 否 | 范围终点，与 kind/lines/chars 同用 |
 | `offset` | integer | 否 | 起始行号，从 1 数起；默认 1 |
 | `limit` | integer | 否 | 最多行数，默认 2000 |
-| `refresh` | boolean | 否 | 用户明确要求刷新时重新读文件，默认 false |
+| `refresh` | boolean | 否 | 用户明确要求刷新时重新读取，默认 false |
 
 #### write
 
@@ -295,7 +307,7 @@ completed：已满足的要求或已交付物，逐条写；gaps：仍未满足�
 | `agent` | string | 是 | 可选值：`research` / `pocket` / `prepare` / `docking` / `affinity` / `analysis` / `mechanism` / `visualization`。专业角色名 |
 | `task` | string | 是 | 非空自然语言工作说明 |
 | `inputs` | array[object] | 否 | 输入槽位：每项含 slot（用途）、ref（仅纯句柄，如 receptor#6）、description（说明）、assets（受控逻辑资源名，如 source）、required（是否必需）；也接受槽位到纯句柄的对象映射。带说明或路径的机器字段会被拒绝。 |
-| `requested_outputs` | array[string] | 否 | 交付要求；已登记句柄按必须返回的产物核对，其他文字作为期望说明；留空为纯文字咨询 |
+| `requested_outputs` | array[string] | 否 | 交付要求；正式交付物名取自能力目录，已登记句柄（如 receptor#1）按必须返回的产物核对，其他文字作为期望说明写入约束；留空为纯文字咨询 |
 
 #### record_screening_plan
 

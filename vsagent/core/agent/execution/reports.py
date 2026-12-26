@@ -767,6 +767,14 @@ def build(
                     limitations.append(extra)
     if not blocked_reason and outcome.task_status == "blocked":
         blocked_reason = "；".join(outcome.reasons) or "没有正式回答，也没有可核对的交付"
+    if (
+        int(getattr(session, "depth", 0) or 0) > 0
+        and not decl
+        and str(outcome.task_status) == "completed"
+    ):
+        line = "未声明完成情况：子任务没有调用 finish_task，完成程度依据正文与交付物核对。"
+        if line not in limitations:
+            limitations.append(line)
 
     fact_store = None
     validation = None

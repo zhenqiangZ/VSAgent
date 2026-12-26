@@ -217,6 +217,8 @@ class ItemMeta:
     output_digest: str = ""
     call_key: str = ""
     target_path: str = ""
+    target_paths: list[str] = field(default_factory=list)
+    fold_reason: str = ""
     tool_name: str = ""
     tool_status: str = ""
 
@@ -386,6 +388,7 @@ class LifecycleContext:
             "removed_source_ids": sorted(self.remove_part_ids),
             "conflicts": len(self.conflicts),
             "conflict_keys": [record.key for record in self.conflicts],
+            "fold_reasons": self._fold_reason_counts(),
             "pinned": {
                 "constraints": len(self.pinned.constraints),
                 "unresolved": len(self.pinned.unresolved_exceptions),
@@ -394,6 +397,18 @@ class LifecycleContext:
             },
             "skipped": list(self.skipped),
         }
+
+    def _fold_reason_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for plan in self.folded_plans:
+            meta = self.lifecycle.meta(plan.source_id, plan.version)
+            reason = str(meta.fold_reason if meta is not None else "").strip()
+            if not reason and meta is not None and meta.revoked:
+                reason = "permission_revoked"
+            if not reason:
+                reason = "other"
+            counts[reason] = counts.get(reason, 0) + 1
+        return dict(sorted(counts.items()))
 
 
 def _part_tool_version(part: Part) -> str:
@@ -414,7 +429,56 @@ def _output_digest(part: Part) -> str:
     return _digest(part.tool_output or "")
 
 
-def _target_path(part: Part) -> str:
+def _normalize_target_path(raw: Any) -> str:
+    """把工具路径统一成 work/... 或 outputs/... 的相对视图。"""
+    text = str(raw or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    while "//" in text:
+        text = text.replace("//", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    for marker in ("/work/", "/outputs/"):
+        index = text.find(marker)
+        if index >= 0:
+            return text[index + 1 :]
+    while text.startswith("../"):
+        text = text[3:]
+    return text
+
+
+def _meta_path_values(meta_raw: Mapping[str, Any], key: str) -> list[str]:
+    value = meta_raw.get(key) if isinstance(meta_raw, Mapping) else None
+    if isinstance(value, str):
+        values = [value]
+    elif isinstance(value, (list, tuple, set)):
+        values = [str(item) for item in value]
+    else:
+        values = []
+    out: list[str] = []
+    for item in values:
+        path = _normalize_target_path(item)
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+def _target_paths(part: Part) -> list[str]:
+    """一个工具项写入/修改的规范化路径列表。
+
+    bash 的路径来自快照写回的 ``output_paths`` / ``work_paths``；其他工具
+    继续使用输入 path 或 file_path。保留列表而不是只取一个路径，避免多文件
+    调用因一个文件更新就整项被替代。
+    """
+    meta_raw = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    if part.tool_name == "bash":
+        paths: list[str] = []
+        for key in ("output_paths", "work_paths"):
+            for path in _meta_path_values(meta_raw, key):
+                if path not in paths:
+                    paths.append(path)
+        return paths
+    paths = []
     raw: Any = ""
     if isinstance(part.tool_input, dict):
         raw = (
@@ -425,7 +489,211 @@ def _target_path(part: Part) -> str:
         )
     if not raw:
         raw = part.file_path or ""
-    return str(raw).strip().replace("\\", "/")
+    path = _normalize_target_path(raw)
+    if path:
+        paths.append(path)
+    for item in _meta_path_values(meta_raw, "target_paths"):
+        if item not in paths:
+            paths.append(item)
+    return paths
+
+
+def _target_path(part: Part) -> str:
+    """兼容旧调用方：返回主路径；bash 优先 outputs/，否则按快照路径顺序。"""
+    paths = _target_paths(part)
+    if not paths:
+        return ""
+    if part.tool_name == "bash":
+        for path in paths:
+            if path.startswith("outputs/"):
+                return path
+    return paths[0]
+
+
+def _result_ref_of(meta_raw: Mapping[str, Any]) -> Mapping[str, Any]:
+    """C3 结果引用：P10 起由 ResultStore.record_part 写入嵌套的 tool_meta.result。"""
+    ref = meta_raw.get("result") if isinstance(meta_raw, Mapping) else None
+    return ref if isinstance(ref, Mapping) else {}
+
+
+def _meta_field(
+    meta_raw: Mapping[str, Any],
+    result_ref: Mapping[str, Any],
+    key: str,
+    default: Any = None,
+) -> Any:
+    """读扁平字段；缺失时回退到嵌套结果引用，兼容既有测试桩。"""
+    if isinstance(meta_raw, Mapping) and meta_raw.get(key) is not None:
+        return meta_raw.get(key)
+    if isinstance(result_ref, Mapping) and result_ref.get(key) is not None:
+        return result_ref.get(key)
+    return default
+
+
+def _formal_result_signal(
+    part: Part, meta_raw: Mapping[str, Any], result_ref: Mapping[str, Any]
+) -> bool:
+    """正式结果证据：显式标记、显式来源关系，或确实保存交付物的成功调用。
+
+    注意不能把任何 ``stored=True`` 都当成正式结果——那是“有结果引用、可恢复”，
+    不是“这份结果已被正式交付采用”；否则每个工具结果都会被固定住而无法折叠。
+    """
+    if meta_raw.get("formal_result") is True or result_ref.get("formal_result") is True:
+        return True
+    if str(meta_raw.get("resolves_source") or "").strip():
+        return True
+    if part.tool_status is not ToolStatus.COMPLETED:
+        return False
+    if part.tool_name == "register_artifact":
+        return True
+    if part.tool_name in ("write", "patch"):
+        path = _target_path(part)
+        if path and "/outputs/" in f"/{path}":
+            return True
+    # bash 写入 outputs/ 只是文件变更证据（wrote_outputs）；没有显式 formal
+    # 标记或 resolves_source 时，不能把任意脚本输出当成正式交付采用，
+    # 否则会固定大量中间文件并错误触发来源解析。
+    return False
+
+
+def _part_reference_tokens(part: Part) -> set[str]:
+    """一个历史工具项可被显式引用的标识集合（part id、handle、result_id）。"""
+    tokens = {str(getattr(part, "id", "") or "")}
+    meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    result_ref = _result_ref_of(meta)
+    for key in ("handle", "ref", "artifact_ref", "result_id", "input_slot"):
+        value = meta.get(key)
+        if isinstance(value, str) and value.strip():
+            tokens.add(value.strip())
+    for key in ("handles", "refs", "artifact_refs"):
+        values = meta.get(key)
+        if isinstance(values, (list, tuple, set)):
+            tokens.update(str(item).strip() for item in values if str(item).strip())
+    if result_ref:
+        for key in ("result_id", "read_handle", "call_id"):
+            value = result_ref.get(key)
+            if isinstance(value, str) and value.strip():
+                tokens.add(value.strip())
+    tokens.discard("")
+    return tokens
+
+
+_DERIVED_PATH_TOOLS = ("read", "write", "patch", "load_structure")
+
+
+def explicit_derived_sources(part: Part, prior_parts: Sequence[Part]) -> list[str]:
+    """从显式参数/结果句柄/文件路径指向的历史调用，返回 ``tool:<part_id>`` 列表。
+
+    只认结构化关系：工具的 parents/derived_from 参数、结果 meta 里的显式
+    derived_from、同路径文件依赖。不比较命令文本或输出相似度。
+    """
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def add(prior: Part) -> None:
+        part_id = str(getattr(prior, "id", "") or "")
+        if not part_id or part_id == str(getattr(part, "id", "") or ""):
+            return
+        source_id = f"tool:{part_id}"
+        if source_id in seen:
+            return
+        seen.add(source_id)
+        refs.append(source_id)
+
+    meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    tool_input = part.tool_input if isinstance(part.tool_input, dict) else {}
+    raw_values: list[Any] = []
+    for source in (
+        meta.get("derived_from"),
+        meta.get("sources"),
+        tool_input.get("derived_from"),
+        tool_input.get("parents"),
+    ):
+        if isinstance(source, str):
+            raw_values.append(source)
+        elif isinstance(source, (list, tuple, set)):
+            raw_values.extend(source)
+
+    tokens_by_part = [
+        (prior, _part_reference_tokens(prior))
+        for prior in prior_parts
+        if getattr(prior, "id", "") and getattr(prior, "id", "") != getattr(part, "id", "")
+    ]
+    for raw in raw_values:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        for prior, tokens in tokens_by_part:
+            if value in tokens or value == f"tool:{prior.id}":
+                add(prior)
+                break
+
+    if part.tool_name in _DERIVED_PATH_TOOLS:
+        path = _target_path(part)
+        if path:
+            match: Part | None = None
+            for prior in prior_parts:
+                if prior.tool_status is not ToolStatus.COMPLETED:
+                    continue
+                if prior.tool_name not in _DERIVED_PATH_TOOLS:
+                    continue
+                if _target_path(prior) == path:
+                    match = prior
+            if match is not None:
+                add(match)
+    return refs
+
+
+def resolve_sources(
+    lifecycle: ContextLifecycle,
+    source_ids: Iterable[Any],
+    *,
+    resolved_by: str,
+    reason: str = "",
+    evidence: str = EVIDENCE_FORMAL_RESULT_SAVED,
+    reason_code: str = "",
+) -> list[str]:
+    """把正式结果显式覆盖的上游过程项转为 resolved；固定/冲突/未解决项不动。
+
+    只改状态，不生成折叠内容：后续 ``fold_plans`` 仍按可恢复、非固定、非冲突
+    过滤，并保留摘要、适用条件、版本与恢复入口。
+    """
+    resolved: list[str] = []
+    for raw in source_ids or ():
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        source_id = value
+        if lifecycle.item(source_id) is None and not value.startswith("tool:"):
+            candidate = f"tool:{value}"
+            if lifecycle.item(candidate) is not None:
+                source_id = candidate
+        item = lifecycle.item(source_id)
+        if item is None or item.kind != "tool_result" or item.status != STATUS_ACTIVE:
+            continue
+        meta = lifecycle.meta(item.source_id, item.version) or ItemMeta()
+        if meta.conflict or meta.pinned or meta.revoked or meta.unresolved:
+            continue
+        if not item.recoverable:
+            continue
+        try:
+            lifecycle.transition(
+                item.source_id,
+                item.version,
+                STATUS_RESOLVED,
+                reason or f"正式结果已保存并覆盖该过程：{resolved_by}",
+                evidence={"kind": evidence},
+            )
+        except ContextTransitionError:
+            continue
+        lifecycle.update_meta(
+            item.source_id,
+            item.version,
+            unresolved=False,
+            fold_reason=reason_code or "formal_result",
+        )
+        resolved.append(item.source_id)
+    return resolved
 
 
 def _conditions_of(part: Part) -> str:
@@ -461,15 +729,44 @@ def _extract_summary(part: Part, meta_raw: Mapping[str, Any]) -> tuple[str, bool
             return detail, True
     output = part.tool_output or ""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
-    if not lines:
-        return "", False
     key_markers = (
         "结论", "结果", "通过", "失败", "错误", "Error", "Exception",
         "ValueError", "Traceback", "obj_", "UNIQUE", "RESULT", "distance",
     )
     picked = [line for line in lines if any(token in line for token in key_markers)]
+    if part.tool_name == "bash" and part.tool_status is ToolStatus.COMPLETED:
+        paths: list[str] = []
+        for key in ("changed_paths", "work_paths", "output_paths", "changed_files"):
+            for item in _meta_path_values(meta_raw, key):
+                if item not in paths:
+                    paths.append(item)
+        if paths:
+            path_text = "写入/修改：" + "、".join(paths[:3])
+            if len(paths) > 3:
+                path_text += f" 等 {len(paths)} 个"
+            if picked:
+                path_text = f"{path_text}；{picked[0]}"
+            return _one_line(path_text, 160), True
+    if not lines:
+        return "", False
     text = picked[0] if picked else lines[0]
     return _one_line(text, 160), bool(picked)
+
+
+# 收束阶段拒绝工具调用时写进 tool_output 的临时提示。它们不是任务本身的
+# 未解决异常，不能进固定块，也不能被 verify_visibility 当成缺失的固定信息。
+_TRANSIENT_FAILURE_PREFIXES = (
+    "本轮步数快用完了，",
+    "最近连续多步只有查询、没有新产物，本轮收束：",
+)
+
+
+def _is_transient_failure(part: Part) -> bool:
+    meta = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+    if meta.get("closing") is True:
+        return True
+    text = str(part.tool_output or "").lstrip()
+    return any(text.startswith(prefix) for prefix in _TRANSIENT_FAILURE_PREFIXES)
 
 
 def _extract_exception(part: Part) -> str:
@@ -687,11 +984,13 @@ class ContextLifecycle:
             "session_id", "task_id", "step_no", "message_index", "part_index",
             "part_id", "result_id", "expiry", "summary", "conditions",
             "recovery_ref", "output_digest", "call_key", "target_path",
-            "tool_name", "tool_status",
+            "fold_reason", "tool_name", "tool_status",
         ):
             value = getattr(new, field_name)
             if value not in ("", -1, None):
                 setattr(merged, field_name, value)
+        if new.target_paths:
+            merged.target_paths = list(new.target_paths)
         if new.attempt:
             merged.attempt = new.attempt
         for flag in (
@@ -875,6 +1174,7 @@ class ContextLifecycle:
         session: Session,
         *,
         inputs: Sequence[Mapping[str, Any]] | None = None,
+        result_store: Any = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """从会话与正式输入声明派生上下文项，并只按证据转换状态。
@@ -1035,25 +1335,52 @@ class ContextLifecycle:
                 if part.tool_status not in (ToolStatus.COMPLETED, ToolStatus.FAILED):
                     continue
                 meta_raw = part.tool_meta if isinstance(part.tool_meta, dict) else {}
+                result_ref = _result_ref_of(meta_raw)
                 version = _part_tool_version(part)
                 source_id = f"tool:{part.id}"
                 summary, reliable = _extract_summary(part, meta_raw)
                 conditions = _conditions_of(part)
-                source_complete = meta_raw.get("source_complete", True)
+                source_complete = _meta_field(meta_raw, result_ref, "source_complete", True)
                 locatable = meta_raw.get("original_locatable")
-                explicit_recoverable = meta_raw.get("recoverable")
+                explicit_recoverable: Any = _meta_field(
+                    meta_raw, result_ref, "recoverable"
+                )
+                result_id = str(
+                    _meta_field(meta_raw, result_ref, "result_id", "") or ""
+                ).strip()
+                stored_flag = _meta_field(meta_raw, result_ref, "stored") is True
+                expiry = str(_meta_field(meta_raw, result_ref, "expiry", "") or "")
+                if result_store is not None and result_id:
+                    project = getattr(result_store, "project", None)
+                    if callable(project):
+                        try:
+                            ref_now = project(result_id)
+                        except KeyError:
+                            ref_now = None
+                            explicit_recoverable = False
+                            stored_flag = False
+                        except Exception:  # noqa: BLE001 - 存储异常不阻塞装配
+                            ref_now = None
+                        if isinstance(ref_now, Mapping):
+                            if ref_now.get("source_complete") is False:
+                                source_complete = False
+                            if ref_now.get("recoverable") is False:
+                                explicit_recoverable = False
+                            if ref_now.get("stored") is False:
+                                stored_flag = False
+                            expiry = str(ref_now.get("expiry") or expiry)
                 recoverable = not (
                     source_complete is False
                     or locatable is False
                     or explicit_recoverable is False
                 )
-                result_id = str(meta_raw.get("result_id") or "").strip()
-                stored = (
-                    meta_raw.get("stored") is True
-                    and source_complete is not False
-                    and bool(result_id)
+                stored = bool(
+                    stored_flag and source_complete is not False and bool(result_id)
                 )
-                expiry = str(meta_raw.get("expiry") or "")
+                # stored 只说明有结果引用、可恢复；正式结果标记只认显式证据或交付物。
+                formal_saved = bool(
+                    stored and _formal_result_signal(part, meta_raw, result_ref)
+                )
                 tool_status = part.tool_status.value if part.tool_status else ""
                 meta = ItemMeta(
                     session_id=sid,
@@ -1068,13 +1395,14 @@ class ContextLifecycle:
                     summary=summary,
                     conditions=conditions,
                     recovery_ref=(f"read_turn step={step_no}" if step_no else ""),
-                    pinned=stored,
-                    formal_saved=stored,
+                    pinned=meta_raw.get("pinned") is True,
+                    formal_saved=formal_saved,
                     reliable_summary=reliable,
                     unresolved=(part.tool_status is ToolStatus.FAILED),
                     output_digest=_output_digest(part),
                     call_key=_call_key(part),
                     target_path=_target_path(part),
+                    target_paths=_target_paths(part),
                     tool_name=part.tool_name,
                     tool_status=tool_status,
                 )
@@ -1104,6 +1432,7 @@ class ContextLifecycle:
                         "call_key": meta.call_key,
                         "output_digest": meta.output_digest,
                         "target_path": meta.target_path,
+                        "target_paths": list(meta.target_paths),
                     }
                 )
 
@@ -1164,6 +1493,11 @@ class ContextLifecycle:
                                 },
                                 allow_conflict=True,
                             )
+                            self.update_meta(
+                                other["source_id"],
+                                other["version"],
+                                fold_reason="explicit_source",
+                            )
                         except ContextTransitionError:
                             pass
                     superseded_keys.add((other["source_id"], other["version"]))
@@ -1203,36 +1537,72 @@ class ContextLifecycle:
             meta_now = self.meta(entry["source_id"], entry["version"])
             return bool(meta_now and meta_now.conflict)
 
-        # 2) 同一路径脚本/补丁新版本：明确替代关系。
+        # 2) 同一路径文件的新版本：write/patch 与 bash 快照统一处理。
+        # bash 可能一次改动多个文件：只有旧项的全部写入路径都被后续成功
+        # 调用覆盖时才整体替代；只覆盖部分路径时保留旧项，避免隐藏其他
+        # 文件的唯一内容。
         by_path: dict[str, list[dict[str, Any]]] = {}
         for entry in entries:
-            if entry["tool_name"] in ("write", "patch") and entry["target_path"]:
-                by_path.setdefault(entry["target_path"], []).append(entry)
-        for path_value, rows in by_path.items():
-            for index, old in enumerate(rows):
+            if entry["tool_name"] not in ("write", "patch", "bash"):
+                continue
+            paths = entry.get("target_paths") or (
+                [entry["target_path"]] if entry.get("target_path") else []
+            )
+            for path_value in paths:
+                by_path.setdefault(str(path_value), []).append(entry)
+        entry_positions = {id(entry): index for index, entry in enumerate(entries)}
+        for rows in by_path.values():
+            for old in rows:
                 if not _is_active(old) or _is_conflict(old):
                     continue
-                later = [
-                    row
-                    for row in rows[index + 1 :]
-                    if row["tool_status"] == "completed" and _is_active(row) and not _is_conflict(row)
-                ]
-                if not later:
+                old_paths = list(
+                    dict.fromkeys(
+                        str(item)
+                        for item in (
+                            old.get("target_paths")
+                            or ([old["target_path"]] if old.get("target_path") else [])
+                        )
+                        if str(item)
+                    )
+                )
+                if not old_paths:
                     continue
-                new = later[0]
+                old_pos = entry_positions.get(id(old), -1)
+                cover: dict[str, dict[str, Any]] = {}
+                for path_value in old_paths:
+                    later = [
+                        row
+                        for row in by_path.get(path_value, [])
+                        if entry_positions.get(id(row), -1) > old_pos
+                        and row["tool_status"] == "completed"
+                        and _is_active(row)
+                        and not _is_conflict(row)
+                    ]
+                    if later:
+                        cover[path_value] = later[-1]
+                if len(cover) != len(old_paths):
+                    continue
+                new = max(
+                    cover.values(),
+                    key=lambda row: entry_positions.get(id(row), -1),
+                )
                 status = (
                     STATUS_INVALIDATED
                     if old["tool_status"] == "failed"
                     else STATUS_SUPERSEDED
                 )
+                paths_text = "、".join(sorted(cover))
                 try:
                     self.transition(
                         old["source_id"],
                         old["version"],
                         status,
-                        f"同一路径 {path_value} 的新版本已成功写入（{new['source_id']}）",
+                        f"同一路径 {paths_text} 的新版本已成功写入（{new['source_id']}）",
                         new["source_id"] if status == STATUS_SUPERSEDED else None,
                         evidence={"kind": EVIDENCE_EXPLICIT_SUPERSESSION},
+                    )
+                    self.update_meta(
+                        old["source_id"], old["version"], fold_reason="same_path"
                     )
                 except ContextTransitionError:
                     pass
@@ -1261,7 +1631,12 @@ class ContextLifecycle:
                         f"同工具同参数重试成功：{new['source_id']}",
                         evidence={"kind": EVIDENCE_SUCCESSFUL_RETRY},
                     )
-                    self.update_meta(old["source_id"], old["version"], unresolved=False)
+                    self.update_meta(
+                        old["source_id"],
+                        old["version"],
+                        unresolved=False,
+                        fold_reason="successful_retry",
+                    )
                 except ContextTransitionError:
                     pass
 
@@ -1290,39 +1665,50 @@ class ContextLifecycle:
                         latest["source_id"],
                         evidence={"kind": EVIDENCE_EXPLICIT_SUPERSESSION},
                     )
+                    self.update_meta(
+                        old["source_id"],
+                        old["version"],
+                        fold_reason="duplicate_read",
+                    )
                 except ContextTransitionError:
                     pass
 
-        # 5) 正式结果保存后的显式解决关系（工具可声明 resolves_source）。
-        for entry in entries:
-            resolved_ref = str(entry["meta_raw"].get("resolves_source") or "").strip()
-            if not resolved_ref or entry["tool_status"] != "completed":
+        # 5) 正式结果保存后的显式来源关系：resolves_source / derived_from。
+        for index, entry in enumerate(entries):
+            if entry["tool_status"] != "completed":
                 continue
-            for other in entries:
-                if other is entry or not _is_active(other):
-                    continue
-                if resolved_ref in (
-                    other["source_id"],
-                    other["version"],
-                    str(other["part"].id),
-                    other["target_path"],
-                ):
-                    try:
-                        self.transition(
-                            other["source_id"],
-                            other["version"],
-                            STATUS_RESOLVED,
-                            (
-                                "正式结果已保存并覆盖该过程："
-                                f"{entry['meta_raw'].get('result_id') or entry['source_id']}"
-                            ),
-                            evidence={"kind": EVIDENCE_FORMAL_RESULT_SAVED},
-                        )
-                        self.update_meta(
-                            other["source_id"], other["version"], unresolved=False
-                        )
-                    except ContextTransitionError:
-                        pass
+            meta_now = self.meta(entry["source_id"], entry["version"]) or ItemMeta()
+            if not meta_now.formal_saved:
+                continue
+            targets: list[str] = []
+            resolved_ref = str(entry["meta_raw"].get("resolves_source") or "").strip()
+            if resolved_ref:
+                for other in entries:
+                    if other is entry or not _is_active(other):
+                        continue
+                    if resolved_ref in (
+                        other["source_id"],
+                        other["version"],
+                        str(other["part"].id),
+                        other["target_path"],
+                    ):
+                        targets.append(other["source_id"])
+            derived: Any = entry["meta_raw"].get("derived_from")
+            if isinstance(derived, str):
+                derived = [derived]
+            if not isinstance(derived, (list, tuple, set)) or not derived:
+                derived = explicit_derived_sources(
+                    entry["part"], [row["part"] for row in entries[:index]]
+                )
+            targets.extend(str(item) for item in derived)
+            resolve_sources(
+                self,
+                targets,
+                resolved_by=(
+                    str(entry["meta_raw"].get("result_id") or "").strip()
+                    or entry["source_id"]
+                ),
+            )
 
         # 6) 相关性分类不改变状态；最新/固定/未解决项为 current。
         last_active = None
@@ -1497,6 +1883,8 @@ class ContextLifecycle:
                 if part.type is not PartType.TOOL:
                     continue
                 if part.tool_status is not ToolStatus.FAILED:
+                    continue
+                if _is_transient_failure(part):
                     continue
                 item = self.item(f"tool:{part.id}")
                 meta_now = self.meta(f"tool:{part.id}") if item else None
@@ -2253,7 +2641,9 @@ def prepare_context_lifecycle(
 ) -> LifecycleContext:
     """组装前固定状态：派生项、计算固定块与折叠计划。"""
     active = lifecycle or lifecycle_for_session(session)
-    active.observe_session(session, inputs=inputs, now=now)
+    active.observe_session(
+        session, inputs=inputs, result_store=result_store, now=now
+    )
     pinned = active.pinned_context(session, inputs=inputs)
     plans, skipped = active.fold_plans(
         session,
@@ -2284,7 +2674,7 @@ def prepare_context_lifecycle(
     )
 
 
-def pinned_block(pinned: PinnedContext, *, include_unresolved: bool = False) -> str:
+def pinned_block(pinned: PinnedContext, *, include_unresolved: bool = True) -> str:
     """固定块文本：输入身份与（发生折叠时）未解决异常。无值不输出。"""
     lines: list[str] = []
     if pinned.input_identity:
@@ -2303,7 +2693,7 @@ def pinned_block(pinned: PinnedContext, *, include_unresolved: bool = False) -> 
         lines.append("关键引用：" + "；".join(pinned.key_refs[:8]))
     if include_unresolved and pinned.unresolved_exceptions:
         lines.append(
-            "未解决异常：" + "；".join(pinned.unresolved_exceptions[:4])
+            "未解决异常：" + "；".join(pinned.unresolved_exceptions)
         )
     return "（" + " | ".join(lines) + "）" if lines else ""
 
@@ -2334,7 +2724,7 @@ def verify_visibility(
         pinned.goal,
         *pinned.todo,
         *pinned.blockers,
-        *pinned.key_refs,
+        *pinned.key_refs[:8],
         pinned.current_user_text,
         *extra_required,
     ):
@@ -2353,7 +2743,27 @@ def verify_visibility(
         checks[f"required_{index}"] = present
         if not present:
             failures.append(f"missing_required:{value[:60]}")
+    visible_tool_ids = {
+        str(item.get("tool_call_id") or "")
+        for item in messages
+        if item.get("role") == "tool" and item.get("tool_call_id")
+    }
+    visible_call_ids = {
+        str(call.get("id") or "")
+        for item in messages
+        for call in (item.get("tool_calls") or [])
+        if str(call.get("id") or "")
+    }
     for plan in lifecycle_context.folded_plans:
+        if (
+            plan.part_id
+            and plan.part_id not in visible_tool_ids
+            and plan.part_id not in visible_call_ids
+        ):
+            # 折叠项已随整组移出当前可见窗口：它不在这次请求里，不能拿
+            # “当前消息里找不到占位行”来判可见性失败。
+            checks[f"folded:{plan.part_id or plan.source_id}"] = {"outside_window": True}
+            continue
         tool_message = next(
             (
                 item
@@ -2363,24 +2773,26 @@ def verify_visibility(
             ),
             None,
         )
+        # 短工具输出会被 _extract_summary 原样抄进摘要；这种“隐藏正文”本来
+        # 就作为结论留在折叠行里，不能再按“原文必须消失”判失败。
+        body_is_hidden = (
+            len(plan.hidden_body) >= 60
+            and plan.hidden_body not in plan.content_line
+        )
         if tool_message is not None:
             content = str(tool_message.get("content") or "")
             content_ok = content == plan.content_line
-            hidden_ok = not (
-                len(plan.hidden_body) >= 60 and plan.hidden_body in content
-            )
+            hidden_ok = not (body_is_hidden and plan.hidden_body in content)
         else:
             content_ok = plan.content_line in serialized
-            hidden_ok = (
-                len(plan.hidden_body) < 60 or plan.hidden_body not in serialized
-            )
+            hidden_ok = not (body_is_hidden and plan.hidden_body in serialized)
         if plan.fold_call_args:
             for item in messages:
                 for call in item.get("tool_calls") or []:
                     if str(call.get("id") or "") != plan.part_id:
                         continue
                     arguments = str((call.get("function") or {}).get("arguments") or "")
-                    if len(plan.hidden_body) >= 60 and plan.hidden_body in arguments:
+                    if body_is_hidden and plan.hidden_body in arguments:
                         hidden_ok = False
         recovery_ok = plan.recovery_entry in serialized
         replaced_ok = True
@@ -2461,7 +2873,9 @@ __all__ = [
     "RecoveryError",
     "RecoveryGate",
     "RecoveryResult",
+    "explicit_derived_sources",
     "prepare_context_lifecycle",
+    "resolve_sources",
     "lifecycle_for_session",
     "pinned_block",
     "validate_item",

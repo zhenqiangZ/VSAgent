@@ -3891,10 +3891,13 @@ async def check_loop(server: FakeModelServer) -> None:
     ][-1]["content"]
     check(len(fed_back) < 8000, "发给模型的那一份被裁短")
     check(
-        fed_back.startswith("甲" * 2000) and fed_back.endswith("甲" * 2000),
-        "发给模型的那一份留了前后各 2000 个字符",
+        "[结果定位]" in fed_back and "result_id=" in fed_back and "8000" in fed_back,
+        "超长单行给出定位与可恢复引用",
     )
-    check("… 省略 4000 字符" in fed_back, "裁掉的那一段写明省略了多少字符")
+    check(
+        "read result_id=" in fed_back,
+        "恢复入口指向模型可执行的 read result_id",
+    )
 
     # 写过文件但答复没提路径时，收尾补一行。模型经常只把路径留在工具卡里，
     # 用户翻不到；这里验的是补的那一行，以及「已经提到就不重复」。
@@ -4087,6 +4090,88 @@ async def check_idle(server: FakeModelServer) -> None:
     check(
         task_loop.last_exit_reason is None and len(server.requests) == 2,
         f"有变化的 task 不算空转：{task_loop.last_exit_reason} / {len(server.requests)}",
+    )
+
+    # 空转收束不是永久状态：出现非只读的一步（这里是改动了任务状态的 task）就解除，
+    # 后面被收束挡住的工具重新放行；拒绝说明说清是空转，不冒充「步数快用完了」。
+    server.clear()
+    recover_registry = ToolRegistry()
+    recover_registry.register(BashTool(cwd=WORKSPACE_FIXTURE, timeout=30))
+    recover_registry.register(TaskTool())
+    recover_registry.register(NamedTool("echo"))
+    recover_loop = build_loop(server, bus, recover_registry)
+
+    def call_reply(call_id: str, name: str, arguments: dict) -> Reply:
+        return Reply(
+            chunks=[
+                delta_chunk(
+                    tool_calls=[
+                        tool_call_delta(
+                            0,
+                            call_id=call_id,
+                            name=name,
+                            arguments=json.dumps(arguments, ensure_ascii=False),
+                        )
+                    ]
+                ),
+                usage_chunk(1, 1),
+            ]
+        )
+
+    server.script(
+        *[look(index) for index in range(IDLE_FORCE_CLOSING)],
+        call_reply("idle_blocked", "echo", {"text": "试一下"}),
+        call_reply("idle_recover_task", "task", {"goal": "新目标"}),
+        call_reply("idle_after", "bash", {"command": "echo 恢复"}),
+        Reply(chunks=[*text_chunks("恢复了。", size=2), usage_chunk(1, 1)]),
+    )
+    recovered = Session(id="ses_idle_recover", title="空转恢复")
+    ask(recovered, "继续")
+    recovered_msg = await recover_loop.stream_reply(recovered, "")
+    assert recovered_msg is not None
+    by_name: dict[str, list[Part]] = {}
+    for part in recovered_msg.parts:
+        if part.type is PartType.TOOL:
+            by_name.setdefault(part.tool_name, []).append(part)
+    blocked = by_name.get("echo", [])
+    check(
+        bool(blocked) and blocked[0].tool_status is ToolStatus.FAILED,
+        f"空转收束期间拦下非收尾工具：{[item.tool_status for item in blocked]}",
+    )
+    check(
+        "没有新产物" in (blocked[0].tool_output or "")
+        and "本轮步数快用完了" not in (blocked[0].tool_output or ""),
+        f"空转收束的拒绝说明不是步数用完：{blocked[0].tool_output}",
+    )
+    check(
+        bool(by_name.get("bash"))
+        and by_name["bash"][-1].tool_status is ToolStatus.COMPLETED,
+        f"出现非只读进展后解除空转收束，bash 重新放行："
+        f"{[item.tool_status for item in by_name.get('bash', [])]}",
+    )
+    check(
+        recover_loop.last_exit_reason is None,
+        f"解除收束后正常结束：{recover_loop.last_exit_reason}",
+    )
+
+    # 被收束拦下的调用不算进展：一直调用被拦的工具，仍然按空转到上限停下。
+    server.clear()
+    server.script(
+        *[look(index) for index in range(IDLE_FORCE_CLOSING)],
+        call_reply("idle_blocked_1", "echo", {"text": "还是试"}),
+        call_reply("idle_blocked_2", "echo", {"text": "再试"}),
+        Reply(chunks=[*text_chunks("到上限了。", size=2), usage_chunk(1, 1)]),
+    )
+    blocked_session = Session(id="ses_idle_blocked", title="收束被拦")
+    ask(blocked_session, "继续")
+    await recover_loop.stream_reply(blocked_session, "")
+    check(
+        recover_loop.last_exit_reason == EXIT_IDLE,
+        f"被收束拦下的调用不算进展：{recover_loop.last_exit_reason}",
+    )
+    check(
+        len(server.requests) == IDLE_EXIT + 1,
+        f"被收束拦下后仍按空转到上限写收尾：{len(server.requests)}",
     )
 
 
@@ -27478,8 +27563,9 @@ async def check_reports() -> None:
     urls = [row.get("url") for row in report.evidence]
     check("https://www.rcsb.org/structure/1IEP" in urls, f"证据带来源链接：{urls}")
     check(
-        report.limitations == ("这些工具调用失败后没有恢复：detect_pockets",),
-        f"未恢复的工具写进局限：{report.limitations}",
+        "这些工具调用失败后没有恢复：detect_pockets" in report.limitations
+        and any("未声明完成情况" in item for item in report.limitations),
+        f"未恢复的工具与未声明完成情况写进局限：{report.limitations}",
     )
     check(report.task_id == "t1" and report.agent_role == "pocket", "署名与任务号")
     check(built.acceptable and not built.problems, f"要求都满足时收下：{built.problems}")

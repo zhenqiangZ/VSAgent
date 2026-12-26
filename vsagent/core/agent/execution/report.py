@@ -359,6 +359,8 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
     `children` 是这个根会话派出的子会话。它们与根会话共写一份 trace，
     报告要把两边的步、工具与用量合起来算，单看根会话会少一大半。
     """
+    from vsagent.core.agent.execution.loop import CLOSING_REFUSAL_PREFIXES
+
     windows, status_at = turn_windows(session, trace)
     child_rows = [session_row(child) for child in (children or [])]
 
@@ -506,7 +508,7 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
                 continue
             error = tool["error"]
             body = error[:120]
-            if error.startswith("本轮步数快用完了"):
+            if error.startswith(CLOSING_REFUSAL_PREFIXES):
                 # 收束阶段按设计拒绝新工具，这不是工具本身的失败。
                 add("info", turn["index"], f"第 {turn['index']} 轮收束阶段拒绝了 {tool['name']}", body[:60])
             else:
@@ -576,7 +578,7 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
                 1
                 for t in turns
                 for tool in t["tools"]
-                if tool["status"] == "failed" and tool["error"].startswith("本轮步数快用完了")
+                if tool["status"] == "failed" and tool["error"].startswith(CLOSING_REFUSAL_PREFIXES)
             ),
             "tokens": total_tokens,
             "cost": round(
@@ -600,3 +602,83 @@ def build(session, trace: list[dict], *, text_limit: int = 0, children: list | N
     payload["reportVersion"] = REPORT_SCHEMA_VERSION
     payload["validation"] = validate_report_data(payload)
     return payload
+
+
+def aggregate_step_metrics(records) -> dict:
+    """从 TurnRecord 列表聚合执行循环验收指标（以 steps 为准，旧记录退回 tools）。
+
+    返回计数与比例；没有记录时明确给出 0，不猜提示文本。
+    """
+    record_list = list(records or [])
+    kind_counts = {key: 0 for key in ("progress", "denied", "read_only", "blocked", "failed")}
+    call_counts = dict(kind_counts)
+    closing_counts = {"budget": 0, "idle": 0}
+    exit_counts: dict[str, int] = {}
+    step_total = 0
+    turns_with_answer = 0
+    idle_closing_turns = 0
+    for record in record_list:
+        get = record.get if isinstance(record, dict) else lambda name, default=None, r=record: getattr(r, name, default)
+        exit_reason = str(get("exit_reason", "") or "")
+        if exit_reason:
+            exit_counts[exit_reason] = exit_counts.get(exit_reason, 0) + 1
+        reason = str(get("closing_reason", "") or "")
+        if reason in closing_counts:
+            closing_counts[reason] += 1
+            if reason == "idle":
+                idle_closing_turns += 1
+        steps = get("steps", []) or []
+        if steps:
+            for step in steps:
+                step_total += 1
+                kind = getattr(step, "kind", None) or (
+                    step.get("kind") if isinstance(step, dict) else step
+                )
+                kind_value = str(getattr(kind, "value", kind) or "")
+                if kind_value in kind_counts:
+                    kind_counts[kind_value] += 1
+                counts = getattr(step, "counts", None)
+                if counts is None and isinstance(step, dict):
+                    counts = step.get("counts")
+                if isinstance(counts, dict):
+                    for key, value in counts.items():
+                        call_counts[key] = call_counts.get(key, 0) + int(value or 0)
+        else:
+            tools = get("tools", []) or []
+            for tool in tools:
+                status = str(
+                    (tool.get("status") if isinstance(tool, dict) else getattr(tool, "status", "")) or ""
+                )
+                failure = str(
+                    (tool.get("failure_kind") if isinstance(tool, dict) else getattr(tool, "failure_kind", "")) or ""
+                )
+                step_total += 1
+                if status != "failed":
+                    kind_counts["progress"] += 1
+                    call_counts["progress"] += 1
+                elif failure == "permission":
+                    kind_counts["denied"] += 1
+                    call_counts["denied"] += 1
+                else:
+                    kind_counts["failed"] += 1
+                    call_counts["failed"] += 1
+        answer = str(get("answer_text", "") or "")
+        if answer.strip():
+            turns_with_answer += 1
+    return {
+        "turns": len(record_list),
+        "steps": step_total,
+        "step_kinds": kind_counts,
+        "call_kinds": call_counts,
+        "denied_ratio": round(kind_counts["denied"] / step_total, 4) if step_total else 0.0,
+        "closing_reasons": closing_counts,
+        "idle_closing_count": idle_closing_turns,
+        "exit_reasons": exit_counts,
+        "turns_with_answer": turns_with_answer,
+        "answer_marked": turns_with_answer,
+        "denied_step_ratio": round(kind_counts["denied"] / step_total, 4) if step_total else 0.0,
+    }
+
+
+aggregate_metrics = aggregate_step_metrics
+turn_metrics = aggregate_step_metrics

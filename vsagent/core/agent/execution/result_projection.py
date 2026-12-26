@@ -190,34 +190,44 @@ def build_recovery_notice(
     visible = [list(item) for item in visible_ranges]
     omitted_text = _ranges_text(omitted) if omitted else "采集时已丢失部分"
     head = f"当前展示的是 {_ranges_text(visible)}，省略范围为 {omitted_text}。"
+    display_note = (
+        "本条工具输出按展示预算裁剪：这是单条结果的显示裁剪，"
+        "不是任务上下文折叠；其他步骤是否折叠以上下文中的折叠提示为准。"
+    )
     if not meta.source_complete:
         saved = ""
         if meta.read_interface_available and meta.result_id:
             saved = f"已保存部分可按 {_read_command(meta, selector_hint)} 读取可核实片段。"
         return (
-            head
+            display_note
+            + head
             + "原始内容在采集时已不完整，无法恢复完整范围。"
             + saved
             + "现有内容足以回答时直接使用；若原始内容已丢失，请明确说明可核实范围。"
-            "不要仅因显示不全就重跑已成功的程序。"
+            "不要仅因显示不全就重跑已成功的程序；只有结果不可恢复或缺少关键字段时才重跑，"
+            "且不要重新生成整份分析。"
         )
     if meta.recoverable and meta.read_interface_available and meta.result_id:
         version = f"，version={meta.version}" if meta.version else ""
         return (
-            head
+            display_note
+            + head
             + f"原始结果已保存（result_id={meta.result_id}{version}），"
             + f"可用 {_read_command(meta, selector_hint)} 按行区间、记录或字段按需读取。"
             "现有内容足以回答时直接使用；缺少关键字段时只读取对应片段；"
-            "不要仅因显示不全就重跑已成功的程序。"
+            "不要仅因显示不全就重跑已成功的程序；只有结果不可恢复或缺少关键字段时才重跑，"
+            "且不要重新生成整份分析。"
         )
     reason = meta.unavailable_reason
     if not reason:
         reason = "结果已过期" if meta.expiry else "当前不可恢复"
     return (
-        head
+        display_note
+        + head
         + f"原始结果当前不可恢复（{reason}），不提供读取入口。"
         + "请基于可见内容作答；若内容不足，请明确说明可核实范围。"
-        "不要仅因显示不全就重跑已成功的程序。"
+        "不要仅因显示不全就重跑已成功的程序；只有结果不可恢复或缺少关键字段时才重跑，"
+        "且不要重新生成整份分析。"
     )
 
 
@@ -232,14 +242,16 @@ def _locator_text(
     rid = meta.result_id or "未绑定"
     parts = [
         f"[结果定位] result_id={rid}，原始内容共 {total_chars} 字符；"
-        f"预算 {budget} 不足以容纳完整记录。"
+        f"预算 {budget} 不足以容纳完整记录。",
+        "这是单条工具输出的展示裁剪，不是任务上下文折叠。",
     ]
     if detail:
         parts.append(detail)
     if not meta.source_complete:
         parts.append("原始内容在采集时已不完整，无法恢复完整范围。")
     elif meta.recoverable and meta.read_interface_available and meta.result_id:
-        parts.append(f"请用 {_read_command(meta, selector_hint)} 按需读取。")
+        parts.append(f"请用 {_read_command(meta, selector_hint)} 按需读取；"
+                     "不要仅因展示不全重跑已成功的程序。")
     else:
         reason = meta.unavailable_reason or "当前不可恢复"
         parts.append(f"原始结果当前不可恢复（{reason}）。")

@@ -1023,13 +1023,67 @@ class ReadTool(Tool):
         name="read",
         description=(
             "当你要看一个文件的内容时用它。要看已经移出上下文的会话某一步，用 `read_turn`；"
+            "要读已保存的工具结果（折叠占位或省略提示里的 result_id）时，传 result_id，"
+            "可用 selector 按行区间、字符区间、记录或 JSON 字段取回片段；"
             "要读本地语料原文用 `corpus action=read`；要读论文正文用 `literature action=read`。"
-            "读取时每行带文件里的绝对行号，默认最多 2000 行；用 offset 与 limit 读其中一段。"
+            "读取文件时每行带文件里的绝对行号，默认最多 2000 行；用 offset 与 limit 读其中一段。"
         ),
         parameters={
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "文件路径，相对路径按工作目录"},
+                "path": {"type": "string", "description": "文件路径，相对路径按工作目录；按 result_id 读结果时不填"},
+                "result_id": {
+                    "type": "string",
+                    "description": "已保存结果的引用编号（如 result_xxxxxxxx）；与 path 二选一",
+                },
+                "version": {
+                    "type": "string",
+                    "description": "可选：要求读取的结果版本；不匹配会拒绝",
+                },
+                "selector": {
+                    "type": "object",
+                    "description": (
+                        "按 result_id 读取时的范围选择器：kind=lines（start/end 行号，1 起）、"
+                        "chars（start/end 字符，0 起）、records/record（index 从 1 起）、"
+                        "field（JSON path 或 column+record）、full；默认 full"
+                    ),
+                },
+                "kind": {
+                    "type": "string",
+                    "description": "等价于 selector.kind：lines / chars / records / record / field / full",
+                },
+                "lines": {
+                    "type": ["string", "integer"],
+                    "description": "行范围简写，如 1 或 1-20；等价于 selector={kind:lines,start/end}",
+                },
+                "chars": {
+                    "type": "string",
+                    "description": "字符范围简写，如 0-4000 或 4000-；等价于 selector={kind:chars,...}",
+                },
+                "record": {
+                    "type": ["string", "integer"],
+                    "description": "记录序号（从 1 起）的简写；与 column 同用时按字段读取",
+                },
+                "field": {
+                    "type": "string",
+                    "description": "JSON 字段路径的简写，如 field=obj.distance",
+                },
+                "column": {
+                    "type": "string",
+                    "description": "CSV/表格列名的简写",
+                },
+                "index": {
+                    "type": ["string", "integer"],
+                    "description": "记录序号的别名（从 1 起）",
+                },
+                "start": {
+                    "type": ["string", "integer"],
+                    "description": "范围起点，与 kind/lines/chars 同用",
+                },
+                "end": {
+                    "type": ["string", "integer"],
+                    "description": "范围终点，与 kind/lines/chars 同用",
+                },
                 "offset": {
                     "type": "integer",
                     "description": "起始行号，从 1 数起；默认 1",
@@ -1040,10 +1094,9 @@ class ReadTool(Tool):
                 },
                 "refresh": {
                     "type": "boolean",
-                    "description": "用户明确要求刷新时重新读文件，默认 false",
+                    "description": "用户明确要求刷新时重新读取，默认 false",
                 },
             },
-            "required": ["path"],
             "additionalProperties": False,
         },
     )
@@ -1123,11 +1176,162 @@ class ReadTool(Tool):
         output, end, next_offset = _read_page(window, offset, total)
         return output, {"offset": offset, "end": end, "next_offset": next_offset}
 
+    @staticmethod
+    def _as_int(value: Any) -> int | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+            return int(value.strip())
+        return None
+
+    @classmethod
+    def _range_selector(cls, kind: str, raw: Any) -> dict[str, Any]:
+        """把 `lines=1` / `chars=0-4000` 这类提示简写转成选择器。"""
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return {"kind": kind, "start": raw}
+        text = str(raw or "").strip()
+        if "-" in text:
+            left, _, right = text.partition("-")
+            start = cls._as_int(left)
+            end = cls._as_int(right)
+            selector: dict[str, Any] = {"kind": kind, "start": start if start is not None else 0}
+            if end is not None:
+                selector["end"] = end
+            return selector
+        value = cls._as_int(text)
+        if value is None:
+            return {"kind": "full"}
+        return {"kind": kind, "start": value}
+
+    @classmethod
+    def _selector_from_flat(cls, arguments: dict[str, Any]) -> dict[str, Any]:
+        for key, kind in (("lines", "lines"), ("chars", "chars")):
+            if arguments.get(key) is not None:
+                return cls._range_selector(kind, arguments.get(key))
+        record = arguments.get("record", arguments.get("index"))
+        column = arguments.get("column")
+        field = arguments.get("field")
+        if field:
+            selector: dict[str, Any] = {"kind": "field", "path": str(field)}
+            record_value = cls._as_int(record)
+            if record_value is not None:
+                selector["record"] = record_value
+            if column:
+                selector["column"] = str(column)
+            return selector
+        if record is not None and not column:
+            value = cls._as_int(record)
+            return {"kind": "record", "index": value} if value is not None else {"kind": "full"}
+        if record is not None and column:
+            selector = {"kind": "field", "column": str(column)}
+            value = cls._as_int(record)
+            if value is not None:
+                selector["record"] = value
+            return selector
+        kind = str(arguments.get("kind") or "").strip()
+        if kind:
+            selector = {"kind": kind}
+            for key in ("start", "end", "index", "record"):
+                value = cls._as_int(arguments.get(key))
+                if value is not None:
+                    selector["index" if key == "record" else key] = value
+            if kind == "field":
+                selector["path"] = str(arguments.get("field") or "")
+                if arguments.get("column"):
+                    selector["column"] = str(arguments.get("column"))
+            return selector
+        return {"kind": "full"}
+
+    async def _read_result(self, arguments: dict[str, Any]) -> ToolResult:
+        """按 C3 result_id 读取已保存结果的指定片段。"""
+        result_id = str(arguments.get("result_id") or "").strip()
+        selector = arguments.get("selector")
+        if selector is None:
+            selector = self._selector_from_flat(arguments)
+        if not isinstance(selector, dict):
+            return ToolResult(output="参数 selector 应当是对象，例如 {kind: lines, start: 1, end: 20}", failed=True)
+        session = arguments.get("session")
+        cache = arguments.get("cache")
+        store = getattr(cache, "result_store", None) if cache is not None else None
+        if store is None:
+            return ToolResult(
+                output="当前会话没有装配结果存储，不能按 result_id 读取；请改用 read_turn。",
+                failed=True,
+            )
+        from vsagent.core.agent.execution.read_cache import ResultReadService, tool_allowed
+
+        authorized = tool_allowed(session, "read") if session is not None else True
+        service = ResultReadService(store, cache, read_entry="read")
+        caller_session = str(getattr(session, "id", "") or "") or None
+        caller_task = str(getattr(session, "task_id", "") or "") or None
+        attempt = int(getattr(session, "task_attempt", 0) or 0)
+        try:
+            payload = await service.read(
+                result_id,
+                dict(selector),
+                caller_session_id=caller_session,
+                caller_task_id=caller_task,
+                attempt=attempt,
+                expected_version=str(arguments.get("version") or ""),
+                authorized=authorized,
+                refresh=arguments.get("refresh") is True,
+            )
+        except Exception as error:  # noqa: BLE001 - 读取失败要给模型可读原因
+            return ToolResult(output=f"读取结果 {result_id} 出错：{error}", failed=True)
+        status = str(payload.get("status") or "")
+        result_version = str(payload.get("version") or "")
+        if status != "ok":
+            reason = str(payload.get("reason") or status or "denied")
+            try:
+                log_read(
+                    result_id,
+                    purpose="tool.read_result",
+                    ok=False,
+                    detail=reason,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            return ToolResult(
+                output=f"结果 {result_id} 不可读取：{reason}",
+                failed=True,
+                meta={
+                    "read_result": True,
+                    "read_result_id": result_id,
+                    "read_version": result_version,
+                    "read_status": status or "denied",
+                    "reason": reason,
+                },
+            )
+        content = str(payload.get("content") or "")
+        notice = str(payload.get("notice") or "").strip()
+        if notice and notice not in content:
+            content = f"{content}\n{notice}" if content else notice
+        return ToolResult(
+            output=content,
+            meta={
+                "read_result": True,
+                "read_result_id": result_id,
+                "read_version": result_version,
+                "read_status": "ok",
+                "replay": str(payload.get("replay") or "full"),
+                "cache_hit": bool(payload.get("cache_hit")),
+                "complete": bool(payload.get("complete")),
+                "content_suppressed": bool(payload.get("content_suppressed")),
+                "visible_ranges": payload.get("visible_ranges") or [],
+                "omitted_ranges": payload.get("omitted_ranges") or [],
+            },
+        )
+
     async def run(self, arguments: dict[str, Any]) -> ToolResult:
-        """读出文件内容。"""
+        """读出文件内容；arguments 带 result_id 时改从结果存储按片段读取。"""
+        result_ref = arguments.get("result_id")
+        if isinstance(result_ref, str) and result_ref.strip():
+            return await self._read_result(arguments)
         raw = arguments.get("path")
         if not isinstance(raw, str) or not raw.strip():
-            raise ToolError("缺少参数 path")
+            raise ToolError("缺少参数 path 或 result_id")
         session = arguments.get("session")
         offset = arguments.get("offset")
         if offset is None:

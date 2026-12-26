@@ -1018,10 +1018,7 @@ class ContextAssembler:
             )
         live = self._apply_lifecycle(live, lifecycle_context)
         notice_text = lifecycle_context.notice()
-        pinned_text = pinned_block(
-            lifecycle_context.pinned,
-            include_unresolved=lifecycle_context.has_activity,
-        )
+        pinned_text = pinned_block(lifecycle_context.pinned)
 
         # 各层先按软配额取一份。软配额只决定「先给谁」，装不下由降级链兜。
         # 被配额削过的层一样记进 `degraded`——削了就是削了，不能因为

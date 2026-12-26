@@ -30,6 +30,9 @@ class PocketScope:
     outputs: Path | None = None
     tmp: Path | None = None
     role: str = ""
+    # 根会话可读的本家族子任务报告目录：报告是框架写出的只读产物，父会话
+    # 需要用 read 取细节，但它不在任务工作区里，不能靠普通输入范围放行。
+    reports: Path | None = None
 
     def reference_names(self) -> frozenset[str]:
         """本角色获准的只读参考主题；空角色按根会话 `principal` 处理。
@@ -48,6 +51,8 @@ class PocketScope:
             roots.append(self.outputs)
         if self.tmp is not None:
             roots.append(self.tmp)
+        if self.reports is not None:
+            roots.append(self.reports)
         return tuple(dict.fromkeys(path.resolve() for path in roots))
 
     def _write_roots(self) -> tuple[Path, ...]:
@@ -170,6 +175,12 @@ def scope_for(session: Session, workspace_root: Path, ledger: Any = None) -> Poc
         role = "principal"
     task = workspace_for(session, workspace_root, ledger=ledger)
     if task is not None:
+        reports = None
+        family = str(getattr(session, "family_id", "") or "").strip()
+        if family and not getattr(session, "is_subagent", False):
+            from vsagent.core.agent.execution.reports import report_root
+
+            reports = (report_root() / family).resolve()
         return PocketScope(
             workspace=task.root,
             writable=task.work,
@@ -178,6 +189,7 @@ def scope_for(session: Session, workspace_root: Path, ledger: Any = None) -> Poc
             outputs=task.outputs,
             tmp=task.tmp,
             role=role,
+            reports=reports,
         )
     root = workspace_root.resolve()
     references = (rules_home(root) / "references").resolve()
@@ -188,12 +200,84 @@ def file_digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def output_snapshot(scope: PocketScope) -> dict[str, str]:
-    """只统计本任务工作目录的普通文件，跨任务和原始输入不会进入产物清单。"""
-    if not scope.writable.is_dir():
+# 路径 -> (size, mtime_ns, sha256)。只作为同一循环实例内的性能缓存；
+# 文件元数据变化时重算摘要，不跨进程当作事实来源。
+SnapshotCache = dict[str, tuple[int, int, str]]
+
+
+def _cached_digest(path: Path, cache: SnapshotCache | None) -> str | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    key = str(path)
+    if cache is not None:
+        cached = cache.get(key)
+        if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+            return cached[2]
+    try:
+        digest = file_digest(path)
+    except OSError:
+        return None
+    if cache is not None:
+        cache[key] = (stat.st_size, stat.st_mtime_ns, digest)
+    return digest
+
+
+def _snapshot_root(
+    root: Path | None,
+    prefix: str,
+    cache: SnapshotCache | None,
+    *,
+    exclude: Path | None = None,
+) -> dict[str, str]:
+    if root is None or not root.is_dir():
         return {}
-    return {
-        str(path.relative_to(scope.writable)): file_digest(path)
-        for path in sorted(scope.writable.rglob("*"))
-        if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(scope.writable)
-    }
+    root_resolved = root.resolve()
+    excluded = exclude.resolve() if exclude is not None else None
+    out: dict[str, str] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if not resolved.is_relative_to(root_resolved):
+            continue
+        if excluded is not None and resolved.is_relative_to(excluded):
+            continue
+        digest = _cached_digest(path, cache)
+        if digest is None:
+            continue
+        try:
+            rel = str(path.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            continue
+        out[f"{prefix}{rel}"] = digest
+    return out
+
+
+def output_snapshot(scope: PocketScope, cache: SnapshotCache | None = None) -> dict[str, str]:
+    """只统计本任务工作目录的普通文件，跨任务和原始输入不会进入产物清单。"""
+    return _snapshot_root(scope.writable, "", cache)
+
+
+def workspace_snapshot(scope: PocketScope, cache: SnapshotCache | None = None) -> dict[str, str]:
+    """统计任务工作区与交付目录；键带 work/、outputs/ 区域前缀。
+
+    覆盖 bash 脚本直接写出的文件，和 write/patch 的路径视图一致。只收
+    普通文件，不跟随符号链接，也不创建不存在的目录。
+    """
+    outputs = getattr(scope, "outputs", None)
+    writable_resolved = scope.writable.resolve()
+    outputs_resolved = outputs.resolve() if outputs is not None else None
+    exclude = (
+        outputs_resolved
+        if outputs_resolved is not None and outputs_resolved.is_relative_to(writable_resolved)
+        else None
+    )
+    snapshot = _snapshot_root(scope.writable, "work/", cache, exclude=exclude)
+    if outputs is not None and outputs_resolved != writable_resolved:
+        snapshot.update(_snapshot_root(outputs, "outputs/", cache))
+    return snapshot

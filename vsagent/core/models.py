@@ -9,9 +9,77 @@ from typing import Any, Iterable, Literal
 
 from .text import one_line
 
-# 一条 Part 的结构化读数最多占这么多字节。超了整份丢掉：
-# 它是提示不是账本，没必要为它把状态文件撑大。
+# 一条 Part 的结构化读数最多占这么多字节。超了不能整份丢掉：
+# Part.meta_for_state() 会分层压缩，优先保住结果恢复入口与折叠相关证据。
 TOOL_META_LIMIT = 4096
+
+# 结果引用是恢复入口：体积再紧也要保住这些字段，其余字段按大小裁剪。
+_TOOL_META_RESULT_KEEP = (
+    "result_id",
+    "version",
+    "status",
+    "stored",
+    "recoverable",
+    "source_complete",
+    "total_chars",
+    "visible_chars",
+    "read_handle",
+    "format",
+    "expiry",
+)
+_TOOL_META_CORE_KEEP = frozenset(
+    {
+        *_TOOL_META_RESULT_KEEP,
+        "work_paths",
+        "output_paths",
+        "changed_paths",
+        "created_paths",
+        "modified_paths",
+        "deleted_paths",
+        "changed_files",
+        "created_files",
+        "modified_files",
+        "derived_from",
+        "resolves_source",
+        "formal_result",
+        "pinned",
+        "summary",
+        "handle",
+        "artifact_refs",
+        "handles",
+        "refs",
+        "exit_code",
+        "truncated",
+        "observed_chars",
+        "original_locatable",
+        "closing",
+        "duplicate",
+        "task_output_count",
+        "read_result",
+        "read_result_id",
+        "read_version",
+        "read_status",
+    }
+)
+_TOOL_META_DROP_FIRST = ("sandbox", "runtime", "command_sha256", "duration_ms")
+_TOOL_META_LIST_LIMITS = {
+    "work_paths": 20,
+    "output_paths": 20,
+    "changed_paths": 20,
+    "created_paths": 20,
+    "modified_paths": 20,
+    "deleted_paths": 20,
+    "changed_files": 20,
+    "created_files": 20,
+    "modified_files": 20,
+    "derived_from": 20,
+    "sources": 20,
+    "artifact_refs": 20,
+    "handles": 20,
+    "refs": 20,
+    "visible_ranges": 4,
+    "omitted_ranges": 4,
+}
 
 _SEQUENCES: dict[str, int] = {
     "part": 1,
@@ -63,6 +131,24 @@ def _clean_input(value: Any) -> dict[str, Any]:
     """
     cleaned = _clean_meta(value)
     return cleaned if isinstance(cleaned, dict) else {}
+
+
+def _meta_json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+
+def _compact_result_ref(ref: dict[str, Any]) -> dict[str, Any]:
+    """结果引用过大时只压缩区间列表，并留下 ranges_compacted 供兜底读取。"""
+    out = dict(ref)
+    changed = False
+    for key in ("visible_ranges", "omitted_ranges"):
+        value = out.get(key)
+        if isinstance(value, list) and len(value) > 4:
+            out[key] = value[:4]
+            changed = True
+    if changed:
+        out["ranges_compacted"] = True
+    return out
 
 
 def new_part_id() -> str:
@@ -188,6 +274,7 @@ AGENT_STATUSES: tuple[str, ...] = (
     "done",
     "failed",
     "cancelled",
+    "interrupted",
 )
 
 
@@ -247,11 +334,12 @@ class Part:
         }
 
     def meta_for_state(self) -> dict[str, Any]:
-        """落盘用的结构化读数；太大就整份丢掉。
+        """落盘用的结构化读数；超限时分层压缩而不是整份丢掉。
 
-        它是给证据层与界面的提示，不是账本：为它把状态文件撑大（甚至因为
-        一个 TOML 写不进去的值把整次保存弄坏）不值得。丢掉之后唯一的变化是
-        证据层回落到「认关键行」，功能不受影响。
+        `tool_meta["result"]` 是折叠后的恢复入口，丢了它重启后既无法按
+        result_id 读取，也无法把可见区间同步给回读缓存。压缩顺序固定：
+        先丢体积大且可再生成的显示字段，再截断列表/区间并打标记，最后
+        才裁剪可选字段；无论怎样都必须保住 result_id。
         """
         if not self.tool_meta:
             return {}
@@ -261,10 +349,87 @@ class Part:
             if value is not None
         }
         try:
-            size = len(json.dumps(cleaned, ensure_ascii=False).encode("utf-8"))
+            if _meta_json_size(cleaned) <= TOOL_META_LIMIT:
+                return cleaned
         except (TypeError, ValueError):
             return {}
-        return cleaned if size <= TOOL_META_LIMIT else {}
+        working = dict(cleaned)
+        if isinstance(working.get("result"), dict):
+            working["result"] = _compact_result_ref(working["result"])
+        working["meta_compacted"] = True
+        for key in _TOOL_META_DROP_FIRST:
+            if _meta_json_size(working) <= TOOL_META_LIMIT:
+                break
+            working.pop(key, None)
+        list_truncated = False
+        for key, limit in _TOOL_META_LIST_LIMITS.items():
+            value = working.get(key)
+            if not isinstance(value, list) or len(value) <= limit:
+                continue
+            if _meta_json_size(working) <= TOOL_META_LIMIT:
+                break
+            working[key] = value[:limit]
+            list_truncated = True
+            if key in ("visible_ranges", "omitted_ranges"):
+                ref = working.get("result")
+                if isinstance(ref, dict):
+                    ref = dict(ref)
+                    ref["ranges_compacted"] = True
+                    working["result"] = ref
+        if list_truncated:
+            working["lists_truncated"] = True
+        # 先裁长字符串，仍超限再按体积从大到小丢掉非核心字段。
+        for key in list(working):
+            if _meta_json_size(working) <= TOOL_META_LIMIT:
+                break
+            if key == "result" or key in ("meta_compacted", "lists_truncated"):
+                continue
+            value = working.get(key)
+            if isinstance(value, str) and len(value) > 320:
+                working[key] = value[:320] + "…"
+        candidates = [
+            key
+            for key in working
+            if key not in _TOOL_META_CORE_KEEP
+            and key != "result"
+            and key not in ("meta_compacted", "lists_truncated")
+        ]
+        candidates.sort(
+            key=lambda key: len(json.dumps(working.get(key), ensure_ascii=False).encode("utf-8")),
+            reverse=True,
+        )
+        for key in candidates:
+            if _meta_json_size(working) <= TOOL_META_LIMIT:
+                break
+            working.pop(key, None)
+        if _meta_json_size(working) <= TOOL_META_LIMIT:
+            return working
+        # 极端情况：核心字段本身过长，先缩列表，再裁长字符串。
+        for key in list(working):
+            if _meta_json_size(working) <= TOOL_META_LIMIT:
+                break
+            value = working.get(key)
+            if isinstance(value, list) and key not in ("result",):
+                working[key] = value[:1]
+            elif isinstance(value, str) and key != "result":
+                working[key] = value[:80] + "…"
+        if _meta_json_size(working) <= TOOL_META_LIMIT:
+            return working
+        # 最后退到只保恢复入口；result_id 永不丢。
+        ref = cleaned.get("result")
+        if isinstance(ref, dict) and ref.get("result_id"):
+            minimal_ref = {
+                key: ref[key]
+                for key in ("result_id", "version", "status", "stored",
+                            "recoverable", "source_complete", "total_chars",
+                            "visible_chars", "read_handle", "format", "expiry")
+                if key in ref and not isinstance(ref[key], (list, dict))
+            }
+            minimal = {"result": minimal_ref, "meta_compacted": True}
+            if _meta_json_size(minimal) <= TOOL_META_LIMIT:
+                return minimal
+            return {"result": {"result_id": ref["result_id"]}, "meta_compacted": True}
+        return {}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Part:
@@ -1559,6 +1724,9 @@ class Session:
     # 等待用户批准的调用。`hold` 之后这一轮以 awaiting_approval 收尾，
     # 调用参数与位置留在这里，重启后仍能恢复。
     pending_approval: dict[str, Any] = field(default_factory=dict)
+    # 父会话等待子任务/战役的持久化状态：状态、关联会话、当前步数与活动时间。
+    # 重启后据此把悬挂等待落到明确终态，不靠缺失事件推断。
+    wait_state: dict[str, Any] = field(default_factory=dict)
     # 结构化派发任务的直接前置任务 ID；子会话据此记录本次执行的依赖。
     task_dependencies: list[str] = field(default_factory=list)
     # 委派运行元数据：父任务、逻辑编号、运行尝试号与输入指纹分开保存。
@@ -1759,6 +1927,7 @@ class Session:
             # 一条空值就能让整份会话从此写不进磁盘，所以在这里统一收干净。
             "authorizations": [_clean_meta(dict(item)) for item in self.authorizations],
             "pending_approval": _clean_meta(dict(self.pending_approval)) if self.pending_approval else {},
+            "wait_state": _clean_meta(dict(self.wait_state)) if self.wait_state else {},
             "resource_budget": (
                 _clean_meta(dict(self.resource_budget))
                 if isinstance(self.resource_budget, dict) and self.resource_budget
@@ -1839,6 +2008,11 @@ class Session:
             pending_approval=(
                 dict(data.get("pending_approval"))
                 if isinstance(data.get("pending_approval"), dict) and data.get("pending_approval")
+                else {}
+            ),
+            wait_state=(
+                dict(data.get("wait_state"))
+                if isinstance(data.get("wait_state"), dict) and data.get("wait_state")
                 else {}
             ),
             resource_budget=(

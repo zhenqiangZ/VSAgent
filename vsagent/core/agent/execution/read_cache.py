@@ -208,6 +208,8 @@ class ReadCache:
         self._inflight: dict[str, _Flight] = {}
         self._visible: frozenset[str] = frozenset()
         self._result_visible: dict[str, tuple[list[list[int]], str]] = {}
+        # C3 结果存储：由循环层注入，ReadTool 按 result_id 读取片段时使用。
+        self.result_store: Any = None
         self._recorder: Callable[[dict[str, Any]], None] | None = None
         self._stats: dict[str, int] = {
             "loads": 0,

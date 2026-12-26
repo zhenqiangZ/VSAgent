@@ -432,6 +432,7 @@ class SidePanel(Vertical):
                 "done": "✓",
                 "failed": "✕",
                 "cancelled": "‖",
+                "interrupted": "‖",
             }.get(child.status, "○")
             now = "（当前）" if child.id == current_id else ""
             stamp = time.strftime("%H:%M", time.localtime(child.spawned_at or child.created_at))
@@ -1204,7 +1205,7 @@ class ChatScreen(ForwardGuard, Screen):
             self._busy = status == "running"
             if not self._busy:
                 self.status.update_phase("")
-        elif status in ("done", "failed", "cancelled", "awaiting_approval"):
+        elif status in ("done", "failed", "cancelled", "interrupted", "awaiting_approval"):
             # 子 agent 在后台跑完时给一句提示：右栏的状态点会变，但用户
             # 正盯着消息区，不看右栏的话不会注意到。
             child = self.app.session_manager.get_session(session_id)
@@ -1214,6 +1215,7 @@ class ChatScreen(ForwardGuard, Screen):
                     "done": "完成",
                     "failed": "失败",
                     "cancelled": "已中断",
+                    "interrupted": "上次退出时仍在运行",
                     "awaiting_approval": "等你批准",
                 }[status]
                 kind = "success" if status == "done" else "warning"

@@ -3759,7 +3759,11 @@ async def check_loop(server: FakeModelServer) -> None:
     except asyncio.CancelledError:
         interrupted = True
     check(interrupted, "中断时生成任务被摘掉")
-    check(not recorder.names("turn.done"), "中断之后不发 turn.done")
+    cancelled_done = recorder.names("turn.done")
+    check(
+        bool(cancelled_done) and cancelled_done[-1].get("reason") == "cancelled",
+        f"中断之后补发带 reason=cancelled 的 turn.done：{cancelled_done[-1:]}",
+    )
     last = session_cancel.messages[-1]
     check(
         not [part for part in last.parts if part.type is PartType.STEP_FINISH],
@@ -5256,7 +5260,11 @@ async def check_permission_in_loop(server: FakeModelServer) -> None:
     check(bool(waiting), "新会话里的 write 停下来等答复")
     loop.cancel()
     await asyncio.wait_for(running, timeout=5)
-    check(not recorder.names("turn.done"), "等答复时中断，不发 turn.done")
+    interrupted_done = recorder.names("turn.done")
+    check(
+        bool(interrupted_done) and interrupted_done[-1].get("reason") == "cancelled",
+        f"等答复时中断也补发 turn.done：{interrupted_done[-1:]}",
+    )
     tools = [part for part in cancel_session.messages[-1].parts if part.type is PartType.TOOL]
     check(tools[0].tool_status is ToolStatus.FAILED, "中断把等着的工具标成失败")
 
@@ -5424,7 +5432,13 @@ async def check_authorization_in_loop(server: FakeModelServer) -> None:
     )
     await asyncio.wait_for(running, timeout=10)
     check(loop.last_exit_reason == "awaiting_approval", "这一轮停在等批准上")
-    check(not recorder.names("turn.done"), "等批准的轮次不发 turn.done")
+    awaiting_done = recorder.names("turn.done")
+    check(
+        bool(awaiting_done)
+        and awaiting_done[-1].get("reason") == "awaiting_approval"
+        and awaiting_done[-1].get("resumable") is True,
+        f"等批准的轮次发可恢复终态事件：{awaiting_done[-1:]}",
+    )
     part = hold_session.messages[-1].parts[-1]
     check(part.tool_status is ToolStatus.AWAITING, "扣住的调用保持等待状态")
     check(bool(hold_session.pending_approval), "扣住的调用写进了会话")
@@ -32859,8 +32873,8 @@ async def check_subagent() -> None:
         "父会话与深度不丢",
     )
     check(
-        saved is not None and saved.status == "idle",
-        f"重启后 running 复位成 idle：{saved.status if saved else '缺'}",
+        saved is not None and saved.status == "interrupted",
+        f"重启后 running 标成 interrupted：{saved.status if saved else '缺'}",
     )
     check(
         saved is not None and "仍在运行" in saved.status_note,

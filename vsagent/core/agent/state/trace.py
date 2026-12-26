@@ -257,3 +257,77 @@ class TraceWriter:
             self._handle.close()
             self._handle = None
             self._handle_path = None
+
+
+def recover_interrupted_turns(
+    directory: Path,
+    sessions,
+    *,
+    reason: str = "process_restart",
+    label: str = "进程重启时仍在运行",
+) -> int:
+    """启动恢复：为被重启打断的轮次补写一条幂等的 turn.done。
+
+    只在同一家族日志里没有该 message_id 的终态事件时追加；重复调用不会
+    写第二遍。追加前先读现有文件，避免覆盖或重复。
+    """
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    by_family: dict[str, list[Any]] = {}
+    for session in sessions or ():
+        if str(getattr(session, "status", "") or "") != "interrupted":
+            continue
+        assistant = next(
+            (message for message in reversed(getattr(session, "messages", ()) or ()) if message.role == "assistant"),
+            None,
+        )
+        if assistant is None:
+            continue
+        # 已有明确终态的不补
+        if str(getattr(assistant, "role", "")) != "assistant":
+            continue
+        family = str(getattr(session, "family_id", "") or getattr(session, "id", "") or "")
+        by_family.setdefault(family, []).append((session, assistant))
+    added = 0
+    for family, items in by_family.items():
+        path = directory / f"{family}.jsonl"
+        seen: set[str] = set()
+        if path.is_file():
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    for line in handle:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if event.get("event") == "turn.done":
+                            payload = event.get("payload") or {}
+                            mid = str(payload.get("message_id") or "")
+                            if mid:
+                                seen.add(mid)
+            except OSError:
+                continue
+        desc = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(desc, "a", encoding="utf-8") as handle:
+            for session, message in items:
+                mid = str(getattr(message, "id", "") or "")
+                if not mid or mid in seen:
+                    continue
+                event = {
+                    "at": time.time(),
+                    "event": "turn.done",
+                    "payload": {
+                        "message_id": mid,
+                        "session_id": str(getattr(session, "id", "") or ""),
+                        "reason": reason,
+                        "label": label,
+                    },
+                }
+                handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+                seen.add(mid)
+                added += 1
+            handle.flush()
+    return added

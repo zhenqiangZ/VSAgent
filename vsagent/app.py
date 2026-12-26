@@ -42,7 +42,7 @@ from .core.agent.provider import (
 from vsagent.core.agent.execution.scheduler import AgentScheduler
 from .core.agent.validators import mode_from_env as validators_mode_from_env
 from .core.agent.tools import BASH_TIMEOUT, ToolRegistry
-from vsagent.core.agent.state.trace import TraceWriter, log_directory_for
+from vsagent.core.agent.state.trace import TraceWriter, log_directory_for, recover_interrupted_turns
 from .core.command_registry import CommandRegistry
 from .core.connection import Connection, connection_path_for, load_connection, save_connection
 from .core.event_bus import EventBus
@@ -175,6 +175,7 @@ class VSAgentApp(App[None]):
             trace_file_id,
             trace_directory,
         )
+        self._trace_directory = trace_directory
         self._policy = policy
         self._hooks = hooks
         self._disabled: frozenset[str] | None = None
@@ -502,6 +503,12 @@ class VSAgentApp(App[None]):
         loaded = self.session_manager.load_from_toml()
         if loaded:
             self.theme = self.session_manager.theme
+        try:
+            recover_interrupted_turns(
+                self._trace_directory, self.session_manager.sessions.values()
+            )
+        except OSError:
+            pass
         if not self.session_manager.sessions:
             self.session_manager.new_session(workspace_mode=_root_workspace_mode())
         # 会话里记着的模型是上一次选的那个：地址与密钥按连接配置走，模型名以会话为准。

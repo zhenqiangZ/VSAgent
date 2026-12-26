@@ -125,6 +125,7 @@ class SubagentChatScreen(ChatScreen):
                 "done": "完成",
                 "failed": "失败",
                 "cancelled": "已中断",
+                "interrupted": "上次退出时仍在运行",
             }.get(session.status, session.status)
         )
         icon = "●" if session.status == "running" else "○"

@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import re
 import threading
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -660,11 +661,19 @@ class SessionManager:
             session = self._session_from(raw, folder)
             if session is None:
                 continue
-            # 上次退出时还在跑的，进程已经不在了。留着 running 会让右栏显示
-            # 一个永远转圈的子 agent，而它其实没有任何任务在跑。
+            # 上次退出时还在跑的，进程已经不在了。标成 interrupted 并留下
+            # 明确说明，不能继续显示 running，也不伪装成正常 idle 完成。
             if session.status == "running":
-                session.status = "idle"
+                session.status = "interrupted"
                 session.status_note = INTERRUPTED_STATUS_NOTE
+                session.last_exit_reason = "process_restart"
+            if isinstance(session.wait_state, dict) and session.wait_state.get("status") == "waiting":
+                session.wait_state = {
+                    **session.wait_state,
+                    "status": "interrupted",
+                    "ended_at": time.time(),
+                    "reason": "process_restart",
+                }
             _settle_lost_campaign(session)
             self.sessions[session.id] = session
         self.current_session_id = str(state.get("current_session_id", ""))
